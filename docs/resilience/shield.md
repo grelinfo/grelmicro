@@ -75,13 +75,13 @@ Pass a `Cache` instance to `cache=`. Shield writes the return value on every suc
 
 - **On success**: `await cache.set(key, return_value)` runs fire-and-forget. A write failure is logged at debug and never propagates.
 - **On give-up**: `await cache.get(key)` runs. A hit returns the cached value. A miss continues to the next recovery path.
-- **Key**: `f"{shield.name}:{stable_hash(args, kwargs)}"` by default. Override it with `cache_key=`:
+- **Key**: `f"{shield.name}:{module}.{qualname}:{stable_hash(args, kwargs)}"` by default, where `module` and `qualname` name the function, so two functions on one Shield never share a key. Override it with `cache_key=`:
 
 ```python
 --8<-- "resilience/shield_cache_key.py"
 ```
 
-Non-hashable arguments (Pydantic models, dataclasses) are hashed via a stable `repr()`.
+Non-hashable arguments (Pydantic models, dataclasses) are hashed via a stable `repr()`. A Pydantic `SecretStr`, `SecretBytes` or `Secret` is hashed by its secret value, so two callers with different secrets never share a key. Pass `cache_key=` for any other argument whose `repr()` hides what tells callers apart.
 
 ### Custom fallback
 

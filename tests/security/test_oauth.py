@@ -12,12 +12,15 @@ import asyncio
 import base64
 import datetime as dt
 import email.utils
+import gzip
 import hashlib
 import importlib
 import json
 import logging
 import sys
 import threading
+import time
+import tracemalloc
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote_plus
 
@@ -285,6 +288,20 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+def cached(value: str, *, expires: int) -> Any:  # noqa: ANN401
+    """Return a token cache entry for `value`, valid until `expires`."""
+    token = oauth.AccessToken(value=value, token_type="Bearer", expires_at=0)
+    return oauth._Entry(token=token, refresh_at=expires, expires=expires)
+
+
+async def lingering() -> Any:  # noqa: ANN401
+    """Wait to be cancelled, then take a moment to let go."""
+    try:
+        await asyncio.sleep(HOUR)
+    finally:
+        await asyncio.sleep(0.2)
+
+
 def segments(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return the header and claims of a compact JWS."""
     header, claims, _ = assertion.split(".")
@@ -515,6 +532,24 @@ class TestConfiguration:
                 env_load=False,
             )
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://auth.example.com:invalid/token",
+            "https://auth.example.com:99999/token",
+            "https:///token",
+        ],
+    )
+    def test_a_malformed_https_url_is_refused(self, url: str) -> None:
+        """A token endpoint with no usable host or port is refused at once."""
+        with pytest.raises(SettingsValidationError):
+            OAuthClient.endpoint(
+                url,
+                client_id="orders-api",
+                client_auth=ClientAuth.secret(SECRET),
+                env_load=False,
+            )
+
     def test_a_refused_setting_never_echoes_the_secret(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -661,6 +696,20 @@ class TestDiscovery:
         """A token endpoint that is not https is never used."""
         assert server.metadata is not None
         server.metadata["token_endpoint"] = "http://auth.example.com/token"
+
+        async with secret_client() as client:
+            clock.advance(10)
+            with pytest.raises(TokenUnavailableError, match="https"):
+                await payments(client).token()
+
+    async def test_a_malformed_token_endpoint_is_refused(
+        self, server: AuthServer, clock: Clock
+    ) -> None:
+        """A token endpoint with no usable port is never used."""
+        assert server.metadata is not None
+        server.metadata["token_endpoint"] = (
+            "https://auth.example.com:invalid/token"
+        )
 
         async with secret_client() as client:
             clock.advance(10)
@@ -1216,6 +1265,55 @@ class TestFailures:
             with pytest.raises(
                 TokenUnavailableError, match="more than 100 bytes"
             ):
+                await payments(client).token()
+
+    async def test_a_compression_bomb_is_abandoned_while_decoded(
+        self, server: AuthServer
+    ) -> None:
+        """`max_bytes` caps the decoded body, and no compression is asked."""
+        packed = gzip.compress(b"\0" * (32 << 20))
+
+        async def stream() -> AsyncIterator[bytes]:
+            yield packed
+
+        server.answers.append(
+            httpx.Response(
+                200, content=stream(), headers={"Content-Encoding": "gzip"}
+            )
+        )
+        config = OAuthClientConfig(
+            token_endpoint=TOKEN_ENDPOINT,
+            client_id="orders-api",
+            client_secret=SecretStr(SECRET),
+            max_bytes=1024,
+        )
+
+        tracemalloc.start()
+        try:
+            async with OAuthClient.from_config(
+                config, client_auth=ClientAuth.secret()
+            ) as client:
+                with pytest.raises(
+                    TokenUnavailableError, match="more than 1024 bytes"
+                ):
+                    await payments(client).token()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak < 4 << 20
+        asked = server.token_requests[0].headers.get("accept-encoding")
+        assert asked == "identity"
+
+    @pytest.mark.parametrize("value", ["t\u00e9", "line\nbreak", "nul\x00"])
+    async def test_a_token_that_cannot_be_sent_is_refused(
+        self, server: AuthServer, value: str
+    ) -> None:
+        """A token no header can carry is refused instead of cached."""
+        server.answers.append(token_response(value))
+
+        async with secret_client() as client:
+            with pytest.raises(TokenUnavailableError, match="header"):
                 await payments(client).token()
 
     async def test_a_token_type_other_than_bearer_is_refused(
@@ -1904,6 +2002,63 @@ class TestLifecycle:
         with pytest.raises(asyncio.CancelledError):
             await waiting
 
+    async def test_a_cancelled_open_closes_the_http_client(
+        self, server: AuthServer
+    ) -> None:
+        """Opening cancelled during discovery leaves nothing open."""
+        server.metadata_gate = asyncio.Event()
+        client = secret_client()
+        opening = asyncio.create_task(client.__aenter__())
+        await settle()
+        http = client._client
+        assert http is not None
+
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+
+        assert http.is_closed
+        assert client._client is None
+        assert client._discovery is None
+
+    @pytest.mark.usefixtures("server")
+    async def test_a_cancelled_close_still_closes_the_http_client(
+        self,
+    ) -> None:
+        """A close cancelled while a fetch unwinds still closes the client."""
+        client = secret_client()
+        await client.__aenter__()
+        http = client._client
+        assert http is not None
+        client._inflight[("fetch", None)] = asyncio.create_task(lingering())
+        await settle()
+
+        closing = asyncio.create_task(client.__aexit__(None, None, None))
+        await settle()
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+        assert http.is_closed
+        assert client._client is None
+        assert client._inflight == {}
+
+    @pytest.mark.usefixtures("server")
+    async def test_a_token_asked_for_while_closing_is_refused(self) -> None:
+        """A request arriving during close is told the client is not open."""
+        client = secret_client()
+        await client.__aenter__()
+        client._inflight[("fetch", None)] = asyncio.create_task(lingering())
+        await settle()
+        closing = asyncio.create_task(client.__aexit__(None, None, None))
+        await settle()
+
+        with pytest.raises(OutOfContextError, match="not open"):
+            await payments(client).token()
+
+        await closing
+        assert client._inflight == {}
+
     async def test_a_rotated_secret_applies_to_the_next_fetch(
         self, server: AuthServer, clock: Clock
     ) -> None:
@@ -1949,6 +2104,58 @@ class TestLifecycle:
 
 class TestEdges:
     """Every refusal and boundary the flows above do not reach."""
+
+    def test_eviction_drops_an_expired_token_before_a_valid_one(self) -> None:
+        """A full cache makes room from what has expired first."""
+        cache = oauth._TokenCache(2)
+        cache.put("A", cached("a", expires=1000), now=0)
+        cache.put("B", cached("b", expires=5), now=0)
+
+        cache.put("C", cached("c", expires=1000), now=10)
+
+        assert list(cache._entries) == ["A", "C"]
+
+    def test_eviction_drops_the_oldest_when_nothing_expired(self) -> None:
+        """With every token valid, the oldest makes room."""
+        cache = oauth._TokenCache(2)
+        cache.put("A", cached("a", expires=1000), now=0)
+        cache.put("B", cached("b", expires=1000), now=0)
+
+        cache.put("C", cached("c", expires=1000), now=10)
+
+        assert list(cache._entries) == ["B", "C"]
+
+    def test_a_cache_shared_by_two_threads_never_raises(self) -> None:
+        """Two clients on two loops can write to one exchange cache."""
+        cache = oauth._TokenCache(4)
+        escaped: list[str] = []
+        stop = threading.Event()
+
+        def hammer(offset: int) -> None:
+            index = offset
+            while not stop.is_set():
+                try:
+                    cache.put(index % 64, cached("t", expires=1 << 40), now=0)
+                    cache.drop(index % 64, "t", now=0, interval=0)
+                except Exception as error:  # noqa: BLE001
+                    escaped.append(type(error).__name__)
+                    return
+                index += 1
+
+        workers = [threading.Thread(target=hammer, args=(i,)) for i in range(4)]
+        previous = sys.getswitchinterval()
+        sys.setswitchinterval(1e-9)
+        try:
+            for worker in workers:
+                worker.start()
+            time.sleep(0.5)
+            stop.set()
+            for worker in workers:
+                worker.join(timeout=5)
+        finally:
+            sys.setswitchinterval(previous)
+
+        assert escaped == []
 
     def test_verified_token_cannot_be_built_from_a_string(self) -> None:
         """A token that never verified cannot pass for one."""

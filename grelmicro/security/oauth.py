@@ -23,6 +23,7 @@ import random
 import re
 import secrets
 import string
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -44,7 +45,7 @@ from typing import (
     Self,
     cast,
 )
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from pydantic import (
     BaseModel,
@@ -82,7 +83,7 @@ from grelmicro.errors import (
 from grelmicro.metrics import _emit
 from grelmicro.security._events import encoded
 from grelmicro.security._events import logger as security_events
-from grelmicro.security.jwks import _httpx
+from grelmicro.security.jwks import _UNENCODED, _httpx, _read_limited
 from grelmicro.security.jwt import _core, _metadata_urls, _UnusableMetadataError
 from grelmicro.security.principal import VerifiedToken
 
@@ -169,6 +170,9 @@ _REMEMBERED_REFUSALS: Final = 4096
 
 _ERROR_CODE: Final = re.compile(r"[\x20\x21\x23-\x5b\x5d-\x7e]+")
 """The characters RFC 6749 allows in an `error` code."""
+
+_HEADER_VALUE: Final = re.compile(r"[\t\x20-\x7e]+")
+"""What an HTTP header value can carry: visible ASCII, spaces and tabs."""
 
 _DESCRIPTION_LIMIT: Final = 256
 """Characters kept of an `error_description`."""
@@ -558,8 +562,8 @@ class OAuthClientConfig(
     @field_validator("issuer", "token_endpoint")
     @classmethod
     def _check_https(cls, value: Any) -> Any:  # noqa: ANN401
-        """Refuse a URL that is not `https`."""
-        if value is not None and not value.startswith("https://"):
+        """Refuse a URL that is not `https`, or names no usable host and port."""
+        if value is not None and not _is_https_url(value):
             msg = "must be an https URL"
             raise ValueError(msg)
         return value
@@ -710,9 +714,12 @@ class _TokenCache:
 
     Entries are evicted oldest first, after draining the ones already
     expired, so a cache of rotating tokens keeps the ones still in use.
+
+    Clients on different event loops can share one cache, so every write
+    takes a lock. A read is one dictionary lookup and takes none.
     """
 
-    __slots__ = ("_dropped", "_entries", "_refused", "_size")
+    __slots__ = ("_dropped", "_entries", "_lock", "_refused", "_size")
 
     def __init__(self, size: int) -> None:
         """Start empty, holding at most `size` tokens."""
@@ -720,6 +727,7 @@ class _TokenCache:
         self._entries: dict[Hashable, _Entry] = {}
         self._refused: dict[Hashable, tuple[int, TokenUnavailableError]] = {}
         self._dropped: dict[Hashable, int] = {}
+        self._lock = threading.Lock()
 
     def get(self, key: Hashable, now: int) -> _Entry | None:
         """Return the token for `key` while it has not expired."""
@@ -732,16 +740,21 @@ class _TokenCache:
         """Hold `entry` for `key`, evicting what the size requires."""
         if self._size <= 0:
             return
-        entries = self._entries
-        entries.pop(key, None)
-        # A dict keeps insertion order, so the first key is the oldest entry.
-        while entries:
-            oldest = next(iter(entries))
-            if len(entries) < self._size and now < entries[oldest].expires:
-                break
-            del entries[oldest]
-        entries[key] = entry
-        self._refused.pop(key, None)
+        with self._lock:
+            entries = self._entries
+            entries.pop(key, None)
+            if len(entries) >= self._size:
+                for expired in [
+                    held
+                    for held, kept in entries.items()
+                    if now >= kept.expires
+                ]:
+                    del entries[expired]
+            # A dict keeps insertion order, so the first key is the oldest.
+            while len(entries) >= self._size:
+                del entries[next(iter(entries))]
+            entries[key] = entry
+            self._refused.pop(key, None)
 
     def drop(self, key: Hashable, value: str, now: int, interval: int) -> bool:
         """Drop the token for `key` while it is still `value`, and say whether to fetch.
@@ -751,18 +764,19 @@ class _TokenCache:
         every token costs one fetch per interval rather than one per request.
         A token already replaced, or never cached, needs no drop.
         """
-        entry = self._entries.get(key)
-        if entry is None or entry.token.value != value:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.token.value != value:
+                return True
+            dropped = self._dropped.get(key)
+            if dropped is not None and now - dropped < interval:
+                return False
+            self._entries.pop(key, None)
+            self._dropped.pop(key, None)
+            while len(self._dropped) >= _REMEMBERED_REFUSALS:
+                self._dropped.pop(next(iter(self._dropped)))
+            self._dropped[key] = now
             return True
-        dropped = self._dropped.get(key)
-        if dropped is not None and now - dropped < interval:
-            return False
-        self._entries.pop(key, None)
-        self._dropped.pop(key, None)
-        while len(self._dropped) >= _REMEMBERED_REFUSALS:
-            self._dropped.pop(next(iter(self._dropped)))
-        self._dropped[key] = now
-        return True
 
     def refused(self, key: Hashable, now: int) -> TokenUnavailableError | None:
         """Return the refusal remembered for `key`, while it lasts."""
@@ -770,7 +784,8 @@ class _TokenCache:
         if remembered is None:
             return None
         if now >= remembered[0]:
-            del self._refused[key]
+            with self._lock:
+                self._refused.pop(key, None)
             return None
         return remembered[1]
 
@@ -778,11 +793,12 @@ class _TokenCache:
         self, key: Hashable, until: int, error: TokenUnavailableError
     ) -> None:
         """Remember that `key` was refused, until `until`."""
-        refused = self._refused
-        refused.pop(key, None)
-        while len(refused) >= _REMEMBERED_REFUSALS:
-            refused.pop(next(iter(refused)))
-        refused[key] = (until, error)
+        with self._lock:
+            refused = self._refused
+            refused.pop(key, None)
+            while len(refused) >= _REMEMBERED_REFUSALS:
+                refused.pop(next(iter(refused)))
+            refused[key] = (until, error)
 
 
 class OAuthClient(Reconfigurable[OAuthClientConfig]):
@@ -1197,6 +1213,10 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
                     " first token request: %s",
                     failure.error,
                 )
+            except BaseException:
+                # Opening was cancelled or failed, so nothing is left open.
+                await self._close()
+                raise
         return self
 
     async def __aexit__(
@@ -1206,20 +1226,31 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
         tb: TracebackType | None,
     ) -> None:
         """Abandon every fetch still running, and close the HTTP client."""
-        tasks: list[asyncio.Task[Any]] = list(self._inflight.values())
-        if self._discovery is not None:
-            tasks.append(self._discovery)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks)
-        self._inflight.clear()
-        self._discovery = None
+        await self._close()
+
+    async def _close(self) -> None:
+        """Cancel every fetch, wait for them to end, and close the HTTP client.
+
+        The client counts as closed from the first step, so a token asked
+        for meanwhile raises `OutOfContextError` rather than starting a
+        fetch. The HTTP client is closed even when the wait is cancelled.
+        """
         client = self._client
         self._client = None
         self._loop = None
-        if client is not None:
-            await client.aclose()
+        tasks: list[asyncio.Task[Any]] = list(self._inflight.values())
+        if self._discovery is not None:
+            tasks.append(self._discovery)
+        self._inflight.clear()
+        self._discovery = None
+        for task in tasks:
+            task.cancel()
+        try:
+            if tasks:
+                await asyncio.wait(tasks)
+        finally:
+            if client is not None:
+                await client.aclose()
 
     async def _apply_reconfigure(self, new_config: OAuthClientConfig) -> None:
         """Take a new secret, assertion path, and refresh and fetch pacing.
@@ -1480,7 +1511,7 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
                     f" {type(error).__name__}"
                 )
                 raise self._down_failure(msg) from None
-            except module.HTTPError as error:
+            except (module.HTTPError, module.InvalidURL) as error:
                 msg = (
                     "the token endpoint could not be reached:"
                     f" {type(error).__name__}"
@@ -1518,10 +1549,16 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
         async with (
             asyncio.timeout(config.timeout),
             self._client.stream(
-                "POST", url, data=form, headers=headers, timeout=config.timeout
+                "POST",
+                url,
+                data=form,
+                headers=headers | _UNENCODED,
+                timeout=config.timeout,
             ) as response,
         ):
-            body = await _read_capped(response, config.max_bytes)
+            body = await _read_capped(
+                response, config.max_bytes, self._httpx.DecodingError
+            )
             return (
                 response.status_code,
                 body,
@@ -1543,11 +1580,13 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
             self._client.stream(
                 "GET",
                 url,
-                headers={"Accept": "application/json"},
+                headers={"Accept": "application/json"} | _UNENCODED,
                 timeout=config.timeout,
             ) as response,
         ):
-            body = await _read_capped(response, config.max_bytes)
+            body = await _read_capped(
+                response, config.max_bytes, self._httpx.DecodingError
+            )
             return response.status_code, body
 
     def _read(
@@ -1649,6 +1688,12 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
         if not isinstance(value, str) or not value:
             msg = "the token response carries no access_token"
             raise self._down_failure(msg)
+        if not _HEADER_VALUE.fullmatch(value):
+            msg = (
+                "the token response carries an access_token that no"
+                " Authorization header can carry"
+            )
+            raise self._down_failure(msg)
         token_type = parsed.get("token_type")
         if not isinstance(token_type, str) or token_type.lower() != "bearer":
             msg = "the token response carries a token type other than Bearer"
@@ -1734,7 +1779,7 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
         for url in _metadata_urls(issuer, first=None):
             try:
                 status, body = await self._get(url)
-            except module.HTTPError as error:
+            except (module.HTTPError, module.InvalidURL) as error:
                 failures.append(f"{url}: {type(error).__name__}")
                 continue
             except _Oversized:
@@ -2644,18 +2689,24 @@ def _replayable(request: Any) -> bool:  # noqa: ANN401
     return True
 
 
-async def _read_capped(response: Any, limit: int) -> bytes:  # noqa: ANN401
+async def _read_capped(
+    response: Any,  # noqa: ANN401
+    limit: int,
+    decoding_error: type[Exception],
+) -> bytes:
     """Read a response body, abandoning it once it passes `limit` bytes.
+
+    The limit applies to the decoded body, while it is decoded.
 
     Raises:
         _Oversized: If it does.
+        decoding_error: If the body uses an encoding other than `gzip` or
+            `deflate`, or does not decode.
     """
-    body = bytearray()
-    async for chunk in response.aiter_bytes():
-        body += chunk
-        if len(body) > limit:
-            raise _Oversized
-    return bytes(body)
+    body = await _read_limited(response, limit, decoding_error)
+    if body is None:
+        raise _Oversized
+    return body
 
 
 def _token_endpoint_of(
@@ -2682,7 +2733,7 @@ def _token_endpoint_of(
         other = f"answers for another issuer than {issuer}"
         raise _UnusableMetadataError(other)
     endpoint = parsed.get("token_endpoint")
-    if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
+    if not isinstance(endpoint, str) or not _is_https_url(endpoint):
         insecure = "names no https token_endpoint"
         raise _UnusableMetadataError(insecure)
     methods = parsed.get("token_endpoint_auth_methods_supported")
@@ -2692,6 +2743,18 @@ def _token_endpoint_of(
         else None
     )
     return endpoint, supported
+
+
+def _is_https_url(value: str) -> bool:
+    """Return whether `value` is an `https` URL with a host and a valid port."""
+    if not value.startswith("https://"):
+        return False
+    try:
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - raises on a port that is not one
+    except ValueError:
+        return False
+    return bool(parts.hostname)
 
 
 def _json_object(body: bytes) -> dict[str, Any] | None:

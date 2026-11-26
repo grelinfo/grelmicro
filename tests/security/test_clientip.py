@@ -336,6 +336,27 @@ class TestLimits:
         # Assert
         assert result.reason is ClientAddressReason.HEADER_TOO_LARGE
 
+    def test_header_of_exactly_the_cap_is_parsed(self) -> None:
+        """`max_header_bytes` is the largest header read, not the first refused."""
+        # Arrange
+        header = "198.51.100.7"
+        # Act
+        result = resolve(forwarded=header, max_header_bytes=len(header))
+        # Assert
+        assert result.key == header
+
+    def test_two_headers_count_the_separator_between_them(self) -> None:
+        """Joined header lines count one comma between each pair."""
+        # Arrange
+        lines = ["198.51.100.7", "10.0.0.6"]
+        joined = len(",".join(lines))
+        # Act
+        fits = resolve(forwarded=lines, max_header_bytes=joined)
+        refused = resolve(forwarded=lines, max_header_bytes=joined - 1)
+        # Assert
+        assert fits.key == "198.51.100.7"
+        assert refused.reason is ClientAddressReason.HEADER_TOO_LARGE
+
     def test_hop_limit_bounds_a_forged_chain(self) -> None:
         """A cap stops the walk once too many proxies have been passed."""
         # Arrange
@@ -494,6 +515,46 @@ class TestHostilePorts:
         result = resolve(forwarded=entry)
         # Assert
         assert result.reason is ClientAddressReason.MALFORMED_ENTRY
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["1.2.3.4:" + "1" * 4301, "[2001:db8::1]:" + "1" * 4301, "1.2.3.4:"],
+        ids=["ipv4", "ipv6", "empty"],
+    )
+    def test_oversized_port_does_not_raise(self, entry: str) -> None:
+        """A port past Python's integer string limit is malformed."""
+        # Arrange / Act
+        result = resolve(forwarded=entry, max_header_bytes=1 << 16)
+        # Assert
+        assert result.reason is ClientAddressReason.MALFORMED_ENTRY
+
+    def test_zero_padded_port_past_the_integer_limit_is_accepted(
+        self,
+    ) -> None:
+        """Leading zeros do not count toward the digits `int` reads."""
+        # Arrange / Act
+        result = resolve(
+            forwarded="1.2.3.4:" + "0" * 5000 + "80", max_header_bytes=1 << 16
+        )
+        # Assert
+        assert result.key == "1.2.3.4"
+
+    def test_zero_padded_port_out_of_range_is_malformed(self) -> None:
+        """Leading zeros do not hide a port above 65535."""
+        # Arrange / Act
+        result = resolve(
+            forwarded="1.2.3.4:" + "0" * 5000 + "99999",
+            max_header_bytes=1 << 16,
+        )
+        # Assert
+        assert result.reason is ClientAddressReason.MALFORMED_ENTRY
+
+    def test_leading_zero_port_is_accepted(self) -> None:
+        """A port written with leading zeros is still a port."""
+        # Arrange / Act
+        result = resolve(forwarded="1.2.3.4:0000080")
+        # Assert
+        assert result.key == "1.2.3.4"
 
 
 class TestDegraded:

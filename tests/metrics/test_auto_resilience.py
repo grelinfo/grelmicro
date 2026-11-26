@@ -70,6 +70,59 @@ async def test_retry_emits_error_on_exhaustion(
     assert attempts[0][1]["grelmicro.outcome"] == "error"
 
 
+async def test_retry_emits_error_on_a_non_retryable_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A run ended by an error it does not retry still counts as one run."""
+    policy = Retry("strict", when=OSError, attempts=3)
+    calls = 0
+
+    @policy
+    async def boom() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError
+        raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        await boom()
+    expected = {
+        "grelmicro.retry.name": "strict",
+        "grelmicro.outcome": "error",
+        "error.type": "ValueError",
+    }
+    attempts = metrics_reader.points("grelmicro.retry.attempts")
+    assert [(point[0], point[1]) for point in attempts] == [(2, expected)]
+    durations = metrics_reader.points("grelmicro.retry.duration")
+    assert [point[1] for point in durations] == [expected]
+
+
+def test_retry_sync_emits_error_on_a_non_retryable_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """The sync run path counts a run ended by an error it does not retry."""
+    policy = Retry("strict-sync", when=OSError, attempts=3)
+
+    @policy
+    def boom() -> None:
+        raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        boom()
+    attempts = metrics_reader.points("grelmicro.retry.attempts")
+    assert [(point[0], point[1]) for point in attempts] == [
+        (
+            1,
+            {
+                "grelmicro.retry.name": "strict-sync",
+                "grelmicro.outcome": "error",
+                "error.type": "ValueError",
+            },
+        )
+    ]
+
+
 def test_retry_sync_emits(metrics_reader: MetricsHarness) -> None:
     """The sync run path emits the same metrics."""
     policy = Retry("sync", when=ValueError, attempts=2)

@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+from typing import Any
+
+import pytest
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+
 from grelmicro.resilience.shield._key import default_cache_key, stable_hash
+
+
+class _Credentials(BaseModel):
+    token: SecretStr
 
 
 def test_stable_hash_returns_16_hex_chars() -> None:
@@ -34,14 +44,63 @@ def test_different_args_produce_different_digests() -> None:
 
 
 def test_default_cache_key_format() -> None:
-    r"""The default key is `f"{name}:{digest}"`."""
-    key = default_cache_key("github", (1,), {"x": 2})
-    name, _, digest = key.partition(":")
+    r"""The default key is `f"{name}:{module}.{qualname}:{digest}"`."""
+
+    async def list_repos() -> None: ...
+
+    key = default_cache_key("github", list_repos, (1,), {"x": 2})
+    name, target, digest = key.split(":")
     assert name == "github"
+    assert target == f"{__name__}.test_default_cache_key_format.list_repos"
     assert len(digest) == 16  # noqa: PLR2004
+
+
+def test_default_cache_key_tells_functions_apart() -> None:
+    """Two functions called with equal arguments get different keys."""
+
+    async def first() -> None: ...
+
+    async def second() -> None: ...
+
+    assert default_cache_key("s", first, (), {}) != default_cache_key(
+        "s", second, (), {}
+    )
 
 
 def test_handles_non_hashable_args() -> None:
     """Lists and dicts hash through their `repr`."""
     key = stable_hash(([1, 2, 3],), {"meta": {"k": "v"}})
     assert len(key) == 16  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        pytest.param(SecretStr("alice"), SecretStr("bob"), id="secret-str"),
+        pytest.param(SecretBytes(b"alice"), SecretBytes(b"bob"), id="bytes"),
+        pytest.param(Secret[int](1), Secret[int](2), id="secret"),
+        pytest.param([SecretStr("alice")], [SecretStr("bob")], id="in-list"),
+        pytest.param(
+            {"t": SecretStr("alice")}, {"t": SecretStr("bob")}, id="in-dict"
+        ),
+        pytest.param(
+            _Credentials(token=SecretStr("alice")),
+            _Credentials(token=SecretStr("bob")),
+            id="in-model",
+        ),
+    ],
+)
+def test_stable_hash_tells_secret_values_apart(
+    left: Any,  # noqa: ANN401
+    right: Any,  # noqa: ANN401
+) -> None:
+    """Arguments whose `repr` hides a secret still hash by that secret."""
+    assert stable_hash((left,), {}) != stable_hash((right,), {})
+    assert stable_hash((), {"a": left}) != stable_hash((), {"a": right})
+
+
+def test_stable_hash_keeps_plain_arguments_unchanged() -> None:
+    """Arguments without a secret hash as their `repr`, as before."""
+    payload = repr((1, [2])) + repr([("k", {"x": 3})])
+    expected = hashlib.sha256(payload.encode()).hexdigest()[:16]
+    assert stable_hash((1, [2]), {"k": {"x": 3}}) == expected

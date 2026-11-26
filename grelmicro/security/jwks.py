@@ -9,6 +9,7 @@ Read more in the [JWT](../security/jwt.md) docs.
 
 from __future__ import annotations
 
+import zlib
 from importlib import import_module
 from typing import Annotated, Any, Protocol
 
@@ -81,21 +82,102 @@ async def fetch_with_httpx(
             httpx.AsyncClient(
                 timeout=timeout, follow_redirects=False
             ) as client,
-            client.stream("GET", url) as response,
+            client.stream("GET", url, headers=_UNENCODED) as response,
         ):
             if response.status_code != httpx.codes.OK:
                 answered = f"endpoint answered {response.status_code}"
                 raise SigningKeysUnavailableError(answered)
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body += chunk
-                if len(body) > max_bytes:
-                    msg = f"document is larger than {max_bytes} bytes"
-                    raise SigningKeysUnavailableError(msg)
-            return bytes(body)
+            body = await _read_limited(response, max_bytes, httpx.DecodingError)
+            if body is None:
+                msg = f"document is larger than {max_bytes} bytes"
+                raise SigningKeysUnavailableError(msg)
+            return body
     except httpx.HTTPError as error:
         msg = f"endpoint could not be reached: {type(error).__name__}"
         raise SigningKeysUnavailableError(msg) from error
+
+
+_UNENCODED = {"Accept-Encoding": "identity"}
+"""Request headers asking a server to send the body without compression."""
+
+_ZLIB_WINDOW = {"gzip": 16 + zlib.MAX_WBITS, "x-gzip": 16 + zlib.MAX_WBITS}
+"""Window bits that make `zlib` read a gzip stream."""
+
+
+async def _read_limited(
+    response: Any,  # noqa: ANN401
+    limit: int,
+    decoding_error: type[Exception],
+) -> bytes | None:
+    """Return the decoded body of `response`, or `None` past `limit` bytes.
+
+    The body is read from the wire and decoded here, chunk by chunk, so no
+    more than `limit` decoded bytes are held whatever the compression ratio.
+    A `gzip` or `deflate` body is decoded. A body without
+    `Content-Encoding`, or one already read, is taken as the client gives it.
+
+    Raises:
+        decoding_error: If the body uses another encoding or does not
+            decode.
+    """
+    header = response.headers.get("content-encoding", "")
+    codings = [
+        coding.strip().lower()
+        for coding in header.split(",")
+        if coding.strip().lower() not in {"", "identity"}
+    ]
+    if not codings or response.is_stream_consumed:
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > limit:
+                return None
+        return bytes(body)
+    if len(codings) > 1 or codings[0] not in {"gzip", "x-gzip", "deflate"}:
+        msg = f"unsupported Content-Encoding {header!r}"
+        raise decoding_error(msg)
+    return await _read_decompressed(response, limit, codings[0], decoding_error)
+
+
+async def _read_decompressed(
+    response: Any,  # noqa: ANN401
+    limit: int,
+    coding: str,
+    decoding_error: type[Exception],
+) -> bytes | None:
+    """Return a `gzip` or `deflate` body, or `None` past `limit` bytes.
+
+    A `deflate` body is read as a zlib stream, or as a raw deflate stream
+    when it carries no zlib header.
+
+    Raises:
+        decoding_error: If the body does not decode.
+    """
+    decoder = zlib.decompressobj(_ZLIB_WINDOW.get(coding, zlib.MAX_WBITS))
+    first = coding == "deflate"
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_raw():
+            data = chunk
+            while data:
+                try:
+                    body += decoder.decompress(data, limit + 1 - len(body))
+                except zlib.error:
+                    if not first:
+                        raise
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    body += decoder.decompress(data, limit + 1 - len(body))
+                first = False
+                if len(body) > limit:
+                    return None
+                data = decoder.unconsumed_tail
+        body += decoder.flush()
+    except zlib.error as error:
+        msg = f"the {coding} body does not decode: {error}"
+        raise decoding_error(msg) from None
+    if len(body) > limit:
+        return None
+    return bytes(body)
 
 
 def _httpx() -> Any:  # noqa: ANN401

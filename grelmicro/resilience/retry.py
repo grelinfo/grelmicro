@@ -373,6 +373,13 @@ async def _run_async(
             result = await fn(*args, **kwargs)
         except Exception as exc:
             if not matcher(Outcome.from_exception(exc)):
+                _emit_retry(
+                    name,
+                    started_at=started_at,
+                    outcome="error",
+                    attempts=number,
+                    error=exc,
+                )
                 raise
             elapsed = clock_monotonic() - started_at
             attempts_done = number >= config.attempts
@@ -447,6 +454,13 @@ def _run_sync(
             result = fn(*args, **kwargs)
         except Exception as exc:
             if not matcher(Outcome.from_exception(exc)):
+                _emit_retry(
+                    name,
+                    started_at=started_at,
+                    outcome="error",
+                    attempts=number,
+                    error=exc,
+                )
                 raise
             elapsed = clock_monotonic() - started_at
             attempts_done = number >= config.attempts

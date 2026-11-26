@@ -353,7 +353,9 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             Callable[..., str] | None,
             Doc(
                 "Optional callable returning the cache key for a call. "
-                'Defaults to `f"{name}:{stable_hash(args, kwargs)}"`.'
+                "Defaults to "
+                '`f"{name}:{module}.{qualname}:{stable_hash(args, kwargs)}"`, '
+                "where `module` and `qualname` name the function."
             ),
         ] = None,
         fallback: Annotated[
@@ -704,7 +706,9 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 else:
                     await state.retry_budget.refund(retries_consumed)
                 if state.config.cache is not None:
-                    self._fire_and_forget_cache_set(state, args, kwargs, result)
+                    self._fire_and_forget_cache_set(
+                        state, fn, args, kwargs, result
+                    )
                 return result
         # Give-up path: try cache, then fallback, then re-raise with note.
         elapsed = self._time() - started
@@ -712,7 +716,9 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             f"shield: {give_up_reason} after {attempt}/{_MAX_ATTEMPTS} "
             f"attempts in {elapsed:.2f}s ({state.config.profile_name} profile)"
         )
-        return await self._handle_give_up(state, args, kwargs, last_exc, note)
+        return await self._handle_give_up(
+            state, fn, args, kwargs, last_exc, note
+        )
 
     def _backoff_for(self, state: _State, attempt_number: int) -> float:
         """Return the sleep delay before retry `attempt_number`."""
@@ -728,6 +734,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
     async def _handle_give_up(
         self,
         state: _State,
+        fn: Callable[..., Awaitable[Any]],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         exc: BaseException | None,
@@ -737,14 +744,14 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         config = state.config
         cache = config.cache
         if cache is not None:
-            key = self._compute_key(state, args, kwargs)
+            key = self._compute_key(state, fn, args, kwargs)
             try:
                 value = await cache.get(key)
             except Exception as error:  # noqa: BLE001 - reported, never propagated
                 # Same broken-cache condition the write path reports, and it
                 # matters more here: this is the give-up path, so a silent
                 # read failure means no fallback at the moment it is needed.
-                self._report_cache_error(key, type(error).__name__)
+                self._report_cache_error(key, type(error).__name__, read=True)
                 value = None
             if value is not None:
                 return value
@@ -761,6 +768,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
     def _compute_key(
         self,
         state: _State,
+        fn: Callable[..., Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> str:
@@ -768,11 +776,12 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         custom = state.config.cache_key
         if custom is not None:
             return custom(*args, **kwargs)
-        return default_cache_key(self._name, args, kwargs)
+        return default_cache_key(self._name, fn, args, kwargs)
 
     def _fire_and_forget_cache_set(
         self,
         state: _State,
+        fn: Callable[..., Any],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         value: Any,  # noqa: ANN401
@@ -786,7 +795,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         cache = state.config.cache
         if cache is None:  # pragma: no cover
             return
-        key = self._compute_key(state, args, kwargs)
+        key = self._compute_key(state, fn, args, kwargs)
         task = asyncio.create_task(
             _safe_cache_set(
                 cache,
@@ -799,17 +808,31 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         self._pending_tasks.add(task)
         task.add_done_callback(self._pending_tasks.discard)
 
-    def _report_cache_error(self, key: str, error_type: str) -> None:
+    def _report_cache_error(
+        self, key: str, error_type: str, *, read: bool = False
+    ) -> None:
         """Warn about a failing cache, at most once per interval.
 
-        The counter records every failure. This log exists to name the key
-        and the error once, not once per request.
+        The counter records every failed write. This log exists to name the
+        key and the error once, not once per request. `read` reports a
+        failed lookup on give-up instead of a failed write.
         """
         now = self._time()
         last = self._cache_error_logged_at
         if last is not None and (now - last) < _CACHE_ERROR_LOG_INTERVAL:
             return
         self._cache_error_logged_at = now
+        if read:
+            logger.warning(
+                "Shield %r cache read failed for key %r with %s, so the "
+                "give-up served no cached copy. Further cache failures are "
+                "logged at most every %.0fs.",
+                self.name,
+                key,
+                error_type,
+                _CACHE_ERROR_LOG_INTERVAL,
+            )
+            return
         logger.warning(
             "Shield %r cache write failed for key %r with %s, there will be "
             "no fallback copy to serve. Further failures are counted on "

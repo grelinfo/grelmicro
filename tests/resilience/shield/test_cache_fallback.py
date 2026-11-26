@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from grelmicro.resilience import Shield
 
@@ -72,12 +73,13 @@ async def test_give_up_returns_cached_value_on_hit() -> None:
     """A give-up with a cache hit returns the cached value, no exception."""
     cache = _SpyCache()
     s = _shield(cache=cache)
-    # Pre-populate the cache with the key the next call will compute.
-    key = s._compute_key(s._state, (), {})
-    cache.data[key] = "from-cache"
 
     async def always_fails() -> None:
         raise _SignalError
+
+    # Pre-populate the cache with the key the next call will compute.
+    key = s._compute_key(s._state, always_fails, (), {})
+    cache.data[key] = "from-cache"
 
     assert await s.run(always_fails) == "from-cache"
 
@@ -139,7 +141,7 @@ async def test_cache_then_fallback_order() -> None:
     assert await s.run(always_fails) == "synthesized"
 
     # Pre-populate cache, retry: cache hit beats fallback.
-    key = s._compute_key(s._state, (), {})
+    key = s._compute_key(s._state, always_fails, (), {})
     cache.data[key] = "cached-wins"
     assert await s.run(always_fails) == "cached-wins"
 
@@ -217,6 +219,37 @@ async def test_cache_get_failure_falls_through() -> None:
     assert await s.run(always_fails) == "fallback"
 
 
+async def test_cache_get_failure_is_reported_as_a_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing cache read is logged as a read, not as a write."""
+
+    class _BadCache:
+        async def get(self, _key: str) -> Any:  # noqa: ANN401
+            msg = "boom"
+            raise RuntimeError(msg)
+
+        async def set(self, _key: str, _value: Any) -> None:  # noqa: ANN401
+            return None
+
+    s = _shield(cache=_BadCache())
+
+    async def always_fails() -> None:
+        raise _SignalError
+
+    with (
+        caplog.at_level(
+            logging.WARNING, logger="grelmicro.resilience.shield._shield"
+        ),
+        pytest.raises(_SignalError),
+    ):
+        await s.run(always_fails)
+
+    messages = [r.message for r in caplog.records]
+    assert any("cache read failed" in m for m in messages), messages
+    assert not any("write" in m for m in messages), messages
+
+
 async def test_repeated_cache_failures_log_once_per_interval(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -246,3 +279,46 @@ async def test_repeated_cache_failures_log_once_per_interval(
     assert len(failures) == 1, (
         f"25 failing writes logged {len(failures)} warnings, expected 1"
     )
+
+
+async def test_give_up_never_serves_another_function_cached_value() -> None:
+    """Two functions on one Shield keep their cached values apart.
+
+    With equal arguments, the second function giving up re-raises rather
+    than returning what the first function cached.
+    """
+    cache = _SpyCache()
+    s = _shield(cache=cache)
+
+    @s
+    async def list_repos() -> list[str]:
+        return ["a", "b"]
+
+    @s
+    async def get_repo() -> str:
+        raise _SignalError
+
+    assert await list_repos() == ["a", "b"]
+    await _flush_pending_tasks()
+    with pytest.raises(_SignalError):
+        await get_repo()
+
+
+async def test_give_up_never_serves_another_caller_secret_keyed_value() -> None:
+    """Calls that differ only by a `SecretStr` argument use different keys."""
+    cache = _SpyCache()
+    s = _shield(cache=cache)
+    fail = False
+
+    async def profile(token: SecretStr) -> str:
+        if fail:
+            raise _SignalError
+        return f"profile-of-{token.get_secret_value()}"
+
+    assert await s.run(profile, SecretStr("alice-token")) == (
+        "profile-of-alice-token"
+    )
+    await _flush_pending_tasks()
+    fail = True
+    with pytest.raises(_SignalError):
+        await s.run(profile, SecretStr("bob-token"))

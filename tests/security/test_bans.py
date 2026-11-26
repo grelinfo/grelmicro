@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from grelmicro._config import reconfigure_all
+from grelmicro._duration import NANOSECONDS_PER_SECOND
 from grelmicro.errors import AdmissionError, SettingsValidationError
 from grelmicro.security import (
     ABUSIVE_REASONS,
@@ -26,6 +27,7 @@ from grelmicro.security import (
     ClientBansConfig,
     TokenRejectedReason,
 )
+from grelmicro.security import bans as bans_module
 
 CLIENT = "203.0.113.9"
 OTHER = "203.0.113.10"
@@ -439,6 +441,70 @@ class TestUnderThreads:
 
         assert escaped == []
         assert len(table._clients) <= RACE_TRACKED
+
+    def test_the_active_gauge_reads_while_tables_are_built(self) -> None:
+        """Collecting the gauge never fails on a table built meanwhile."""
+        stop = threading.Event()
+        kept: list[ClientBans] = []
+
+        def build() -> None:
+            while not stop.is_set():
+                kept.append(bans())
+                if len(kept) > RACE_CLIENTS:
+                    kept.clear()
+
+        builder = threading.Thread(target=build)
+        previous = sys.getswitchinterval()
+        sys.setswitchinterval(1e-9)
+        escaped: list[str] = []
+        try:
+            builder.start()
+            deadline = time.monotonic() + 0.8
+            while time.monotonic() < deadline:
+                try:
+                    list(bans_module._observe_active(None))
+                except RuntimeError as error:
+                    escaped.append(str(error))
+                    break
+        finally:
+            stop.set()
+            builder.join(timeout=5)
+            sys.setswitchinterval(previous)
+
+        assert escaped == []
+
+    async def test_a_record_during_reconfigure_sees_one_whole_policy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failure counted mid-reconfigure is judged by the old or the new policy.
+
+        Old: 3 failures in an hour. New: 2 failures in a minute. The client
+        failed once 20 minutes ago. Neither policy bans on its second
+        failure, but the new count with the old window would.
+        """
+        # Arrange
+        now = 0
+        monkeypatch.setattr(bans_module, "monotonic_ns", lambda: now)
+        table = bans(failures=3, window=timedelta(hours=1))
+        table.record(CLIENT, "signature")
+        now = 20 * 60 * NANOSECONDS_PER_SECOND
+        outcomes: list[bool] = []
+        real = bans_module.nanoseconds
+
+        def nanoseconds_then_record(value: Any) -> int:  # noqa: ANN401
+            if not outcomes:
+                outcomes.append(table.record(CLIENT, "signature"))
+            return real(value)
+
+        monkeypatch.setattr(bans_module, "nanoseconds", nanoseconds_then_record)
+
+        # Act
+        await table.reconfigure(
+            ClientBansConfig(failures=2, window=60, duration=BAN)
+        )
+
+        # Assert
+        assert outcomes == [False]
 
 
 class TestEnvironment:
