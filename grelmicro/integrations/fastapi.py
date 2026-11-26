@@ -30,7 +30,6 @@ try:
     # Its annotations and dependencies are read at runtime, so FastAPI is
     # imported here.
     from fastapi import APIRouter, FastAPI
-    from fastapi import Depends as _Depends
     from fastapi.params import Depends
     from opentelemetry import trace as _otel_trace
     from starlette.middleware import Middleware
@@ -884,7 +883,7 @@ def health_router(
     )
     @router.head("/healthz", include_in_schema=False, dependencies=healthz_deps)
     async def healthz(
-        include_details: Annotated[bool, _Depends(show_details_dep)],
+        include_details: Annotated[bool, show_details_dep],
         exclude: Annotated[
             str | None,
             Query(
@@ -911,25 +910,25 @@ def health_router(
     return router
 
 
-def _resolve_show_details_dep(show_details: Any) -> Callable[..., Any]:  # noqa: ANN401
-    """Return the FastAPI dependency callable for ``show_details``.
+def _resolve_show_details_dep(show_details: Any) -> Any:  # noqa: ANN401
+    """Return the FastAPI dependency marker for ``show_details``.
 
-    Booleans collapse to shared constant-returning helpers (identity
-    stable across router builds, so FastAPI's DI can reuse them).
-    ``Depends(fn)`` yields the underlying ``fn`` so FastAPI wires it
-    through its DI graph on the route.
+    Booleans collapse to `Depends` on shared constant-returning helpers
+    (identity stable across router builds, so FastAPI's DI can reuse them).
+    ``Depends(fn)`` and ``Security(fn, scopes=...)`` are returned as given,
+    so FastAPI wires ``fn`` with its scopes and cache setting.
     """
     from fastapi.params import Depends as _DependsParam  # noqa: PLC0415
 
     if show_details is True:
-        return _always_true
+        return _DependsParam(_always_true)
     if show_details is False:
-        return _always_false
+        return _DependsParam(_always_false)
     if isinstance(show_details, _DependsParam):
         if show_details.dependency is None:
             msg = "show_details=Depends(None) is not allowed"
             raise TypeError(msg)
-        return show_details.dependency
+        return show_details
     msg = (
         "show_details must be bool or Depends(fn) where fn returns "
         f"bool, got {type(show_details).__name__}"

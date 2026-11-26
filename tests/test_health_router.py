@@ -6,9 +6,10 @@ from collections.abc import Iterator
 from unittest.mock import patch
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Security
 from fastapi import Request as _Request
 from fastapi.params import Depends as _DependsParam
+from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
 from starlette.status import (
     HTTP_200_OK,
@@ -319,6 +320,38 @@ def test_healthz_details_dep_returns_true_shows() -> None:
     response = client.get("/healthz")
 
     assert response.json()["checks"]["redis"]["details"] == {"latency_ms": 1.5}
+
+
+@pytest.mark.parametrize(
+    ("granted", "shown"),
+    [((), False), (("health:details",), True)],
+    ids=["missing-scope", "granted-scope"],
+)
+def test_healthz_details_security_dep_keeps_its_scopes(
+    granted: tuple[str, ...], *, shown: bool
+) -> None:
+    """`Security(fn, scopes=...)` reaches `fn` with its scopes."""
+    health = HealthChecks(cache_ttl=0)
+    health.add("redis", healthy_with_details({"latency_ms": 1.5}))
+    seen: list[list[str]] = []
+
+    def has_scopes(security_scopes: SecurityScopes) -> bool:
+        seen.append(security_scopes.scopes)
+        return set(security_scopes.scopes) <= set(granted)
+
+    app = FastAPI()
+    app.include_router(
+        health_router(
+            component=health,
+            show_details=Security(has_scopes, scopes=["health:details"]),
+        )
+    )
+    client = TestClient(app)
+
+    response = client.get("/healthz")
+
+    assert seen == [["health:details"]]
+    assert ("details" in response.json()["checks"]["redis"]) is shown
 
 
 def test_healthz_details_async_dep_shows() -> None:
