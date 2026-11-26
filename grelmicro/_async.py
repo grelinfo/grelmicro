@@ -143,7 +143,8 @@ def is_async_callable(
     Unwraps nested ``functools.partial`` wrappers, then checks both
     the object itself and its ``__call__``, so partials of async
     functions and callable instances with ``async def __call__`` are
-    both recognised.
+    both recognised. A class is not async, since calling it builds an
+    instance.
 
     Narrows like ``inspect.iscoroutinefunction`` does, so a decorator
     picking its wrapper can await what it has just recognised.
@@ -151,5 +152,7 @@ def is_async_callable(
     while isinstance(obj, functools.partial):
         obj = obj.func
     return inspect.iscoroutinefunction(obj) or (
-        callable(obj) and inspect.iscoroutinefunction(obj.__call__)
+        not isinstance(obj, type)
+        and callable(obj)
+        and inspect.iscoroutinefunction(obj.__call__)
     )

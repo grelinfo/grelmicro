@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
+import math
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self
 
 from typing_extensions import Doc
 
-from grelmicro.clock._seam import _active_clock
+from grelmicro.clock._seam import install_clock, restore_clock
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -52,11 +53,17 @@ class VirtualClock:
             Doc("Registration name when used as a component."),
         ] = "default",
     ) -> None:
-        """Initialize the virtual clock at `start`."""
+        """Initialize the virtual clock at `start`.
+
+        Raises:
+            ValueError: If `start` is not a finite number.
+        """
+        if not math.isfinite(start):
+            msg = "the virtual clock must start at a finite time"
+            raise ValueError(msg)
         self._name = name
         self._now = start
         self._waiters: list[tuple[float, asyncio.Future[None]]] = []
-        self._token: Any = None
 
     @property
     def name(self) -> str:
@@ -68,7 +75,14 @@ class VirtualClock:
         return self._now
 
     async def sleep(self, seconds: float) -> None:
-        """Suspend until the virtual time is advanced past `seconds` from now."""
+        """Suspend until the virtual time is advanced past `seconds` from now.
+
+        Raises:
+            ValueError: If `seconds` is NaN.
+        """
+        if math.isnan(seconds):
+            msg = "cannot sleep for NaN seconds"
+            raise ValueError(msg)
         if seconds <= 0:
             await asyncio.sleep(0)
             return
@@ -89,7 +103,14 @@ class VirtualClock:
             Doc("How far to move the virtual clock forward, in seconds."),
         ],
     ) -> None:
-        """Move the clock forward and wake every sleeper whose deadline passed."""
+        """Move the clock forward and wake every sleeper whose deadline passed.
+
+        Raises:
+            ValueError: If `seconds` is negative or NaN.
+        """
+        if math.isnan(seconds):
+            msg = "cannot advance the clock by NaN seconds"
+            raise ValueError(msg)
         if seconds < 0:
             msg = "cannot advance the clock backwards"
             raise ValueError(msg)
@@ -108,7 +129,7 @@ class VirtualClock:
 
     async def __aenter__(self) -> Self:
         """Install this clock for the surrounding scope."""
-        self._token = _active_clock.set(self)
+        install_clock(self)
         return self
 
     async def __aexit__(
@@ -118,4 +139,4 @@ class VirtualClock:
         traceback: TracebackType | None,
     ) -> None:
         """Restore the previously active clock."""
-        _active_clock.reset(self._token)
+        restore_clock()

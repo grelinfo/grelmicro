@@ -862,6 +862,47 @@ async def test_override_restores_when_a_later_component_fails_to_open() -> None:
         assert micro.oth is other
 
 
+async def test_overlapping_overrides_restore_the_original_component() -> None:
+    """Overrides that close out of order still end on the original component."""
+    real = _RecordingComponent(name="default")
+    first = _RecordingComponent(name="default")
+    second = _RecordingComponent(name="default")
+    micro = Grelmicro(uses=[real])
+    async with micro:
+        outer = micro.override(first)
+        inner = micro.override(second)
+        await outer.__aenter__()
+        await inner.__aenter__()
+
+        await outer.__aexit__(None, None, None)
+        assert micro.rec is second
+
+        await inner.__aexit__(None, None, None)
+        assert micro.rec is real
+        assert real in micro.components
+        assert first not in micro.components
+        assert second not in micro.components
+
+
+async def test_override_closed_under_a_later_one_is_never_restored() -> None:
+    """The first override to close leaves the later one in place."""
+    real = _RecordingComponent(name="default")
+    first = _RecordingComponent(name="default")
+    second = _RecordingComponent(name="default")
+    micro = Grelmicro(uses=[real])
+    async with micro:
+        outer = micro.override(first)
+        inner = micro.override(second)
+        await outer.__aenter__()
+        await inner.__aenter__()
+
+        await inner.__aexit__(None, None, None)
+        assert micro.rec is first
+
+        await outer.__aexit__(None, None, None)
+        assert micro.rec is real
+
+
 async def test_provider_public_export() -> None:
     """`grelmicro.providers.Provider` is importable as the base class."""
     from grelmicro.providers import Provider  # noqa: PLC0415
@@ -1178,6 +1219,48 @@ async def test_concurrent_global_app_startup_is_blocked() -> None:
     await started.wait()
     stop.set()
     await task
+
+
+class _SlowClosingGlobalComponent(_GlobalComponent):
+    """Global component whose teardown waits for `release`."""
+
+    def __init__(
+        self, *, closing: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        super().__init__()
+        self._closing = closing
+        self._release = release
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self._closing.set()
+        await self._release.wait()
+        await super().__aexit__(*exc_info)
+
+
+async def test_failed_global_app_startup_holds_the_slot_until_unwound() -> None:
+    """A second global app is blocked while a failed startup still tears down."""
+
+    class _FailingOther(_OtherComponent):
+        async def __aenter__(self) -> Self:
+            raise RuntimeError(_RAISED)
+
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    failing = Grelmicro(
+        uses=[
+            _SlowClosingGlobalComponent(closing=closing, release=release),
+            _FailingOther(),
+        ]
+    )
+    task = asyncio.create_task(failing.__aenter__())
+    await closing.wait()
+
+    with pytest.raises(MultipleActiveAppsError):
+        await Grelmicro(uses=[_GlobalComponent()]).__aenter__()
+
+    release.set()
+    with pytest.raises(RuntimeError, match=_RAISED):
+        await task
 
 
 async def test_apps_without_global_state_overlap_freely() -> None:

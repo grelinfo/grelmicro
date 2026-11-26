@@ -13,6 +13,10 @@ MASK = "***"
 _USERINFO_RE = re.compile(r"(\A|://|:/|//)([^:/?#]*:)([^/?#]+)(@)")
 _NESTED_USERINFO_RE = re.compile(r"(\A|://|:/|//|=)([^:/?#]*:)([^/?#]+)(@)")
 """Userinfo in a nested URL, including a scheme-less value after `=`."""
+_SLASHED_PASSWORD_RE = re.compile(
+    r"\A([A-Za-z][A-Za-z0-9+.-]*://)([^:/?#@]*:)[^/?#@]*/[^?#]*(@)"
+)
+"""Userinfo whose password holds a raw `/`, masked up to the last `@`."""
 _MULTI_HOST_USERINFO_RE = re.compile(
     r"(\A|://|:/|//|,)([^:,/?#]*:)"
     r"((?:(?!,[^:,/?#]*:)[^/?#])+)(@)"
@@ -225,6 +229,8 @@ def _nested_url_has_credentials(value: str) -> bool:
     """Return whether a bounded decoding reveals credentials or leaves an escape."""
     candidate = value
     for _depth in range(_MAX_NESTED_URL_DECODE_DEPTH):
+        if _NESTED_USERINFO_RE.search(candidate) is not None:
+            return True
         if _NESTED_URL.match(candidate) and _url_text_has_credentials(
             candidate
         ):
@@ -418,7 +424,9 @@ def redact_url(url: str, *, multi_host: bool = False) -> str:
 
     A parameter value is decoded at most twice, and a value that still
     holds a percent-escape after the second decode is masked whole. A
-    rebuilt URL shows an international host in its ASCII (punycode) form.
+    password that holds a raw `/` is masked up to the last `@` before the
+    query or fragment. A rebuilt URL shows an international host in its
+    ASCII (punycode) form.
     """
     if _has_nothing_to_redact(url):
         return url
@@ -459,7 +467,10 @@ def _redact_url_fully(url: str, *, multi_host: bool = False) -> str:
     if not url:
         return url
     pattern = _userinfo_pattern(multi_host=multi_host)
-    swept = pattern.sub(rf"\1\2{MASK}\4", url)
+    swept = pattern.sub(
+        rf"\1\2{MASK}\4",
+        _SLASHED_PASSWORD_RE.sub(rf"\1\2{MASK}\3", url),
+    )
     try:
         parsed = MultiHostUrl(swept) if multi_host else Url(swept)
     except ValueError:

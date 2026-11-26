@@ -12,11 +12,18 @@ The rule is address-scoped:
   limiters ignore what does not apply, so it stays silent.
 """
 
+import logging
+
 import pytest
 from pydantic import BaseModel
 
-from grelmicro._config import _running_kind, _union_arms
+from grelmicro._config import (
+    _running_kind,
+    _union_arms,
+    flush_ignored_env_reports,
+)
 from grelmicro.coordination import Lock
+from grelmicro.coordination._base import BaseLockConfig
 from grelmicro.coordination.memory import MemoryLockAdapter
 from grelmicro.errors import EnvLoadOffWarning, SettingsValidationError
 from grelmicro.resilience import (
@@ -74,6 +81,37 @@ def test_instance_address_refuses_another_algorithms_field(
 
     with pytest.raises(SettingsValidationError, match="different algorithm"):
         RateLimiter.sliding_window("api", limit=_LIMIT, window=_WINDOW)
+
+
+def test_instance_address_refuses_another_algorithms_field_in_any_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lowercase spelling of a foreign field is refused like the uppercase one."""
+    monkeypatch.setenv("GREL_ENV_LOAD", "1")
+    monkeypatch.setenv("grel_ratelimiter_api_capacity", str(_CAPACITY))
+
+    with pytest.raises(SettingsValidationError, match="different algorithm"):
+        RateLimiter.sliding_window("api", limit=_LIMIT, window=_WINDOW)
+
+
+def test_gate_off_logs_the_same_report_it_warns_for_a_foreign_field(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The log record and the warning give the same advice for a foreign field."""
+    monkeypatch.setenv("GREL_ENV_LOAD", "0")
+    monkeypatch.setenv("GREL_RATELIMITER_LOGGED_CAPACITY", str(_CAPACITY))
+    flush_ignored_env_reports()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="grelmicro"),
+        pytest.warns(EnvLoadOffWarning) as caught,
+    ):
+        RateLimiter.sliding_window("logged", limit=_LIMIT, window=_WINDOW)
+
+    warned = str(caught[0].message)
+    assert "different algorithm" in warned
+    assert [record.getMessage() for record in caplog.records] == [warned]
 
 
 def test_kind_address_is_a_broadcast_and_stays_silent(
@@ -139,6 +177,21 @@ async def test_env_built_instance_accepts_a_plain_config_on_reconfigure(
     await policy.reconfigure(TimeoutConfig(seconds=3.0))
 
     assert policy.config.seconds == 3.0  # noqa: PLR2004
+
+
+async def test_env_built_instance_refuses_a_parent_config_on_reconfigure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the declared config class, or a subclass of it, replaces an env-built one."""
+    monkeypatch.setenv("GREL_ENV_LOAD", "1")
+    monkeypatch.setenv("GREL_LOCK_CART_LEASE_DURATION", "30")
+    lock = Lock("cart", backend=MemoryLockAdapter())
+    current = lock.config
+
+    with pytest.raises(TypeError, match="reconfigure requires"):
+        await lock.reconfigure(BaseLockConfig(worker=current.worker))
+
+    assert lock.config is current
 
 
 def test_gate_off_reports_a_kind_wide_variable(

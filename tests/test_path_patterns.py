@@ -226,6 +226,22 @@ async def app(scope: object, receive: object, send: object) -> None:
             "",
             id="no-authority",
         ),
+        pytest.param(
+            {
+                "scheme": "http",
+                "headers": [(b"host", b"Example.test:" + b"9" * 5000)],
+            },
+            "example.test:" + "9" * 5000,
+            id="port-past-the-integer-digit-limit-preserved",
+        ),
+        pytest.param(
+            {
+                "scheme": "http",
+                "headers": [(b"host", b"example.test:00008080")],
+            },
+            "example.test:8080",
+            id="leading-zero-port",
+        ),
     ],
 )
 def test_request_authority_is_canonical_and_uses_server_fallback(
@@ -453,6 +469,30 @@ def test_a_tuple_of_patterns_is_taken_as_it_is() -> None:
             "/file{n}.txt",
             "/file1.txt",
             id="prefix-misses-a-literal-around-a-parameter",
+        ),
+        pytest.param(
+            "/files/item-42*",
+            "/files/item-{item_id}",
+            "/files/item-42",
+            id="prefix-cuts-into-a-literal-before-a-parameter",
+        ),
+        pytest.param(
+            "/files/item-42/*",
+            "/files/item-{item_id}/raw",
+            "/files/item-42/raw",
+            id="whole-segment-fills-a-literal-and-a-parameter",
+        ),
+        pytest.param(
+            "/files/doc-42/*",
+            "/files/item-{item_id}/raw",
+            "/files/doc-42/raw",
+            id="whole-segment-misses-the-literal-before-a-parameter",
+        ),
+        pytest.param(
+            "/files/item-/*",
+            "/files/item-{item_id}/raw",
+            "/files/item-/raw",
+            id="whole-segment-leaves-the-parameter-empty",
         ),
         pytest.param(
             "/v2-x*",

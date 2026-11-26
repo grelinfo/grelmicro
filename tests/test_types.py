@@ -206,6 +206,38 @@ class TestValidation:
         with pytest.raises(ValidationError):
             Model(redis="https://example.com")
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("redis", "https://app:hunter2@cache:6379/0"),
+            ("postgres", "mysql://app:hunter2@a:5432,b:5432/db"),
+            ("generic", "not a url:hunter2@"),
+            ("redis", 42),
+        ],
+    )
+    def test_rejected_url_is_redacted_in_the_error(
+        self, field: str, value: object
+    ) -> None:
+        """A model without `hide_input_in_errors` never shows the password."""
+        with pytest.raises(ValidationError) as info:
+            Model.model_validate({field: value})
+
+        error = info.value
+        assert "hunter2" not in str(error)
+        assert "hunter2" not in error.json()
+        assert "hunter2" not in repr(error.errors())
+        assert error.errors()[0]["loc"] == (field,)
+
+    def test_rejected_url_keeps_the_inner_error_type(self) -> None:
+        """The error still names what the inner URL type refused."""
+        with pytest.raises(ValidationError) as info:
+            Model(redis="https://app:hunter2@cache:6379/0")
+
+        (error,) = info.value.errors()
+        assert error["type"] == "url_scheme"
+        assert error["msg"] == "URL scheme should be 'redis' or 'rediss'"
+        assert error["ctx"]["expected_schemes"] == "'redis' or 'rediss'"
+
     def test_bare_type_validates_as_any_url(self) -> None:
         """An unparametrized `SecretUrl` still requires a valid URL."""
         with pytest.raises(ValidationError):

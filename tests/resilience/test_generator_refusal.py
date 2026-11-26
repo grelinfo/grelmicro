@@ -7,6 +7,7 @@ message.
 """
 
 import asyncio
+import functools
 import inspect
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -66,6 +67,12 @@ def _generators() -> list[tuple[str, Callable[..., Any]]]:
         ("sync-function", sync_gen),
         ("async-callable-object", AsyncGenClient()),
         ("sync-callable-object", SyncGenClient()),
+        ("partial-of-async-function", functools.partial(async_gen)),
+        (
+            "partial-of-async-callable-object",
+            functools.partial(AsyncGenClient()),
+        ),
+        ("partial-of-sync-callable-object", functools.partial(SyncGenClient())),
     ]
 
 

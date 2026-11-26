@@ -37,7 +37,9 @@ def _detect_scheme(text: str) -> str:
     low = text.lower()
     if low.startswith(("http://", "https://")):
         return "http"
-    if low.startswith(("git@", "git+", "ssh://")) or low.endswith(".git"):
+    if low.startswith(("git@", "git+", "git://", "ssh://")) or low.endswith(
+        ".git"
+    ):
         return "git"
     return "file"
 
@@ -45,9 +47,9 @@ def _detect_scheme(text: str) -> str:
 def _coerce_source(value: ConfigBackend | str | PathLike[str]) -> ConfigBackend:
     """Build a `ConfigBackend` from a string, path, or pass one through.
 
-    A `str` or `PathLike` is routed by scheme: an `http(s)://` URL to the
-    HTTP adapter, a git URL to the git adapter, anything else to
-    `FileConfigAdapter`. The network adapters resolve through the
+    A `PathLike` builds a `FileConfigAdapter`. A `str` is routed by
+    scheme: an `http(s)://` URL to the HTTP adapter, a git URL to the git
+    adapter, anything else to `FileConfigAdapter`. The network adapters resolve through the
     `grelmicro.config.adapters` entry points, so they raise
     `AdapterNotRegisteredError` until a package registering one is
     installed. grelmicro itself ships only the file adapter.
@@ -56,13 +58,15 @@ def _coerce_source(value: ConfigBackend | str | PathLike[str]) -> ConfigBackend:
         AdapterNotRegisteredError: The source needs an adapter that is
             not installed (for example a URL without the matching extra).
     """
-    if isinstance(value, (str, os.PathLike)):
+    if isinstance(value, os.PathLike):
         # `isinstance` narrows to a bare `PathLike`, dropping the `[str]`
-        # the signature already guarantees and `os.fspath` needs. mypy
-        # narrows it correctly, so only ty needs the cast.
-        text = os.fspath(
-            cast("str | os.PathLike[str]", value)  # type: ignore[redundant-cast]
+        # the signature already guarantees. mypy narrows it correctly, so
+        # only ty needs the cast.
+        return FileConfigAdapter(
+            cast("os.PathLike[str]", value)  # type: ignore[redundant-cast]
         )
+    if isinstance(value, str):
+        text = value
         scheme = _detect_scheme(text)
         if scheme == "file":
             return FileConfigAdapter(text)
@@ -168,7 +172,7 @@ class ExternalConfig:
                 "source, or both"
             )
             raise SettingsValidationError(msg)
-        if reload_interval <= 0:
+        if not reload_interval > 0:
             msg = "reload_interval must be > 0"
             raise SettingsValidationError(msg)
         self._config_src = (
@@ -182,6 +186,7 @@ class ExternalConfig:
         self._secrets_data: Mapping[str, str] | None = None
         self._stack: AsyncExitStack | None = None
         self._task: asyncio.Task[None] | None = None
+        self._reload_lock = asyncio.Lock()
 
     async def __aenter__(self) -> Self:
         """Open the sources, apply once, then start polling."""
@@ -228,12 +233,14 @@ class ExternalConfig:
         An adapter that raises on an unreadable source is logged and the
         last good config is kept, so a single failed reload never raises.
         Values rejected by a component are logged and skipped by
-        `reconfigure_all`, leaving the running config in place.
+        `reconfigure_all`, leaving the running config in place. A reload
+        that starts while another runs waits for it to finish.
         """
-        merged = await self._load_merged()
-        if merged is None:
-            return
-        await reconfigure_all(merged)
+        async with self._reload_lock:
+            merged = await self._load_merged()
+            if merged is None:
+                return
+            await reconfigure_all(merged)
 
     async def _poll(self) -> None:
         """Re-apply the sources on every interval until cancelled."""
@@ -276,12 +283,12 @@ class ExternalConfig:
         """
         try:
             data = await src.load()
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "External config reload failed for the %s source, "
+                "External config reload failed for the %s source (%s), "
                 "keeping last good config",
                 role,
-                exc_info=True,
+                type(exc).__name__,
             )
             return last
         return data if data is not None else last

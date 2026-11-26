@@ -418,6 +418,12 @@ class Grelmicro:
         self._resolved: dict[tuple[str, str], Component] = {}
         """`_by_key` plus `(kind, "default")` for the sole entry of a kind
         that has no default, kept in step by `_reindex`."""
+        self._override_layers: dict[
+            tuple[str, str], list[tuple[object, Component]]
+        ] = {}
+        """The open overrides of each key, innermost last, by override token."""
+        self._override_bases: dict[tuple[str, str], Component | None] = {}
+        """What each overridden key held before its first open override."""
         self._exit_stack: AsyncExitStack | None = None
         self._scoped_uses: dict[object, Any] = {}
         self._scoped_opened: set[int] = set()
@@ -1135,8 +1141,9 @@ class Grelmicro:
                 "with the block."
             )
             raise OutOfContextError(msg)
-        snapshot_by_key = self._by_key.copy()
-        snapshot_items = self._items.copy()
+        token = object()
+        installed: list[tuple[str, str]] = []
+        appended: list[Component] = []
         async with AsyncExitStack() as stack:
             # The index is mutated one component at a time, so the restore
             # has to cover the loop as well as the block. A component that
@@ -1144,16 +1151,57 @@ class Grelmicro:
             try:
                 for component in components:
                     key = (component.kind, component.name)
+                    if key not in self._override_layers:
+                        self._override_bases[key] = self._by_key.get(key)
+                    self._override_layers.setdefault(key, []).append(
+                        (token, component)
+                    )
+                    installed.append(key)
                     self._by_key[key] = component
                     self._reindex()
                     if component not in self._items:  # pragma: no branch
                         self._items.append(component)
+                        appended.append(component)
                     await stack.enter_async_context(component)
                 yield
             finally:
-                self._by_key = snapshot_by_key
-                self._items = snapshot_items
-                self._reindex()
+                self._restore_overridden(token, installed, appended)
+
+    def _restore_overridden(
+        self,
+        token: object,
+        installed: list[tuple[str, str]],
+        appended: list[Component],
+    ) -> None:
+        """Take one override's components back out of the index.
+
+        Each key returns to the innermost override still open on it, or to
+        what it held before the first one. Overrides may close in any order.
+        """
+        for key in dict.fromkeys(installed):
+            layers = [
+                layer
+                for layer in self._override_layers.get(key, ())
+                if layer[0] is not token
+            ]
+            if layers:
+                self._override_layers[key] = layers
+                self._by_key[key] = layers[-1][1]
+                continue
+            self._override_layers.pop(key, None)
+            base = self._override_bases.pop(key, None)
+            if base is None:
+                self._by_key.pop(key, None)
+            else:
+                self._by_key[key] = base
+        for component in appended:
+            if component in self._items and all(
+                component is not layer[1]
+                for layers in self._override_layers.values()
+                for layer in layers
+            ):
+                self._items.remove(component)
+        self._reindex()
 
     def describe(
         self,
@@ -1799,7 +1847,8 @@ class Grelmicro:
         Returns `True` when this app registers no ambient-resolving components
         (nothing needs binding) or when the binding middleware is installed on
         `app` by `micro.install(app)`. Returns `False` when ambient components
-        are registered but the middleware is missing, so a `Lock(...)`,
+        are registered but the middleware is missing, or when another
+        `Grelmicro` app installed it, so a `Lock(...)`,
         `@cached`, `RateLimiter...`, or `CircuitBreaker(...)` that omits
         `backend=` would raise `OutOfContextError` on every request.
 
@@ -1825,7 +1874,21 @@ class Grelmicro:
             raise TypeError(
                 _unsupported_framework_message("check_ambient_binding", app)
             )
-        return bool(integration.is_bound(app))
+        return bool(integration.is_bound(app)) and not self._installed_by_other(
+            app
+        )
+
+    def _installed_by_other(self, app: object) -> bool:
+        """Return whether only other `Grelmicro` apps ran `install` on `app`.
+
+        Read from the marks an app with a `state` holds. An app with no
+        `state` holds none, so it answers `False`.
+        """
+        state = getattr(app, "state", None)
+        if state is None:
+            return False
+        marks: WeakSet[object] | None = getattr(state, _INSTALLED_MARK, None)
+        return marks is not None and bool(marks) and self not in marks
 
     def _bind_current(self) -> Any:  # noqa: ANN401
         """Set this app as `current()` for the running task, return a reset token.
@@ -1980,9 +2043,6 @@ class Grelmicro:
         except BaseException:
             self._closing = True
             self._opened = False
-            with _active_apps_lock:
-                if self in _active_apps:  # pragma: no branch
-                    _active_apps.remove(self)
             if self._token is not None:
                 _current_micro.reset(self._token)
             self._token = None
@@ -1990,6 +2050,10 @@ class Grelmicro:
                 if self._exit_stack is not None:
                     await self._exit_stack.__aexit__(*_sys_exc_info_or_none())
             finally:
+                # Released only once every item has closed.
+                with _active_apps_lock:
+                    if self in _active_apps:  # pragma: no branch
+                        _active_apps.remove(self)
                 # Cleared even when an item fails to close, so a stale resume
                 # index cannot survive into the next run.
                 self._exit_stack = None

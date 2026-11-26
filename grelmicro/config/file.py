@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Self, cast
@@ -99,7 +100,8 @@ class FileConfigAdapter(ConfigBackend):
 
         Raises:
             OSError: The path exists but cannot be read.
-            ValueError: A mapping document does not hold a mapping.
+            ValueError: A mapping document does not parse or does not hold
+                a mapping.
             DependencyNotFoundError: A `.yaml` or `.yml` file is read
                 without PyYAML installed.
         """
@@ -110,16 +112,20 @@ class FileConfigAdapter(ConfigBackend):
         self._last = current
         return current
 
-    def _read(self) -> Mapping[str, str]:
+    def _read(self) -> Mapping[str, str]:  # noqa: PLR0911
         """Read the raw mapping from disk, empty when the path is absent."""
         path = self._path
-        if path.is_dir():
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError, NotADirectoryError:
+            return {}
+        if stat.S_ISDIR(mode):
             return {
                 entry.name: entry.read_text().rstrip("\n")
                 for entry in path.iterdir()
                 if not entry.name.startswith("..") and entry.is_file()
             }
-        if not path.is_file():
+        if not stat.S_ISREG(mode):
             return {}
         suffix = path.suffix
         if suffix == ".json":
@@ -132,14 +138,28 @@ class FileConfigAdapter(ConfigBackend):
 
 
 def _yaml_load(text: str) -> object:
-    """Parse YAML with PyYAML, raising `DependencyNotFoundError` when absent."""
+    """Parse YAML with PyYAML, raising `DependencyNotFoundError` when absent.
+
+    A document that fails to parse raises `ValueError` with its line and
+    column only, never the text of the line.
+    """
     try:
         import yaml  # noqa: PLC0415
     except ImportError:
         from grelmicro.errors import DependencyNotFoundError  # noqa: PLC0415
 
         raise DependencyNotFoundError(module="pyyaml") from None
-    return yaml.safe_load(text)
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = (
+            f" at line {mark.line + 1}, column {mark.column + 1}"
+            if mark is not None
+            else ""
+        )
+        msg = f"The document is not valid YAML{where}"
+        raise ValueError(msg) from None
 
 
 def _flatten_document(data: object, path: Path) -> dict[str, str]:
@@ -253,12 +273,18 @@ def _stringify(value: object) -> str:
 
 
 def _parse_env(text: str) -> dict[str, str]:
-    """Parse `KEY=VALUE` lines, ignoring blanks and `#` comments."""
+    """Parse `KEY=VALUE` lines, ignoring blanks and `#` comments.
+
+    A value wrapped in one pair of matching quotes loses that pair only.
+    """
     result: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        result[key.strip()] = value.strip().strip("\"'")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":  # noqa: PLR2004
+            value = value[1:-1]
+        result[key.strip()] = value
     return result

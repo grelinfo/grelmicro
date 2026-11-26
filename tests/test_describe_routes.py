@@ -390,6 +390,35 @@ def test_describe_reads_the_routes_only_from_the_integration(
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_describe_lists_a_head_only_route(
+    framework: Framework,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A route declared for `HEAD` alone has a row, a `GET` route's `HEAD` has none."""
+    # Arrange
+    listed = [
+        RouteDeclaration("/listed/{key}", methods=frozenset({"GET", "HEAD"})),
+        RouteDeclaration("/probe", methods=frozenset({"HEAD"})),
+    ]
+    app = _BUILDERS[framework](tmp_path)
+    micro = Grelmicro(uses=[AccessLog()])
+    micro.install(app)
+    monkeypatch.setattr(
+        _INTEGRATIONS[framework], "route_declarations", lambda _app: listed
+    )
+
+    # Act
+    report = micro.describe(app)
+
+    # Assert
+    assert [(row.method, row.path) for row in report.endpoints] == [
+        ("GET", "/listed/{key}"),
+        ("HEAD", "/probe"),
+    ]
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_check_include_names_the_protected_resource_metadata(
     framework: Framework, tmp_path: Path
 ) -> None:

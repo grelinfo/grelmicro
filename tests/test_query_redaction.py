@@ -1145,3 +1145,60 @@ def test_the_shortcut_answers_as_the_full_redaction_would(
     assert redact_url(url, multi_host=multi_host) == _redact_url_fully(
         url, multi_host=multi_host
     )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("db_user:LEAKME@db:5432", id="underscore-username"),
+        pytest.param("db-user:LEAKME@db:5432", id="hyphen-username"),
+        pytest.param("db_user%3ALEAKME%40db%3A5432", id="encoded"),
+    ],
+)
+def test_a_nested_dsn_masks_whatever_its_username_holds(value: str) -> None:
+    """A `user:password@host` value is masked even when no scheme can open it."""
+    redacted = redact_url(f"https://service/?target={value}&state=ok")
+
+    assert redacted == f"https://service/?target={MASK}&state=ok"
+    assert "LEAKME" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("url", "multi_host", "expected"),
+    [
+        pytest.param(
+            "postgresql://alice:LEAK/ME@db/app",
+            False,
+            f"postgresql://alice:{MASK}@db/app",
+            id="one-slash",
+        ),
+        pytest.param(
+            "postgresql://alice:LEAK/ME/TOO@db/app?sslmode=require",
+            False,
+            f"postgresql://alice:{MASK}@db/app?sslmode=require",
+            id="several-slashes",
+        ),
+        pytest.param(
+            "postgresql://alice:LEAK/ME@db:5432/app",
+            True,
+            f"postgresql://alice:{MASK}@db:5432/app",
+            id="multi-host",
+        ),
+        pytest.param(
+            "redis://:LEAK/ME@host:6379/0",
+            False,
+            f"redis://:{MASK}@host:6379/0",
+            id="password-only",
+        ),
+    ],
+)
+def test_a_slash_in_the_password_cannot_end_the_masked_part(
+    url: str,
+    multi_host: bool,  # noqa: FBT001
+    expected: str,
+) -> None:
+    """An unencoded `/` in a password is masked up to the last `@`."""
+    redacted = redact_url(url, multi_host=multi_host)
+
+    assert redacted == expected
+    assert "LEAK" not in redacted

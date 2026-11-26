@@ -435,6 +435,7 @@ class _Endpoint:
     path: str
     regex: Pattern[str]
     authenticated: bool = False
+    partly_authenticated: bool = False
     public: bool = False
     scopes: tuple[str, ...] = ()
     declaration: RouteDeclaration | None = None
@@ -570,6 +571,8 @@ def _reads_cache(component: Any) -> Callable[[_Endpoint], str | None]:  # noqa: 
             seconds = _pattern_seconds(state, config, endpoint, patterns)
         if reach is None or seconds is None:
             return None
+        if endpoint.partly_authenticated and not shared:
+            reach = SOME_PATHS
         return f"cache {_seconds_text(seconds)}{reach}"
 
     return read
@@ -633,6 +636,8 @@ def _reads_idempotent(component: Any) -> Callable[[_Endpoint], str | None]:  # n
             )
         ):
             return None
+        if component._key_function is None and endpoint.partly_authenticated:  # noqa: SLF001
+            reach = SOME_PATHS
         window = component.idempotency.config.ttl
         return f"idempotent {_seconds_text(window)}{reach}"
 
@@ -658,17 +663,24 @@ def _reads_authenticated(component: Any) -> Callable[[_Endpoint], str | None]:  
     return read
 
 
-def _authenticated_by(components: Sequence[Any], endpoint: _Endpoint) -> bool:
-    """Return whether an authentication middleware covers this endpoint.
+def _authenticated_by(
+    components: Sequence[Any], endpoint: _Endpoint
+) -> str | None:
+    """Return how far an authentication middleware covers this endpoint.
 
-    A covered request carries a caller, so the cache answers it from its
-    handler and an idempotent replay is skipped.
+    `""` for all of it, `SOME_PATHS` for part, `None` for none, as `_reach`
+    answers. A covered request carries a caller, so the cache answers it
+    from its handler and an idempotent replay is skipped.
     """
-    return any(
-        _reach(endpoint, (), tuple(component.config.exclude)) is not None
-        and not endpoint.public
+    if endpoint.public:
+        return None
+    reaches = {
+        _reach(endpoint, (), tuple(component.config.exclude))
         for component in components
-    )
+    }
+    if "" in reaches:
+        return ""
+    return SOME_PATHS if SOME_PATHS in reaches else None
 
 
 def _authentication_of(
@@ -786,7 +798,9 @@ def _describe_endpoints(
 
     The routes are the ones the app's integration lists, mounted and
     wrapped ones included. A route declared for every method, such as a
-    mount or a websocket route, has no row.
+    mount or a websocket route, has no row. The `HEAD` of a `GET` route
+    shares the `GET` row, and a route declared for `HEAD` alone has a
+    row of its own.
     """
     from grelmicro.http._routes import DeclaredRoutes  # noqa: PLC0415
 
@@ -800,8 +814,9 @@ def _describe_endpoints(
     found: list[EndpointReport] = []
     for listing in routes.listed:
         path = listing.path
-        for method in sorted(listing.methods or ()):
-            if method == "HEAD":
+        methods = listing.methods or frozenset()
+        for method in sorted(methods):
+            if method == "HEAD" and "GET" in methods:
                 continue
             endpoint = _Endpoint(
                 method=method,
@@ -812,9 +827,11 @@ def _describe_endpoints(
             if authentication is not None:
                 public, scopes = authentication(path, method)
                 endpoint = replace(endpoint, public=public, scopes=scopes)
+            covered = _authenticated_by(authenticating, endpoint)
             endpoint = replace(
                 endpoint,
-                authenticated=_authenticated_by(authenticating, endpoint),
+                authenticated=covered == "",
+                partly_authenticated=covered == SOME_PATHS,
             )
             found.append(
                 EndpointReport(

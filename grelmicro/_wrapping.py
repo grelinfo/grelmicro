@@ -14,6 +14,7 @@ resilience patterns refuse one with the same check and the same message.
 
 from __future__ import annotations
 
+from functools import partial
 from inspect import (
     CO_ASYNC_GENERATOR,
     CO_GENERATOR,
@@ -31,9 +32,18 @@ _GENERATOR_FLAGS = CO_ASYNC_GENERATOR | CO_GENERATOR
 
 
 def named(function: object) -> str:
-    """Return the name of a decorated function, for a message."""
+    """Return the name of a decorated function, for a message.
+
+    A partial is named after the function it wraps, and an object without a
+    `__qualname__` after its type, so no bound value reaches the message.
+    """
     try:
-        return getattr(function, "__qualname__", None) or repr(function)
+        while isinstance(function, partial):
+            function = function.func
+        return (
+            getattr(function, "__qualname__", None)
+            or type(function).__qualname__
+        )
     except KeyboardInterrupt, SystemExit:
         raise
     except BaseException:  # noqa: BLE001
@@ -47,6 +57,8 @@ def is_generator(function: object) -> bool:
     `Stack.run` pays on every call. A method, a partial and a callable
     object whose `__call__` is a generator answer too.
     """
+    while isinstance(function, partial):
+        function = function.func
     if type(function) is FunctionType:
         return bool(function.__code__.co_flags & _GENERATOR_FLAGS)
     if isasyncgenfunction(function) or isgeneratorfunction(function):

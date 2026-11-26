@@ -1316,3 +1316,27 @@ def decorate(target):
     return functools.wraps(target)(lambda: None)
 """
     assert _unguarded_wraps_sites(named_fn) == 0
+
+
+def test_a_partial_is_named_after_its_function_never_its_arguments() -> None:
+    """A message names the function a partial wraps, without the bound values."""
+
+    def connect(*, password: str) -> None:
+        """Connect with a password."""
+
+    class Client:
+        """A callable object."""
+
+        def __init__(self, password: str) -> None:
+            self.password = password
+
+        def __call__(self) -> None:
+            """Call the client."""
+
+        def __repr__(self) -> str:
+            return f"Client({self.password!r})"
+
+    bound = functools.partial(connect, password="LEAKME")
+    assert named(bound) == connect.__qualname__
+    assert named(functools.partial(bound)) == connect.__qualname__
+    assert "LEAKME" not in named(Client("LEAKME"))

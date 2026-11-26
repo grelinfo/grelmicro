@@ -495,7 +495,11 @@ def _canonical_port(port: Any, scheme: str) -> int | object | None:  # noqa: ANN
         number = port
     else:
         value = _scope_text(port)
-        if not value.isascii() or not value.isdecimal():
+        if (
+            not value.isascii()
+            or not value.isdecimal()
+            or len(value.lstrip("0")) > len(str(_MAX_PORT))
+        ):
             return _INVALID_PORT
         number = int(value)
     if not 0 <= number <= _MAX_PORT:
@@ -683,7 +687,7 @@ def names_route(
     return bool(regex.fullmatch(pattern))
 
 
-def _prefix_names(under: str, template: str) -> bool:
+def _prefix_names(under: str, template: str) -> bool:  # noqa: C901, PLR0911
     """Return whether any URL under `under` is one this template answers.
 
     Compared segment by segment rather than by asking the compiled regex
@@ -698,7 +702,9 @@ def _prefix_names(under: str, template: str) -> bool:
     matched against the URL rather than against a boundary, so
     `/products/co*` names `/products/cold`. A literal glued to a `path`
     parameter, such as `/raw{path:path}`, absorbs every segment of a
-    prefix starting with that literal.
+    prefix starting with that literal. A literal glued to any other
+    parameter, such as `/item-{id}`, names a segment that starts with the
+    literal.
     """
     boundary = under.endswith("/")
     parts = under.rstrip("/").split("/")
@@ -716,6 +722,14 @@ def _prefix_names(under: str, template: str) -> bool:
         head, brace, rest = against.partition("{")
         if brace and ":path}" in rest and part.startswith(head):
             return True
+        if brace:
+            if index == len(parts) - 1 and not boundary:
+                # The prefix may stop inside the literal or the parameter.
+                if not (part.startswith(head) or head.startswith(part)):
+                    return False
+            elif segment_pattern(against).fullmatch(part) is None:
+                return False
+            continue
         if index == len(parts) - 1 and not boundary:
             # The prefix may stop inside this one.
             if not against.startswith(part):
