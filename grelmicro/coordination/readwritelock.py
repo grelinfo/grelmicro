@@ -1225,6 +1225,10 @@ class WriteMode(_Mode):
     async def do_downgrade(self, guard: WriteGuard) -> ReadGuard:
         """Turn the write lease behind `guard` into a read lease.
 
+        The downgrade runs to its end even when the task is cancelled, so
+        the lease the backend answers with is always the one this task
+        holds.
+
         Raises:
             LockNotOwnedError: This task does not hold this write lease,
                 or no longer holds the write lock.
@@ -1233,6 +1237,17 @@ class WriteMode(_Mode):
         task = self._running_task()
         if self._task_guards.get(task) is not guard:
             raise LockNotOwnedError(name=self.name)
+        return await run_to_completion(self._downgrade(guard, task))
+
+    async def _downgrade(
+        self, guard: WriteGuard, task: asyncio.Task[object]
+    ) -> ReadGuard:
+        """Downgrade `guard` on the backend, then hand it over to `task`.
+
+        Raises:
+            LockNotOwnedError: The writer no longer holds the lock.
+            LockAcquireError: The backend call failed.
+        """
         duration = self._lock._config.lease_duration  # noqa: SLF001
         backend = self.backend
         try:

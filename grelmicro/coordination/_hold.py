@@ -125,13 +125,13 @@ class RenewedHold(Hold[LockHandle]):
         *,
         name: str,
         keep: Callable[
-            [str, asyncio.Event, Callable[[], None]], Awaitable[None]
+            [LockHandle, asyncio.Event, Callable[[], None]], Awaitable[None]
         ],
         drop: Callable[[], Awaitable[None]],
     ) -> None:
         """Renew through `keep`, and leave a lost lease through `drop`.
 
-        `keep(token, stop, lost)` extends the lease until `stop` is set,
+        `keep(held, stop, lost)` extends the lease until `stop` is set,
         and calls `lost()` when the lease is lost. `drop()` lets go of a
         lost lease in place of `exit_`.
         """
@@ -160,14 +160,17 @@ class RenewedHold(Hold[LockHandle]):
             raise RuntimeError(msg)
         self._task = task
         self._cancelling = task.cancelling()
+        self._stop = asyncio.Event()
+        self._lost = False
+        self._revoked = False
         self._renewer = asyncio.create_task(
-            self._renew(held.token), name=f"grelmicro-lock-renew:{self._name}"
+            self._renew(held), name=f"grelmicro-lock-renew:{self._name}"
         )
         return held
 
-    async def _renew(self, token: str) -> None:
+    async def _renew(self, held: LockHandle) -> None:
         """Keep the lease until the body ends."""
-        await self._keep(token, self._stop, self._revoke)
+        await self._keep(held, self._stop, self._revoke)
 
     def _revoke(self) -> None:
         """Mark the lease lost, and cancel the body once if it still runs."""

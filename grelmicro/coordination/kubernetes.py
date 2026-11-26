@@ -200,25 +200,10 @@ class KubernetesLockAdapter(LockBackend):
     ) -> None:
         """Close the lock backend.
 
-        Vacates the holder of any expired Lease in place rather than deleting
-        it, so the `leaseTransitions` fence counter survives for the next
-        acquire. A still-live Lease is left untouched.
+        Leaves every Lease as it is. An expired Lease is taken over by the
+        next acquire, which bumps its fencing token.
         """
         if self._client:  # pragma: no branch
-            now = datetime.now(tz=UTC)
-            async for lease in self._client.list(
-                Lease,
-                namespace=self._namespace,
-                labels={_LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE},
-            ):
-                expire_at = _get_expire_at(lease)
-                holder = lease.spec.holderIdentity if lease.spec else None
-                if (
-                    holder is not None
-                    and expire_at is not None
-                    and expire_at < now
-                ):
-                    await self._vacate_lease(lease)
             await self._client.close()
             self._client = None
 
@@ -618,6 +603,8 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     ) -> bool:
         """Write the Lease back, returning `False` on a conflict.
 
+        A Lease that was deleted before its replace also returns `False`.
+
         Every operation writes the whole Lease, so an operation that only
         touches readers or intents passes the stored writer back verbatim.
         Rebuilding it would push a live writer's lease out, and dropping an
@@ -649,7 +636,12 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 metadata.resourceVersion = lease.metadata.resourceVersion
                 await client.replace(Lease(metadata=metadata, spec=spec))
         except ApiError as error:
-            if error.status.code in (HTTPStatus.CONFLICT, HTTPStatus.NOT_FOUND):
+            retryable = (
+                (HTTPStatus.CONFLICT,)
+                if lease is None
+                else (HTTPStatus.CONFLICT, HTTPStatus.NOT_FOUND)
+            )
+            if error.status.code in retryable:
                 return False
             raise
         return True
@@ -1059,7 +1051,12 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         return await self._replace(lease, token, seconds, meta)
 
     async def release(self, *, name: str, token: str) -> bool:
-        """Release the lease when held by `token`."""
+        """Release the lease when held by `token`.
+
+        Clears the holder in place under the read `resourceVersion`, so a
+        Lease another writer changed first is left as it is and the
+        release returns False.
+        """
         if not self._client:
             raise OutOfContextError(self, "release")
 
@@ -1083,12 +1080,21 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         ):
             return False
 
+        assert lease.metadata  # noqa: S101
+        vacated = Lease(
+            metadata=ObjectMeta(
+                name=lease.metadata.name,
+                namespace=self._namespace,
+                resourceVersion=lease.metadata.resourceVersion,
+                labels={_LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE},
+            ),
+            spec=LeaseSpec(leaseTransitions=record.transitions),
+        )
+
         try:
-            await self._client.delete(
-                Lease, name=lease_name, namespace=self._namespace
-            )
+            await self._client.replace(vacated)
         except ApiError as error:
-            if error.status.code == HTTPStatus.NOT_FOUND:
+            if error.status.code in (HTTPStatus.NOT_FOUND, HTTPStatus.CONFLICT):
                 return False
             raise
 

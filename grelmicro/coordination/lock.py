@@ -9,7 +9,7 @@ from logging import getLogger
 from types import TracebackType
 from typing import Annotated, ClassVar, Final, Self
 from uuid import UUID
-from weakref import WeakSet
+from weakref import WeakKeyDictionary
 
 from pydantic import model_validator
 from typing_extensions import Doc
@@ -381,13 +381,17 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         )
         if self._backend is not None:
             record_coordination(self, self._backend, "lock")
-        # WeakSet so a holder that exits without releasing does not pin
+        # Weak keys so a holder that exits without releasing does not pin
         # its object in memory and does not risk colliding with a future
         # holder that lands on the same id(). Threads need it as much as
         # tasks: a set of idents told the next thread it already held a
         # lock it never took.
-        self._held_by_tasks: WeakSet[asyncio.Task[object]] = WeakSet()
-        self._held_by_threads: WeakSet[HolderIdentity] = WeakSet()
+        self._held_by_tasks: WeakKeyDictionary[asyncio.Task[object], int] = (
+            WeakKeyDictionary()
+        )
+        self._held_by_threads: WeakKeyDictionary[HolderIdentity, int] = (
+            WeakKeyDictionary()
+        )
         self._from_thread: ThreadLockAdapter | None = None
 
     @property
@@ -519,28 +523,31 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         )
 
     async def _keep_lease(
-        self, token: str, stop: asyncio.Event, lost: Callable[[], None]
+        self, held: LockHandle, stop: asyncio.Event, lost: Callable[[], None]
     ) -> None:
-        """Extend the lease `token` holds until `stop` is set.
+        """Extend the lease `held` names until `stop` is set.
 
-        Extends every third of the lease, read again before each wait so
-        a `reconfigure` sets the pace. An extension the backend fails or
-        does not answer is retried every tenth of the lease. The retries
-        stop when less than a tenth of the lease since the last extension
-        that worked is left.
+        Extends every third of the lease in force. Each extension asks
+        for the `lease_duration` read when it is sent, so a `reconfigure`
+        sets the lease from the next extension on. An extension the
+        backend fails or does not answer is retried every tenth of the
+        lease in force. The retries stop when less than a tenth of that
+        lease since the last extension that worked is left.
 
         Returns once `stop` is set. When the backend no longer holds the
-        lease or the retries ran out, calls `lost`, lets the loop run once,
-        then logs one warning and returns.
+        lease, grants it again under a new fencing token, or the retries
+        ran out, calls `lost`, lets the loop run once, then logs one
+        warning and returns.
         """
+        token = held.token
         loop = asyncio.get_running_loop()
         extended_at = loop.time()
+        lease = self._config.lease_duration.total_seconds()
         failing = False
         while True:
-            duration = self._config.lease_duration
-            lease = duration.total_seconds()
             if await sleep_or_stop(lease / 10 if failing else lease / 3, stop):
                 return
+            duration = self._config.lease_duration
             sent = loop.time()
             cutoff = extended_at + lease - lease / 10
             try:
@@ -559,7 +566,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
                     exc_info=error,
                 )
                 return
-            if fencing_token is None:
+            if fencing_token != held.fencing_token:
                 self._metrics.extension(LOST)
                 lost()
                 await asyncio.sleep(0)
@@ -569,6 +576,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
                 return
             self._metrics.extension(SUCCESS)
             extended_at = sent
+            lease = duration.total_seconds()
             failing = False
 
     async def _drop_lost_lease(self) -> None:
@@ -635,7 +643,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             fencing_token = await self.do_acquire(
                 token=token, duration=duration
             )
-        self._held_by_tasks.add(task)
+        self._held_by_tasks[task] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
@@ -657,21 +665,13 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
 
         """
         config = self._config
-        task = self._running_task()
-        if task not in self._held_by_tasks:
+        held = self._held_by_tasks.get(self._running_task())
+        if held is None:
             raise LockNotOwnedError(name=self._name)
         token = generate_task_token(config.worker)
-        try:
-            fencing_token = await self._backend_extend(
-                token, config.lease_duration
-            )
-        except LockExtendError:
-            self._metrics.extension(ERROR)
-            raise
-        if fencing_token is None:
-            self._metrics.extension(LOST)
-            raise LockNotOwnedError(name=self._name)
-        self._metrics.extension(SUCCESS)
+        fencing_token = await self._extend_held(
+            token, config.lease_duration, held
+        )
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
         )
@@ -698,7 +698,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if fencing_token is None:
             msg = f"Lock not acquired: name={self._name}, token={token}"
             raise WouldBlockError(msg)
-        self._held_by_tasks.add(task)
+        self._held_by_tasks[task] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
@@ -742,8 +742,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
 
     def _forget(self, task: asyncio.Task[object]) -> None:
         """Stop counting `task` as a holder of this lock."""
-        if task in self._held_by_tasks:
-            self._held_by_tasks.discard(task)
+        if self._held_by_tasks.pop(task, None) is not None:
             self._metrics.hold(-1)
 
     async def locked(self) -> bool:
@@ -817,6 +816,33 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             LockExtendError: If the backend call fails.
         """
         return await self._ask_backend(token, duration, LockExtendError)
+
+    async def _extend_held(
+        self, token: str, duration: timedelta, fencing_token: int
+    ) -> int:
+        """Extend the lease `token` holds under `fencing_token`.
+
+        A lease the backend grants again under a new fencing token is
+        released at once, and counts as lost.
+
+        Raises:
+            LockNotOwnedError: If the backend no longer holds the lease
+                under `fencing_token`.
+            LockExtendError: If the backend call fails.
+        """
+        try:
+            granted = await self._backend_extend(token, duration)
+        except LockExtendError:
+            self._metrics.extension(ERROR)
+            raise
+        if granted != fencing_token:
+            self._metrics.extension(LOST)
+            if granted is not None:
+                with suppress(LockReleaseError):
+                    await run_to_completion(self.do_release(token))
+            raise LockNotOwnedError(name=self._name)
+        self._metrics.extension(SUCCESS)
+        return granted
 
     async def _ask_backend(
         self,
@@ -921,7 +947,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             fencing_token = await self.do_acquire(
                 token=token, duration=duration
             )
-        self._held_by_threads.add(owner)
+        self._held_by_threads[owner] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
@@ -938,20 +964,13 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             LockExtendError: If the backend call fails.
         """
         config = self._config
-        if owner not in self._held_by_threads:
+        held = self._held_by_threads.get(owner)
+        if held is None:
             raise LockNotOwnedError(name=self._name)
         token = generate_thread_token(config.worker, identity=owner)
-        try:
-            fencing_token = await self._backend_extend(
-                token, config.lease_duration
-            )
-        except LockExtendError:
-            self._metrics.extension(ERROR)
-            raise
-        if fencing_token is None:
-            self._metrics.extension(LOST)
-            raise LockNotOwnedError(name=self._name)
-        self._metrics.extension(SUCCESS)
+        fencing_token = await self._extend_held(
+            token, config.lease_duration, held
+        )
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
         )
@@ -979,7 +998,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if fencing_token is None:
             msg = f"Lock not acquired: name={self._name}, token={token}"
             raise WouldBlockError(msg)
-        self._held_by_threads.add(owner)
+        self._held_by_threads[owner] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
@@ -997,8 +1016,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         """
         token = generate_thread_token(self._config.worker, identity=owner)
         released = await self.do_release(token)
-        if owner in self._held_by_threads:
-            self._held_by_threads.discard(owner)
+        if self._held_by_threads.pop(owner, None) is not None:
             self._metrics.hold(-1)
         if not released:
             raise LockNotOwnedError(name=self._name)

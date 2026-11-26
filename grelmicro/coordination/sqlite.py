@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from typing_extensions import Doc
 
+from grelmicro._async import run_to_completion
 from grelmicro._duration import MILLISECOND, round_up
 from grelmicro._unset import (
     DefaultTableName,
@@ -70,18 +72,25 @@ async def _immediate(provider: SQLiteProvider) -> AsyncGenerator[Connection]:
 
     The provider's lock serializes the single connection within the process,
     and the transaction's write lock serializes across processes sharing the
-    file. The transaction commits when the body returns and rolls back when
-    it raises.
+    file. The transaction commits when the body returns. It rolls back when
+    the begin, the body or the commit raises or is cancelled, before the
+    provider's lock is released.
     """
     conn = provider.client
     async with provider.connection_lock:
-        await conn.execute("BEGIN IMMEDIATE;")
         try:
+            await conn.execute("BEGIN IMMEDIATE;")
             yield conn
+            await conn.execute("COMMIT;")
         except BaseException:
-            await conn.execute("ROLLBACK;")
+            await run_to_completion(_rollback(conn))
             raise
-        await conn.execute("COMMIT;")
+
+
+async def _rollback(conn: Connection) -> None:
+    """Roll back the open transaction on `conn`, if there is one."""
+    with suppress(sqlite3.OperationalError):
+        await conn.execute("ROLLBACK;")
 
 
 def _seconds_text(duration: timedelta) -> str:
@@ -295,18 +304,13 @@ class SQLiteLockAdapter(LockBackend):
         Runs the read-modify-write inside a `BEGIN IMMEDIATE` transaction so
         the fence high-water update is serialized against concurrent writers.
         """
-        conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute("BEGIN IMMEDIATE;")
-            try:
-                async with conn.execute(
-                    self._sql["acquire"], (name, token, _seconds_text(duration))
-                ) as cursor:
-                    result = await cursor.fetchone()
-                await conn.execute("COMMIT;")
-            except BaseException:
-                await conn.execute("ROLLBACK;")
-                raise
+        async with (
+            _immediate(self._provider) as conn,
+            conn.execute(
+                self._sql["acquire"], (name, token, _seconds_text(duration))
+            ) as cursor,
+        ):
+            result = await cursor.fetchone()
         return int(result[0]) if result is not None else None
 
     async def release(self, *, name: str, token: str) -> bool:
@@ -857,16 +861,11 @@ class SQLiteScheduleAdapter(ScheduleBackend):
         An insert or a successful update changes one row (won), the gated update
         changes none (lost).
         """
-        conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute("BEGIN IMMEDIATE;")
-            try:
-                async with conn.execute(self._claim_sql, (name, due)) as cursor:
-                    changes = cursor.rowcount
-                await conn.execute("COMMIT;")
-            except BaseException:
-                await conn.execute("ROLLBACK;")
-                raise
+        async with (
+            _immediate(self._provider) as conn,
+            conn.execute(self._claim_sql, (name, due)) as cursor,
+        ):
+            changes = cursor.rowcount
         return changes == 1
 
     async def last_fired(self, name: str) -> float | None:

@@ -14,6 +14,7 @@ from grelmicro.coordination.sqlite import SQLiteLockAdapter
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
+from tests._faults import cancel_midflight
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -253,6 +254,31 @@ async def test_acquire_rolls_back_on_error(tmp_path: Path) -> None:
                 table_name="locks"
             )
         )
+
+
+async def test_acquire_cancelled_during_begin_leaves_no_transaction_open(
+    tmp_path: Path,
+) -> None:
+    """A cancel while the transaction begins rolls it back, so the next acquire works."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "locks.db")
+    async with (
+        provider,
+        SQLiteLockAdapter(provider=provider, table_name="locks") as backend,
+    ):
+        # Act
+        await cancel_midflight(
+            lambda: backend.acquire(
+                name="lock", token="first", duration=timedelta(seconds=1)
+            )
+        )
+        fence = await backend.acquire(
+            name="lock", token="second", duration=timedelta(seconds=1)
+        )
+
+        # Assert
+        assert fence is not None
+        assert provider.client.in_transaction is False
 
 
 async def test_tasklock_holder_takes_back_its_own_hold(tmp_path: Path) -> None:

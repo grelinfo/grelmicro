@@ -27,7 +27,7 @@ The REPLACE operation includes the `resourceVersion` from the GET, so the API se
 
 ## Lease Labeling
 
-All Lease resources created by grelmicro are labeled with `app.kubernetes.io/managed-by: grelmicro`. This label is used during cleanup (`__aexit__`) to filter only grelmicro-managed leases, preventing accidental deletion of leases owned by kube-scheduler or other controllers.
+All Lease resources created by grelmicro are labeled with `app.kubernetes.io/managed-by: grelmicro`. This label tells grelmicro Leases apart from those owned by kube-scheduler or other controllers.
 
 ## Name Sanitization
 

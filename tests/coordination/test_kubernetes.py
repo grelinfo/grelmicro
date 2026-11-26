@@ -567,18 +567,33 @@ async def test_conflict_reread_raises_on_non_404_get() -> None:
 
 
 @pytest.mark.timeout(5)
-async def test_release_succeeds() -> None:
-    """Release deletes the Lease held by the token."""
+async def test_release_vacates_the_lease_under_its_resource_version() -> None:
+    """Release clears the holder in place under the read resourceVersion."""
+    # Arrange
+    replace = AsyncMock()
     delete = AsyncMock()
     backend = _make_mocked_backend(
-        get=AsyncMock(return_value=_make_lease(holder=TOKEN)),
+        get=AsyncMock(
+            return_value=_make_lease(
+                holder=TOKEN, transitions=3, resource_version="7"
+            )
+        ),
+        replace=replace,
         delete=delete,
     )
 
+    # Act
     result = await backend.release(name="election", token=TOKEN)
 
+    # Assert
     assert result is True
-    delete.assert_awaited_once()
+    delete.assert_not_called()
+    replace.assert_awaited_once()
+    assert replace.await_args is not None
+    written = replace.await_args.args[0]
+    assert written.metadata.resourceVersion == "7"
+    assert written.spec.holderIdentity is None
+    assert written.spec.leaseTransitions == 3  # noqa: PLR2004
 
 
 @pytest.mark.timeout(5)
@@ -623,22 +638,33 @@ async def test_release_raises_on_non_404_get() -> None:
 
 
 @pytest.mark.timeout(5)
-async def test_release_delete_not_found_returns_false() -> None:
-    """Release returns False when the Lease vanishes before the delete."""
+@pytest.mark.parametrize("code", [404, 409])
+async def test_release_returns_false_when_the_lease_changed_before_the_write(
+    code: int,
+) -> None:
+    """Release returns False and deletes nothing when another writer changed the Lease first."""
+    # Arrange
+    delete = AsyncMock()
     backend = _make_mocked_backend(
         get=AsyncMock(return_value=_make_lease(holder=TOKEN)),
-        delete=AsyncMock(side_effect=_make_api_error(404)),
+        replace=AsyncMock(side_effect=_make_api_error(code)),
+        delete=delete,
     )
 
-    assert await backend.release(name="election", token=TOKEN) is False
+    # Act
+    result = await backend.release(name="election", token=TOKEN)
+
+    # Assert
+    assert result is False
+    delete.assert_not_called()
 
 
 @pytest.mark.timeout(5)
-async def test_release_raises_on_non_404_delete() -> None:
-    """Release re-raises a non-404 delete error."""
+async def test_release_raises_on_other_write_errors() -> None:
+    """Release re-raises a write error other than 404 or 409."""
     backend = _make_mocked_backend(
         get=AsyncMock(return_value=_make_lease(holder=TOKEN)),
-        delete=AsyncMock(side_effect=_make_api_error(500)),
+        replace=AsyncMock(side_effect=_make_api_error(500)),
     )
 
     with pytest.raises(ApiError):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -529,17 +530,22 @@ class Coordination:
         return built
 
     async def __aenter__(self) -> Self:
-        """Open whichever backends are set."""
-        if self._lock_backend is not None:
-            await self._lock_backend.__aenter__()
-        if self._readwritelock_backend is not None:
-            await self._readwritelock_backend.__aenter__()
-        if self._leaderelection_backend is not None:
-            await self._leaderelection_backend.__aenter__()
-        if self._schedule_backend is not None:
-            await self._schedule_backend.__aenter__()
-        if self._job_backend is not None:
-            await self._job_backend.__aenter__()
+        """Open whichever backends are set.
+
+        When one fails to open, the ones already opened are closed before
+        the error is raised.
+        """
+        async with AsyncExitStack() as stack:
+            for backend in (
+                self._lock_backend,
+                self._readwritelock_backend,
+                self._leaderelection_backend,
+                self._schedule_backend,
+                self._job_backend,
+            ):
+                if backend is not None:
+                    await stack.enter_async_context(backend)
+            stack.pop_all()
         return self
 
     async def __aexit__(

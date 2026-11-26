@@ -139,6 +139,19 @@ async def test_write_reraises_a_non_conflict_error() -> None:
         )
 
 
+async def test_create_in_a_missing_namespace_raises() -> None:
+    """A 404 on create, such as a missing namespace, propagates instead of reading as contention."""
+    adapter = _adapter(
+        get=AsyncMock(side_effect=_api_error(HTTPStatus.NOT_FOUND)),
+        create=AsyncMock(side_effect=_api_error(HTTPStatus.NOT_FOUND)),
+    )
+
+    with pytest.raises(ApiError):
+        await adapter.acquire_read(
+            name="catalog", token=TOKEN, duration=timedelta(seconds=1)
+        )
+
+
 async def test_acquire_read_gives_up_after_repeated_conflicts() -> None:
     """A reader that loses every write race reports a refusal."""
     adapter = _adapter(

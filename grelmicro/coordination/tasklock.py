@@ -47,6 +47,8 @@ from grelmicro.coordination._metrics import (
 )
 from grelmicro.coordination._protocol import LockBackend, LockPrimitive
 from grelmicro.coordination._tokens import (
+    HolderIdentity,
+    current_thread_identity,
     generate_task_token,
     generate_thread_token,
     generate_token_nonce,
@@ -94,8 +96,9 @@ class TaskLockConfig(BaseLockConfig):
         Duration,
         Doc(
             """
-            The minimum duration to hold the lock after task completion,
-            in whole seconds or as a `timedelta`.
+            The minimum duration to hold the lock, counted from when it
+            was acquired, in whole seconds or as a `timedelta`. A body
+            that ends sooner leaves the lock held until then.
 
             Prevents re-execution on other nodes before this duration has
             elapsed. A float is refused. From text, such as an
@@ -195,8 +198,10 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             int | timedelta | None,
             Doc(
                 """
-                The minimum duration to hold the lock after task completion,
-                in whole seconds or as a `timedelta`. A float is refused.
+                The minimum duration to hold the lock, counted from when
+                it was acquired, in whole seconds or as a `timedelta`. A
+                body that ends sooner leaves the lock held until then. A
+                float is refused.
 
                 Default: 1. Prevents re-execution on other nodes
                 before this duration has elapsed. When unset and env reads
@@ -351,6 +356,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         # can take the hold back once it ran out (see `_take_back_hold`).
         self._hold_nonce: str | None = None
         self._held_token: str | None = None
+        self._held_fence: int | None = None
         self._hold_ends = 0.0
         self._from_thread: ThreadTaskLockAdapter | None = None
         self._task_name: str | None = None
@@ -520,7 +526,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         if self._acquired_at is None:
             raise LockNotOwnedError(name=self._named)
         token = generate_task_token(self._config.worker, self._token_nonce)
-        if not await self._extend_lease(token):
+        if not await self._extend_lease(token, self._held_fence):
             raise LockNotOwnedError(name=self._named)
 
     async def _extend_held(self) -> None:
@@ -535,7 +541,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             LockExtendError: If the backend call fails.
         """
         token = self._held_token
-        if token is None or not await self._extend_lease(token):
+        if token is None or not await self._extend_lease(
+            token, self._held_fence
+        ):
             raise LockNotOwnedError(name=self._named)
 
     async def locked(self) -> bool:
@@ -586,6 +594,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             raise LockAcquireError(name=self._named) from exc
         acquired = fencing_token is not None
         if acquired:
+            self._held_fence = fencing_token
             self._hold_nonce = None
             self._acquired_at = monotonic()
             self._metrics.attempt(ACQUIRED)
@@ -616,30 +625,42 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         except Exception as exc:
             raise LockReleaseError(name=self._named) from exc
 
-    async def do_reacquire(self, token: str, duration: timedelta) -> bool:
+    async def do_reacquire(
+        self,
+        token: str,
+        duration: timedelta,
+        *,
+        fencing_token: int | None = None,
+    ) -> bool:
         """Re-acquire the lock with a specific duration.
 
         This method should not be called directly. Use the context manager instead.
 
         Returns:
-            bool: True if the lock was re-acquired, False otherwise.
+            bool: True if the lock was re-acquired under `fencing_token`,
+                False otherwise.
 
         Raises:
             LockReleaseError: Cannot re-acquire the lock due to backend error.
         """
-        return await self._ask_backend(token, duration, LockReleaseError)
+        return await self._ask_backend(
+            token, duration, LockReleaseError, fencing_token
+        )
 
-    async def _extend_lease(self, token: str) -> bool:
+    async def _extend_lease(
+        self, token: str, fencing_token: int | None
+    ) -> bool:
         """Extend the lease held with `token` for another `lease_duration`.
 
         Returns:
-            bool: True if the lease was extended, False if it was lost.
+            bool: True if the lease was extended under `fencing_token`,
+                False if it was lost.
 
         Raises:
             LockExtendError: Cannot extend the lease due to backend error.
         """
         return await self._ask_backend(
-            token, self._config.lease_duration, LockExtendError
+            token, self._config.lease_duration, LockExtendError, fencing_token
         )
 
     async def _ask_backend(
@@ -647,11 +668,16 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         token: str,
         duration: timedelta,
         error: type[LockReleaseError | LockExtendError],
+        fencing_token: int | None,
     ) -> bool:
         """Ask the backend to hold the lock for `duration`, counting the outcome.
 
+        A lease the backend grants again under a fencing token other than
+        `fencing_token` is released at once, and counts as lost.
+
         Returns:
-            bool: True if the backend holds the lock for `token`, False otherwise.
+            bool: True if the backend holds the lock for `token` under
+                `fencing_token`, False otherwise.
 
         Raises:
             LockReleaseError: The backend call failed and `error` is it.
@@ -660,25 +686,26 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         key = self._key
         backend = self.backend
         try:
-            # TaskLock does not surface the fencing token. A non-None result
-            # means the lock is held. Past the lease the answer is moot.
+            # Past the lease the answer is moot.
             async with asyncio.timeout(
                 self._config.lease_duration.total_seconds()
             ):
-                held = (
-                    await backend.acquire(
-                        name=key,
-                        token=token,
-                        duration=duration,
-                    )
-                ) is not None
+                granted = await backend.acquire(
+                    name=key,
+                    token=token,
+                    duration=duration,
+                )
         except Exception as exc:
             self._metrics.extension(ERROR)
             raise error(name=self._named) from exc
+        held = granted is not None and fencing_token in (None, granted)
+        if granted is not None and not held:
+            with suppress(LockReleaseError):
+                await run_to_completion(self.do_release(token))
         self._metrics.extension(SUCCESS if held else LOST)
         return held
 
-    async def do_thread_enter(self) -> None:
+    async def do_thread_enter(self, owner: HolderIdentity) -> None:
         """Acquire the lock from a worker thread.
 
         Runs entirely on the event loop so the reentrant check, token
@@ -696,13 +723,15 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             raise LockReentrantError(name=self._named)
 
         self._take_back_hold()
-        token = generate_thread_token(config.worker, self._token_nonce)
+        token = generate_thread_token(
+            config.worker, self._token_nonce, identity=owner
+        )
         if not await self.do_acquire(token, duration=config.lease_duration):
             msg = f"Task lock not acquired: name={self._named}, token={token}"
             raise WouldBlockError(msg)
         self._held_token = token
 
-    async def do_thread_exit(self) -> None:
+    async def do_thread_exit(self, owner: HolderIdentity) -> None:
         """Release or extend the lock from a worker thread.
 
         Runs entirely on the event loop so the token generation and backend
@@ -713,7 +742,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             LockReleaseError: If the lock cannot be released due to a backend error.
         """
         config = self._config
-        token = generate_thread_token(config.worker, self._token_nonce)
+        token = generate_thread_token(
+            config.worker, self._token_nonce, identity=owner
+        )
         await self.do_exit(token, min_hold_duration=config.min_hold_duration)
 
     async def _apply_reconfigure(self, new_config: TaskLockConfig) -> None:
@@ -761,6 +792,8 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         elapsed = timedelta(seconds=monotonic() - self._acquired_at)
         self._acquired_at = None
         self._held_token = None
+        fence = self._held_fence
+        self._held_fence = None
         nonce = self._token_nonce
         self._token_nonce = generate_token_nonce()
         self._metrics.hold(-1)
@@ -774,7 +807,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             # Re-acquire with remaining duration so the lock is held
             # until min_hold_duration.
             remaining = min_hold_duration - elapsed
-            re_acquired = await self.do_reacquire(token, remaining)
+            re_acquired = await self.do_reacquire(
+                token, remaining, fencing_token=fence
+            )
             if not re_acquired:
                 raise LockNotOwnedError(name=self._named)
             self._hold_nonce = nonce
@@ -836,7 +871,7 @@ class ThreadTaskLockAdapter:
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._task_lock.do_thread_enter(),
+            self._task_lock.do_thread_enter(current_thread_identity()),
             loop,
         ).result()
         return self
@@ -855,7 +890,7 @@ class ThreadTaskLockAdapter:
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._task_lock.do_thread_exit(),
+            self._task_lock.do_thread_exit(current_thread_identity()),
             loop,
         ).result()
 

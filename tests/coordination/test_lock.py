@@ -1279,6 +1279,23 @@ async def test_lock_extend_lease_lost_raises(
         await locks[WORKER_1].extend()
 
 
+async def test_lock_extend_after_another_worker_held_the_lease_raises(
+    locks: list[Lock],
+) -> None:
+    """`extend()` raises LockNotOwnedError once the expired lease passed to another worker."""
+    # Arrange
+    first, second = locks
+    await first.acquire()
+    await sleep(0.03)
+    async with second:
+        pass
+
+    # Act & Assert
+    with pytest.raises(LockNotOwnedError):
+        await first.extend()
+    assert not await first.locked()
+
+
 def test_lock_not_owned_error_is_a_coordination_error_not_a_backend_error() -> (
     None
 ):
@@ -1610,6 +1627,26 @@ async def test_from_thread_extend_lost_lease(
             lock.from_thread.extend()
 
     await asyncio.to_thread(sync)
+
+
+async def test_from_thread_extend_after_another_worker_held_the_lease_raises(
+    locks: list[Lock],
+) -> None:
+    """A thread extend raises LockNotOwnedError once the expired lease passed to another worker."""
+    # Arrange
+    first, second = locks
+
+    # Act & Assert
+    def sync() -> None:
+        first.from_thread.acquire()
+        time.sleep(0.03)
+        with second.from_thread:
+            pass
+        with pytest.raises(LockNotOwnedError):
+            first.from_thread.extend()
+
+    await asyncio.to_thread(sync)
+    assert not await first.locked()
 
 
 async def test_lock_from_thread_extend_backend_failure_raises_lock_extend_error(

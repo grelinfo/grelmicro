@@ -379,6 +379,43 @@ async def test_downgrade_keeps_the_lock(lock: ReadWriteLock) -> None:
     )
 
 
+async def test_downgrade_cancelled_in_flight_ends_cancelled_and_releases(
+    lock: ReadWriteLock,
+    backend: MemoryReadWriteLockAdapter,
+    mocker: MockerFixture,
+) -> None:
+    """A cancel during the downgrade answer ends the block cancelled, leaving no lease."""
+    # Arrange
+    downgrade = backend.downgrade
+    applied = asyncio.Event()
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        generation = await downgrade(name=name, token=token, duration=duration)
+        applied.set()
+        await asyncio.sleep(0.05)
+        return generation
+
+    mocker.patch.object(backend, "downgrade", side_effect=slow_answer)
+
+    async def body() -> None:
+        async with lock.write as writing:
+            await writing.downgrade()
+
+    # Act
+    task = asyncio.create_task(body())
+    await applied.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Assert
+    assert await lock.state() == ReadWriteLockState(
+        generation=1, writing=False, readers=0, waiting_writers=0
+    )
+
+
 async def test_downgrade_from_another_task_is_refused(
     lock: ReadWriteLock,
 ) -> None:
