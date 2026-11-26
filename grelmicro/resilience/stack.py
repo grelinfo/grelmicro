@@ -157,7 +157,7 @@ class _Control(BaseException):
 
 
 def _detach_control(error: BaseException) -> _Control | None:
-    """Unlink the carrier an error displaced, and return it.
+    """Unlink every carrier an error displaced, and return the first.
 
     Anything raised while the breaker exits replaces the carrier
     travelling through it and pushes it onto `__context__`. Unlinking
@@ -165,17 +165,22 @@ def _detach_control(error: BaseException) -> _Control | None:
     whether the refusal or the new error goes on from here.
     """
     seen: set[int] = set()
-    current: BaseException = error
-    while id(current) not in seen:
+    found: _Control | None = None
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
         seen.add(id(current))
         following = current.__context__
-        if following is None:
-            return None
-        if isinstance(following, _Control):
-            current.__context__ = following.__context__
-            return following
-        current = following
-    return None
+        while isinstance(following, _Control):
+            found = found or following
+            following = following.__context__
+            current.__context__ = following
+        pending.extend(
+            link for link in (current.__cause__, following) if link is not None
+        )
+    return found
 
 
 def _carried(control: _Control) -> Exception:

@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, Literal, Self
 
+import anyio
 import pydantic
 import pytest
 from freezegun import freeze_time
@@ -1514,6 +1515,63 @@ async def test_a_probe_that_records_no_outcome_gives_its_slot_back() -> None:
         assert cb.state is not CircuitBreakerState.OPEN
 
 
+def _with_a_round_trip(method: Any) -> Any:  # noqa: ANN401
+    """Wrap a strategy method so it waits once before and once after it runs."""
+
+    async def wrapper(self: object, *args: object, **kwargs: object) -> object:
+        await asyncio.sleep(0)
+        result = await method(self, *args, **kwargs)
+        await asyncio.sleep(0)
+        return result
+
+    return wrapper
+
+
+@pytest.mark.parametrize("method", ["abandon", "try_acquire"])
+async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """A probe cancelled by a scope that cancels every await gives its slot back."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "probe-scope",
+            error_threshold=1,
+            backend=backend,
+            reset_timeout=timedelta(milliseconds=10),
+        )
+        with pytest.raises(RuntimeError):
+            async with cb:
+                raise RuntimeError
+        await asyncio.sleep(0.02)
+        strategy = cb_memory_module._MemoryConsecutiveCountStrategy
+        for name in ("abandon", "try_acquire"):
+            monkeypatch.setattr(
+                strategy, name, _with_a_round_trip(getattr(strategy, name))
+            )
+
+        with anyio.CancelScope() as scope:
+            if method == "abandon":
+                async with cb:
+                    scope.cancel()
+                    await asyncio.sleep(0)
+            else:
+                admit = strategy.try_acquire
+
+                async def admit_then_cancel(self: object) -> bool:
+                    admitted = await admit(self)
+                    scope.cancel()
+                    await asyncio.sleep(0)
+                    return admitted
+
+                monkeypatch.setattr(strategy, "try_acquire", admit_then_cancel)
+                async with cb:
+                    pytest.fail("Expected not reached")
+
+        async with cb:
+            pass
+        assert cb.state is not CircuitBreakerState.OPEN
+
+
 async def test_abandon_outside_half_open_changes_nothing() -> None:
     """There is no slot to give back while the circuit is closed."""
     async with MemoryCircuitBreakerAdapter() as backend:
@@ -1601,3 +1659,21 @@ async def test_from_thread_records_nothing_for_a_non_exception() -> None:
         metrics = cb.metrics()
         assert metrics.total_error_count == 0
         assert metrics.total_success_count == 0
+
+
+async def test_a_breaker_used_by_one_app_serves_the_next_app_from_its_backend() -> (
+    None
+):
+    """A breaker follows the backend of the app that runs the call."""
+    first, second = MemoryCircuitBreakerAdapter(), MemoryCircuitBreakerAdapter()
+    cb = CircuitBreaker("follows-the-app")
+    async with Grelmicro(uses=[CircuitBreakerComponent(first)]), cb:
+        pass
+
+    async with Grelmicro(uses=[CircuitBreakerComponent(second)]):
+        await cb.isolate()
+        snapshot = await second.bind(
+            name="follows-the-app", config=cb.config
+        ).get_snapshot()
+
+    assert snapshot.state is CircuitBreakerState.FORCED_OPEN

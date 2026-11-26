@@ -304,6 +304,19 @@ async def test_reconfigure_changes_concurrency() -> None:
     assert peak == LIMIT
 
 
+async def test_reconfigure_keeping_max_concurrent_keeps_held_permits() -> None:
+    """A reconfigure that keeps `max_concurrent` still counts held permits."""
+    bulkhead = Bulkhead("api", max_concurrent=1, max_wait=0)
+    async with bulkhead:
+        await bulkhead.reconfigure(
+            bulkhead.config.model_copy(update={"max_workers": 2})
+        )
+
+        with pytest.raises(BulkheadFullError):
+            async with bulkhead:
+                pytest.fail("Expected not reached")
+
+
 async def test_reconfigure_rebuilds_executor() -> None:
     """Changing `max_workers` discards the private executor."""
     bulkhead = Bulkhead("api", max_workers=1)

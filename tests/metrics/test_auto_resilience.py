@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
@@ -181,6 +182,37 @@ async def test_circuit_breaker_emits_transition_and_rejected(
             pass
     calls = metrics_reader.points("grelmicro.circuit_breaker.calls")
     assert any(attrs["grelmicro.outcome"] == "rejected" for _, attrs in calls)
+
+
+async def test_circuit_breaker_from_thread_emits_calls(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A call from a worker thread counts like an async one."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "threaded", error_threshold=1, backend=backend
+        )
+
+        def ok() -> None:
+            with cb.from_thread:
+                pass
+
+        def fail() -> None:
+            with cb.from_thread:
+                raise RuntimeError
+
+        await asyncio.to_thread(ok)
+        with pytest.raises(RuntimeError):
+            await asyncio.to_thread(fail)
+        with pytest.raises(CircuitBreakerError):
+            await asyncio.to_thread(ok)
+
+    calls = metrics_reader.points("grelmicro.circuit_breaker.calls")
+    assert [attrs["grelmicro.outcome"] for _, attrs in calls] == [
+        "success",
+        "error",
+        "rejected",
+    ]
 
 
 async def test_rate_limiter_emits_calls(

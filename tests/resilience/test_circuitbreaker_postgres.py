@@ -789,3 +789,21 @@ async def test_postgres_circuit_breaker_reads_a_circuit_opened_by_the_previous_v
     # Assert
     assert snapshot.state is CircuitBreakerState.OPEN
     assert 0 < snapshot.retry_after <= RESET_TIMEOUT.total_seconds()
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_success_at_the_counter_limit_still_records(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A success on a closed circuit whose counter is at its limit records."""
+    strategy = _bind(backend, name="busy")
+    await strategy.record_outcome(success=True)
+    await backend.provider.client.execute(
+        "UPDATE grelmicro_circuit_breaker SET csucc = 2147483647;"
+    )
+
+    snapshot = await strategy.record_outcome(success=True)
+
+    assert snapshot.state is CircuitBreakerState.CLOSED
+    assert snapshot.consecutive_success_count == 2147483647  # noqa: PLR2004

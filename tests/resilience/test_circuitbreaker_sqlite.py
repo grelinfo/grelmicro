@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 from collections.abc import AsyncGenerator
 from datetime import timedelta
 from pathlib import Path
@@ -959,3 +960,39 @@ async def test_sqlite_circuit_breaker_stores_reset_timeout_to_the_microsecond(
     assert seconds_to_microseconds(row[0]) == microseconds(
         NOT_WHOLE_MILLISECONDS
     )
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["try_acquire", "abandon", "record_outcome", "transition"],
+)
+async def test_cancel_while_waiting_for_the_write_lock_leaves_no_transaction(
+    backend: SQLiteCircuitBreakerAdapter, operation: str
+) -> None:
+    """A call cancelled while it waits for the write lock leaves no transaction."""
+    # Arrange
+    strategy = _bind(backend)
+    calls = {
+        "try_acquire": strategy.try_acquire,
+        "abandon": strategy.abandon,
+        "record_outcome": lambda: strategy.record_outcome(success=False),
+        "transition": lambda: strategy.transition(
+            desired=CircuitBreakerState.FORCED_OPEN
+        ),
+    }
+    other = sqlite3.connect(backend.provider.path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE;")
+    waiting = asyncio.create_task(calls[operation]())
+    await asyncio.sleep(0.1)
+
+    # Act
+    waiting.cancel()
+    await asyncio.sleep(0.05)
+    other.execute("ROLLBACK;")
+    other.close()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    # Assert
+    assert await strategy.try_acquire() is True
+    assert backend.provider.client.in_transaction is False

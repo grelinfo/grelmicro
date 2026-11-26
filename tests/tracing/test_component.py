@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from typing import Any
 
 import pytest
 from opentelemetry import trace as otel_trace
@@ -16,6 +17,7 @@ from grelmicro.trace import (
     TraceConfig,
 )
 from grelmicro.trace._component import (
+    _build_exporter,
     _declared_environment,
     _exporter_kwargs,
     _resolve_exporter_type,
@@ -428,6 +430,55 @@ def test_exporter_kwargs_injects_authorization() -> None:
     assert kwargs["endpoint"] == "https://obs.example.com/v1/traces"
     assert kwargs["headers"]["X-Org"] == "default"
     assert kwargs["headers"]["Authorization"].startswith("Basic ")
+
+
+def test_grpc_exporter_sends_every_header_name_in_lowercase(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gRPC exporter gets lowercase metadata keys, as gRPC requires."""
+    from opentelemetry.exporter.otlp.proto.grpc import (  # noqa: PLC0415
+        trace_exporter,
+    )
+
+    seen: dict[str, Any] = {}
+
+    def capture(**kwargs: Any) -> object:  # noqa: ANN401
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", capture)
+    config = TraceConfig(
+        endpoint="https://obs.example.com:4317",
+        headers={"X-Org": "default"},
+        basic_auth_username="me",
+        basic_auth_password="secret",
+    )
+
+    _build_exporter(config, "otlp-grpc")
+
+    assert set(seen["headers"]) == {"x-org", "authorization"}
+    assert seen["headers"]["authorization"].startswith("Basic ")
+
+
+def test_grpc_exporter_without_headers_gets_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gRPC exporter gets no `headers` when none are configured."""
+    from opentelemetry.exporter.otlp.proto.grpc import (  # noqa: PLC0415
+        trace_exporter,
+    )
+
+    seen: dict[str, Any] = {}
+
+    def capture(**kwargs: Any) -> object:  # noqa: ANN401
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", capture)
+
+    _build_exporter(TraceConfig(), "otlp-grpc")
+
+    assert "headers" not in seen
 
 
 def test_exporter_kwargs_empty_without_endpoint_or_headers() -> None:

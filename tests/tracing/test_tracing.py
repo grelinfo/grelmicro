@@ -242,6 +242,29 @@ class TestInstrument:
         assert "assertion" not in log_record
         assert "subject_token" not in log_record
 
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_filters_sensitive_names_passed_through_kwargs(
+        self,
+        backend: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """@instrument drops sensitive names that reach a `**kwargs` parameter."""
+        _setup_json_logging(monkeypatch, backend)
+
+        @instrument(skip={"internal"})
+        def send(**kwargs: str) -> None:  # noqa: ARG001
+            log_message(backend, "send")
+
+        send(token="tok-secret", internal="hidden", order_id="ORD-1")
+
+        output = capsys.readouterr().out
+        log_record = parse_json_log(output)
+        assert "tok-secret" not in output
+        assert "hidden" not in output
+        assert "ORD-1" in str(log_record["kwargs"])
+
 
 class TestSpan:
     """Test span() context manager across all backends."""

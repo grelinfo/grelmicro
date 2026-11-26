@@ -335,7 +335,8 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             INSERT INTO {table_name} (name, state, cerr, csucc, updated_at)
                 VALUES (p_name, v_state, 0, 1, v_now)
                 ON CONFLICT (name) DO UPDATE
-                    SET csucc = {table_name}.csucc + 1, cerr = 0,
+                    SET csucc = LEAST({table_name}.csucc, 2147483646) + 1,
+                        cerr = 0,
                         updated_at = v_now
                 RETURNING csucc INTO v_csucc;
             IF v_state = 'HALF_OPEN' AND v_ho_admit > 0 THEN

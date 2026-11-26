@@ -146,6 +146,7 @@ class _State:
 
     config: _StateConfig
     strategy: RateLimiterStrategy | None
+    backend: RateLimiterBackend | None = None
 
 
 class RateLimiter(Reconfigurable["RateLimiterConfig"]):
@@ -257,10 +258,25 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
             self._name,
         ).backend
 
-    def _resolve_strategy(self, state: _State) -> RateLimiterStrategy:
-        """Bind the algorithm config to the backend and republish the snapshot."""
-        strategy = self.backend.bind(state.config)
-        self._state = _State(config=state.config, strategy=strategy)
+    def _bound_strategy(self, state: _State) -> RateLimiterStrategy:
+        """Return the strategy of `state` bound to the backend of this call.
+
+        A strategy bound to another backend, such as one an override block
+        replaced, is bound again.
+        """
+        backend = self.backend
+        if state.strategy is not None and state.backend is backend:
+            return state.strategy
+        return self._resolve_strategy(state, backend)
+
+    def _resolve_strategy(
+        self, state: _State, backend: RateLimiterBackend
+    ) -> RateLimiterStrategy:
+        """Bind the algorithm config to `backend` and republish the snapshot."""
+        strategy = backend.bind(state.config)
+        self._state = _State(
+            config=state.config, strategy=strategy, backend=backend
+        )
         return strategy
 
     @classmethod
@@ -446,16 +462,11 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         )
         return self
 
-    def _log_fail_open(
-        self,
-        key: str,
-        exc: Exception,
-    ) -> None:
-        """Log a fail-open warning for a backend error."""
+    def _log_fail_open(self, exc: Exception) -> None:
+        """Log a fail-open warning for a backend error, naming no key."""
         logger.warning(
-            "Rate limiter '%s' backend error, failing open for key '%s'",
+            "Rate limiter '%s' backend error, failing open",
             self._name,
-            key,
             exc_info=exc,
         )
 
@@ -493,12 +504,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         state = self._state
         config = state.config
         _validate_cost(cost, _config_limit(config))
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             result = await strategy.acquire(key=self._full_key(key), cost=cost)
         except Exception as exc:
             if config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return _build_fallback(config)
             raise
         _emit.incr(
@@ -599,12 +610,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         """
         state = self._state
         config = state.config
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             return await strategy.peek(key=self._full_key(key))
         except Exception as exc:
             if config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return _build_fallback(config)
             raise
 
@@ -627,12 +638,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         Idempotent: resetting a nonexistent key is a no-op.
         """
         state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             await strategy.reset(key=self._full_key(key))
         except Exception as exc:
             if state.config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return
             raise
 

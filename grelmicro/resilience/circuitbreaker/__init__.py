@@ -68,6 +68,37 @@ the cool-down it is waiting out.
 """
 
 
+async def _to_the_end[T](
+    work: Coroutine[Any, Any, T],
+    undo: Callable[[], Coroutine[Any, Any, None]] | None = None,
+) -> T:
+    """Await `work` to its end, even when the caller is cancelled meanwhile.
+
+    `work` starts at once, in a task of its own, and the caller keeps
+    waiting for it through every cancellation delivered in the meantime.
+    Once `work` has ended, a cancellation the caller received is raised,
+    after `undo` has run to its end when `work` returned a true value.
+    Otherwise the result of `work` is returned, or its error raised.
+    """
+    task = asyncio.Task(work, eager_start=True)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is None:
+        return task.result()
+    if (
+        undo is not None
+        and not task.cancelled()
+        and task.exception() is None
+        and task.result()
+    ):
+        await _to_the_end(undo())
+    raise cancelled
+
+
 def _counts_as_success(
     config: CircuitBreakerConfig,
     exc_type: type[BaseException] | None,
@@ -97,7 +128,7 @@ def _resolve_state_ttl(reset_timeout: timedelta) -> timedelta:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
     from types import TracebackType
 
     from pydantic import Discriminator, PositiveInt
@@ -729,8 +760,26 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             self._from_thread = _ThreadAdapter(self)
         return self._from_thread
 
-    def _resolve_strategy(self, state: _State) -> CircuitBreakerStrategy:
-        """Bind the published config to the current backend and republish.
+    def _bound_strategy(
+        self, backend: CircuitBreakerBackend | None = None
+    ) -> CircuitBreakerStrategy:
+        """Return the strategy bound to the backend that serves this call.
+
+        `backend` is the one already resolved for this call, if any. A
+        strategy bound to another backend, such as one an override block
+        replaced, is bound again.
+        """
+        if backend is None:
+            backend = self.backend
+        state = self._state
+        if state.strategy is not None and state.backend is backend:
+            return state.strategy
+        return self._resolve_strategy(state, backend)
+
+    def _resolve_strategy(
+        self, state: _State, backend: CircuitBreakerBackend
+    ) -> CircuitBreakerStrategy:
+        """Bind the published config to `backend` and republish.
 
         Strategy parameters (thresholds, capacities) reflect the
         currently published config. Calls that entered before a
@@ -740,8 +789,10 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         consistent for an in-flight call. Threshold checks happen
         inside the strategy and use the freshly bound values.
         """
-        strategy = self.backend.bind(name=self._name, config=state.config)
-        self._state = _State(config=state.config, strategy=strategy)
+        strategy = backend.bind(name=self._name, config=state.config)
+        self._state = _State(
+            config=state.config, strategy=strategy, backend=backend
+        )
         return strategy
 
     async def __aenter__(self) -> Self:
@@ -755,8 +806,8 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         if loop is None:  # pragma: no cover
             backend._loop = asyncio.get_running_loop()  # noqa: SLF001
         state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
-        if not await strategy.try_acquire():
+        strategy = self._bound_strategy(backend)
+        if not await _to_the_end(strategy.try_acquire(), strategy.abandon):
             _emit.incr(
                 "grelmicro.circuit_breaker.calls",
                 self._call_attrs["rejected"],
@@ -790,20 +841,19 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         config = stack[-1]
         self._enter_stack.set(stack[:-1])
         self._release_call()
-        state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy()
         if _counts_as_success(config, exc_type, exc_value):
-            snapshot = await strategy.record_outcome(success=True)
+            snapshot = await _to_the_end(strategy.record_outcome(success=True))
             self._total_success_count += 1
             result = "success"
         elif isinstance(exc_value, Exception):
-            snapshot = await strategy.record_outcome(success=False)
+            snapshot = await _to_the_end(strategy.record_outcome(success=False))
             self._total_error_count += 1
             self._last_error = exc_value
             self._last_error_time = datetime.now(UTC)
             result = "error"
         else:
-            await strategy.abandon()
+            await _to_the_end(strategy.abandon())
             return None
         _emit.incr(
             "grelmicro.circuit_breaker.calls",
@@ -931,8 +981,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         cool_down: timedelta | None = None,
     ) -> None:
         """Forward the transition to the strategy and refresh local cache."""
-        state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy()
         await strategy.transition(desired=desired, cool_down=cool_down)
         self._cached_state = desired
         self._consecutive_error_count = 0
@@ -944,8 +993,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
 
         Leaves the local cache behind `state` and `metrics()` untouched.
         """
-        state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy()
         return await strategy.get_snapshot()
 
     def _release_call(self) -> None:
@@ -989,6 +1037,7 @@ class _State:
 
     config: _StateConfig
     strategy: CircuitBreakerStrategy | None
+    backend: CircuitBreakerBackend | None = None
 
 
 class _KeyedCircuitBreaker(CircuitBreaker):
@@ -1108,7 +1157,7 @@ class _ThreadAdapter:
             )
         config = cb._state.config  # noqa: SLF001
         snapshot = asyncio.run_coroutine_threadsafe(
-            _async_admit(cb), loop
+            _async_admit(cb, backend), loop
         ).result()
         if snapshot is not None:
             raise CircuitBreakerError(
@@ -1133,18 +1182,21 @@ class _ThreadAdapter:
         """Exit the breaker context from a worker thread."""
         cb = self._cb
         config = self._tls.stack.pop()
-        loop = cb.backend._loop  # noqa: SLF001
+        backend = cb.backend
+        loop = backend._loop  # noqa: SLF001
         if loop is None:  # pragma: no cover
             # `__enter__` already resolved the loop, so this only guards
             # against a backend closed mid-context.
             raise_backend_not_open(f"CircuitBreaker {cb.name!r}")
         asyncio.run_coroutine_threadsafe(
-            _async_handle_exit(cb, config, exc_type, exc_value), loop
+            _async_handle_exit(cb, backend, config, exc_type, exc_value), loop
         ).result()
         return None
 
 
-async def _async_admit(cb: CircuitBreaker) -> CircuitBreakerSnapshot | None:
+async def _async_admit(
+    cb: CircuitBreaker, backend: CircuitBreakerBackend
+) -> CircuitBreakerSnapshot | None:
     """Try to acquire a call. Runs on the backend loop.
 
     Returns `None` when the call is admitted, and the refusing snapshot
@@ -1154,12 +1206,16 @@ async def _async_admit(cb: CircuitBreaker) -> CircuitBreakerSnapshot | None:
     Mutates per-replica counters from the loop thread so worker threads
     never touch breaker state directly.
     """
-    state = cb._state  # noqa: SLF001
-    strategy = state.strategy or cb._resolve_strategy(state)  # noqa: SLF001
+    strategy = cb._bound_strategy(backend)  # noqa: SLF001
     if await strategy.try_acquire():
         cb._active_call_count += 1  # noqa: SLF001
         cb._touched = monotonic()  # noqa: SLF001
         return None
+    _emit.incr(
+        "grelmicro.circuit_breaker.calls",
+        cb._call_attrs["rejected"],  # noqa: SLF001
+        unit="{call}",
+    )
     snapshot = await strategy.get_snapshot()
     cb._apply_snapshot(snapshot)  # noqa: SLF001
     return snapshot
@@ -1167,23 +1223,30 @@ async def _async_admit(cb: CircuitBreaker) -> CircuitBreakerSnapshot | None:
 
 async def _async_handle_exit(
     cb: CircuitBreaker,
+    backend: CircuitBreakerBackend,
     config: CircuitBreakerConfig,
     exc_type: type[BaseException] | None,
     exc_value: BaseException | None,
 ) -> None:
     """Async wrapper around the breaker's exit path. Runs on the backend loop."""
     cb._release_call()  # noqa: SLF001
-    state = cb._state  # noqa: SLF001
-    strategy = state.strategy or cb._resolve_strategy(state)  # noqa: SLF001
+    strategy = cb._bound_strategy(backend)  # noqa: SLF001
     if _counts_as_success(config, exc_type, exc_value):
         snapshot = await strategy.record_outcome(success=True)
         cb._total_success_count += 1  # noqa: SLF001
+        result = "success"
     elif isinstance(exc_value, Exception):
         snapshot = await strategy.record_outcome(success=False)
         cb._total_error_count += 1  # noqa: SLF001
         cb._last_error = exc_value  # noqa: SLF001
         cb._last_error_time = datetime.now(UTC)  # noqa: SLF001
+        result = "error"
     else:
         await strategy.abandon()
         return
+    _emit.incr(
+        "grelmicro.circuit_breaker.calls",
+        cb._call_attrs[result],  # noqa: SLF001
+        unit="{call}",
+    )
     cb._apply_snapshot(snapshot)  # noqa: SLF001

@@ -550,7 +550,7 @@ def _build_exporter(
             ) from exc
         return OTLPSpanExporter(**_exporter_kwargs(config))
 
-    try:  # pragma: no cover
+    try:
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (  # noqa: PLC0415
             OTLPSpanExporter as GrpcOTLPSpanExporter,
         )
@@ -558,7 +558,12 @@ def _build_exporter(
         raise DependencyNotFoundError(
             module="opentelemetry-exporter-otlp-proto-grpc"
         ) from exc
-    return GrpcOTLPSpanExporter(**_exporter_kwargs(config))  # pragma: no cover
+    kwargs = _exporter_kwargs(config)
+    if "headers" in kwargs:
+        kwargs["headers"] = {
+            name.lower(): value for name, value in kwargs["headers"].items()
+        }
+    return GrpcOTLPSpanExporter(**kwargs)
 
 
 def _exporter_kwargs(config: TraceConfig) -> dict[str, Any]:

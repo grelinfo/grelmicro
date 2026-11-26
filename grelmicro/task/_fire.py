@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
@@ -27,6 +28,28 @@ if TYPE_CHECKING:
     from datetime import datetime
 
 logger = getLogger("grelmicro.task")
+
+
+async def _in_joined_thread(
+    function: Callable[..., Any],
+    /,
+    *args: Any,  # noqa: ANN401
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
+    """Run `function` in a worker thread and return what it returns.
+
+    A cancellation waits for the thread to return before it propagates,
+    so the caller keeps its locks for as long as the body runs.
+    """
+    thread = asyncio.ensure_future(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(thread)
+    except asyncio.CancelledError:
+        while not thread.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait((thread,))
+        thread.exception()
+        raise
 
 
 class FireOutcome(StrEnum):
@@ -115,6 +138,7 @@ class FireRecorder:
         expected: tuple[type[Exception], ...] = (),
         finish: Callable[[Any], Any] | None = None,
         count_later: bool = False,
+        join_thread: bool = False,
     ) -> None:
         """Record the fires of the task `name`, timestamped by `clock`.
 
@@ -126,7 +150,8 @@ class FireRecorder:
         the body returned into the fire's value, and an exception it raises
         counts as the body's. With `count_later`, a body that returns, raises
         or is cancelled is not counted by `run`: the caller counts it with
-        `count`.
+        `count`. With `join_thread`, a cancelled synchronous body passes the
+        cancellation on only once its thread returns.
         """
         self._name = name
         self._expected = expected
@@ -137,7 +162,10 @@ class FireRecorder:
         self._function: Callable[..., Awaitable[Any]] = (
             injected
             if is_async_callable(injected)
-            else partial(asyncio.to_thread, injected)
+            else partial(
+                _in_joined_thread if join_thread else asyncio.to_thread,
+                injected,
+            )
         )
         self.metric_attrs: dict[str, Any] = {"grelmicro.task.name": name}
         """The attributes of every point that carries only the task name."""

@@ -326,3 +326,45 @@ def test_preserves_tzinfo() -> None:
     result = expr.next_after(start)
     assert result.tzinfo is zurich
     assert result == datetime(2026, 6, 1, 2, 0, tzinfo=zurich)
+
+
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+@pytest.mark.parametrize(
+    ("expr", "at_utc", "expected_utc"),
+    [
+        # Second pass of 02:15: the first 02:30 (00:30 UTC) already passed.
+        (
+            "30 2 * * *",
+            datetime(2026, 10, 25, 1, 15, tzinfo=UTC),
+            datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+        ),
+        # Second pass of 02:15: the first 02:20 (00:20 UTC) already passed.
+        (
+            "20 2 * * *",
+            datetime(2026, 10, 25, 1, 15, tzinfo=UTC),
+            datetime(2026, 10, 25, 0, 20, tzinfo=UTC),
+        ),
+        # 03:10 comes after the repeated hour, so it is not due yet.
+        (
+            "10 3 * * *",
+            datetime(2026, 10, 25, 1, 15, tzinfo=UTC),
+            datetime(2026, 10, 24, 1, 10, tzinfo=UTC),
+        ),
+        # First pass of 02:15: the first 02:30 is still ahead.
+        (
+            "30 2 * * *",
+            datetime(2026, 10, 25, 0, 15, tzinfo=UTC),
+            datetime(2026, 10, 24, 0, 30, tzinfo=UTC),
+        ),
+    ],
+)
+def test_previous_or_equal_in_the_repeated_hour_compares_instants(
+    expr: str, at_utc: datetime, expected_utc: datetime
+) -> None:
+    """In the repeated fall-back hour, a first occurrence already passed is found."""
+    at = at_utc.astimezone(BERLIN)
+    found = CronExpression(expr).previous_or_equal(at)
+    assert found is not None
+    assert found.timestamp() == expected_utc.timestamp()

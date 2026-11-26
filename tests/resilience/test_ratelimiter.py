@@ -611,6 +611,20 @@ async def test_fail_open_acquire(
     assert result.remaining == LIMIT
 
 
+async def test_fail_open_warning_names_no_key(
+    failing_limiter: RateLimiter, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The fail-open warning names the limiter, never the key."""
+    caplog.set_level("WARNING")
+
+    await failing_limiter.acquire(key="session-secret")
+    await failing_limiter.peek(key="session-secret")
+    await failing_limiter.reset(key="session-secret")
+
+    assert "failing open" in caplog.text
+    assert "session-secret" not in caplog.text
+
+
 async def test_fail_open_false_acquire_propagates_error(
     failing_limiter_strict: RateLimiter,
 ) -> None:
@@ -937,3 +951,21 @@ async def test_reconfigure_fail_open_response_is_self_consistent() -> None:
     # the new fail_open policy, mixing two configs in one response.
     assert result.allowed is True
     assert result.limit == CAPACITY * 4
+
+
+async def test_a_limiter_used_before_an_override_serves_the_override_backend() -> (
+    None
+):
+    """A limiter follows the backend an override block puts in place."""
+    limiter = RateLimiter.token_bucket(
+        "follows-the-override", capacity=1, refill_rate=0.001
+    )
+    micro = Grelmicro(uses=[RateLimiterComponent(MemoryRateLimiterAdapter())])
+    async with micro:
+        assert (await limiter.acquire()).allowed
+        async with micro.override(
+            RateLimiterComponent(MemoryRateLimiterAdapter())
+        ):
+            result = await limiter.acquire()
+
+    assert result.allowed

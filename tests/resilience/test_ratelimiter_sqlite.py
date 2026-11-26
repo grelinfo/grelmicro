@@ -1,5 +1,7 @@
 """Tests for the SQLite rate-limiter adapter specifics."""
 
+import asyncio
+import sqlite3
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -162,3 +164,58 @@ async def test_acquire_rolls_back_on_error(
     # The connection is usable again: the failed transaction rolled back.
     result = await strategy.acquire(key="rollback", cost=1)
     assert result.allowed is True
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        TokenBucketConfig(capacity=5, refill_rate=1),
+        SlidingWindowConfig(limit=5, window=60),
+    ],
+)
+async def test_acquire_cancelled_while_waiting_for_the_write_lock_leaves_no_transaction(
+    adapter: SQLiteRateLimiterAdapter,
+    config: RateLimiterConfig,
+) -> None:
+    """An acquire cancelled while it waits for the write lock leaves no transaction."""
+    # Arrange
+    strategy = adapter.bind(config)
+    other = sqlite3.connect(adapter.provider.path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE;")
+    waiting = asyncio.create_task(strategy.acquire(key="cancelled", cost=1))
+    await asyncio.sleep(0.1)
+
+    # Act
+    waiting.cancel()
+    await asyncio.sleep(0.05)
+    other.execute("ROLLBACK;")
+    other.close()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    # Assert
+    result = await strategy.acquire(key="cancelled", cost=1)
+    assert result.allowed is True
+    assert adapter.provider.client.in_transaction is False
+
+
+async def test_acquire_that_cannot_take_the_write_lock_raises_its_own_error(
+    adapter: SQLiteRateLimiterAdapter,
+) -> None:
+    """An acquire whose `BEGIN IMMEDIATE` fails raises that error."""
+    # Arrange
+    strategy = adapter.bind(TokenBucketConfig(capacity=5, refill_rate=1))
+    await adapter.provider.client.execute("PRAGMA busy_timeout=0;")
+    other = sqlite3.connect(adapter.provider.path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE;")
+
+    # Act
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            await strategy.acquire(key="busy", cost=1)
+    finally:
+        other.execute("ROLLBACK;")
+        other.close()
+
+    # Assert
+    assert adapter.provider.client.in_transaction is False

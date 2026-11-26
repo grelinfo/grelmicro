@@ -49,3 +49,10 @@ def test_frozen_config() -> None:
     config = FibonacciBackoff()
     with pytest.raises(ValidationError):
         config.base_delay = 2.0  # ty: ignore[invalid-assignment]
+
+
+def test_strategy_far_past_the_cap_stays_at_max_delay() -> None:
+    """An attempt whose Fibonacci term is too large for a float waits `max_delay`."""
+    strategy = _FibonacciStrategy(FibonacciBackoff())
+    assert strategy.delay(2000) == _DEFAULT_MAX
+    assert strategy.delay(2001) == _DEFAULT_MAX

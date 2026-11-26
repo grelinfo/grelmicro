@@ -73,7 +73,9 @@ class _FibonacciStrategy:
         # Advance the Fibonacci sequence to ``attempt``. Strategies are
         # called with monotonically increasing attempt numbers, but
         # guard against duplicate or out-of-order calls.
-        while self._attempt < attempt:
+        while (
+            self._attempt < attempt and self._base * self._prev_prev < self._max
+        ):
             self._prev_prev, self._prev = (
                 self._prev,
                 self._prev_prev + self._prev,

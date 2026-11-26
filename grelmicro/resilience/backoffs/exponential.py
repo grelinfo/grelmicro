@@ -12,6 +12,10 @@ _Jitter = Literal["none", "full", "equal", "decorrelated"]
 """The jitter modes, matched in any case."""
 
 
+_MAX_FLOAT_EXPONENT = 1024
+"""The first power of two too large for a float."""
+
+
 class ExponentialBackoff(BaseModel, frozen=True, extra="forbid"):
     """Exponential backoff with optional jitter.
 
@@ -80,7 +84,12 @@ class _ExponentialStrategy:
 
     def delay(self, attempt: int) -> float:
         config = self._config
-        raw = min(config.base_delay * (2 ** (attempt - 1)), config.max_delay)
+        exponent = attempt - 1
+        raw = (
+            config.max_delay
+            if exponent >= _MAX_FLOAT_EXPONENT
+            else min(config.base_delay * (2**exponent), config.max_delay)
+        )
         match config.jitter:
             case "none":
                 jittered = raw

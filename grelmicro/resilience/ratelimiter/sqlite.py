@@ -17,6 +17,7 @@ from grelmicro.resilience._protocol import (
     RateLimitResult,
     unsupported_algorithm,
 )
+from grelmicro.resilience._sqlite import write_transaction
 from grelmicro.resilience.ratelimiter import _gcra
 from grelmicro.resilience.ratelimiter.sliding_window import SlidingWindowConfig
 from grelmicro.resilience.ratelimiter.token_bucket import TokenBucketConfig
@@ -238,44 +239,35 @@ class _SQLiteTokenBucket(RateLimiterStrategy):
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (token bucket)."""
         full_key = f"{self._key_prefix}{key}"
-        now = time()
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                async with self._conn.execute(
-                    self._select_sql, (full_key,)
-                ) as cursor:
-                    row = await cursor.fetchone()
-                tokens, last = (self._capacity, now) if row is None else row
-                tokens = self._refill(tokens, last, now)
-                if tokens >= cost:
-                    remaining = tokens - cost
-                    await self._conn.execute(
-                        self._upsert_sql, (full_key, remaining, now)
-                    )
-                    await self._conn.execute("COMMIT;")
-                    return RateLimitResult(
-                        allowed=True,
-                        limit=int(self._capacity),
-                        remaining=int(remaining),
-                        retry_after=0.0,
-                        reset_after=(self._capacity - remaining)
-                        / self._refill_rate,
-                    )
+        async with write_transaction(self._conn, self._lock):
+            now = time()
+            async with self._conn.execute(
+                self._select_sql, (full_key,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            tokens, last = (self._capacity, now) if row is None else row
+            tokens = self._refill(tokens, last, now)
+            if tokens >= cost:
+                remaining = tokens - cost
                 await self._conn.execute(
-                    self._upsert_sql, (full_key, tokens, now)
+                    self._upsert_sql, (full_key, remaining, now)
                 )
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
-            return RateLimitResult(
-                allowed=False,
-                limit=int(self._capacity),
-                remaining=int(tokens),
-                retry_after=(cost - tokens) / self._refill_rate,
-                reset_after=(self._capacity - tokens) / self._refill_rate,
-            )
+                return RateLimitResult(
+                    allowed=True,
+                    limit=int(self._capacity),
+                    remaining=int(remaining),
+                    retry_after=0.0,
+                    reset_after=(self._capacity - remaining)
+                    / self._refill_rate,
+                )
+            await self._conn.execute(self._upsert_sql, (full_key, tokens, now))
+        return RateLimitResult(
+            allowed=False,
+            limit=int(self._capacity),
+            remaining=int(tokens),
+            retry_after=(cost - tokens) / self._refill_rate,
+            reset_after=(self._capacity - tokens) / self._refill_rate,
+        )
 
     async def peek(self, *, key: str) -> RateLimitResult:
         """Async peek (token bucket)."""
@@ -354,29 +346,23 @@ class _SQLiteGCRA(RateLimiterStrategy):
         full_key = f"{self._key_prefix}{key}"
         seconds = time()
         now = _gcra.to_microseconds(seconds)
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                async with self._conn.execute(
-                    self._select_sql, (full_key,)
-                ) as cursor:
-                    row = await cursor.fetchone()
-                decision = _gcra.acquire(
-                    tat=now if row is None else int(row[0]),
-                    now=now,
-                    cost=cost,
-                    limit=self._limit,
-                    emission=self._emission,
+        async with write_transaction(self._conn, self._lock):
+            async with self._conn.execute(
+                self._select_sql, (full_key,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            decision = _gcra.acquire(
+                tat=now if row is None else int(row[0]),
+                now=now,
+                cost=cost,
+                limit=self._limit,
+                emission=self._emission,
+            )
+            if decision.tat is not None:
+                await self._conn.execute(
+                    self._upsert_sql, (full_key, decision.tat, seconds)
                 )
-                if decision.tat is not None:
-                    await self._conn.execute(
-                        self._upsert_sql, (full_key, decision.tat, seconds)
-                    )
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
-            return decision.result
+        return decision.result
 
     async def peek(self, *, key: str) -> RateLimitResult:
         """Async peek (GCRA)."""

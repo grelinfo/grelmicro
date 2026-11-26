@@ -878,9 +878,12 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
         ):
             self._executor.shutdown(wait=False)
             self._executor = None
-        self._state = _State(
-            config=new_config, semaphore=_build_semaphore(new_config)
+        semaphore = (
+            self._state.semaphore
+            if new_config.max_concurrent == self._state.config.max_concurrent
+            else _build_semaphore(new_config)
         )
+        self._state = _State(config=new_config, semaphore=semaphore)
 
 
 def _expand_uses(

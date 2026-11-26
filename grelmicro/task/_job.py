@@ -560,9 +560,14 @@ class Job[**P](Task):
                     await stopped.wait()
                 finally:
                     self._stopping = True
-                    if not _cancelling():
-                        await loop.finish_round()
-                        await self._no_submits.wait()
+                    try:
+                        if not _cancelling():
+                            await loop.finish_round()
+                            await self._no_submits.wait()
+                    finally:
+                        # A forced stop refuses every submit answered later.
+                        if _cancelling():
+                            self._group = None
         finally:
             self._group = None
             try:

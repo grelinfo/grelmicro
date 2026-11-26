@@ -75,7 +75,10 @@ class IntervalTask(Task):
         self._interval_seconds = interval.total_seconds()
         self._function = function
         self._fire = FireRecorder(
-            self._name, function, clock=partial(datetime.now, UTC)
+            self._name,
+            function,
+            clock=partial(datetime.now, UTC),
+            join_thread=sync is not None,
         )
 
         gate = spell_gate(gate)

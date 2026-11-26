@@ -1337,8 +1337,7 @@ async def test_a_refusal_survives_a_breaker_that_fails_to_exit() -> None:
 
         assert await work() == "ok"
 
-        state = breaker._state
-        strategy = state.strategy or breaker._resolve_strategy(state)
+        strategy = breaker._bound_strategy()
 
         async def refuse() -> None:
             msg = "breaker backend down"
@@ -1419,19 +1418,21 @@ async def test_a_cancellation_is_never_turned_into_a_refusal() -> None:
 
         assert await work() == "ok"
 
-        state = breaker._state
-        strategy = state.strategy or breaker._resolve_strategy(state)
+        strategy = breaker._bound_strategy()
         entered = asyncio.Event()
+        release = asyncio.Event()
 
         async def slow_abandon() -> None:
             entered.set()
-            await asyncio.sleep(TIMEOUT)
+            await release.wait()
 
         strategy.abandon = slow_abandon  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
 
         task = asyncio.create_task(work())
         await entered.wait()
         task.cancel()
+        await asyncio.sleep(0)
+        release.set()
 
         with pytest.raises(asyncio.CancelledError) as caught:
             await task
@@ -1456,8 +1457,7 @@ async def test_a_carrier_deeper_in_the_chain_is_still_detached() -> None:
             return "ok"
 
         assert await work() == "ok"
-        state = breaker._state
-        strategy = state.strategy or breaker._resolve_strategy(state)
+        strategy = breaker._bound_strategy()
 
         def socket_closed() -> OSError:
             return OSError("socket closed")

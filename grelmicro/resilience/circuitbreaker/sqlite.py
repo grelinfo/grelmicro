@@ -27,6 +27,7 @@ from grelmicro.resilience._protocol import (
     CircuitBreakerSnapshot,
     CircuitBreakerStrategy,
 )
+from grelmicro.resilience._sqlite import write_transaction
 from grelmicro.resilience.circuitbreaker import (
     _STATE_TTL,
     _STATE_TTL_RESET_FACTOR,
@@ -305,22 +306,18 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
             delay = interval
             try:
                 client = self._provider.client
-                async with self._provider.connection_lock:
-                    await client.execute("BEGIN IMMEDIATE;")
-                    try:
-                        await client.execute(
-                            self._cleanup_sql,
-                            (
-                                _STATE_TTL_US,
-                                _STATE_TTL_RESET_FACTOR,
-                                clock_microseconds(),
-                                _CLEANUP_LIMIT,
-                            ),
-                        )
-                        await client.execute("COMMIT;")
-                    except BaseException:
-                        await client.execute("ROLLBACK;")
-                        raise
+                async with write_transaction(
+                    client, self._provider.connection_lock
+                ):
+                    await client.execute(
+                        self._cleanup_sql,
+                        (
+                            _STATE_TTL_US,
+                            _STATE_TTL_RESET_FACTOR,
+                            clock_microseconds(),
+                            _CLEANUP_LIMIT,
+                        ),
+                    )
             except Exception:
                 logger.warning(
                     "Circuit breaker cleanup sweep failed", exc_info=True
@@ -454,15 +451,8 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
 
     async def try_acquire(self) -> bool:
         """Atomic admission inside a write transaction."""
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                result = await self._try_acquire()
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
-        return result
+        async with write_transaction(self._conn, self._lock):
+            return await self._try_acquire()
 
     async def _try_acquire(self) -> bool:
         row = await self._read()
@@ -495,20 +485,11 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
 
     async def abandon(self) -> None:
         """Give back a probe slot the call never used."""
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                row = await self._read()
-                if (
-                    row.state == CircuitBreakerState.HALF_OPEN
-                    and row.ho_admit > 0
-                ):
-                    row.ho_admit -= 1
-                    await self._write(row)
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
+        async with write_transaction(self._conn, self._lock):
+            row = await self._read()
+            if row.state == CircuitBreakerState.HALF_OPEN and row.ho_admit > 0:
+                row.ho_admit -= 1
+                await self._write(row)
 
     async def record_outcome(
         self,
@@ -517,15 +498,8 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
         duration: float = 0.0,  # noqa: ARG002
     ) -> CircuitBreakerSnapshot:
         """Atomic outcome record with conditional state transition."""
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                snapshot = await self._record_outcome(success=success)
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
-        return snapshot
+        async with write_transaction(self._conn, self._lock):
+            return await self._record_outcome(success=success)
 
     async def _record_outcome(self, *, success: bool) -> CircuitBreakerSnapshot:
         row = await self._read()
@@ -570,26 +544,19 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
         cool_down: timedelta | None = None,
     ) -> None:
         """Manual transition. Last-write-wins."""
-        async with self._lock:
-            await self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if desired == CircuitBreakerState.CLOSED:
-                    await self._delete()
-                    await self._conn.execute("COMMIT;")
-                    return
-                row = _Row(state=desired)
-                if desired == CircuitBreakerState.OPEN:
-                    row.opened_at_us = clock_microseconds_up()
-                    row.cool_down_us = (
-                        microseconds(cool_down)
-                        if cool_down is not None
-                        else self._reset_timeout_us
-                    )
-                await self._write(row)
-                await self._conn.execute("COMMIT;")
-            except BaseException:
-                await self._conn.execute("ROLLBACK;")
-                raise
+        async with write_transaction(self._conn, self._lock):
+            if desired == CircuitBreakerState.CLOSED:
+                await self._delete()
+                return
+            row = _Row(state=desired)
+            if desired == CircuitBreakerState.OPEN:
+                row.opened_at_us = clock_microseconds_up()
+                row.cool_down_us = (
+                    microseconds(cool_down)
+                    if cool_down is not None
+                    else self._reset_timeout_us
+                )
+            await self._write(row)
 
     async def get_snapshot(self) -> CircuitBreakerSnapshot:
         """Read the current snapshot."""
