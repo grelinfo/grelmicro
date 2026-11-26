@@ -93,6 +93,23 @@ def test_a_partial_keys_on_the_function_it_wraps() -> None:
     assert key.startswith(f"{__name__}._sample:")
 
 
+def test_a_partial_keys_on_the_arguments_it_binds() -> None:
+    """Partials that bind different arguments give different keys."""
+    for_a = make_cache_key(functools.partial(_sample, "a"), (1,), {})
+    for_b = make_cache_key(functools.partial(_sample, "b"), (1,), {})
+
+    assert for_a != for_b
+
+
+def test_a_partial_keys_like_the_direct_call_it_makes() -> None:
+    """A partial and the call it stands for compute the same result."""
+    nested = functools.partial(functools.partial(_sample, "p"), value=1)
+
+    assert make_cache_key(nested, (), {}) == make_cache_key(
+        _sample, ("p",), {"value": 1}
+    )
+
+
 async def _sample(prefix: str, value: int) -> str:
     """Module-level sample for the key naming test."""
     return f"{prefix}{value}"

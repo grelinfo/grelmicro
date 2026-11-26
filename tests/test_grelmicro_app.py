@@ -1231,10 +1231,15 @@ class _SlowClosingGlobalComponent(_GlobalComponent):
         self._closing = closing
         self._release = release
 
-    async def __aexit__(self, *exc_info: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> bool | None:
         self._closing.set()
         await self._release.wait()
-        await super().__aexit__(*exc_info)
+        return await super().__aexit__(exc_type, exc, tb)
 
 
 async def test_failed_global_app_startup_holds_the_slot_until_unwound() -> None:

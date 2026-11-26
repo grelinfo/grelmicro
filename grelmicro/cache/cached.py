@@ -62,7 +62,7 @@ from grelmicro.cache.ttl import (
 )
 from grelmicro.errors import SettingsValidationError
 from grelmicro.metrics import _emit
-from grelmicro.metrics._naming import callable_name
+from grelmicro.metrics._naming import callable_name, unwrap_callable
 from grelmicro.types import BackendScope
 
 # Decorator factories cannot use PEP 695 cleanly: the inner
@@ -360,6 +360,34 @@ def _takes_self(func: Callable[..., Any]) -> bool:
     return first is not None and first.name == "self"
 
 
+def _refuse_a_bound_method(
+    func: Callable[..., Any], *, keyed: bool, private: bool
+) -> None:
+    """Refuse a method bound to an instance, which the default key leaves out.
+
+    A method bound to a class is accepted, because a class is the same
+    object for every caller. So is one with its own key, and one on a
+    private cache, which serves that one bound method only.
+
+    Raises:
+        TypeError: If `func` is a method bound to an instance, with the
+            default key, on a shared cache.
+    """
+    if keyed or private:
+        return
+    target = unwrap_callable(func)
+    if not inspect.ismethod(target) or isinstance(target.__self__, type):
+        return
+    msg = (
+        f"@cached on the bound method {callable_name(func)} needs an "
+        f"explicit key= or key_template=, because the default key leaves "
+        f"out the instance it is bound to. Two instances wrapped on one "
+        f"cache then share every entry. Name what identifies the entry, "
+        f"for example key_template='user:{{user_id}}'."
+    )
+    raise TypeError(msg)
+
+
 def cached(  # noqa: PLR0913, C901
     cache: Annotated[
         TTLCache | None,
@@ -606,6 +634,11 @@ def cached(  # noqa: PLR0913, C901
                 f"from the cache, or return a list to cache it whole."
             )
             raise TypeError(msg)
+        _refuse_a_bound_method(
+            func,
+            keyed=key is not None or key_template is not None,
+            private=is_private_cache,
+        )
         if key is None and key_template is None and _takes_self(func):
             name = getattr(func, "__qualname__", repr(func))
             msg = (
@@ -967,12 +1000,12 @@ async def _maybe_refresh_async(  # noqa: PLR0913, PLR0917
     refresh_tasks.add(task)
     task.add_done_callback(refresh_tasks.discard)
     task.add_done_callback(
-        functools.partial(_report_refresh_failure, cache, key)
+        functools.partial(_report_refresh_failure, cache, callable_name(func))
     )
 
 
 def _report_refresh_failure(
-    cache: TTLCache, key: str, task: asyncio.Task[None]
+    cache: TTLCache, name: str, task: asyncio.Task[None]
 ) -> None:
     """Surface a failed background refresh instead of discarding it.
 
@@ -996,9 +1029,9 @@ def _report_refresh_failure(
         unit="{refresh}",
     )
     logger.warning(
-        "Cache early refresh failed for key %r, the entry will expire "
+        "Cache early refresh failed for %s, the entry will expire "
         "instead of refreshing",
-        key,
+        name,
         exc_info=error,
     )
 
@@ -1463,9 +1496,9 @@ def _maybe_refresh_sync(  # noqa: PLR0913, PLR0917
                 unit="{refresh}",
             )
             logger.warning(
-                "Cache early refresh failed for key %r, the entry will "
+                "Cache early refresh failed for %s, the entry will "
                 "expire instead of refreshing",
-                key,
+                callable_name(func),
                 exc_info=True,
             )
         else:

@@ -156,13 +156,16 @@ async def spend_one(
     its own configuration, and the delay it named.
 
     A quota reconfigured below the cost this spends is a setting to
-    fix, so the request is served and the reason said once.
+    fix, so the request is served and the reason said once. Any other
+    `ValueError` the limiter raises reaches the caller.
     """
     try:
         if not max_wait:
             return await limiter.acquire(key=key, cost=cost)
         return await limiter.wait(key=key, cost=cost, max_wait=max_wait)
     except ValueError:
+        if cost <= _config_limit(limiter._state.config):  # noqa: SLF001
+            raise
         # The quota was reconfigured under the cost this spends. It is
         # a setting to fix, and refusing every caller for it would take
         # the service down for a number that changed.

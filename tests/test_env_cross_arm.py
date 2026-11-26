@@ -13,6 +13,7 @@ The rule is address-scoped:
 """
 
 import logging
+from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel
@@ -189,7 +190,9 @@ async def test_env_built_instance_refuses_a_parent_config_on_reconfigure(
     current = lock.config
 
     with pytest.raises(TypeError, match="reconfigure requires"):
-        await lock.reconfigure(BaseLockConfig(worker=current.worker))
+        await lock.reconfigure(
+            cast("Any", BaseLockConfig(worker=current.worker))
+        )
 
     assert lock.config is current
 

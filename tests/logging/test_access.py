@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 import warnings
+from datetime import UTC
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -27,6 +28,7 @@ from grelmicro.errors import (
 )
 from grelmicro.http import AuthenticatedRequests, ConditionalRequests
 from grelmicro.log import AccessLog, AccessLogMiddleware
+from grelmicro.log._stdlib import _TextFormatter
 from grelmicro.security import JWTKey, JWTVerifier
 from tests.security.jwt_signing import Signer
 
@@ -126,6 +128,23 @@ async def test_the_record_carries_the_request(
     assert record.__dict__["user_agent.original"] == "curl/8.4"
     assert record.__dict__["network.protocol.version"] == "1.1"
     assert record.__dict__["http.server.request.duration"] >= 0
+
+
+async def test_a_newline_in_the_path_writes_one_text_line(
+    client: httpx.AsyncClient,
+    capture: Callable[[], list[logging.LogRecord]],
+) -> None:
+    """A decoded `%0A` never forges a second access line in `text`."""
+    formatter = _TextFormatter(
+        UTC, caller_enabled=False, otel_enabled=False, colors=False
+    )
+
+    await client.get(
+        "/orders/x%0A2026-04-01 INFO grelmicro.access - GET /admin 200"
+    )
+
+    [record] = capture()
+    assert len(formatter.format(record).splitlines()) == 1
 
 
 async def test_a_credential_in_the_query_is_redacted(

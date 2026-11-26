@@ -98,6 +98,8 @@ _HTTP_METHODS: Final = frozenset(
 
 _SENSITIVE_QUERY_PARAMETERS: Final = frozenset(
     {
+        "AWSAccessKeyId",
+        "Signature",
         "X-Amz-Signature",
         "X-Amz-Credential",
         "X-Amz-Security-Token",

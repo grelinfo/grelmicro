@@ -1107,6 +1107,21 @@ async def test_a_refused_body_still_reads_its_answer(port: int) -> None:
             b"content-length: 1_0\r\n", HTTP_BAD_REQUEST, id="underscore"
         ),
         pytest.param(b"content-length: +2\r\n", HTTP_BAD_REQUEST, id="signed"),
+        pytest.param(
+            b"content-length: " + b"9" * 5000 + b"\r\n",
+            HTTP_CONTENT_TOO_LARGE,
+            id="more-digits-than-an-int-reads",
+        ),
+        pytest.param(
+            b"content-length: " + b"0" * 5000 + b"\r\n",
+            HTTP_200_OK,
+            id="zero-written-with-many-digits",
+        ),
+        pytest.param(
+            b"content-length: 0\r\ncontent-length: " + b"9" * 5000 + b"\r\n",
+            HTTP_BAD_REQUEST,
+            id="huge-length-disagreeing",
+        ),
     ],
 )
 async def test_content_length_is_read_as_a_number(
