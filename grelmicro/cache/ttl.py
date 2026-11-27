@@ -138,6 +138,14 @@ _STALE_SUFFIX = "\x1fst"
 _XFETCH_SUFFIX = "\x1fxf"
 
 
+def _check_key(key: str) -> str:
+    """Return `key`, or raise `ValueError` if it holds the `U+001F` separator."""
+    if "\x1f" in key:
+        msg = "a cache key must not contain the `U+001F` character"
+        raise ValueError(msg)
+    return key
+
+
 class TTLCache(Generic[T]):
     """Cache with per-entry TTL and optional LRU eviction.
 
@@ -266,6 +274,7 @@ class TTLCache(Generic[T]):
         self._evictions = 0
         # LRU tracking (OrderedDict for O(1) move_to_end / popitem)
         self._keys: OrderedDict[str, None] = OrderedDict()
+        self._keys_backend: CacheBackend | None = None
         # Per-key in-process locks for get_or_set stampede protection.
         self._stampede = AsyncStampedeGuard()
         self._folds: dict[BackendScope, Fold] = {}
@@ -374,8 +383,12 @@ class TTLCache(Generic[T]):
 
         Returns the default if the key is missing or expired.
         A hit promotes the key in LRU order.
+
+        Raises:
+            ValueError: If the key contains the `U+001F` character.
         """
-        raw = await self._get_backend().get(key=f"{_CACHE_PREFIX}:{key}")
+        backend = self._get_backend()
+        raw = await backend.get(key=f"{_CACHE_PREFIX}:{_check_key(key)}")
         if raw is None:
             self._misses += 1
             _emit.incr(
@@ -391,7 +404,7 @@ class TTLCache(Generic[T]):
             unit="{operation}",
         )
         if self._maxsize > 0:
-            self._promote(key)
+            self._promote_hit(key, backend)
         return self._deserialize(raw)
 
     def _fold(self, scope: BackendScope | None) -> Fold | None:
@@ -409,7 +422,9 @@ class TTLCache(Generic[T]):
         Used for the double-checked recheck inside stampede locks, where
         the lookup is part of an in-flight miss rather than a new access.
         """
-        raw = await self._get_backend().get(key=f"{_CACHE_PREFIX}:{key}")
+        raw = await self._get_backend().get(
+            key=f"{_CACHE_PREFIX}:{_check_key(key)}"
+        )
         if raw is None:
             return default
         return self._deserialize(raw)
@@ -422,7 +437,7 @@ class TTLCache(Generic[T]):
         `default` to tell a stored `None` apart from an absent copy.
         """
         raw = await self._get_backend().get(
-            key=f"{_CACHE_PREFIX}:{key}{_STALE_SUFFIX}"
+            key=f"{_CACHE_PREFIX}:{_check_key(key)}{_STALE_SUFFIX}"
         )
         if raw is None:
             return default
@@ -470,7 +485,8 @@ class TTLCache(Generic[T]):
 
         Raises:
             ValueError: If ttl or stale_ttl is a float, not positive, or
-                over 100 years.
+                over 100 years, or if the key contains the `U+001F`
+                character.
             TypeError: If the value is neither bytes nor JSON and no
                 serializer is set.
         """
@@ -498,27 +514,34 @@ class TTLCache(Generic[T]):
         """Store a value under durations already checked.
 
         Also writes the stale-reserve copy for `ttl + stale_ttl` when
-        `stale_ttl` is given, under the same tags.
+        `stale_ttl` is given, under the same tags. Without `stale_ttl`, an
+        older stale-reserve copy is deleted.
         """
+        _check_key(key)
         raw = self._serialize(value)
+        backend = self._get_backend()
 
         # Evict if at capacity and this is a new key
-        if self._maxsize > 0 and key not in self._keys:
-            while len(self._keys) >= self._maxsize:
-                await self._evict()
+        if self._maxsize > 0:
+            self._track(backend)
+            if key not in self._keys:
+                while len(self._keys) >= self._maxsize:
+                    await self._evict(backend)
 
-        await self._get_backend().set(
+        await backend.set(
             key=f"{_CACHE_PREFIX}:{key}", value=raw, ttl=ttl, tags=tags
         )
         if stale_ttl is not None:
             # Carry the same tags so `delete_tags` invalidates the reserve
             # alongside the value it shadows.
-            await self._get_backend().set(
+            await backend.set(
                 key=f"{_CACHE_PREFIX}:{key}{_STALE_SUFFIX}",
                 value=raw,
                 ttl=ttl + stale_ttl,
                 tags=tags,
             )
+        else:
+            await backend.delete(key=f"{_CACHE_PREFIX}:{key}{_STALE_SUFFIX}")
 
         if self._maxsize > 0:
             self._promote(key)
@@ -580,7 +603,8 @@ class TTLCache(Generic[T]):
 
         Raises:
             ValueError: If ttl or stale_ttl is a float, not positive, or
-                over 100 years.
+                over 100 years, or if the key contains the `U+001F`
+                character.
             SettingsValidationError: If ``lock`` is not a backend scope or
                 ``None``.
             OutOfContextError: If ``lock`` reaches past the process and the
@@ -658,11 +682,15 @@ class TTLCache(Generic[T]):
 
         Missing or expired keys are absent from the result. Records one
         hit per found key and one miss per absent key.
+
+        Raises:
+            ValueError: If a key contains the `U+001F` character.
         """
-        keys = list(keys)
+        keys = [_check_key(key) for key in keys]
         if not keys:
             return {}
-        raw = await self._get_backend().get_many(
+        backend = self._get_backend()
+        raw = await backend.get_many(
             keys=[f"{_CACHE_PREFIX}:{key}" for key in keys]
         )
         plen = len(_CACHE_PREFIX) + 1
@@ -684,7 +712,7 @@ class TTLCache(Generic[T]):
                 unit="{operation}",
             )
             if self._maxsize > 0:
-                self._promote(key)
+                self._promote_hit(key, backend)
             result[key] = self._deserialize(found[key])
         return result
 
@@ -709,8 +737,12 @@ class TTLCache(Generic[T]):
     ) -> None:
         """Store many key to value pairs with one TTL and optional tags.
 
+        Drops the stale-reserve copy of each key. With `maxsize`, only the
+        keys that fit are stored, the most recent in `mapping` order.
+
         Raises:
-            ValueError: If ttl is a float, not positive, or over 100 years.
+            ValueError: If ttl is a float, not positive, or over 100 years,
+                or if a key contains the `U+001F` character.
             TypeError: If a value is neither bytes nor JSON and no
                 serializer is set.
         """
@@ -719,19 +751,29 @@ class TTLCache(Generic[T]):
             return
 
         items = {
-            f"{_CACHE_PREFIX}:{key}": self._serialize(value)
+            _check_key(key): self._serialize(value)
             for key, value in mapping.items()
         }
 
+        backend = self._get_backend()
         if self._maxsize > 0:
-            for key in mapping:
+            self._track(backend)
+            for key in items:
                 if key not in self._keys:
                     while len(self._keys) >= self._maxsize:
-                        await self._evict()
+                        await self._evict(backend)
                 self._promote(key)
+            items = {
+                key: raw for key, raw in items.items() if key in self._keys
+            }
 
-        await self._get_backend().set_many(
-            items=items, ttl=entry_ttl, tags=tags
+        await backend.set_many(
+            items={f"{_CACHE_PREFIX}:{key}": raw for key, raw in items.items()},
+            ttl=entry_ttl,
+            tags=tags,
+        )
+        await backend.delete_many(
+            keys=[f"{_CACHE_PREFIX}:{key}{_STALE_SUFFIX}" for key in items]
         )
 
     async def delete(
@@ -742,7 +784,11 @@ class TTLCache(Generic[T]):
 
         Also drops the stale-reserve copy, so an explicit delete is never
         undone by a later stale serve. No-op if the key does not exist.
+
+        Raises:
+            ValueError: If the key contains the `U+001F` character.
         """
+        _check_key(key)
         await self._get_backend().delete_many(
             keys=[
                 f"{_CACHE_PREFIX}:{key}",
@@ -758,8 +804,11 @@ class TTLCache(Generic[T]):
         """Delete many keys from the cache.
 
         Keys that do not exist are ignored.
+
+        Raises:
+            ValueError: If a key contains the `U+001F` character.
         """
-        keys = list(keys)
+        keys = [_check_key(key) for key in keys]
         if not keys:
             return
         await self._get_backend().delete_many(
@@ -803,12 +852,28 @@ class TTLCache(Generic[T]):
         self._keys[key] = None
         self._keys.move_to_end(key)
 
-    async def _evict(self) -> None:
+    def _promote_hit(self, key: str, backend: CacheBackend) -> None:
+        """Promote a key read from `backend`.
+
+        A key this cache does not track yet starts being tracked only
+        while there is room under `maxsize`.
+        """
+        self._track(backend)
+        if key in self._keys or len(self._keys) < self._maxsize:
+            self._promote(key)
+
+    def _track(self, backend: CacheBackend) -> None:
+        """Track keys on `backend`, forgetting those tracked on another one."""
+        if backend is not self._keys_backend:
+            self._keys.clear()
+            self._keys_backend = backend
+
+    async def _evict(self, backend: CacheBackend) -> None:
         """Evict the least recently used entry (first in key list)."""
         if not self._keys:  # pragma: no cover
             return
         lru_key, _ = self._keys.popitem(last=False)
-        await self._get_backend().delete_many(
+        await backend.delete_many(
             keys=[
                 f"{_CACHE_PREFIX}:{lru_key}",
                 f"{_CACHE_PREFIX}:{lru_key}{_STALE_SUFFIX}",

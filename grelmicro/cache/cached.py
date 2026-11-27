@@ -1,6 +1,7 @@
 """Cached Decorator."""
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -272,11 +273,13 @@ def _evict_idle_locks_sync(
     Caller must hold the per-decorator guard lock. ``threading.Lock``
     has no public ``locked()`` accessor, so we probe with a non-
     blocking ``acquire``: success means the lock was idle, and we
-    release immediately so behavior is unchanged.
+    release immediately so behavior is unchanged. The newest entry is
+    always kept.
     """
+    newest = next(reversed(locks), None)
     while len(locks) > _PER_KEY_LOCK_BUDGET:
         for stale_key, stale_lock in locks.items():
-            if stale_lock.acquire(blocking=False):
+            if stale_key != newest and stale_lock.acquire(blocking=False):
                 stale_lock.release()
                 del locks[stale_key]
                 break
@@ -1049,15 +1052,24 @@ def _build_async_gen_wrapper(
 
     @functools.wraps(func)
     async def collector(*args: Any, **kwargs: Any) -> list[Any]:  # noqa: ANN401
-        return [item async for item in func(*args, **kwargs)]
+        async with contextlib.aclosing(func(*args, **kwargs)) as source:
+            return [item async for item in source]
 
     # The buffered twin drains the producer into the list the stream
     # stores, so `collect()` and `refresh()` inherit the stampede
     # folding, early refresh and stale reserve already built there.
+    def producer_key(
+        _: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> str:
+        """Key the buffered twin on the producer, as the stream does."""
+        return _derive_key(func, args, kwargs, key_function, typed=typed)
+
     buffered = _build_async_wrapper(
         collector,
         cache,
-        key_function,
+        producer_key,
         skip,
         typed=typed,
         fold=fold,
@@ -1090,7 +1102,7 @@ def _build_async_gen_wrapper(
                 yield item
             return
 
-        def produce() -> AsyncIterator[Any]:
+        def produce() -> AsyncGenerator[Any]:
             return _stream_and_store(
                 func,
                 args,
@@ -1112,8 +1124,9 @@ def _build_async_gen_wrapper(
         )
         if stale_ttl is not None:
             stream = _stream_stale_on_error(stream, cache, key)
-        async for item in stream:
-            yield item
+        async with contextlib.aclosing(stream) as source:
+            async for item in source:
+                yield item
 
     wrapper: Any = stream_wrapper
     wrapper.collect = buffered
@@ -1122,10 +1135,10 @@ def _build_async_gen_wrapper(
 
 
 async def _stream_stale_on_error(
-    stream: AsyncIterator[Any],
+    stream: AsyncGenerator[Any],
     cache: TTLCache,
     key: str,
-) -> AsyncIterator[Any]:
+) -> AsyncGenerator[Any]:
     """Replay the stale reserve for a stream that failed at the start.
 
     A reserve can only stand in for a producer that failed before its
@@ -1135,9 +1148,10 @@ async def _stream_stale_on_error(
     """
     started = False
     try:
-        async for item in stream:
-            started = True
-            yield item
+        async with contextlib.aclosing(stream) as source:
+            async for item in source:
+                started = True
+                yield item
     except Exception:
         if started:
             raise
@@ -1149,7 +1163,7 @@ async def _stream_stale_on_error(
 
 
 async def _stream_and_store(
-    func: Callable[..., AsyncIterator[Any]],
+    func: Callable[..., AsyncGenerator[Any]],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     cache: TTLCache,
@@ -1159,7 +1173,7 @@ async def _stream_and_store(
     early: float | None,
     stale_ttl: timedelta | None,
     tag_spec: _TagSpec,
-) -> AsyncIterator[Any]:
+) -> AsyncGenerator[Any]:
     """Stream a producer live, storing the assembled list at the end.
 
     Nothing is stored until the producer is exhausted, so a caller that
@@ -1168,9 +1182,10 @@ async def _stream_and_store(
     """
     started = time.perf_counter()
     items: list[Any] = []
-    async for item in func(*args, **kwargs):
-        items.append(item)
-        yield item
+    async with contextlib.aclosing(func(*args, **kwargs)) as source:
+        async for item in source:
+            items.append(item)
+            yield item
     delta = time.perf_counter() - started
     if skip is None or not skip(items):
         await cache.set(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from datetime import timedelta
 from time import time
@@ -99,6 +101,21 @@ async def test_owned_provider_is_opened_and_closed(
     async with cache:
         await cache.set(key="k", value=b"v", ttl=timedelta(seconds=60))
         assert await cache.get(key="k") == b"v"
+
+    with pytest.raises(Exception, match="SQLiteProvider is not open"):
+        _ = cache.provider.client
+
+
+async def test_aenter_closes_an_owned_provider_when_schema_setup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing schema setup closes the provider the adapter opened."""
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "owned.db"))
+    cache = SQLiteCacheAdapter()
+    monkeypatch.setattr(cache, "_SQL_CREATE_TABLE", "NOT VALID SQL;")
+
+    with pytest.raises(Exception, match="syntax error"):
+        await cache.__aenter__()
 
     with pytest.raises(Exception, match="SQLiteProvider is not open"):
         _ = cache.provider.client
@@ -202,6 +219,87 @@ async def test_delete_tags_rolls_back_on_error(
         await cache.delete_tags(tags=["g"])
 
     assert conn.in_transaction is False
+
+
+@pytest.mark.parametrize("ticks", [1, 2, 3])
+async def test_a_write_cancelled_while_it_begins_leaves_the_connection_usable(
+    cache: SQLiteCacheAdapter, ticks: int
+) -> None:
+    """A write cancelled while its transaction begins leaves none open."""
+    writes = [
+        lambda: cache.set(key="k", value=b"v", ttl=timedelta(seconds=60)),
+        lambda: cache.set_many(items={"k": b"v"}, ttl=timedelta(seconds=60)),
+        lambda: cache.delete_tags(tags=["g"]),
+    ]
+    for write in writes:
+        task = asyncio.ensure_future(write())
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+        await cache.set(key="after", value=b"ok", ttl=timedelta(seconds=60))
+
+        assert await cache.get(key="after") == b"ok"
+        assert cache.provider.client.in_transaction is False
+
+
+async def test_delete_tags_spares_the_same_tag_under_another_prefix(
+    tmp_path: Path,
+) -> None:
+    """`delete_tags` on one prefix leaves another prefix's tagged entry."""
+    async with (
+        SQLiteProvider(str(tmp_path / "tags.db")) as provider,
+        SQLiteCacheAdapter(provider=provider, prefix="tenant-a:") as alpha,
+        SQLiteCacheAdapter(provider=provider, prefix="tenant-b:") as beta,
+    ):
+        ttl = timedelta(seconds=60)
+        await alpha.set(key="k", value=b"a", ttl=ttl, tags=["users"])
+        await beta.set(key="k", value=b"b", ttl=ttl, tags=["users"])
+
+        await alpha.delete_tags(tags=["users"])
+
+        assert await alpha.get(key="k") is None
+        assert await beta.get(key="k") == b"b"
+
+
+async def test_clear_spares_a_prefix_that_differs_only_in_case(
+    tmp_path: Path,
+) -> None:
+    """`clear` on `Tenant:` leaves the entries of `tenant:` alone."""
+    async with (
+        SQLiteProvider(str(tmp_path / "case.db")) as provider,
+        SQLiteCacheAdapter(provider=provider, prefix="Tenant:") as upper,
+        SQLiteCacheAdapter(provider=provider, prefix="tenant:") as lower,
+    ):
+        ttl = timedelta(seconds=60)
+        await upper.set(key="k", value=b"U", ttl=ttl)
+        await lower.set(key="k", value=b"l", ttl=ttl)
+
+        await upper.clear()
+
+        assert await upper.get(key="k") is None
+        assert await lower.get(key="k") == b"l"
+
+
+async def test_clear_matches_like_wildcards_in_the_prefix_literally(
+    tmp_path: Path,
+) -> None:
+    """`clear` on `a_%:` leaves the entries of `ab%:` alone."""
+    async with (
+        SQLiteProvider(str(tmp_path / "wild.db")) as provider,
+        SQLiteCacheAdapter(provider=provider, prefix="a_%:") as wild,
+        SQLiteCacheAdapter(provider=provider, prefix="ab%:") as plain,
+    ):
+        ttl = timedelta(seconds=60)
+        await wild.set(key="k", value=b"w", ttl=ttl)
+        await plain.set(key="k", value=b"p", ttl=ttl)
+
+        await wild.clear()
+
+        assert await wild.get(key="k") is None
+        assert await plain.get(key="k") == b"p"
 
 
 async def test_clear_without_prefix_drops_everything(

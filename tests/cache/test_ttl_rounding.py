@@ -51,7 +51,9 @@ async def test_redis_cache_set_rounds_ttl_up_to_the_millisecond(
     await backend.set(key="k", value=b"v", ttl=ttl)
 
     # Assert
-    client.eval.assert_awaited_once_with(ANY, 2, "k", "cache:rtag:k", b"v", px)
+    client.eval.assert_awaited_once_with(
+        ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", px
+    )
 
 
 @pytest.mark.parametrize(("ttl", "px"), REDIS_ROUNDING)
@@ -66,7 +68,9 @@ async def test_redis_cache_set_many_rounds_ttl_up_to_the_millisecond(
     await backend.set_many(items={"k": b"v"}, ttl=ttl)
 
     # Assert
-    client.eval.assert_awaited_once_with(ANY, 2, "k", "cache:rtag:k", b"v", px)
+    client.eval.assert_awaited_once_with(
+        ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", px
+    )
 
 
 class _Connection:

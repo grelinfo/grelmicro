@@ -475,6 +475,54 @@ async def test_clear_sweeps_tags(backend: CacheBackend) -> None:
     assert await backend.get(key="ct_b") is None
 
 
+async def test_a_value_key_shaped_like_a_tag_set_keeps_tags_working(
+    backend: CacheBackend,
+) -> None:
+    """A value key that spells a tag record never breaks that tag."""
+    await backend.set(
+        key="cache:tag:tv_users", value=b"x", ttl=timedelta(seconds=60)
+    )
+    await backend.set(
+        key="tv_k", value=b"v", ttl=timedelta(seconds=60), tags=["tv_users"]
+    )
+
+    await backend.delete_tags(tags=["tv_users"])
+
+    assert await backend.get(key="tv_k") is None
+    assert await backend.get(key="cache:tag:tv_users") == b"x"
+
+
+async def test_delete_tags_spares_a_rewrite_after_the_tagged_entry_expired(
+    backend: CacheBackend,
+) -> None:
+    """An entry rewritten without a tag after it expired survives that tag."""
+    await backend.set(
+        key="te_k", value=b"old", ttl=timedelta(milliseconds=100), tags=["te"]
+    )
+    await sleep(0.3)
+    await backend.set(key="te_k", value=b"new", ttl=timedelta(seconds=60))
+
+    await backend.delete_tags(tags=["te"])
+
+    assert await backend.get(key="te_k") == b"new"
+
+
+async def test_clear_reads_glob_characters_in_the_prefix_literally(
+    backend: CacheBackend,
+) -> None:
+    """`clear` under a prefix with `[ab]` leaves the `a` prefix alone."""
+    if not isinstance(backend, RedisCacheAdapter):
+        pytest.skip("Redis SCAN patterns only")
+    globbed = RedisCacheAdapter(provider=backend.provider, prefix="t[ab]:")
+    plain = RedisCacheAdapter(provider=backend.provider, prefix="ta:")
+    await plain.set(key="k", value=b"a", ttl=timedelta(seconds=60))
+
+    await globbed.clear()
+
+    assert await plain.get(key="k") == b"a"
+    await plain.clear()
+
+
 # --- Redis-specific tests ---
 
 
@@ -522,6 +570,29 @@ async def test_postgres_prefix_isolation() -> None:
 
             assert await alpha.get(key="k") is None
             assert await beta.get(key="k") == b"beta"
+
+
+@pytest.mark.integration
+async def test_postgres_delete_tags_spares_the_same_tag_under_another_prefix() -> (
+    None
+):
+    """`delete_tags` on one prefix leaves another prefix's tagged entry."""
+    with PostgresContainer() as pg_container:
+        port = pg_container.get_exposed_port(5432)
+        url = f"postgresql://test:test@localhost:{port}/test"
+        async with (
+            PostgresProvider(url) as provider,
+            PostgresCacheAdapter(provider=provider, prefix="a:") as alpha,
+            PostgresCacheAdapter(provider=provider, prefix="b:") as beta,
+        ):
+            ttl = timedelta(seconds=60)
+            await alpha.set(key="k", value=b"a", ttl=ttl, tags=["users"])
+            await beta.set(key="k", value=b"b", ttl=ttl, tags=["users"])
+
+            await alpha.delete_tags(tags=["users"])
+
+            assert await alpha.get(key="k") is None
+            assert await beta.get(key="k") == b"b"
 
 
 @pytest.mark.integration

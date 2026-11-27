@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
@@ -26,6 +27,28 @@ __all__ = [
 _CLEAR_BATCH_SIZE = 1000
 _TAG_SCAN_BATCH_SIZE = 500
 
+_DEFAULT_KEY_PREFIX = "cache:"
+"""The key prefix of a cache with no provider prefix and no store prefix."""
+
+_TAG_SEGMENT = "\x1ftag:"
+"""The segment after the key prefix that holds the tag sets."""
+
+_RTAG_SEGMENT = "\x1frtag:"
+"""The segment after the key prefix that holds the reverse-tag records."""
+
+_GLOB_SPECIAL = re.compile(r"([\\*?\[\]])")
+"""The characters that SCAN MATCH reads as a pattern."""
+
+
+def _key_prefix(provider: RedisProvider, prefix: str) -> str:
+    """Return the key prefix of a cache built on `provider`.
+
+    With no provider prefix and no store prefix, the keys go under
+    `cache:`, so `clear` reaches the cache keys only.
+    """
+    return store_prefix(provider, prefix, kind="cache") or _DEFAULT_KEY_PREFIX
+
+
 # Atomic value write with tag association.
 #
 # KEYS[1]      value key
@@ -33,6 +56,8 @@ _TAG_SCAN_BATCH_SIZE = 500
 # ARGV[1]      serialized value
 # ARGV[2]      TTL in milliseconds
 # ARGV[3..]    tag set keys to add the value key to
+#
+# Each tag set lives at least as long as its longest-lived member.
 _SET_WITH_TAGS_SCRIPT = """
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 local old = redis.call('SMEMBERS', KEYS[2])
@@ -40,9 +65,13 @@ for i = 1, #old do
     redis.call('SREM', old[i], KEYS[1])
 end
 redis.call('DEL', KEYS[2])
+local px = tonumber(ARGV[2])
 for i = 3, #ARGV do
     redis.call('SADD', ARGV[i], KEYS[1])
     redis.call('SADD', KEYS[2], ARGV[i])
+    if redis.call('PTTL', ARGV[i]) < px then
+        redis.call('PEXPIRE', ARGV[i], px)
+    end
 end
 redis.call('PEXPIRE', KEYS[2], ARGV[2])
 return 1
@@ -63,18 +92,33 @@ return 1
 
 # Delete every member of one tag set, in bounded batches, then drop the
 # set. SSCAN keeps memory bounded for large tags, and the whole script
-# runs atomically so no member is missed by an interleaving write.
+# runs atomically so no member is missed by an interleaving write. A
+# member is deleted only while its reverse-tag record still lists the
+# tag, so a key rewritten without the tag after it expired stays.
 #
 # KEYS[1]      tag set key
 # ARGV[1]      SSCAN COUNT batch size
+# ARGV[2]      key prefix of the value keys
+# ARGV[3]      reverse-tag segment after the key prefix
 _DELETE_TAG_SCRIPT = """
+local skip = #ARGV[2] + 1
 local cursor = '0'
 repeat
     local res = redis.call('SSCAN', KEYS[1], cursor, 'COUNT', ARGV[1])
     cursor = res[1]
     local members = res[2]
-    if #members > 0 then
-        redis.call('UNLINK', unpack(members))
+    for i = 1, #members do
+        local member = members[i]
+        local rtag = ARGV[2] .. ARGV[3] .. string.sub(member, skip)
+        if redis.call('SISMEMBER', rtag, KEYS[1]) == 1 then
+            local tags = redis.call('SMEMBERS', rtag)
+            for j = 1, #tags do
+                if tags[j] ~= KEYS[1] then
+                    redis.call('SREM', tags[j], member)
+                end
+            end
+            redis.call('UNLINK', member, rtag)
+        end
     end
 until cursor == '0'
 redis.call('DEL', KEYS[1])
@@ -130,7 +174,8 @@ class RedisCacheAdapter(CacheBackend):
                 """
                 Prefix for every Redis key (cache namespace), after the provider's
                 `prefix`. On a Redis Cluster with no hash tag in either, the
-                keys go under `{<prefix>cache}:`.
+                keys go under `{<prefix>cache}:`. With neither prefix set,
+                the keys go under `cache:`.
                 """
             ),
         ] = "",
@@ -144,7 +189,7 @@ class RedisCacheAdapter(CacheBackend):
             self._owns_provider = False
         self._env_prefix = env_prefix
         self._prefix = prefix
-        self._key_prefix = store_prefix(self._provider, prefix, kind="cache")
+        self._key_prefix = _key_prefix(self._provider, prefix)
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
@@ -156,7 +201,7 @@ class RedisCacheAdapter(CacheBackend):
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
         self._provider = provider
         self._owns_provider = False
-        self._key_prefix = store_prefix(provider, self._prefix, kind="cache")
+        self._key_prefix = _key_prefix(provider, self._prefix)
 
     async def __aenter__(self) -> Self:
         """Open the cache connection."""
@@ -181,11 +226,11 @@ class RedisCacheAdapter(CacheBackend):
 
     def _tag_key(self, tag: str) -> str:
         """Return the Redis set key holding the members of a tag."""
-        return f"{self._key_prefix}cache:tag:{tag}"
+        return f"{self._key_prefix}{_TAG_SEGMENT}{tag}"
 
     def _rtag_key(self, key: str) -> str:
         """Return the Redis set key holding the tags of a value key."""
-        return f"{self._key_prefix}cache:rtag:{key}"
+        return f"{self._key_prefix}{_RTAG_SEGMENT}{key}"
 
     async def _run_script(
         self, script: str, numkeys: int, *args: str | bytes
@@ -292,6 +337,8 @@ class RedisCacheAdapter(CacheBackend):
                 1,
                 self._tag_key(tag),
                 str(_TAG_SCAN_BATCH_SIZE),
+                self._key_prefix,
+                _RTAG_SEGMENT,
             )
 
     async def clear(self) -> None:
@@ -301,9 +348,10 @@ class RedisCacheAdapter(CacheBackend):
         deletes in batches. Tag and reverse-tag sets live under the
         same prefix, so this sweeps them too.
         """
+        pattern = _GLOB_SPECIAL.sub(r"\\\1", self._key_prefix)
         batch: list[Any] = []
         async for redis_key in self._provider.client.scan_iter(
-            match=f"{self._key_prefix}*"
+            match=f"{pattern}*"
         ):
             batch.append(redis_key)
             if len(batch) >= _CLEAR_BATCH_SIZE:

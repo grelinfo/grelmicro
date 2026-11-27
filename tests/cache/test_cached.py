@@ -533,6 +533,57 @@ class TestAsyncCachedStampede:
         finally:
             held.release()
 
+    async def test_a_new_key_keeps_its_lock_while_every_other_lock_is_held(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Past the budget with every lock held, a new key gets one lock."""
+        import sys  # noqa: PLC0415
+
+        import grelmicro.cache._stampede  # noqa: F401, PLC0415
+
+        stampede_mod = sys.modules["grelmicro.cache._stampede"]
+
+        monkeypatch.setattr(stampede_mod, "_PER_KEY_LOCK_BUDGET", 2)
+        guard = stampede_mod.AsyncStampedeGuard()
+        held = [await guard.get_lock("a"), await guard.get_lock("b")]
+        for the_lock in held:
+            await the_lock.acquire()
+        try:
+            first = await guard.get_lock("new")
+            second = await guard.get_lock("new")
+            assert first is second
+        finally:
+            for the_lock in held:
+                the_lock.release()
+
+    def test_a_new_key_keeps_its_sync_lock_while_every_other_is_held(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Sync eviction never drops the entry it was called for."""
+        import sys  # noqa: PLC0415
+        from collections import OrderedDict  # noqa: PLC0415
+
+        import grelmicro.cache.cached  # noqa: F401, PLC0415
+
+        cached_mod = sys.modules["grelmicro.cache.cached"]
+
+        monkeypatch.setattr(cached_mod, "_PER_KEY_LOCK_BUDGET", 2)
+        held = [threading.Lock(), threading.Lock()]
+        locks: OrderedDict[str, threading.Lock] = OrderedDict(
+            zip(["a", "b"], held, strict=True)
+        )
+        for the_lock in held:
+            the_lock.acquire()
+        try:
+            locks["new"] = threading.Lock()
+            cached_mod._evict_idle_locks_sync(locks)
+            assert "new" in locks
+        finally:
+            for the_lock in held:
+                the_lock.release()
+
     def test_per_key_lock_eviction_keeps_held_sync_entries(
         self,
         monkeypatch: pytest.MonkeyPatch,

@@ -180,6 +180,32 @@ class TestCollect:
         assert info.misses == EXPECTED_CALLS_1
         assert await cache.get("s") is None
 
+    async def test_a_key_function_sees_the_producer_on_every_read(
+        self,
+    ) -> None:
+        """`key=` receives the producer from the stream, collect and refresh."""
+        # Arrange
+        cache = _make_cache()
+        seen: list[object] = []
+
+        def key(func: object, args: tuple[object, ...], _: object) -> str:
+            seen.append(func)
+            return f"s:{args[0]}"
+
+        async def source(n: int) -> AsyncIterator[int]:
+            for item in range(n):
+                yield item
+
+        produce = cached(cache, key=key)(source)
+
+        # Act
+        [item async for item in produce(2)]
+        await produce.collect(2)
+        await produce.refresh(2)
+        # Assert
+        assert seen
+        assert all(func is source for func in seen)
+
 
 class TestPartialStreams:
     """A truncated sequence must never become the entry."""
@@ -201,6 +227,30 @@ class TestPartialStreams:
         # Assert
         assert partial == [0, 1]
         assert await cache.get("s") is None
+
+    @pytest.mark.parametrize("stale_ttl", [None, 60])
+    async def test_aclose_runs_the_producer_cleanup_before_it_returns(
+        self, stale_ttl: int | None
+    ) -> None:
+        """`aclose()` returns once the producer's cleanup has run."""
+        # Arrange
+        cache = _make_cache()
+        closed: list[str] = []
+
+        @cached(cache, key_template="s", stale_ttl=stale_ttl)
+        async def produce() -> AsyncIterator[int]:
+            try:
+                for item in range(5):
+                    yield item
+            finally:
+                closed.append("producer")
+
+        # Act
+        stream = produce()
+        await anext(stream)
+        await stream.aclose()
+        # Assert
+        assert closed == ["producer"]
 
     async def test_the_next_reader_gets_the_whole_sequence(self) -> None:
         """An abandoned stream must not truncate what anyone reads later."""
