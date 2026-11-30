@@ -15,7 +15,7 @@ from grelmicro import (
     Grelmicro,
 )
 from grelmicro.errors import SettingsValidationError
-from grelmicro.health._checks import HealthChecks
+from grelmicro.health._checks import HealthChecks, _retrieve
 from grelmicro.health._models import HealthStatus
 from grelmicro.health._types import HealthDetails
 
@@ -345,6 +345,41 @@ async def test_single_flight_coalesces_without_a_cache() -> None:
             tg.create_task(health.run())
 
     assert check.calls == 1
+
+
+async def test_a_waiter_runs_the_check_when_the_shared_run_is_cancelled() -> (
+    None
+):
+    """A caller waiting on a run that was cancelled runs the check itself."""
+    health = HealthChecks(cache_ttl=0)
+    check = SlowCounting(delay=0.1)
+    health.add("db", check)
+
+    leader = asyncio.create_task(health.run())
+    await asyncio.sleep(0.02)
+    waiter = asyncio.create_task(health.run())
+    await asyncio.sleep(0.02)
+    leader.cancel()
+
+    report = await waiter
+
+    assert leader.cancelled()
+    assert report["status"] == HealthStatus.OK
+    assert check.calls == TWICE
+
+
+def test_a_cancelled_sync_call_is_marked_read() -> None:
+    """Reading the outcome of a cancelled sync call raises nothing."""
+
+    async def scenario() -> None:
+        task = asyncio.create_task(asyncio.sleep(1))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        _retrieve(task)
+
+    asyncio.run(scenario())
 
 
 async def test_shared_cache_between_readyz_and_healthz_paths() -> None:
