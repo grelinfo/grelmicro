@@ -1534,6 +1534,46 @@ def test_request_telemetry_failing_span_start_leaves_no_request_active() -> (
     assert all(series.endswith(" 0.0") for series in active[0])
 
 
+def test_request_telemetry_unreadable_trace_context_raises_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With tracing alone, a trace context that cannot be read fails the request."""
+    # Arrange
+    micro = Grelmicro(uses=[_trace()])
+    app = _starlette_items()
+    micro.install(app)
+    incoming = iter(_BODY)
+
+    async def receive() -> dict[str, Any]:
+        return next(incoming, {"type": "http.disconnect"})
+
+    async def send(_: object) -> None:
+        return None
+
+    def unreadable(*_args: object, **_kwargs: object) -> object:
+        msg = "unreadable context"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(
+        "grelmicro.integrations._request_telemetry.propagate.extract",
+        unreadable,
+    )
+    errors: list[str] = []
+
+    async def run() -> None:
+        async with micro:
+            try:
+                await app(_scope(), receive, send)
+            except RuntimeError as error:
+                errors.append(str(error))
+
+    # Act
+    anyio.run(run)
+
+    # Assert
+    assert errors == ["unreadable context"]
+
+
 @pytest.mark.parametrize(
     ("scheme", "port", "url"),
     [

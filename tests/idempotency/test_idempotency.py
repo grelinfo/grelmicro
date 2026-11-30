@@ -33,6 +33,7 @@ from grelmicro.idempotency import (
     IdempotencyWaitTimeoutError,
     idempotent,
 )
+from grelmicro.idempotency._idempotency import _lift_deadline
 from grelmicro.providers.sqlite import SQLiteProvider
 
 pytestmark = [pytest.mark.timeout(10)]
@@ -963,3 +964,15 @@ class TestSerializerInference:
         # Act / Assert
         with pytest.raises(TypeError, match=r"pass an instance"):
             Idempotency("http", ttl=60, serializer=PickleSerializer)
+
+
+async def test_lift_deadline_leaves_an_expired_deadline_alone() -> None:
+    """A deadline that already expired keeps its time, so the wait error still raises."""
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0) as scope:
+            await asyncio.sleep(1)
+
+    when = scope.when()
+    _lift_deadline(scope)
+
+    assert scope.when() == when
