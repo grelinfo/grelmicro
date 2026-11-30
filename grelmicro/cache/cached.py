@@ -55,10 +55,10 @@ from grelmicro.cache._stampede import (
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.cache.serializers import PickleSerializer
 from grelmicro.cache.ttl import (
-    _CACHE_PREFIX,
     _XFETCH_SUFFIX,
     CacheInfo,
     TTLCache,
+    _stored_key,
 )
 from grelmicro.errors import SettingsValidationError
 from grelmicro.metrics import _emit
@@ -724,7 +724,7 @@ def _xfetch_should_refresh(remaining: float, delta: float) -> bool:
 async def _read_meta(cache: TTLCache, key: str) -> tuple[float, float] | None:
     """Return ``(written_epoch, delta)`` for an XFetch entry, or None."""
     raw = await cache._get_backend().get(  # noqa: SLF001
-        key=f"{_CACHE_PREFIX}:{key}{_XFETCH_SUFFIX}"
+        key=f"{_stored_key(key)}{_XFETCH_SUFFIX}"
     )
     if raw is None:
         return None
@@ -741,7 +741,7 @@ async def _write_meta(
     """Store the XFetch ``(written, delta)`` sidecar next to a value."""
     raw = json.dumps({"w": written, "d": delta}).encode()
     await cache._get_backend().set(  # noqa: SLF001
-        key=f"{_CACHE_PREFIX}:{key}{_XFETCH_SUFFIX}",
+        key=f"{_stored_key(key)}{_XFETCH_SUFFIX}",
         value=raw,
         ttl=cache.config.ttl,
     )

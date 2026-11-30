@@ -1140,25 +1140,39 @@ class TestStaleReserve:
         ):
             await cache.get_or_set("k", boom, stale_ttl=100)
 
-    async def test_a_key_with_the_reserve_separator_is_refused(self) -> None:
-        """A key holding `U+001F` is refused, so it never reads a reserve."""
+    async def test_a_key_shaped_like_a_reserve_keeps_its_own_entry(
+        self,
+    ) -> None:
+        """A key ending in the reserve suffix never reads or writes a reserve."""
         cache = self._cache()
+        reserve_shaped = f"a{_STALE_SUFFIX}"
         await cache.set("a", "value", stale_ttl=100)
 
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.get(f"a{_STALE_SUFFIX}")
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.set(f"a{_STALE_SUFFIX}", "other")
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.get_many([f"a{_STALE_SUFFIX}"])
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.set_many({f"a{_STALE_SUFFIX}": "other"})
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.delete(f"a{_STALE_SUFFIX}")
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.delete_many([f"a{_STALE_SUFFIX}"])
-        with pytest.raises(ValueError, match="U\\+001F"):
-            await cache.get_or_set(f"a{_STALE_SUFFIX}", lambda: "other")
+        assert await cache.get(reserve_shaped) is None
+        assert await cache.get_many([reserve_shaped]) == {}
+
+        await cache.set(reserve_shaped, "other")
+        await cache.set_many({f"b{_STALE_SUFFIX}": "third"})
+        await cache.delete(reserve_shaped)
+        await cache.delete_many([f"b{_STALE_SUFFIX}"])
+
+        assert await cache.get("a") == "value"
+        assert await cache._read_stale("a") == "value"
+
+    async def test_a_key_holding_the_separator_round_trips(self) -> None:
+        """A key holding `U+001F` is stored and read back as given."""
+        cache = self._cache()
+        key = "tenant\x1fkey"
+
+        await cache.set(key, "value")
+        await cache.set_many({"x\x1fy": "other"})
+
+        assert await cache.get(key) == "value"
+        assert await cache.get_many([key, "x\x1fy"]) == {
+            key: "value",
+            "x\x1fy": "other",
+        }
+        assert await cache.get_or_set(key, lambda: "fresh") == "value"
 
 
 class TestSerializerInference:

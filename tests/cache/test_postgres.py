@@ -348,7 +348,7 @@ class TestAsyncMethods:
         backend._cleanup_interval = None
         backend._janitor_task = None
         backend._loop = None
-        backend._migrate = AsyncMock(side_effect=RuntimeError("schema"))  # ty: ignore[invalid-assignment]
+        backend._migrate = AsyncMock(side_effect=RuntimeError("schema"))
 
         with pytest.raises(RuntimeError, match="schema"):
             await backend.__aenter__()
