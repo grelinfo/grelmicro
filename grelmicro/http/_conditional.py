@@ -104,8 +104,11 @@ __all__ = [
 ]
 
 
-_ETAG_CHARS = re.compile(r"^[\x21\x23-\x7e]*$")
+_ETAG_CHARS = re.compile(r"[\x21\x23-\x7e]*")
 """What an entity tag may hold, per RFC 9110: no quote, no control byte."""
+
+_TAG_TOKEN = re.compile(r'(?:W/)?"[^"]*"|[^,]+')
+"""One entry of an entity tag list: a quoted tag, or what runs to a comma."""
 
 _WEAK_PREFIX = "W/"
 """Marks an entity tag that compares equal only under weak comparison."""
@@ -122,11 +125,27 @@ _SAFE_METHODS = frozenset({"GET", "HEAD"})
 _HTTP_304_NOT_MODIFIED = 304
 """Status answering a read whose entity tag the client already holds."""
 
+_HTTP_206_PARTIAL_CONTENT = 206
+"""Status of a response holding a part of the representation."""
+
 _MIN_SUCCESS = 200
 """Lowest status an entity tag may describe."""
 
 _MAX_SUCCESS = 299
 """Highest status an entity tag may describe."""
+
+_DROPPED_ON_304 = frozenset(
+    {
+        b"content-encoding",
+        b"content-language",
+        b"content-length",
+        b"content-range",
+        b"content-type",
+        b"etag",
+        b"transfer-encoding",
+    }
+)
+"""Headers about a body, which a `304` in place of the response leaves off."""
 
 _KEPT_ON_304 = frozenset(
     {
@@ -253,7 +272,7 @@ def _checked(token: str) -> str:
     Raises:
         ValueError: If it holds a quote or a control character.
     """
-    if not token or not _ETAG_CHARS.match(token) or _SEPARATOR in token:
+    if not token or not _ETAG_CHARS.fullmatch(token) or _SEPARATOR in token:
         msg = (
             f"etag_of() cannot build an entity tag from {token!r}: it must "
             f"be a non-empty value without quotes, commas, or control "
@@ -374,7 +393,6 @@ class _Preconditions:
                 raise PreconditionFailedError(_NO_RESOURCE)
             if not _matches_strong(self.if_match, current):
                 raise PreconditionFailedError
-            return
         if self.if_none_match is not None:
             if _matches_weak(self.if_none_match, current):
                 message = (
@@ -384,7 +402,7 @@ class _Preconditions:
                 )
                 raise PreconditionFailedError(message)
             return
-        if require:
+        if require and self.if_match is None:
             raise PreconditionRequiredError
 
 
@@ -539,8 +557,20 @@ def _split(value: str | None) -> tuple[str, ...] | None:
     """Return the entity tags of one header value, or None when absent."""
     if value is None:
         return None
-    tags = tuple(tag.strip() for tag in value.split(_SEPARATOR) if tag.strip())
-    return tags or None
+    return _entity_tags([value]) or None
+
+
+def _entity_tags(values: Iterable[str]) -> tuple[str, ...]:
+    """Return the entity tags these header values list, in order.
+
+    A comma inside a quoted tag belongs to the tag.
+    """
+    return tuple(
+        tag
+        for value in values
+        for token in _TAG_TOKEN.findall(value)
+        if (tag := token.strip())
+    )
 
 
 def _current(version: object, etag: str | None) -> str | None:
@@ -889,6 +919,7 @@ class ConditionalRequestsMiddleware:
                 max_body_size=config.max_body_size,
                 readable=scope["method"] in _SAFE_METHODS,
                 hash_body=config.etag_responses,
+                head=scope["method"] == "HEAD",
             )
             await self.app(scope, receive, shaper)
             await shaper.flush()
@@ -917,6 +948,7 @@ class _ResponseShaper:
         max_body_size: int,
         readable: bool,
         hash_body: bool,
+        head: bool,
     ) -> None:
         """Initialize the shaper around the downstream `send`."""
         self._send = send
@@ -924,6 +956,7 @@ class _ResponseShaper:
         self._max_body_size = max_body_size
         self._readable = readable
         self._hash_body = hash_body
+        self._head = head
         self._start: Message | None = None
         self._chunks: list[bytes] = []
         self._size = 0
@@ -940,6 +973,7 @@ class _ResponseShaper:
             await self._send(message)
             return
         if message["type"] == "http.response.start":
+            message.setdefault("headers", [])
             self._start = message
             if message.get("trailers"):
                 # Trailers follow the body, so a response that declares
@@ -1005,22 +1039,26 @@ class _ResponseShaper:
 
         The handler's own wins, then the version it recorded, then a hash
         of the body. A `304` the handler answered itself is tagged too,
-        which is what RFC 9110 asks of one.
+        which is what RFC 9110 asks of one. A `206` holds a part only, and
+        an empty `HEAD` body holds nothing, so neither is hashed.
         """
         start = self._start
         if start is None:  # pragma: no cover
             return None
         own = _own_etag(start)
         recorded = self._conditional.etag
-        if start["status"] == _HTTP_304_NOT_MODIFIED:
+        if start["status"] in (
+            _HTTP_206_PARTIAL_CONTENT,
+            _HTTP_304_NOT_MODIFIED,
+        ):
             return own or recorded
         if not _carries_a_representation(start["status"]):
             return None
-        if own is not None:
-            return own
-        if recorded is not None:
-            return recorded
-        return etag_of(body) if self._hash_body else None
+        if own is not None or recorded is not None:
+            return own if own is not None else recorded
+        if not self._hash_body or (self._head and not body):
+            return None
+        return etag_of(body)
 
     def _not_modified(self, etag: str) -> bool:
         """Return whether the client already holds this representation."""
@@ -1034,14 +1072,14 @@ class _ResponseShaper:
         )
 
     async def _send_not_modified(self, etag: str) -> None:
-        """Answer `304` with the headers a bodyless response may carry."""
+        """Answer `304`, leaving off the headers that describe the body."""
         start = self._start
         if start is None:  # pragma: no cover
             return
         headers = [
             (name, value)
             for name, value in start["headers"]
-            if name.lower() in _KEPT_ON_304 and name.lower() != b"etag"
+            if name.lower() not in _DROPPED_ON_304
         ]
         headers.append((b"etag", etag.encode("latin-1")))
         await self._send(
@@ -1067,15 +1105,17 @@ class _ResponseShaper:
         open for what the app is still sending.
 
         A recorded version tags the response and can still answer `304`
-        here, because neither needs the body.
+        here, because neither needs the body. A tag the handler set itself
+        decides that `304` in place of the recorded one.
         """
         if self._released:  # pragma: no cover
             return
         start = self._start
         recorded = self._conditional.etag
         if start is not None and recorded is not None:
-            if self._not_modified(recorded):
-                await self._send_not_modified(recorded)
+            tag = _own_etag(start) or recorded
+            if self._not_modified(tag):
+                await self._send_not_modified(tag)
                 self._released = True
                 self._answered = True
                 return
@@ -1136,13 +1176,7 @@ def _tags(
     ]
     if not values:
         return None
-    tags = tuple(
-        tag.strip()
-        for value in values
-        for tag in value.split(",")
-        if tag.strip()
-    )
-    return tags or None
+    return _entity_tags(values) or None
 
 
 async def _refuse(send: Send, scope: Scope, kind: Kind) -> None:

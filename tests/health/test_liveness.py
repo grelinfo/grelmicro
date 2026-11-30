@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import logging
 import os
 import signal
 import subprocess
@@ -1036,3 +1038,148 @@ def test_liveness_stall_timeout_none_starts_no_watchdog() -> None:
 
     # Assert
     assert liveness.stall_timeout is None
+
+
+async def test_liveness_check_raising_cancelled_error_flips_is_alive(
+    exits: _Exits, clock: VirtualClock
+) -> None:
+    """A check that raises CancelledError is a failed round, not a stop."""
+
+    # Arrange
+    async def check() -> None:
+        future: asyncio.Future[None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        future.cancel()
+        await future
+
+    health = HealthChecks(
+        liveness=Liveness(interval=INTERVAL, failure_threshold=1000)
+    )
+    health.add("progress", check, critical=True, liveness=True)
+
+    # Act
+    async with health:
+        await run_passes(clock, INTERVAL, passes=2)
+        alive = health.is_alive
+        task = health._liveness_task
+
+    # Assert
+    assert not alive
+    assert task is not None
+    assert not exits.stopped.is_set()
+
+
+async def test_reopening_while_the_last_close_runs_keeps_the_new_watchdog(
+    exits: _Exits,
+) -> None:
+    """A close and an open that overlap leave the open run watched."""
+    # Arrange
+    health = HealthChecks(liveness=Liveness(stall_timeout=30))
+    await health.__aenter__()
+    await asyncio.sleep(0.05)
+    first = health._watchdog
+
+    # Act
+    closing = asyncio.create_task(health.__aexit__(None, None, None))
+    await asyncio.sleep(0)
+    await health.__aenter__()
+    await closing
+    await asyncio.sleep(0.05)
+    watchdog = health._watchdog
+    await health.__aexit__(None, None, None)
+
+    # Assert
+    assert first is not None
+    assert watchdog is not None
+    assert watchdog is not first
+    assert not first._thread.is_alive()
+    assert not watchdog._thread.is_alive()
+    assert not exits.stopped.is_set()
+
+
+async def test_the_hard_exit_is_armed_before_sigterm_is_sent(
+    exits: _Exits, clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SIGTERM handler that raises still leaves the worker bound to exit."""
+
+    # Arrange
+    def raising_stop() -> None:
+        exits.stop()
+        msg = "handler failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(
+        "grelmicro.health._liveness._stop_process", raising_stop
+    )
+    health = HealthChecks(
+        liveness=Liveness(
+            interval=INTERVAL, failure_threshold=1, shutdown_timeout=0.05
+        )
+    )
+    health.add("progress", _progress_check({"healthy": False}), liveness=True)
+
+    # Act
+    async with health:
+        await _last_round(clock)
+        await _wait_for(exits.stopped.is_set)
+        await _wait_for(exits.exited.is_set)
+
+    # Assert
+    assert exits.exited.is_set()
+
+
+async def test_a_liveness_task_error_arms_the_hard_exit_before_sigterm(
+    exits: _Exits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same order holds when the liveness task itself failed."""
+
+    # Arrange
+    def raising_stop() -> None:
+        exits.stop()
+        msg = "handler failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(
+        "grelmicro.health._checks._app_open", _raise_runtime_error
+    )
+    monkeypatch.setattr(
+        "grelmicro.health._liveness._stop_process", raising_stop
+    )
+    health = HealthChecks(liveness=Liveness(shutdown_timeout=0.05))
+
+    # Act
+    async with health:
+        await _wait_for(exits.stopped.is_set)
+        await _wait_for(exits.exited.is_set)
+
+    # Assert
+    assert exits.exited.is_set()
+
+
+async def test_watchdog_exits_while_a_log_handler_is_held(
+    exits: _Exits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop stalled inside a log handler does not keep the worker alive."""
+    # Arrange
+    monkeypatch.setattr("grelmicro.health._liveness._REPORT_SECONDS", 0.1)
+    handler = logging.StreamHandler(io.StringIO())
+    logger = logging.getLogger("grelmicro.health")
+    logger.addHandler(handler)
+    health = HealthChecks(liveness=Liveness(stall_timeout=0.2))
+
+    # Act
+    try:
+        async with health:
+            await asyncio.sleep(0.05)
+            handler.acquire()
+            try:
+                exited = exits.exited.wait(2)  # blocks the loop on purpose
+            finally:
+                handler.release()
+            await asyncio.sleep(0)
+    finally:
+        logger.removeHandler(handler)
+
+    # Assert
+    assert exited

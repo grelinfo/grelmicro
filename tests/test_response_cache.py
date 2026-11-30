@@ -2443,6 +2443,87 @@ def test_a_response_that_refuses_the_cache_is_not_stored(
     assert calls == TWICE
 
 
+def test_a_quoted_max_age_of_zero_is_not_stored() -> None:
+    """A quoted freshness value is read as the number it holds."""
+    # Act
+    ran = _ran_twice([(b"cache-control", b'max-age="0"')])
+
+    # Assert
+    assert ran == TWICE
+
+
+def test_a_start_message_without_headers_is_stored() -> None:
+    """The headers of a start message are optional in ASGI."""
+    # Arrange
+    calls = 0
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401, ARG001
+        nonlocal calls
+        calls += 1
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    middleware = CachedResponsesMiddleware(
+        app, cache=_cache(), include={"/reads": TTL}
+    )
+
+    async def scenario() -> None:
+        await middleware(_read_scope(), _receive, send)
+        await middleware(_read_scope(), _receive, send)
+
+    # Act
+    anyio.run(scenario)
+
+    # Assert
+    assert calls == 1
+    assert sent[-1]["body"] == b"ok"
+
+
+@pytest.mark.parametrize(
+    "precondition",
+    [(b"if-match", b'"v0"'), (b"if-unmodified-since", b"Thu, 01 Jan 2026")],
+    ids=["if-match", "if-unmodified-since"],
+)
+def test_a_read_with_an_origin_precondition_reaches_the_app(
+    precondition: tuple[bytes, bytes],
+) -> None:
+    """A cache cannot evaluate a precondition only the origin can."""
+    # Arrange
+    calls = 0
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401, ARG001
+        nonlocal calls
+        calls += 1
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"etag", b'"v1"')],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = CachedResponsesMiddleware(
+        app, cache=_cache(), include={"/reads": TTL}
+    )
+
+    async def scenario() -> None:
+        await middleware(_read_scope(), _receive, _nowhere)
+        conditional = _read_scope()
+        conditional["headers"] = [precondition]
+        await middleware(conditional, _receive, _nowhere)
+
+    # Act
+    anyio.run(scenario)
+
+    # Assert
+    assert calls == TWICE
+
+
 def test_a_compressed_response_is_not_stored() -> None:
     """Compression happens outside this middleware, so what it sees is plain."""
     # Act
@@ -2993,6 +3074,53 @@ def test_a_path_nothing_is_ever_stored_for_stops_taking_the_lock() -> None:
 
     # Assert
     assert list(middleware._unstorable)
+
+
+def test_a_read_beside_an_open_stream_is_answered_while_it_streams() -> None:
+    """A second read of the key does not wait for the first stream to end."""
+    # Arrange
+    finish = anyio.Event()
+    second_done = anyio.Event()
+    calls = 0
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401, ARG001
+        nonlocal calls
+        calls += 1
+        first = calls == 1
+        await send(
+            {"type": "http.response.start", "status": 200, "headers": []}
+        )
+        await send(
+            {"type": "http.response.body", "body": b"one", "more_body": True}
+        )
+        if first:
+            await finish.wait()
+        await send({"type": "http.response.body", "body": b"two"})
+
+    middleware = CachedResponsesMiddleware(
+        app, cache=_cache(), include={"/reads": TTL}
+    )
+
+    async def second() -> None:
+        await middleware(_read_scope(), _receive, _nowhere)
+        second_done.set()
+
+    async def scenario() -> bool:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(middleware, _read_scope(), _receive, _nowhere)
+            await anyio.sleep(0.05)
+            tasks.start_soon(second)
+            with anyio.move_on_after(1):
+                await second_done.wait()
+            answered = second_done.is_set()
+            finish.set()
+        return answered
+
+    # Act
+    answered = anyio.run(scenario)
+
+    # Assert
+    assert answered
 
 
 def test_a_handler_that_raises_is_never_swallowed() -> None:

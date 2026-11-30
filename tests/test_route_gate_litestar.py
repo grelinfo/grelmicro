@@ -1220,6 +1220,15 @@ def test_authentication_on_a_handler_serves_its_anonymous_route() -> None:
             "/items/{item_id}",
             id="no root path",
         ),
+        pytest.param(
+            {
+                "root_path": "/api",
+                "raw_path": b"/apiculture/items/7",
+                "path": "/apiculture/items/7",
+            },
+            "/items/{item_id}",
+            id="path that only starts with the root path's letters",
+        ),
     ],
 )
 def test_a_gate_with_no_route_reader_names_the_route_under_the_root_path(

@@ -839,7 +839,7 @@ class IdempotencyMiddleware:
             )
             return
 
-        if not _KEY_CHARS.match(key):
+        if not _KEY_CHARS.fullmatch(key):
             await _refuse(
                 send,
                 scope,
@@ -1197,6 +1197,7 @@ class _ResponseCapture:
 
     def _start(self, message: Message) -> None:
         """Record the status and headers, and decide whether to store."""
+        message.setdefault("headers", [])
         blockers: list[str] = []
         replayed_below = self._scope.get(_REPLAYED_SCOPE_KEY, False)
         for name, _value in message["headers"]:
@@ -1222,13 +1223,19 @@ class _ResponseCapture:
             blockers.append("trailers")
         self._status = message["status"]
         # Content-Length is recomputed on replay, so a stored value that
-        # drifts from the stored body can never reach a client.
+        # drifts from the stored body can never reach a client. A HEAD
+        # body is empty, so its stated length is kept instead.
         # The stored copy carries no marker at all, whoever set it: a
         # replay of this response adds one, and two would say it twice.
+        dropped = (
+            (self._replay_header,)
+            if self._scope.get("method") == "HEAD"
+            else (b"content-length", self._replay_header)
+        )
         self._headers = [
             (name.decode("latin-1"), value.decode("latin-1"))
             for name, value in message["headers"]
-            if name.lower() not in (b"content-length", self._replay_header)
+            if name.lower() not in dropped
         ]
         self._storable = not blockers
         if blockers:
@@ -1279,7 +1286,7 @@ def _header_value(
     """Return the first value of `name`, or None when it is absent."""
     for raw_name, raw_value in headers:
         if raw_name.lower() == name:
-            return raw_value.decode("latin-1").strip()
+            return raw_value.decode("latin-1").strip(" \t")
     return None
 
 
@@ -1390,7 +1397,8 @@ async def _send_stored(
     """Send a stored response, marked as a replay.
 
     Content-Length is recomputed from the stored body, and left off the
-    statuses that carry no content, so a replay stays a valid response.
+    statuses that carry no content, so a replay stays a valid response. A
+    HEAD replay keeps the length its handler stated, if it stated one.
     Nothing here carries the replay name: a response is captured without
     it, so the marker is the only value under it.
     """
@@ -1400,7 +1408,14 @@ async def _send_stored(
         (name.encode("latin-1"), value.encode("latin-1"))
         for name, value in stored["headers"]
     ]
-    if status >= _MIN_CONTENT_STATUS and status not in BODYLESS_STATUSES:
+    stated = head and any(
+        name.lower() == b"content-length" for name, _value in headers
+    )
+    if (
+        not stated
+        and status >= _MIN_CONTENT_STATUS
+        and status not in BODYLESS_STATUSES
+    ):
         headers.append((b"content-length", str(len(body)).encode("latin-1")))
     headers.append((replay_header, _REPLAY_MARK))
     await send(

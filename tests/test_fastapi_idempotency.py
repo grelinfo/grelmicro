@@ -98,6 +98,7 @@ LARGE_BODY = b"x" * 4096
 MAX_KEY_LENGTH = 255
 DEFAULT_STORAGE_KEY_LENGTH = 67
 POSTGRES_BTREE_INDEX_ITEM_LIMIT = 2704
+TWO = 2
 
 
 class _Forking(BaseHTTPMiddleware):
@@ -2698,6 +2699,90 @@ async def test_middleware_head_replay_sends_no_body() -> None:
     assert calls == [1]
 
 
+async def test_middleware_head_replay_keeps_the_length_the_handler_stated() -> (
+    None
+):
+    """A HEAD body is empty, so the length the handler stated is the one kept."""
+    # Arrange
+    micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
+    app, calls = _sending(
+        {**_START, "headers": [(b"content-length", b"100")]},
+        {"type": "http.response.body", "body": b""},
+    )
+    middleware = IdempotencyMiddleware(
+        app,
+        idempotency=Idempotency("http", ttl=60),
+        methods=("HEAD",),
+        fingerprint_body=False,
+    )
+    # Act
+    async with micro:
+        await _drive(middleware, [], method="HEAD")
+        second = await _drive(middleware, [], method="HEAD")
+    # Assert
+    lengths = [
+        value
+        for name, value in second[0]["headers"]
+        if name == b"content-length"
+    ]
+    assert lengths == [b"100"]
+    assert calls == [1]
+
+
+async def test_middleware_start_message_without_headers_is_replayed() -> None:
+    """The headers of a start message are optional in ASGI."""
+    # Arrange
+    micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
+    app, calls = _sending(
+        {"type": "http.response.start", "status": 200},
+        {"type": "http.response.body", "body": b"{}"},
+    )
+    middleware = IdempotencyMiddleware(
+        app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
+    )
+    # Act
+    async with micro:
+        first = await _drive(middleware, [])
+        second = await _drive(middleware, [])
+    # Assert
+    assert first[0]["status"] == HTTP_200_OK
+    assert (b"idempotent-replayed", b"true") in second[0]["headers"]
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("key", [b"\x85order-1", b"\xa0order-1", b"order-1\n"])
+async def test_middleware_key_around_other_whitespace_is_refused(
+    key: bytes,
+) -> None:
+    """Only spaces and tabs around the key are dropped."""
+    # Arrange
+    micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
+    app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
+    middleware = IdempotencyMiddleware(
+        app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
+    )
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/charge",
+        "headers": [(b"idempotency-key", key)],
+    }
+    # Act
+    async with micro:
+        await middleware(scope, receive, send)
+    # Assert
+    assert sent[0]["status"] == HTTP_400_BAD_REQUEST
+    assert calls == []
+
+
 async def _echo_body(scope: Scope, receive: Receive, send: Send) -> None:  # noqa: ARG001
     """Answer the request body, or `400` when the client left before it ended."""
     chunks: list[bytes] = []
@@ -3316,6 +3401,31 @@ def test_idempotent_requests_openapi_adds_the_header_and_responses() -> None:
         (p["name"], p["in"]) for p in operation["parameters"]
     ]
     assert {"400", "409", "413", "422"} <= set(operation["responses"])
+
+
+def test_idempotent_requests_openapi_gives_each_operation_its_own_schema() -> (
+    None
+):
+    """Editing the key header of one operation leaves the others alone."""
+    # Arrange
+    app = _documented_app(fingerprint_body=True)
+
+    @app.post("/refund")
+    async def refund() -> dict[str, int]:
+        return {"amount": 100}
+
+    # Act
+    paths = app.openapi()["paths"]
+    schemas = [
+        parameter["schema"]
+        for path in ("/charge", "/refund")
+        for parameter in paths[path]["post"]["parameters"]
+        if parameter["name"] == "Idempotency-Key"
+    ]
+
+    # Assert
+    assert len(schemas) == TWO
+    assert schemas[0] is not schemas[1]
 
 
 def test_idempotent_requests_openapi_keeps_a_declaration_of_its_own() -> None:

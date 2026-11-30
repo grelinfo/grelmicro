@@ -26,7 +26,7 @@ from grelmicro.http import (
     check_precondition,
     etag_of,
 )
-from grelmicro.http._conditional import _Preconditions
+from grelmicro.http._conditional import _check_sent_precondition, _Preconditions
 from grelmicro.integrations.fastapi import (
     Conditional,
     ConditionalRequired,
@@ -41,6 +41,7 @@ HTTP_200_OK = 200
 HTTP_299_LAST_SUCCESS = 299
 BACKGROUND_WORK = 0.2
 HTTP_204_NO_CONTENT = 204
+HTTP_206_PARTIAL_CONTENT = 206
 HTTP_404_NOT_FOUND = 404
 HTTP_304_NOT_MODIFIED = 304
 HTTP_412_PRECONDITION_FAILED = 412
@@ -2173,3 +2174,187 @@ def test_if_none_match_naming_the_current_tag_is_not_told_to_refetch() -> None:
         "If-None-Match, so the write is refused. Send it only once the "
         "resource has changed, or drop If-None-Match to write regardless."
     )
+
+
+# --- Edge cases of the shaper ---------------------------------------------
+
+
+def _answering(
+    status: int,
+    headers: list[tuple[bytes, bytes]],
+    body: bytes = b"ok",
+    *,
+    version: object = None,
+) -> Any:  # noqa: ANN401
+    """Return a pure-ASGI app answering once with these headers."""
+
+    async def app(
+        scope: Any,  # noqa: ANN401, ARG001
+        receive: Any,  # noqa: ANN401, ARG001
+        send: Any,  # noqa: ANN401
+    ) -> None:
+        if version is not None:
+            check_freshness(version)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": headers,
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    return app
+
+
+async def test_a_304_keeps_the_headers_that_are_not_about_the_body() -> None:
+    """A cookie or a request id the handler set still reaches the client."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(
+            HTTP_200_OK,
+            [
+                (b"content-type", b"text/plain"),
+                (b"content-length", b"2"),
+                (b"set-cookie", b"s=1"),
+                (b"x-request-id", b"r1"),
+            ],
+            version=VERSION,
+        )
+    )
+
+    # Act
+    sent = await _drive(
+        middleware, headers=[(b"if-none-match", etag_of(VERSION).encode())]
+    )
+
+    # Assert
+    headers = dict(sent[0]["headers"])
+    assert sent[0]["status"] == HTTP_304_NOT_MODIFIED
+    assert headers[b"set-cookie"] == b"s=1"
+    assert headers[b"x-request-id"] == b"r1"
+    assert b"content-type" not in headers
+    assert b"content-length" not in headers
+
+
+async def test_a_start_message_without_headers_is_answered() -> None:
+    """The headers of a start message are optional in ASGI."""
+
+    # Arrange
+    async def app(
+        scope: Any,  # noqa: ANN401, ARG001
+        receive: Any,  # noqa: ANN401, ARG001
+        send: Any,  # noqa: ANN401
+    ) -> None:
+        await send({"type": "http.response.start", "status": HTTP_200_OK})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = ConditionalRequestsMiddleware(app)
+
+    # Act
+    sent = await _drive(middleware)
+
+    # Assert
+    assert sent[0]["status"] == HTTP_200_OK
+    assert dict(sent[0]["headers"])[b"etag"] == etag_of(b"ok").encode()
+
+
+def test_a_tag_cannot_end_in_a_newline() -> None:
+    """A trailing newline is a control character too."""
+    # Act / Assert
+    with pytest.raises(ValueError, match="control"):
+        etag_of("7\n")
+
+
+def test_if_none_match_is_read_after_a_matching_if_match() -> None:
+    """A holding `If-Match` goes on to `If-None-Match`, as RFC 9110 orders it."""
+    # Arrange
+    preconditions = _Preconditions(if_match=('"7"',), if_none_match=("*",))
+
+    # Act / Assert
+    with pytest.raises(PreconditionFailedError):
+        preconditions.check('"7"', require=False)
+
+
+async def test_a_handlers_own_tag_beats_the_recorded_version() -> None:
+    """The handler's own entity tag decides the `304`, not the recorded one."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(HTTP_200_OK, [(b"etag", b'"new"')], version="old")
+    )
+
+    # Act
+    sent = await _drive(middleware, headers=[(b"if-none-match", b'"old"')])
+
+    # Assert
+    assert sent[0]["status"] == HTTP_200_OK
+    assert dict(sent[0]["headers"])[b"etag"] == b'"new"'
+
+
+async def test_a_partial_response_is_not_tagged_from_its_part() -> None:
+    """A `206` body is a range, so its hash names no representation."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(
+            HTTP_206_PARTIAL_CONTENT,
+            [(b"content-range", b"bytes 0-2/10")],
+            b"abc",
+        )
+    )
+
+    # Act
+    sent = await _drive(middleware)
+
+    # Assert
+    assert b"etag" not in dict(sent[0]["headers"])
+
+
+async def test_an_empty_head_response_is_not_tagged_from_its_body() -> None:
+    """A `HEAD` answered without its body has nothing to hash."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(HTTP_200_OK, [(b"content-length", b"10")], b"")
+    )
+
+    # Act
+    sent = await _drive(middleware, method="HEAD")
+
+    # Assert
+    assert b"etag" not in dict(sent[0]["headers"])
+
+
+async def test_a_head_response_with_its_body_is_still_tagged() -> None:
+    """A `HEAD` the framework answers with the full body is tagged as a read."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(HTTP_200_OK, [], b"hello")
+    )
+
+    # Act
+    sent = await _drive(middleware, method="HEAD")
+
+    # Assert
+    assert dict(sent[0]["headers"])[b"etag"] == etag_of(b"hello").encode()
+
+
+def test_a_quoted_tag_holding_a_comma_still_matches() -> None:
+    """A comma inside the quotes belongs to the tag, not between two."""
+    # Act / Assert
+    _check_sent_precondition('"a,b"', None, etag='"a,b"')
+    _check_sent_precondition('"a,b", "c"', None, etag='"c"')
+    with pytest.raises(PreconditionFailedError):
+        _check_sent_precondition('"a,b"', None, etag='"a"')
+
+
+async def test_a_header_holding_a_quoted_comma_still_matches() -> None:
+    """The middleware reads the request headers with the same parser."""
+    # Arrange
+    middleware = ConditionalRequestsMiddleware(
+        _answering(HTTP_200_OK, [(b"etag", b'"a,b"')])
+    )
+
+    # Act
+    sent = await _drive(middleware, headers=[(b"if-none-match", b'"a,b"')])
+
+    # Assert
+    assert sent[0]["status"] == HTTP_304_NOT_MODIFIED

@@ -5647,6 +5647,22 @@ class TestDocumentOperations:
         assert schema["paths"]["/orders"]["get"]["security"] == [{SCHEME: []}]
         assert schema["paths"][WELL_KNOWN]["get"]["security"] == []
 
+    def test_a_route_at_the_metadata_path_is_described_as_the_document(
+        self,
+    ) -> None:
+        """The document answers there, so its read is public in the schema."""
+        schema = self.annotate(
+            {
+                "security": [{SCHEME: []}],
+                "paths": {WELL_KNOWN: {"get": {"responses": {}}}},
+            },
+            metadata_path=WELL_KNOWN,
+        )
+
+        operation = schema["paths"][WELL_KNOWN]["get"]
+        assert operation["security"] == []
+        assert operation["operationId"] == "protected_resource_metadata"
+
     def test_each_schema_gets_its_own_description_of_the_metadata(self) -> None:
         """Changing one schema's description leaves the next one's alone."""
         first = self.annotate({}, metadata_path=WELL_KNOWN)

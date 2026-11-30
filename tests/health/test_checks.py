@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 import time
 from datetime import timedelta
 
@@ -29,6 +30,8 @@ from .conftest import (
 )
 
 pytestmark = [pytest.mark.timeout(10)]
+
+TWICE = 2
 
 
 async def test_user_timeout_error_is_not_classified_as_component_timeout() -> (
@@ -331,6 +334,19 @@ async def test_single_flight_coalesces_concurrent_calls() -> None:
     assert check.calls == 1
 
 
+async def test_single_flight_coalesces_without_a_cache() -> None:
+    """With `cache_ttl=0`, callers that waited take the result they waited on."""
+    health = HealthChecks(cache_ttl=0)
+    check = SlowCounting(delay=0.1)
+    health.add("db", check)
+
+    async with asyncio.TaskGroup() as tg:
+        for _ in range(5):
+            tg.create_task(health.run())
+
+    assert check.calls == 1
+
+
 async def test_shared_cache_between_readyz_and_healthz_paths() -> None:
     """critical_only=True and full run share per-check cache."""
     health = HealthChecks(cache_ttl=10)
@@ -357,6 +373,7 @@ async def test_shared_cache_between_readyz_and_healthz_paths() -> None:
         "-db",
         "_db",
         ":db",
+        "database\n",
     ],
 )
 async def test_invalid_name_rejected(name: str) -> None:
@@ -680,3 +697,92 @@ async def test_reconfigure_round_is_consistent_across_checks() -> None:
     await health.run()
     assert fast_calls == 2  # noqa: PLR2004
     assert slow_calls == 2  # noqa: PLR2004
+
+
+async def test_check_raising_cancelled_error_reports_an_error() -> None:
+    """A CancelledError the check raises on its own is a failed check."""
+    health = HealthChecks(cache_ttl=0)
+
+    async def check() -> HealthDetails | None:
+        future: asyncio.Future[None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        future.cancel()
+        await future
+        return None
+
+    health.add("bad", check)
+
+    report = await health.run()
+
+    assert report["checks"]["bad"]["status"] == HealthStatus.ERROR
+    assert report["checks"]["bad"]["error"] == "CancelledError: "
+
+
+async def test_cancelling_a_run_still_cancels_its_checks() -> None:
+    """A run that is cancelled stays cancelled."""
+    health = HealthChecks(cache_ttl=0)
+    started = asyncio.Event()
+
+    async def check() -> HealthDetails | None:
+        started.set()
+        await asyncio.sleep(60)
+        return None
+
+    health.add("slow", check)
+    task = asyncio.create_task(health.run())
+    await started.wait()
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_hung_sync_check_runs_in_one_thread_at_a_time() -> None:
+    """Runs after a sync check timed out wait on the call still running."""
+    health = HealthChecks(timeout=0.01, cache_ttl=0)
+    release = threading.Event()
+    calls = 0
+
+    def hung() -> HealthDetails | None:
+        nonlocal calls
+        calls += 1
+        release.wait(5)
+        return None
+
+    health.add("hung", hung)
+
+    try:
+        reports = [await health.run() for _ in range(5)]
+    finally:
+        release.set()
+
+    assert calls == 1
+    assert all(
+        report["checks"]["hung"]["status"] == HealthStatus.ERROR
+        for report in reports
+    )
+
+
+async def test_a_sync_check_that_ended_after_its_timeout_runs_again() -> None:
+    """Once the late call returns, the next run calls the check again."""
+    health = HealthChecks(timeout=0.01, cache_ttl=0)
+    release = threading.Event()
+    calls = 0
+
+    def late() -> HealthDetails | None:
+        nonlocal calls
+        calls += 1
+        release.wait(5)
+        return None
+
+    health.add("late", late)
+    await health.run()
+    release.set()
+    await asyncio.sleep(0.05)
+
+    report = await health.run()
+
+    assert calls == TWICE
+    assert report["checks"]["late"]["status"] == HealthStatus.OK
