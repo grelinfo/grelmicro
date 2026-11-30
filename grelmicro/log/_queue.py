@@ -367,16 +367,21 @@ def _arm_multiprocessing_drain() -> None:
 
     Registered as an after-forker rather than straight into the finalizer
     registry, because the child clears that registry on the way up and
-    only then runs the after-forkers.
+    only then runs the after-forkers. A process that is itself a
+    `multiprocessing` child is past that point, so it also registers the
+    finalizer directly.
     """
     global _multiprocessing_ready  # noqa: PLW0603
     if _multiprocessing_ready:
         return
+    from multiprocessing import parent_process  # noqa: PLC0415
     from multiprocessing.util import (  # noqa: PLC0415
         Finalize,
         register_after_fork,
     )
 
+    if parent_process() is not None:
+        Finalize(None, uninstall, exitpriority=_EXIT_PRIORITY)
     register_after_fork(
         _MULTIPROCESSING_KEY,
         lambda _: Finalize(None, uninstall, exitpriority=_EXIT_PRIORITY),

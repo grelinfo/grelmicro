@@ -8,6 +8,7 @@ immediately and ignores the handle.
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
@@ -72,7 +73,7 @@ class MemoryOutboxAdapter(OutboxBackend):
             return False
         now = _now()
         self._rows[record.id] = _Row(
-            record=record,
+            record=_detached(record),
             state="pending",
             attempts=0,
             available_at=record.available_at or now,
@@ -101,7 +102,9 @@ class MemoryOutboxAdapter(OutboxBackend):
             row.state = "processing"
             row.attempts += 1
             row.available_at = now + lease
-            claimed.append(replace(row.record, attempts=row.attempts))
+            claimed.append(
+                replace(_detached(row.record), attempts=row.attempts)
+            )
         return claimed
 
     async def complete(
@@ -133,7 +136,10 @@ class MemoryOutboxAdapter(OutboxBackend):
             return
         row.last_error = error
         if dead:
+            # A dead row is never claimed, so `available_at` records when
+            # it was dead-lettered, which is what `purge` ages it from.
             row.state = "dead"
+            row.available_at = _now()
         else:
             row.state = "pending"
             row.available_at = _now() + timedelta(seconds=delay)
@@ -169,9 +175,7 @@ class MemoryOutboxAdapter(OutboxBackend):
             message_id
             for message_id, row in self._rows.items()
             if row.state in states
-            and (
-                cutoff is None or (row.delivered_at or row.created_at) < cutoff
-            )
+            and (cutoff is None or _settled_at(row) < cutoff)
         ]
         for message_id in doomed:
             del self._rows[message_id]
@@ -185,6 +189,26 @@ class MemoryOutboxAdapter(OutboxBackend):
             pass
         finally:
             self._wake.clear()
+
+
+def _settled_at(row: _Row) -> datetime:
+    """Return when a terminal row was settled, for retention."""
+    if row.state == "dead":
+        return row.available_at
+    return row.delivered_at or row.created_at
+
+
+def _detached(record: OutboxRecord) -> OutboxRecord:
+    """Return `record` with its own copy of the payload and headers.
+
+    The stored message then changes only through the backend, as a row in
+    a database does.
+    """
+    return replace(
+        record,
+        payload=copy.deepcopy(record.payload),
+        headers=copy.deepcopy(record.headers),
+    )
 
 
 def _now() -> datetime:

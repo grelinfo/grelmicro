@@ -14,6 +14,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
+from pydantic_core import to_json
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,10 +31,22 @@ def _adapter(model: type[Any]) -> TypeAdapter[Any]:
 
 
 def encode_payload(value: object) -> dict[str, Any]:
-    """Encode a payload model to a JSON-native dict."""
-    return _adapter(type(value)).dump_python(value, mode="json")
+    """Encode a payload model to a JSON-native dict.
+
+    Fields are written under their alias, and in the form validation reads
+    back, so an aliased, strict or `Json[...]` model round-trips.
+    """
+    return _adapter(type(value)).dump_python(
+        value, mode="json", by_alias=True, round_trip=True
+    )
 
 
 def decode_payload(model: type[Any], data: Mapping[str, Any]) -> Any:  # noqa: ANN401
-    """Validate a dict back into a payload model."""
-    return _adapter(model).validate_python(data)
+    """Validate a dict back into a payload model.
+
+    Validated as the JSON it is stored as, so strict types read their JSON
+    form. A field is matched by its alias or by its name.
+    """
+    return _adapter(model).validate_json(
+        to_json(data), by_alias=True, by_name=True
+    )

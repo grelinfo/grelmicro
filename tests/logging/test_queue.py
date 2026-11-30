@@ -1235,6 +1235,63 @@ def test_a_multiprocessing_child_writes_its_records(
     assert [record["msg"] for record in records] == ["from the child"]
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@_FORK_WITH_THREADS
+def test_a_multiprocessing_child_that_turns_the_queue_on_writes_its_records(
+    reset_backend: None, clean_queue: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child that turns the queue on itself still drains it at exit."""
+    _ = reset_backend, clean_queue
+    monkeypatch.setattr(_queue, "_multiprocessing_ready", False)
+    read_fd, write_fd = os.pipe()
+
+    def child() -> None:  # pragma: no cover
+        os.close(read_fd)
+        multiprocessing.util._finalizer_registry.clear()  # ty: ignore[unresolved-attribute]
+        configure(
+            backend="stdlib",
+            format="json",
+            queue_enabled=True,
+            env_load=False,
+        )
+        out = io.StringIO()
+        writer = get_writer()
+        assert writer is not None
+        writer._stream = out
+        for index in range(_BURST):
+            logging.getLogger("child").warning("line %d", index)
+        multiprocessing.util._exit_function()  # ty: ignore[missing-attribute]
+        os.write(write_fd, out.getvalue().encode())
+
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    os.close(write_fd)
+    chunks = []
+    while chunk := os.read(read_fd, 65536):
+        chunks.append(chunk)
+    os.close(read_fd)
+    process.join()
+
+    records = parse_json_logs(b"".join(chunks).decode())
+    assert len(records) == _BURST
+
+
+def test_a_multiprocessing_child_registers_the_exit_drain_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a `multiprocessing` child the exit drain is registered right away."""
+    registry = multiprocessing.util._finalizer_registry  # ty: ignore[unresolved-attribute]
+    monkeypatch.setattr(_queue, "_multiprocessing_ready", False)
+    monkeypatch.setattr(multiprocessing, "parent_process", object)
+    before = set(registry)
+
+    _queue._arm_multiprocessing_drain()
+
+    added = [key for key in registry if key not in before]
+    callbacks = [registry.pop(key)._callback for key in added]
+    assert callbacks == [uninstall]
+
+
 def test_each_worker_gets_its_own_stop_token() -> None:
     """A token from a previous shutdown must mean nothing to a new worker.
 

@@ -6,6 +6,7 @@ import traceback
 from datetime import UTC, datetime, tzinfo
 
 from grelmicro._context import merge_context_into as _merge_context_into
+from grelmicro.errors import DependencyNotFoundError
 from grelmicro.log._queue import get_stream
 from grelmicro.log._shared import (
     _log_json_default,
@@ -26,9 +27,8 @@ from grelmicro.log.types import ErrorDict
 try:
     import structlog
     from structlog.types import EventDict, Processor, WrappedLogger
-except ImportError as exc:  # pragma: no cover
-    msg = "structlog is required for the structlog logging backend"
-    raise ImportError(msg) from exc
+except ImportError as exc:
+    raise DependencyNotFoundError(module="structlog") from exc
 
 _STRUCTLOG_INTERNAL_KEYS = frozenset(
     {
@@ -82,9 +82,9 @@ def _add_caller_info(*, caller_enabled: bool = False) -> Processor:
             module = event_dict.pop("module", None)
             func = event_dict.pop("func_name", None)
             lineno = event_dict.pop("lineno", None)
-            if module and func and lineno:
+            if module:
                 event_dict["logger"] = module
-                if caller_enabled:  # pragma: no branch
+                if caller_enabled and func and lineno:  # pragma: no branch
                     event_dict["caller"] = f"{func}:{lineno}"
             else:
                 event_dict["logger"] = "unknown"
@@ -102,6 +102,8 @@ def _add_error_info(
     exc_info = event_dict.pop("exc_info", None)
     if exc_info is True:
         exc_info = sys.exc_info()
+    elif isinstance(exc_info, BaseException):
+        exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
     if exc_info and exc_info[0] is not None:
         exc_type, exc_value, exc_tb = exc_info
         error = ErrorDict(
@@ -277,7 +279,7 @@ def configure(config: LogConfig | None = None) -> None:
         wrapper_class=structlog.make_filtering_bound_logger(log_level),
         context_class=dict,
         logger_factory=logger_factory,
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=False,
     )
 
     # Standard library records render through the same writers, so a

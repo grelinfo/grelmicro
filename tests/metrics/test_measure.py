@@ -264,6 +264,19 @@ def test_an_explicit_name_the_sdk_refuses_does_not_raise(
     assert metrics_reader.points("orders/sec.calls")
 
 
+def test_a_name_at_the_length_limit_does_not_raise(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """The suffixed names stay within the limit, so the call returns."""
+
+    @measure(name="a" * 255, record_in_flight=True)
+    def charge() -> int:
+        return 1
+
+    assert charge() == 1
+    assert metrics_reader.points("a" * 246 + ".duration")
+
+
 async def test_measuring_an_async_callable_object_times_the_body(
     metrics_reader: MetricsHarness,
 ) -> None:

@@ -244,6 +244,17 @@ async def test_from_client_owns_when_requested(tmp_path: Path) -> None:
         _ = provider.client
 
 
+async def test_an_owned_client_cannot_be_reopened(tmp_path: Path) -> None:
+    """Entering again after the owned client closed raises, never reconnects."""
+    conn = await aiosqlite.connect(tmp_path / "owned.db", isolation_level=None)
+    provider = SQLiteProvider.from_client(conn, own=True)
+    async with provider:
+        pass
+
+    with pytest.raises(OutOfContextError, match="from_client"):
+        await provider.__aenter__()
+
+
 async def test_check_runs_select_one(tmp_path: Path) -> None:
     """`check` runs `SELECT 1` on the connection and returns None."""
     provider = SQLiteProvider(tmp_path / "check.db")

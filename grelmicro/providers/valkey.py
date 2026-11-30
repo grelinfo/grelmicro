@@ -22,8 +22,6 @@ from grelmicro.providers.redis import (
 from grelmicro.types import SecretUrl
 
 if TYPE_CHECKING:
-    from types import TracebackType
-
     from pydantic import RedisDsn
 
     from grelmicro.cache.redis import RedisCacheAdapter
@@ -414,14 +412,3 @@ class ValkeyProvider(RedisProvider):
         """Open the provider. The client is already constructed eagerly."""
         self._entered += 1
         return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Close the client when the provider owns it."""
-        self._entered -= 1
-        if self._own:
-            await self._client.aclose()

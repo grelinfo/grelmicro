@@ -240,6 +240,22 @@ class TestFromConfig:
 
         assert provider.url == "valkey://cfg_host:6379/0"
 
+    async def test_sentinel_provider_closes_sentinels_on_exit(self) -> None:
+        """An owned Sentinel provider closes every Sentinel connection."""
+        provider = ValkeyProvider.sentinel(
+            sentinels=[("a", 26379), ("b", 26379)], service_name="svc"
+        )
+        provider._client = MagicMock(aclose=AsyncMock())
+        sentinel_mocks = [MagicMock(aclose=AsyncMock()) for _ in range(2)]
+        provider._sentinel = MagicMock(sentinels=sentinel_mocks)
+
+        async with provider:
+            pass
+
+        provider._client.aclose.assert_awaited_once()
+        for sentinel in sentinel_mocks:
+            sentinel.aclose.assert_awaited_once()
+
     def test_a_redis_config_refuses_a_valkey_url(self) -> None:
         """`RedisConfig` keeps the Redis schemes, so `ValkeyConfig` exists."""
         with pytest.raises(ValidationError):

@@ -262,12 +262,14 @@ def test_cluster_single_key_store_takes_no_tag(
     assert found == _under(f"{provider_prefix}{segment}", bare)
 
 
-@pytest.mark.parametrize("own", ["{open", "{}", "}", "a}b", "x{y"])
+@pytest.mark.parametrize(
+    "own", ["{open", "{}", "}", "a}b", "x{y", "{}{app}", "x{}{a}"]
+)
 @pytest.mark.parametrize("store", MULTI_KEY)
 def test_cluster_store_refuses_a_brace_that_opens_no_tag(
     store: str, own: str
 ) -> None:
-    """A store prefix with braces but no `{name}` is refused, as before."""
+    """A store prefix whose first brace opens no `{name}` is refused."""
     # Act & Assert
     with pytest.raises(SettingsValidationError, match="hash tag"):
         _keys(store, RedisProvider(CLUSTER), own)
@@ -291,12 +293,12 @@ def test_provider_refuses_a_brace_that_opens_no_tag(
 @pytest.mark.parametrize("store", MULTI_KEY)
 @pytest.mark.parametrize(
     "own",
-    ["{app}", "{a}b}", "}{a}", "{a{b}", "{}{app}", "x{}{a}", "{a}{b", "a}{b}"],
+    ["{app}", "{a}b}", "}{a}", "{a{b}", "{a}{b", "a}{b}"],
 )
 def test_cluster_store_keeps_every_prefix_it_accepted_before(
     store: str, own: str
 ) -> None:
-    """A store prefix with a `{name}` anywhere is still used as given."""
+    """A store prefix whose first brace opens a `{name}` is used as given."""
     # Act
     found = _keys(store, RedisProvider(CLUSTER), own)
 

@@ -229,6 +229,9 @@ class SQLiteProvider(Provider):
     and the synchronous mode from `SQLITE_SYNCHRONOUS`.
     """
 
+    _from_client = False
+    """Whether the connection came from `from_client`."""
+
     short_name: ClassVar[str] = "sqlite"
 
     def __init__(
@@ -366,6 +369,7 @@ class SQLiteProvider(Provider):
         self._conn = client
         self._lock = asyncio.Lock()
         self._own = own
+        self._from_client = True
         return self
 
     @property
@@ -500,6 +504,13 @@ class SQLiteProvider(Provider):
     async def __aenter__(self) -> Self:
         """Open the connection when the provider owns it."""
         if self._conn is None:
+            if self._from_client:
+                msg = (
+                    "SQLiteProvider: the client given to from_client() was closed when "
+                    "the provider exited, so it cannot be opened again. Build a "
+                    "new provider from a new client."
+                )
+                raise OutOfContextError(msg)
             conn = await aiosqlite.connect(self._path, isolation_level=None)
             try:
                 # The busy timeout comes first, so every later write waits for

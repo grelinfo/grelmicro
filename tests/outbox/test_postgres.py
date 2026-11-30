@@ -335,6 +335,20 @@ async def test_listener_open_close_and_wake() -> None:
     pool.release.assert_awaited()
 
 
+async def test_a_cancelled_listener_setup_releases_its_connection() -> None:
+    """A cancel while the listener is added gives the connection back."""
+    adapter, pool = _mock_pool_adapter(auto_migrate=False, notify=True)
+    conn = MagicMock()
+    conn.add_listener = AsyncMock(side_effect=asyncio.CancelledError)
+    pool.acquire = AsyncMock(return_value=conn)
+    pool.release = AsyncMock()
+
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._open_listener()
+
+    pool.release.assert_awaited_once_with(conn)
+
+
 async def test_wait_notify_polls_when_listener_down(
     clock: VirtualClock,
 ) -> None:
@@ -684,6 +698,62 @@ async def test_postgres_purge_states_filter() -> None:
             # Delivered-only purge leaves the dead row for inspection.
             assert await backend.purge(states=("delivered",)) == 1
             assert await backend.purge(states=("dead",)) == 1
+
+
+@pytest.mark.integration
+async def test_postgres_delay_and_dead_age_follow_the_wall_clock() -> None:
+    """A delay counts from the publish call, and a dead row ages from its death.
+
+    The delay is measured from when `publish` runs, not from the start of
+    the transaction it runs in. A dead row staged long ago is kept by a
+    retention window that started after it was dead-lettered.
+    """
+    from testcontainers.community.postgres import (  # noqa: PLC0415
+        PostgresContainer,
+    )
+
+    with PostgresContainer() as container:
+        port = container.get_exposed_port(5432)
+        provider = PostgresProvider(
+            f"postgresql://test:test@localhost:{port}/test"
+        )
+        async with (
+            provider,
+            PostgresOutboxAdapter(provider=provider, notify=False) as backend,
+        ):
+            async with provider.client.acquire() as conn, conn.transaction():
+                await conn.execute("SELECT pg_sleep(1)")
+                record = OutboxRecord(
+                    id=uuid7(),
+                    topic="job",
+                    payload={},
+                    available_at=datetime.now(UTC) + timedelta(seconds=2),
+                )
+                await backend.enqueue(conn, record)
+            gap = await provider.client.fetchval(
+                "SELECT EXTRACT(EPOCH FROM available_at - created_at) "
+                "FROM grelmicro_outbox WHERE id = $1",
+                record.id,
+            )
+            assert gap > 2.5  # noqa: PLR2004
+
+            await provider.client.execute(
+                "UPDATE grelmicro_outbox SET available_at = NOW(), "
+                "created_at = NOW() - INTERVAL '2 days' WHERE id = $1",
+                record.id,
+            )
+            (claimed,) = await backend.claim(
+                topics=["job"], limit=10, lease=timedelta(seconds=30)
+            )
+            await backend.reschedule(
+                message_id=claimed.id,
+                attempts=claimed.attempts,
+                delay=0,
+                error="boom",
+                dead=True,
+            )
+
+            assert await backend.purge(older_than=timedelta(days=1)) == 0
 
 
 @pytest.mark.integration

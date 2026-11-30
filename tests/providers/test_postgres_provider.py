@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from grelmicro import Grelmicro
 from grelmicro.cache.postgres import PostgresCacheAdapter
 from grelmicro.coordination.postgres import PostgresLockAdapter
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
 from grelmicro.providers.postgres import (
     PostgresConfig,
@@ -210,6 +210,22 @@ class TestConstruction:
 
         assert ":1234" in PostgresProvider().url
 
+    def test_kwargs_beside_an_env_host_win_over_the_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A database, port or user passed without `host` is still applied."""
+        monkeypatch.delenv("POSTGRES_URL", raising=False)
+        monkeypatch.delenv("POSTGRES_DB", raising=False)
+        monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
+        monkeypatch.setenv("POSTGRES_HOST", "db")
+        monkeypatch.setenv("POSTGRES_PORT", "1111")
+        monkeypatch.setenv("POSTGRES_USER", "env_user")
+        monkeypatch.setenv("POSTGRES_DATABASE", "production")
+
+        provider = PostgresProvider(database="tenant", port=2222, user="me")
+
+        assert provider.url == "postgresql://me@db:2222/tenant"
+
     @pytest.mark.parametrize(
         ("environs", "expected_db"),
         [
@@ -325,6 +341,17 @@ class TestFromClient:
 
         pool.close.assert_awaited_once()
 
+    async def test_an_owned_pool_cannot_be_reopened(self) -> None:
+        """Entering again after the owned pool closed raises."""
+        pool = MagicMock()
+        pool.close = AsyncMock()
+        provider = PostgresProvider.from_client(pool, own=True)
+        async with provider:
+            pass
+
+        with pytest.raises(OutOfContextError, match="from_client"):
+            await provider.__aenter__()
+
 
 @requires_sqlalchemy
 class TestFromEngine:
@@ -374,6 +401,18 @@ class TestFromEngine:
         engine: Any = create_async_engine("sqlite+aiosqlite://")
 
         with pytest.raises(SettingsValidationError, match="backend should be"):
+            PostgresProvider.from_engine(engine)
+
+    @pytest.mark.parametrize("pool_name", ["StaticPool", "AssertionPool"])
+    def test_a_single_connection_pool_is_refused(self, pool_name: str) -> None:
+        """A pool that hands out one shared connection is refused up front."""
+        import sqlalchemy.pool  # noqa: PLC0415
+
+        engine = create_async_engine(
+            ASYNCPG_URL, poolclass=getattr(sqlalchemy.pool, pool_name)
+        )
+
+        with pytest.raises(SettingsValidationError, match="same connection"):
             PostgresProvider.from_engine(engine)
 
     def test_refusal_never_quotes_the_url(self) -> None:
@@ -1088,21 +1127,17 @@ class TestFromEngineAgainstPostgres:
     async def test_a_static_pool_engine_is_refused(
         self, engine: AsyncEngine
     ) -> None:
-        """`StaticPool` shares one connection, so two checkouts collide."""
+        """`StaticPool` shares one connection, so it is refused up front."""
         from sqlalchemy.pool import StaticPool  # noqa: PLC0415
 
         static = create_async_engine(
             engine.url.render_as_string(hide_password=False),
             poolclass=StaticPool,
         )
-        provider = PostgresProvider.from_engine(static)
 
         try:
-            async with provider:
-                await provider.check()
-                async with provider.client.acquire():
-                    with pytest.raises(SettingsValidationError, match="two"):
-                        await provider.client.acquire().__aenter__()
+            with pytest.raises(SettingsValidationError, match="same"):
+                PostgresProvider.from_engine(static)
         finally:
             await static.dispose()
 
@@ -1341,6 +1376,34 @@ class TestEnginePool:
 
         with pytest.raises(InterfaceError, match="pool is closed"):
             await pool.checkout()
+
+    async def test_a_cancelled_shutdown_still_disposes_the_engine(
+        self,
+    ) -> None:
+        """A cancel while a held connection is dropped still disposes."""
+        pool, engine = self.make()
+        await pool.acquire()
+        held = engine.connections[0]
+        dropping = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def slow_invalidate() -> None:
+            dropping.set()
+            await finish.wait()
+            held.invalidated = True
+
+        held.invalidate = slow_invalidate  # ty: ignore[invalid-assignment]
+        shutdown = asyncio.create_task(pool.shutdown(dispose=True))
+        await dropping.wait()
+        shutdown.cancel()
+        await asyncio.sleep(0)
+        finish.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+
+        assert held.invalidated
+        assert engine.disposed
 
     async def test_release_all_survives_one_failure(self) -> None:
         """One connection that will not reset never strands the others."""

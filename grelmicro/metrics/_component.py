@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -178,6 +179,7 @@ class Metrics:
         self._entered: bool = False
         self._provider: Any = None
         self._prior_provider: Any = None
+        self._prior_proxy_target: Any = None
         self._prometheus_registry: Any = None
         self._meters: dict[str, Meter] = {}
 
@@ -417,6 +419,12 @@ class Metrics:
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
+        # Instruments a library created before the provider was installed
+        # are proxies, and they record only once bound to a real provider.
+        proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+        if proxy is not None:  # pragma: no branch
+            self._prior_proxy_target = proxy._real_meter_provider  # noqa: SLF001
+            proxy.on_set_meter_provider(self._provider)
         _hub.activate(self)
         return self
 
@@ -459,6 +467,8 @@ class Metrics:
         finally:
             _hub.deactivate(self)
             otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
+            _restore_proxy(otel_internal, self._prior_proxy_target)
+            self._prior_proxy_target = None
             self._entered = False
             self._resolved = None
             self._provider = None
@@ -466,6 +476,22 @@ class Metrics:
             self._prometheus_registry = None
             self._meters = {}
         return None
+
+
+def _restore_proxy(otel_internal: Any, target: Any) -> None:  # noqa: ANN401
+    """Point the OTel proxy meter provider back at `target`.
+
+    With no earlier target, the proxy hands out proxy meters again, so a
+    later `Metrics` binds them.
+    """
+    proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+    if proxy is None:  # pragma: no cover
+        return
+    if target is not None:
+        proxy.on_set_meter_provider(target)
+        return
+    with proxy._lock:  # noqa: SLF001
+        proxy._real_meter_provider = None  # noqa: SLF001
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109
@@ -478,8 +504,13 @@ async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, A
     timeout shutdown call cannot block the asyncio loop's default-
     executor teardown or process exit.
     """
-    done = threading.Event()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
     captured: list[Exception] = []
+
+    def _resolve() -> None:
+        if not done.done():  # pragma: no branch
+            done.set_result(None)
 
     def _runner() -> None:
         try:
@@ -487,11 +518,17 @@ async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, A
         except Exception as exc:  # noqa: BLE001
             captured.append(exc)
         finally:
-            done.set()
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve)
 
     threading.Thread(target=_runner, daemon=True).start()
-    loop = asyncio.get_running_loop()
-    finished = await loop.run_in_executor(None, done.wait, timeout)
+    try:
+        async with asyncio.timeout(timeout):
+            await done
+    except TimeoutError:
+        finished = False
+    else:
+        finished = True
     if finished and captured:
         _logger.warning(
             "MeterProvider.shutdown raised an exception; metrics may be dropped",
@@ -589,11 +626,16 @@ def _build_prometheus_reader() -> tuple[Any, Any]:
         ) from exc
 
     registry = CollectorRegistry()
-    reader = PrometheusMetricReader()
-    # The reader registers its collector on the default Prometheus registry
-    # by default. Re-register it on a dedicated registry so `/metrics`
-    # exposes only this app's metrics and concurrent apps stay isolated.
-    registry.register(reader._collector)  # noqa: SLF001
+    # The reader registers its collector on the registry it is given, so
+    # `/metrics` exposes only this app's metrics and concurrent apps stay
+    # isolated. A release without the `registry` argument registers on the
+    # default Prometheus registry, and the collector is added to the
+    # dedicated one as well.
+    try:
+        reader = PrometheusMetricReader(registry=registry)
+    except TypeError:  # pragma: no cover
+        reader = PrometheusMetricReader()
+        registry.register(reader._collector)  # noqa: SLF001
     return reader, registry
 
 
@@ -638,17 +680,33 @@ def _exporter_kwargs(config: MetricsConfig) -> dict[str, Any]:
 
     Merges any configured Basic-auth credentials into the headers as an
     `Authorization: Basic` value, so the credentials ride on the exporter
-    rather than the env-parsed `OTEL_EXPORTER_OTLP_HEADERS`.
+    rather than the env-parsed `OTEL_EXPORTER_OTLP_HEADERS`. With no
+    configured headers, the env headers are read first so they are still
+    sent beside it. Header names are lowercase, the only form gRPC
+    metadata accepts.
     """
     kwargs: dict[str, Any] = {}
     if config.endpoint is not None:
         kwargs["endpoint"] = config.endpoint.get_secret_value()
     headers = {
-        name: value.get_secret_value() for name, value in config.headers.items()
+        name.lower(): value.get_secret_value()
+        for name, value in config.headers.items()
     }
     authorization = config.authorization_header
     if authorization is not None:
-        headers["Authorization"] = authorization
+        if not headers:
+            from opentelemetry.util.re import (  # noqa: PLC0415
+                parse_env_headers,
+            )
+
+            headers = dict(
+                parse_env_headers(
+                    os.environ.get("OTEL_EXPORTER_OTLP_METRICS_HEADERS")
+                    or os.environ.get("OTEL_EXPORTER_OTLP_HEADERS", ""),
+                    liberal=True,
+                )
+            )
+        headers["authorization"] = authorization
     if headers:
         kwargs["headers"] = headers
     return kwargs

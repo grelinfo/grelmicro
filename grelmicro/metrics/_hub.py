@@ -68,13 +68,37 @@ def get_instrument(name: str, factory: Any) -> Any:  # noqa: ANN401
     """Return the cached instrument for `name`, creating it via `factory`.
 
     `factory` is a zero-argument callable that builds the instrument. It is
-    invoked at most once per `(name, component lifecycle)`.
+    invoked at most once per `(name, component lifecycle)`. An emit that
+    read the component just before it exited gets an instrument that
+    records nothing, so it never raises into the code that emitted.
     """
     instrument = _instruments.get(name)
     if instrument is None:
-        instrument = factory()
+        try:
+            instrument = factory()
+        except RuntimeError:
+            if _active is not None:
+                raise
+            return _DROPPED
         _instruments[name] = instrument
     return instrument
+
+
+class _DroppedInstrument:
+    """Instrument that records nothing, for an emit after the component exited."""
+
+    def add(self, *_args: object, **_kwargs: object) -> None:
+        """Drop the measurement."""
+
+    def record(self, *_args: object, **_kwargs: object) -> None:
+        """Drop the measurement."""
+
+    def set(self, *_args: object, **_kwargs: object) -> None:
+        """Drop the measurement."""
+
+
+_DROPPED = _DroppedInstrument()
+"""The shared instrument that records nothing."""
 
 
 def observe_with(
