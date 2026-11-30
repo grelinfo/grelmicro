@@ -632,11 +632,17 @@ def _drop_unreferenced_validation_schemas(schema: dict[str, Any]) -> None:
         for name, definition in schemas.items()
         if name not in _FASTAPI_VALIDATION_SCHEMAS
     }
-    # Everything that can point at a candidate without being one: the
-    # operations, the webhooks, and the components that are not candidates.
+    # Everything that can point at a candidate without being one: the whole
+    # document, the candidates' own entries left out.
+    components = schema.get("components", {})
     reachable = referenced(
-        {section: schema.get(section, {}) for section in ("paths", "webhooks")}
-    ) | referenced(elsewhere)
+        {key: value for key, value in schema.items() if key != "components"}
+    ) | referenced(
+        {
+            **{k: v for k, v in components.items() if k != "schemas"},
+            "schemas": elsewhere,
+        }
+    )
     # A surviving model keeps what it points at: `HTTPValidationError`
     # holds a list of `ValidationError`, and an app that references the
     # first itself would otherwise be left with a `$ref` to nothing.

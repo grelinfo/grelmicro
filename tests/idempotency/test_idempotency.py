@@ -278,7 +278,9 @@ class TestFingerprint:
                 ttl: timedelta,
                 tags: Sequence[str] = (),
             ) -> None:
-                if self.fail_fingerprint_writes and key.endswith("\x1ffp"):
+                if self.fail_fingerprint_writes and key.startswith(
+                    f"{_CACHE_PREFIX}:fp\x1f"
+                ):
                     msg = "fingerprint write failed before storage"
                     raise RuntimeError(msg)
                 await super().set(key=key, value=value, ttl=ttl, tags=tags)
@@ -783,6 +785,84 @@ async def test_idempotency_run_waits_out_the_timeout() -> None:
 
     # Assert
     assert result == {"ok": True}
+
+
+async def test_idempotency_run_max_wait_leaves_out_a_slow_store_read() -> None:
+    """`max_wait` bounds the wait for the lock, not the reads of the store."""
+
+    # Arrange
+    class SlowBackend(MemoryCacheAdapter):
+        async def get(self, *, key: str) -> bytes | None:
+            await asyncio.sleep(0.02)
+            return await super().get(key=key)
+
+    cache = TTLCache(ttl=60, backend=SlowBackend(), serializer=JsonSerializer())
+    idem: Idempotency = Idempotency("charge", ttl=60, cache=cache)
+
+    # Act
+    result = await idem.run("key-1", lambda: {"ok": True}, max_wait=0.005)
+
+    # Assert
+    assert result == {"ok": True}
+
+
+async def test_idempotency_run_stores_with_the_ttl_it_started_with() -> None:
+    """A reconfigure during a call leaves the TTL of its stored response alone."""
+
+    # Arrange
+    class RecordingBackend(MemoryCacheAdapter):
+        ttls: list[timedelta]
+
+        async def set(
+            self,
+            *,
+            key: str,
+            value: bytes,
+            ttl: timedelta,
+            tags: Sequence[str] = (),
+        ) -> None:
+            self.ttls.append(ttl)
+            await super().set(key=key, value=value, ttl=ttl, tags=tags)
+
+    backend = RecordingBackend()
+    backend.ttls = []
+    cache = TTLCache(ttl=3600, backend=backend, serializer=JsonSerializer())
+    idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow() -> dict[str, bool]:
+        started.set()
+        await release.wait()
+        return {"ok": True}
+
+    # Act
+    task = asyncio.create_task(idem.run("key-1", slow))
+    await started.wait()
+    await idem.reconfigure(
+        idem.config.model_copy(update={"ttl": timedelta(seconds=60)})
+    )
+    release.set()
+    await task
+
+    # Assert
+    assert backend.ttls == [timedelta(seconds=3600)]
+
+
+async def test_idempotency_fingerprint_never_overwrites_another_keys_response(
+    cache: TTLCache,
+) -> None:
+    """Each key keeps its own response, whatever characters it holds."""
+    # Arrange
+    idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+    await idem.run("k\x1ffp", lambda: 7)
+
+    # Act
+    await idem.run("k", lambda: 1, fingerprint="123")
+    replayed = await idem.run("k\x1ffp", lambda: 0)
+
+    # Assert
+    assert replayed == 7  # noqa: PLR2004
 
 
 class TestSerializerInference:

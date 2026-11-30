@@ -808,22 +808,33 @@ def shadowed_routes(app: Starlette) -> frozenset[tuple[str, str]]:
     parameters avoid the literal paths other routes are declared with, and
     matched as the app's router matches it. When the router serves that
     URL with a route declared before it, the anonymous route is named with
-    its declared path and the method. A route no sample fits, or one whose
-    URL the router routes nowhere, is not named.
+    its declared path and the method. So is one declared after a route of
+    the same path that takes the same method. A route no sample fits, or
+    one whose URL the router routes nowhere, is not named.
 
     Only `grelmicro check`, `micro.describe(app)` and the OpenAPI schema
     read it. Every request is decided by the gate of the route the router
     dispatched it to.
     """
     found: set[tuple[str, str]] = set()
-    for declaration in declarations_of(app):
+    declarations = declarations_of(app)
+    for index, declaration in enumerate(declarations):
         if not declaration.anonymous:
             continue
         sample = _sample_url(declaration.path)
         if sample is None:
             continue
         expected = path_format(declaration.path)
+        earlier = {
+            method
+            for before in declarations[:index]
+            if path_format(before.path) == expected
+            for method in before.methods or ()
+        }
         for method in declaration.methods or ():
+            if method in earlier:
+                found.add((declaration.path, method))
+                continue
             reached = starlette_route(
                 app.router,
                 {"type": "http", "method": method, "headers": []},

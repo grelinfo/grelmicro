@@ -2534,6 +2534,7 @@ async def test_middleware_fingerprint_matches_a_whole_body_hash() -> None:
             _default_storage_key(scope, "key-1"),
             stored,
             hashlib.sha256(b"one two").hexdigest(),
+            idempotency.config.ttl,
         )
         same = await _drive(
             middleware,

@@ -45,6 +45,7 @@ from grelmicro.http._authentication import template_under_root
 from grelmicro.integrations.litestar import (
     Anonymous,
     Authenticated,
+    install_middleware,
     route_declarations,
 )
 from grelmicro.resilience import RateLimiter
@@ -1015,6 +1016,8 @@ class TestAuthenticationInTheApp:
 
         with pytest.raises(TypeError, match="flood="):
             Grelmicro(uses=[ErrorResponses()]).install(app)
+        with pytest.raises(TypeError, match="flood="):
+            install_middleware(app, [])
 
     def test_a_flood_limit_skipped_for_the_app_rate_limit_fails_install(
         self,

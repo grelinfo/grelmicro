@@ -2158,6 +2158,35 @@ def test_fastapi_include_without_match_dispatches_nowhere(
     assert added == {}
 
 
+def test_fastapi_watched_contexts_are_seen_again_after_a_failed_change() -> (
+    None
+):
+    """A list of contexts whose change raised is handed to `changed` again on the next build."""
+    # Arrange
+    from grelmicro.integrations._fastapi_internals import (  # noqa: PLC0415
+        _watched,
+    )
+
+    built: list[Any] = []
+    seen: list[list[Any]] = []
+
+    def changed(found: list[Any]) -> None:
+        seen.append(found)
+        if len(seen) == 1:
+            msg = "refused"
+            raise ValueError(msg)
+
+    watched = _watched(lambda: built, [], changed)
+
+    # Act
+    with pytest.raises(ValueError, match="refused"):
+        watched()
+    watched()
+
+    # Assert
+    assert seen == [built, built]
+
+
 @pytest.mark.parametrize(
     ("reach", "route"), [(False, None), (True, "/items/{n}")]
 )

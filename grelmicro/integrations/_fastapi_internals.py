@@ -282,8 +282,12 @@ def _watched(
         nonlocal last
         found = build()
         if found is not last:
-            last = found
-            changed(found)
+            previous, last = last, found
+            try:
+                changed(found)
+            except BaseException:
+                last = previous
+                raise
         return found
 
     return watched

@@ -60,6 +60,7 @@ from grelmicro import Grelmicro
 from grelmicro.http import RateLimitedRequests
 from grelmicro.integrations._request_telemetry import (
     RequestTelemetry,
+    _url_of,
     known_methods,
 )
 from grelmicro.metrics import Metrics
@@ -1488,3 +1489,65 @@ def _litestar_raw_spans(
 
     anyio.run(run)
     return _server_spans(exporter.get_finished_spans())
+
+
+class _FailingOnStart(SimpleSpanProcessor):
+    """A span processor that raises as a span starts."""
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:  # noqa: ANN401, ARG002
+        msg = "processor failed"
+        raise RuntimeError(msg)
+
+
+def test_request_telemetry_failing_span_start_leaves_no_request_active() -> (
+    None
+):
+    """A request whose span fails to start is no longer counted as active."""
+    # Arrange
+    micro = Grelmicro(uses=[_trace(), _metrics()])
+    app = _starlette_items()
+    micro.install(app)
+    incoming = iter(_BODY)
+
+    async def receive() -> dict[str, Any]:
+        return next(incoming, {"type": "http.disconnect"})
+
+    async def send(_: object) -> None:
+        return None
+
+    active: list[list[str]] = []
+
+    async def run() -> None:
+        async with micro:
+            micro.trace.provider.add_span_processor(
+                _FailingOnStart(InMemorySpanExporter())
+            )
+            with contextlib.suppress(RuntimeError):
+                await app(_scope(), receive, send)
+            active.append(_active_requests(micro))
+
+    # Act
+    anyio.run(run)
+
+    # Assert
+    assert active[0]
+    assert all(series.endswith(" 0.0") for series in active[0])
+
+
+@pytest.mark.parametrize(
+    ("scheme", "port", "url"),
+    [
+        ("https", 443, "https://h/v1/items/7"),
+        ("http", 80, "http://h/v1/items/7"),
+        ("https", 80, "https://h:80/v1/items/7"),
+    ],
+)
+def test_request_telemetry_url_without_host_leaves_out_the_default_port(
+    scheme: str, port: int, url: str
+) -> None:
+    """A request with no `Host` reads its server, without the scheme's default port."""
+    # Act
+    found = _url_of(_scope(scheme=scheme, server=("h", port), headers=[]))
+
+    # Assert
+    assert found == url

@@ -268,6 +268,42 @@ async def test_route_template_fastapi_sub_app_returns_its_route() -> None:
     assert seen == ["/mm/r/{x}"]
 
 
+async def test_route_template_nested_litestar_mounts_returns_every_mount() -> (
+    None
+):
+    """A route of a Litestar app mounted in a mounted Litestar app joins both mounts."""
+    # Arrange
+    seen: Seen = []
+
+    @litestar_get("/items/{item_id:int}")
+    async def item(item_id: Annotated[int, Parameter()]) -> int:
+        return item_id
+
+    inner = Litestar([item], logging_config=None)
+
+    @litestar_asgi("/v1", is_mount=True, copy_scope=False)
+    async def v1(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await inner(scope, receive, send)
+
+    middle = Litestar([v1], logging_config=None)
+
+    @litestar_asgi("/api", is_mount=True, copy_scope=False)
+    async def api(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await middle(scope, receive, send)
+
+    app = Litestar(
+        [api],
+        middleware=[DefineMiddleware(cast("Any", Recorder), seen=seen)],
+        logging_config=None,
+    )
+    micro = Grelmicro()
+    micro.install(app)
+    # Act
+    await drive(micro, app, "/api/v1/items/3", "/api/items/3")
+    # Assert
+    assert seen == ["/api/v1/items/{item_id}", "/api/{path}"]
+
+
 @pytest.mark.parametrize(
     "mounted",
     [
