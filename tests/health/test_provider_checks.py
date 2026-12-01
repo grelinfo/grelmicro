@@ -516,6 +516,19 @@ class TestProvidersDefault:
         with pytest.raises(NoActiveAppError):
             await health.__aenter__()
 
+    async def test_a_failed_open_leaves_the_next_run_to_clean_up(self) -> None:
+        """A run after a refused open still drops the checks it added."""
+        health = HealthChecks(cache_ttl=0, provider_checks="require")
+        with pytest.raises(NoActiveAppError):
+            await health.__aenter__()
+        micro = Grelmicro(uses=[FakeProvider("redis"), health])
+
+        async with micro:
+            pass
+        report = await health.run()
+
+        assert report["checks"] == {}
+
     def test_faked_app_warns_nothing(self, tmp_path: Path) -> None:
         """Under `fake()`, an app that borrows a Provider warns nothing."""
         sqlite = SQLiteProvider(path=str(tmp_path / "app.db"))

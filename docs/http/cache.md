@@ -98,6 +98,7 @@ of them is that mistake.
 | A response carrying `Content-Encoding` | compression sits outside this middleware |
 | A `HEAD` response | its body is empty, and would answer the `GET` after it with nothing |
 | A request carrying `Range` | what is stored is the whole resource, not the part asked for |
+| A request carrying `If-Match` or `If-Unmodified-Since` | only the handler can say whether it holds |
 
 A `HEAD` the route answers beside its `GET` reads what the `GET` stored,
 and is answered with the same headers and no body. A `HEAD` route of its own

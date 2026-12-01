@@ -787,17 +787,25 @@ class CachedResponsesMiddleware:
         authentication = _authentication_snapshot(scope)
         declaration: RouteDeclaration | None = scope.get(DECLARATION_KEY)
         if declaration is None:
-            if _carries_credentials(scope) or _asks_for_part(scope):
+            if (
+                _carries_credentials(scope)
+                or _asks_for_part(scope)
+                or _holds_origin_precondition(scope)
+            ):
                 await self.app(scope, receive, send)
                 return
             ttl = state.policies.pattern_ttl(path, config.ttl)
         else:
             shared = declaration.shared and declaration.cache is not False
             if (
-                _carries_cookie(scope)
-                if shared
-                else _carries_credentials(scope)
-            ) or _asks_for_part(scope):
+                (
+                    _carries_cookie(scope)
+                    if shared
+                    else _carries_credentials(scope)
+                )
+                or _asks_for_part(scope)
+                or _holds_origin_precondition(scope)
+            ):
                 await self.app(scope, receive, send)
                 return
             ttl = state.policies.ttl_at(declaration, path, config.ttl)
@@ -937,7 +945,10 @@ class CachedResponsesMiddleware:
             self._settled(task, attempt)
 
         capture = _ResponseCapture(
-            send, max_body_size=state.config.max_body_size, decide=decide
+            send,
+            max_body_size=state.config.max_body_size,
+            decide=decide,
+            passed=lambda: self._passed(storage_key, attempt, decided),
         )
         holder = asyncio.create_task(
             self._folded(storage_key, compute, attempt)
@@ -960,6 +971,23 @@ class CachedResponsesMiddleware:
             if not decided.done():
                 decided.set_result(None)
             await self._let_go(holder, attempt)
+
+    def _passed(
+        self,
+        storage_key: str,
+        attempt: _Attempt,
+        decided: asyncio.Future[_Entry | None],
+    ) -> None:
+        """Let go of the key the moment a response starts going out unheld.
+
+        A stream is not kept, so the callers folded on the key run the
+        app themselves rather than wait for the stream to end.
+        """
+        if decided.done():
+            return
+        attempt.returned = True
+        self._remember_unstorable(storage_key)
+        decided.set_result(None)
 
     async def _let_go(
         self, holder: asyncio.Task[_Entry], attempt: _Attempt
@@ -1307,16 +1335,19 @@ class _ResponseCapture:
         *,
         max_body_size: int,
         decide: Callable[[], Awaitable[None]] | None = None,
+        passed: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the capture around the downstream `send`.
 
         `decide` answers a response held in one piece, the moment its
         last body message arrives. Without it, that response is sent as
-        it was held.
+        it was held. `passed` is called once, the moment the response
+        starts going out unheld.
         """
         self._send = send
         self._max_body_size = max_body_size
         self._decide = decide
+        self._passed = passed
         self.start: Message | None = None
         self.released = False
         self.complete = False
@@ -1334,6 +1365,7 @@ class _ResponseCapture:
             await self._send(message)
             return
         if message["type"] == "http.response.start":
+            message.setdefault("headers", [])
             self.start = message
             if message.get("trailers"):
                 await self.release()
@@ -1380,6 +1412,8 @@ class _ResponseCapture:
         if self.released:
             return
         self.released = True
+        if not complete and self._passed is not None:
+            self._passed()
         if self.start is None:
             return
         await self._send(self.start)
@@ -1463,7 +1497,7 @@ def _named_freshness(directives: set[str]) -> float | None:
             if not directive.startswith(f"{name}="):
                 continue
             try:
-                seconds = float(directive.split("=", 1)[1])
+                seconds = float(directive.split("=", 1)[1].strip('"'))
             except ValueError:
                 continue
             if name == "s-maxage":
@@ -1482,6 +1516,20 @@ def _asks_for_part(scope: Scope) -> bool:
     """
     return any(
         name.lower() == _PARTIAL_REQUEST_HEADER for name, _ in scope["headers"]
+    )
+
+
+_ORIGIN_PRECONDITIONS = frozenset({b"if-match", b"if-unmodified-since"})
+"""Request preconditions only the origin server can evaluate."""
+
+
+def _holds_origin_precondition(scope: Scope) -> bool:
+    """Return whether the request carries a precondition for the origin.
+
+    A cache answering it from a stored response would skip the check.
+    """
+    return any(
+        name.lower() in _ORIGIN_PRECONDITIONS for name, _ in scope["headers"]
     )
 
 

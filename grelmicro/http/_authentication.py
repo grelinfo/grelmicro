@@ -205,7 +205,8 @@ def template_under_root(template: str, scope: Scope) -> str:
     starts with goes on, and one a proxy stripped from it stays off.
     """
     root = scope.get("root_path", "").rstrip("/")
-    if root and arrived_path(scope).startswith(root):
+    arrived = arrived_path(scope)
+    if root and (arrived == root or arrived.startswith(f"{root}/")):
         return f"{root}{template}"
     return template
 
@@ -528,9 +529,8 @@ def document_operations(
             )
     if metadata_path is not None:
         paths = schema["paths"] = schema.get("paths") or {}
-        paths.setdefault(
-            metadata_path, {"get": copy.deepcopy(_METADATA_OPERATION)}
-        )
+        item = paths.setdefault(metadata_path, {})
+        item["get"] = copy.deepcopy(_METADATA_OPERATION)
 
 
 def _require_scheme(

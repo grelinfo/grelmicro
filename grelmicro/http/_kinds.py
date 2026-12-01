@@ -532,6 +532,8 @@ def retry_after_seconds(value: object) -> str | None:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
     if not isfinite(value) or value <= 0:
         # RFC 9110 defines the header as `1*DIGIT`, and a delay already
         # past says "retry now", which is the opposite of a refusal.

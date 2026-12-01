@@ -6,6 +6,7 @@ thing about the same app whichever framework built it.
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 from grelmicro._paths import path_format
@@ -210,7 +211,7 @@ def add_parameter(
     ):
         return
     # A copy per operation, so post-processing one never edits the rest.
-    operation.setdefault("parameters", []).append(dict(parameter))
+    operation.setdefault("parameters", []).append(copy.deepcopy(parameter))
 
 
 def mark_required(operation: dict[str, Any], name: str, note: str) -> None:

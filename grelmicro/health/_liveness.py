@@ -30,6 +30,9 @@ logger = getLogger("grelmicro.health")
 _EXIT_CODE = 70
 """The exit code of a worker whose event loop stalled (`EX_SOFTWARE`)."""
 
+_REPORT_SECONDS = 5.0
+"""Seconds the watchdog gives its stall report before it exits anyway."""
+
 
 class Liveness(BaseModel, frozen=True, extra="forbid"):
     """When a worker counts as stuck, and exits so it is replaced.
@@ -104,7 +107,8 @@ class Watchdog:
     It posts a callback to the loop every tick, a quarter of
     `stall_timeout` capped at one second, and exits once none has run for
     `stall_timeout` seconds. The loop thread's stack is logged first, so the
-    log says where the loop was stuck. It pauses while `watching` reads
+    log says where the loop was stuck. A log that blocks delays the exit by
+    five seconds at most. It pauses while `watching` reads
     false or the loop is not running, stopped between two runs, and resumes
     when both change back.
     """
@@ -150,6 +154,7 @@ class Watchdog:
                 return
             stalled = time.monotonic() - self._last_beat
             if stalled > self._stall_timeout:
+                _exit_after(_REPORT_SECONDS)
                 self._report(stalled)
                 _exit_process()
                 return

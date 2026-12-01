@@ -1157,6 +1157,35 @@ class _ClosedReader:
         return b""
 
 
+class _IdleReader:
+    """A reader whose caller connected and never sent a byte."""
+
+    async def readuntil(self, _separator: bytes) -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
+    async def read(self, _count: int) -> bytes:
+        return b""
+
+
+async def test_a_connection_starting_after_shutdown_began_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handler that starts once the drain is done waits no longer than it."""
+    monkeypatch.setattr(server_module, "_CLOSE_SECONDS", 0.05)
+    server = OpsServer(shutdown_timeout=0.1, request_timeout=10)
+    await server.__aexit__(None, None, None)
+
+    handling = asyncio.create_task(
+        server._handle(
+            cast("asyncio.StreamReader", _IdleReader()),
+            cast("asyncio.StreamWriter", _StalledWriter()),
+        )
+    )
+
+    await asyncio.wait_for(handling, timeout=2)
+
+
 async def test_a_close_that_cannot_flush_is_aborted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

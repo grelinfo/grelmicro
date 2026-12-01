@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -162,7 +162,9 @@ def _entries(occurrence: Occurrence) -> list[object]:
     entries = occurrence.extensions.get("errors")
     if not entries:
         return []
-    if isinstance(entries, (str, bytes)) or not isinstance(entries, Iterable):
+    if isinstance(entries, (str, bytes, Mapping)) or not isinstance(
+        entries, Iterable
+    ):
         # `errors` carries whatever a handler put in a non-mapping `detail`,
         # which is not always a list of field errors.
         return [entries]
@@ -179,9 +181,9 @@ def _entry(entry: object) -> str:
     if not isinstance(entry, dict):
         return str(entry)
     where = entry.get("loc") or ()
-    if isinstance(where, (str, bytes)):
+    if isinstance(where, (str, bytes)) or not isinstance(where, Iterable):
         # A caller's own `errors` entry may name one place as a plain
-        # string, and iterating that yields its characters.
+        # string or a number, and iterating a string yields its characters.
         where = [where]
     location = ".".join(str(part) for part in where)
     message = str(entry.get("msg", "")) or str(

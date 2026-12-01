@@ -254,6 +254,8 @@ def test_the_component_publishes_the_shape_it_answers_in() -> None:
         ({"errors": "oops"}, "oops"),
         ([{"field": "amount"}], "{'field': 'amount'}"),
         ([{"loc": ["body", "amount"], "msg": "nope"}], "body.amount: nope"),
+        ([{"loc": 42, "msg": "nope"}], "42: nope"),
+        ({"errors": {"loc": ["amount"], "msg": "nope"}}, "amount: nope"),
     ],
 )
 def test_any_structured_detail_renders_in_tmf(

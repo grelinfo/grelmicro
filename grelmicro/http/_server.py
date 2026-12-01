@@ -409,6 +409,8 @@ class OpsServer:
         self._paths: tuple[str, ...] = ()
         self._starting: frozenset[str] = frozenset()
         self._active = 0
+        self._closing = False
+        """Whether shutdown began, which bounds a connection by its grace."""
 
     @property
     def name(self) -> str:
@@ -461,6 +463,7 @@ class OpsServer:
             raise OpsServerError(msg) from exc
         self._check_has_something_to_serve(micro)
         self._micro = micro
+        self._closing = False
         try:
             self._server = await asyncio.start_server(
                 self._handle,
@@ -489,6 +492,7 @@ class OpsServer:
         tb: TracebackType | None,
     ) -> None:
         """Stop accepting, let in-flight requests finish, then close."""
+        self._closing = True
         if self._server is not None:
             # Closed, then drained, then awaited: `wait_closed` waits for
             # the handlers too, so awaiting it first would hold the app
@@ -609,8 +613,15 @@ class OpsServer:
         # newest caller rather than the probe that has waited longest.
         admitted = self._active <= self._config.max_connections
         answer = _Answer(writer)
+        # A connection accepted as shutdown began can start after the
+        # drain looked, so it gets the shutdown grace and no more.
+        limit = (
+            self._config.shutdown_timeout
+            if self._closing
+            else self._config.request_timeout
+        )
         try:
-            async with asyncio.timeout(self._config.request_timeout):
+            async with asyncio.timeout(limit):
                 await self._serve(reader, answer, admitted=admitted)
         except _RefuseRequest as refusal:
             answer.status = refusal.status

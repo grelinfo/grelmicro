@@ -684,6 +684,22 @@ def test_a_retry_after_that_is_not_a_number_carries_no_header() -> None:
     )
 
 
+def test_a_retry_after_too_large_for_a_float_still_renders() -> None:
+    """A whole number of seconds is rendered as it is, however large."""
+    # Arrange
+    wait = 10**400
+
+    # Act
+    rendered = retry_after_of(
+        ProblemDetail(
+            title="t", status=HTTP_429_TOO_MANY_REQUESTS, retry_after=wait
+        )
+    )
+
+    # Assert
+    assert rendered == str(wait)
+
+
 def test_both_lock_refusals_share_a_type_and_differ_in_detail() -> None:
     """A client branches on the fact they share, and reads which happened.
 

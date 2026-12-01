@@ -591,6 +591,39 @@ def test_a_websocket_scope_passes_through() -> None:
     assert seen == ["websocket"]
 
 
+def test_a_start_message_without_headers_still_states_the_quota() -> None:
+    """The headers of a start message are optional in ASGI."""
+    # Arrange
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401, ARG001
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def receive() -> MutableMapping[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    middleware = RateLimitMiddleware(
+        app, limiters=[_limiter("api", 10)], key=lambda _scope: "one"
+    )
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/read",
+        "headers": [],
+        "query_string": b"",
+    }
+
+    # Act
+    anyio.run(middleware, scope, receive, send)
+
+    # Assert
+    assert b"ratelimit" in dict(sent[0]["headers"])
+
+
 # --- Added by hand ---
 
 

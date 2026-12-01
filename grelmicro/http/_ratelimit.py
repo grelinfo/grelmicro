@@ -768,7 +768,8 @@ def _stating(
         if message["type"] == "http.response.start":
             # Read here rather than at wrap time: the routes ran since.
             message["headers"] = _merged(
-                message["headers"], _combined(_stated_on(scope), ours)
+                message.get("headers", []),
+                _combined(_stated_on(scope), ours),
             )
         await send(message)
 

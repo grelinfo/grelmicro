@@ -70,7 +70,9 @@ _NAME_MAX_LEN = 64
 
 def _valid_name(name: str) -> bool:
     """Return whether `name` is a valid check name."""
-    return len(name) <= _NAME_MAX_LEN and _NAME_PATTERN.match(name) is not None
+    return (
+        len(name) <= _NAME_MAX_LEN and _NAME_PATTERN.fullmatch(name) is not None
+    )
 
 
 _NOT_SECONDS = "timeout must be a number of seconds"
@@ -154,6 +156,15 @@ class HealthChecksConfig(BaseModel, frozen=True, extra="forbid"):
 
 
 @dataclass(slots=True)
+class _Flight:
+    """One run of a check that concurrent callers wait on."""
+
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    result: CheckResult | None = None
+    """What the run returned, or `None` when it ended without a result."""
+
+
+@dataclass(slots=True)
 class _Entry:
     """Registered check with its metadata and per-check cache slot."""
 
@@ -165,23 +176,40 @@ class _Entry:
     cached_result: CheckResult | None = None
     cached_at: int = 0
     """When `cached_result` was stored, in monotonic nanoseconds."""
-    inflight: asyncio.Event | None = field(default=None)
+    inflight: _Flight | None = field(default=None)
 
 
 def _normalize(func: HealthCheckFunc) -> AsyncHealthCheckFunc:
     """Return an async callable. Sync funcs are wrapped via ``to_thread``.
 
     The sync/async decision is made once at registration, not per call.
+    A sync call that outlives its timeout keeps its thread, and the
+    next calls wait on that same call instead of starting another one.
     """
     if is_async_callable(func):
         return cast("AsyncHealthCheckFunc", func)
 
     sync_func = cast("Callable[[], HealthDetails | None]", func)
+    running: asyncio.Task[HealthDetails | None] | None = None
 
     async def _async_wrapper() -> HealthDetails | None:
-        return await asyncio.to_thread(sync_func)
+        nonlocal running
+        if (
+            running is None
+            or running.done()
+            or running.get_loop() is not asyncio.get_running_loop()
+        ):
+            running = asyncio.create_task(asyncio.to_thread(sync_func))
+            running.add_done_callback(_retrieve)
+        return await asyncio.shield(running)
 
     return _async_wrapper
+
+
+def _retrieve(task: asyncio.Task[HealthDetails | None]) -> None:
+    """Mark the outcome of a sync call as read, whether or not anyone waited."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _left_closed_by_fake(func: object) -> bool:
@@ -424,6 +452,8 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
         self._depth = 0
         """How many open scopes hold these checks, so only the last one
         to close drops what `provider_checks` added."""
+        self._lifecycle_lock = asyncio.Lock()
+        """Keeps an open from running while the last close is under way."""
 
     @property
     def name(self) -> str:
@@ -457,13 +487,14 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
             NoActiveAppError: If `provider_checks` is `"require"` and no app
                 is active.
         """
-        self._depth += 1
-        if self._provider_checks in ("report", "require"):
-            self._register_active_providers(
-                critical=self._provider_checks == "require"
-            )
-        if self._depth == 1 and self._liveness is not None:
-            self._start_liveness(self._liveness)
+        async with self._lifecycle_lock:
+            if self._provider_checks in ("report", "require"):
+                self._register_active_providers(
+                    critical=self._provider_checks == "require"
+                )
+            self._depth += 1
+            if self._depth == 1 and self._liveness is not None:
+                self._start_liveness(self._liveness)
         return self
 
     async def __aexit__(
@@ -477,15 +508,16 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
         Drops the checks `provider_checks` registered, so the next run checks the
         Providers that run opens rather than the ones this run had.
         """
-        self._depth -= 1
-        if self._depth > 0:
-            return
-        try:
-            await self._stop_liveness()
-        finally:
-            for check_name in self._auto_registered:
-                self._entries.pop(check_name, None)
-            self._auto_registered.clear()
+        async with self._lifecycle_lock:
+            self._depth -= 1
+            if self._depth > 0:
+                return
+            try:
+                await self._stop_liveness()
+            finally:
+                for check_name in self._auto_registered:
+                    self._entries.pop(check_name, None)
+                self._auto_registered.clear()
 
     def add(
         self,
@@ -890,8 +922,8 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
             "worker so it is replaced.",
             exc_info=exc,
         )
-        _liveness._stop_process()  # noqa: SLF001
         _liveness._exit_after(liveness.shutdown_timeout)  # noqa: SLF001
+        _liveness._stop_process()  # noqa: SLF001
 
     async def _stop_liveness(self) -> None:
         """Stop the liveness task and the watchdog."""
@@ -941,8 +973,8 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
                 self._liveness_failures,
                 ", ".join(failed),
             )
-            _liveness._stop_process()  # noqa: SLF001
             _liveness._exit_after(liveness.shutdown_timeout)  # noqa: SLF001
+            _liveness._stop_process()  # noqa: SLF001
             return
 
     async def _get_or_run(
@@ -951,8 +983,8 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
         """Return a cached or freshly computed result for one check.
 
         Serves a cached result until it is ``cache_ttl`` nanoseconds old,
-        and serializes concurrent calls via a
-        shared ``asyncio.Event``. If the single-flight leader is
+        and serializes concurrent calls via a shared flight, whose result
+        every caller that waited on it takes, even with no cache. If the single-flight leader is
         cancelled before it produces a result, waiters take the lead
         themselves instead of failing. The caller captures
         ``cache_ttl`` from a snapshot at the start of the round so a
@@ -969,21 +1001,25 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
             ):
                 return entry.cached_result
 
-            if entry.inflight is not None:
-                await entry.inflight.wait()
+            flight = entry.inflight
+            if flight is not None:
+                await flight.done.wait()
+                if flight.result is not None:
+                    return flight.result
                 # Leader may have been cancelled before writing a result: loop.
                 continue
 
-            event = asyncio.Event()
-            entry.inflight = event
+            flight = _Flight()
+            entry.inflight = flight
             try:
                 result = await _run_check(entry)
                 entry.cached_result = result
                 entry.cached_at = monotonic_ns()
+                flight.result = result
                 return result
             finally:
                 entry.inflight = None
-                event.set()
+                flight.done.set()
 
     @staticmethod
     def _aggregate_status(results: Iterable[CheckResult]) -> HealthStatus:
@@ -1034,12 +1070,27 @@ async def _run_check_inner(entry: _Entry) -> CheckResult:
     """Execute a single health check function, returning a CheckResult.
 
     ``entry.func`` is always async (sync checks were wrapped at
-    registration). No per-call branching.
+    registration). No per-call branching. A `CancelledError` the check
+    raises while this task is not being cancelled is a failed check.
     """
     try:
         try:
             async with asyncio.timeout(entry.timeout) as cm:
                 result: HealthDetails | None = await entry.func()
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            logger.exception(
+                "Health check '%s' raised unexpectedly",
+                entry.name,
+            )
+            return CheckResult(
+                status=HealthStatus.ERROR,
+                critical=entry.critical,
+                error=f"{type(exc).__name__}: {exc}",
+                details=None,
+            )
         except TimeoutError:
             if not cm.expired():
                 # User code raised TimeoutError, not the configured timeout.
