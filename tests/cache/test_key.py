@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 
-from pydantic import SecretBytes, SecretStr
+from pydantic import Secret, SecretBytes, SecretStr
 
 from grelmicro.cache._key import make_cache_key
 
@@ -102,6 +102,13 @@ def test_different_secret_strings_get_different_keys() -> None:
     """Two `SecretStr` values with different contents never share a key."""
     first = make_cache_key(_func, (SecretStr("alpha"),), {})
     second = make_cache_key(_func, (SecretStr("beta"),), {})
+    assert first != second
+
+
+def test_different_secret_numbers_get_different_keys() -> None:
+    """Two `Secret[int]` values with different contents never share a key."""
+    first = make_cache_key(_func, (Secret[int](1),), {})
+    second = make_cache_key(_func, (Secret[int](2),), {})
     assert first != second
 
 

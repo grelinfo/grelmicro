@@ -121,6 +121,20 @@ async def test_aenter_closes_an_owned_provider_when_schema_setup_fails(
         _ = cache.provider.client
 
 
+async def test_aenter_leaves_a_given_provider_open_when_schema_setup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing schema setup leaves open a provider the caller passed in."""
+    async with SQLiteProvider(str(tmp_path / "given.db")) as provider:
+        cache = SQLiteCacheAdapter(provider=provider)
+        monkeypatch.setattr(cache, "_SQL_CREATE_TABLE", "NOT VALID SQL;")
+
+        with pytest.raises(Exception, match="syntax error"):
+            await cache.__aenter__()
+
+        assert provider.client is not None
+
+
 async def test_auto_migrate_false_skips_schema(tmp_path: Path) -> None:
     """`auto_migrate=False` leaves the schema to the caller."""
     path = tmp_path / "no_migrate.db"
