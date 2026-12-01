@@ -253,25 +253,29 @@ async def test_metrics_shutdown_timeout_logs_warning(
     )
 
 
-async def test_shutdown_wait_does_not_queue_behind_a_busy_executor() -> None:
+def test_shutdown_wait_does_not_queue_behind_a_busy_executor() -> None:
     """The shutdown bound holds while the default executor is busy."""
     import asyncio  # noqa: PLC0415
     import threading  # noqa: PLC0415
     import time  # noqa: PLC0415
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    loop = asyncio.get_running_loop()
-    executor = ThreadPoolExecutor(max_workers=1)
-    loop.set_default_executor(executor)
-    release = threading.Event()
-    busy = loop.run_in_executor(None, release.wait, 5.0)
-    try:
-        start = time.monotonic()
-        finished = await _run_with_timeout(lambda: None, 2.0)
-        elapsed = time.monotonic() - start
-    finally:
-        release.set()
-        await busy
+    async def scenario() -> tuple[bool, float]:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        busy = loop.run_in_executor(None, release.wait, 5.0)
+        try:
+            start = time.monotonic()
+            finished = await _run_with_timeout(lambda: None, 2.0)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+            await busy
+        return finished, elapsed
+
+    finished, elapsed = asyncio.run(scenario())
+
     assert finished is True
     assert elapsed < 1.0
 
