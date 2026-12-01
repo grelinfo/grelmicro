@@ -1392,7 +1392,7 @@ class TestEnginePool:
             await finish.wait()
             held.invalidated = True
 
-        held.invalidate = slow_invalidate  # ty: ignore[invalid-assignment]
+        held.invalidate = slow_invalidate
         shutdown = asyncio.create_task(pool.shutdown(dispose=True))
         await dropping.wait()
         shutdown.cancel()

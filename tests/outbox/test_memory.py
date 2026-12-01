@@ -271,7 +271,7 @@ async def test_a_stored_payload_is_independent_of_the_caller() -> None:
         topics=["job"], limit=10, lease=timedelta(seconds=0)
     )
     first.payload["items"].append(7)
-    first.headers["h"] = "2"
+    first.headers["h"] = "2"  # ty: ignore[invalid-assignment]
 
     (second,) = await backend.claim(
         topics=["job"], limit=10, lease=timedelta(seconds=0)

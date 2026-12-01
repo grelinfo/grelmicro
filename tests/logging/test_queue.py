@@ -1247,7 +1247,7 @@ def test_a_multiprocessing_child_that_turns_the_queue_on_writes_its_records(
 
     def child() -> None:  # pragma: no cover
         os.close(read_fd)
-        multiprocessing.util._finalizer_registry.clear()  # ty: ignore[unresolved-attribute]
+        multiprocessing.util._finalizer_registry.clear()  # ty: ignore[missing-attribute]
         configure(
             backend="stdlib",
             format="json",
@@ -1280,7 +1280,7 @@ def test_a_multiprocessing_child_registers_the_exit_drain_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """In a `multiprocessing` child the exit drain is registered right away."""
-    registry = multiprocessing.util._finalizer_registry  # ty: ignore[unresolved-attribute]
+    registry = multiprocessing.util._finalizer_registry  # ty: ignore[missing-attribute]
     monkeypatch.setattr(_queue, "_multiprocessing_ready", False)
     monkeypatch.setattr(multiprocessing, "parent_process", object)
     before = set(registry)

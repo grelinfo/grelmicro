@@ -21,6 +21,7 @@ from tests.outbox.spies import PurgeSpy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from types import TracebackType
 
     from grelmicro.outbox._message import OutboxRecord
 
@@ -570,7 +571,7 @@ class JsonEvent(BaseModel):
     [
         AliasedEvent(userId=1),
         StrictEvent(ref=uuid4(), at=datetime(2026, 1, 1, tzinfo=UTC)),
-        JsonEvent(body='{"a": 1}'),
+        JsonEvent(body='{"a": 1}'),  # ty: ignore[invalid-argument-type]
     ],
     ids=["aliased", "strict", "json"],
 )
@@ -650,7 +651,12 @@ async def test_a_cancelled_shutdown_cancels_the_running_handlers() -> None:
     class _Closing(MemoryOutboxAdapter):
         handler_running_at_close: bool | None = None
 
-        async def __aexit__(self, *exc: object) -> None:
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_value: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
             self.handler_running_at_close = not handler_done.is_set()
 
     backend = _Closing()
