@@ -182,38 +182,6 @@ def _sample(registry: Any, name: str) -> float | None:  # noqa: ANN401
     return None
 
 
-async def test_an_instrument_created_before_enter_records() -> None:
-    """A library counter created before `Metrics` enters records inside it."""
-    import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
-
-    proxy = otel_internal._PROXY_METER_PROVIDER
-    counter = proxy.get_meter("early.lib").create_counter("early.calls")
-    micro = Grelmicro(uses=[Metrics(exporter="prometheus")])
-
-    async with micro:
-        counter.add(1)
-        registry = micro.metrics.prometheus_registry
-        assert _sample(registry, "early_calls_total") == 1
-
-    assert proxy._real_meter_provider is None
-
-
-async def test_the_proxy_returns_to_its_earlier_provider_on_exit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """On exit the proxy meters point back at the provider they had."""
-    import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
-
-    proxy = otel_internal._PROXY_METER_PROVIDER
-    earlier = MeterProvider()
-    monkeypatch.setattr(proxy, "_real_meter_provider", earlier)
-
-    async with Grelmicro(uses=[Metrics(exporter="none")]) as micro:
-        assert proxy._real_meter_provider is micro.metrics.provider
-
-    assert proxy._real_meter_provider is earlier
-
-
 async def test_the_prometheus_collector_stays_off_the_default_registry() -> (
     None
 ):

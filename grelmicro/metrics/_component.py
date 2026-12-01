@@ -179,7 +179,6 @@ class Metrics:
         self._entered: bool = False
         self._provider: Any = None
         self._prior_provider: Any = None
-        self._prior_proxy_target: Any = None
         self._prometheus_registry: Any = None
         self._meters: dict[str, Meter] = {}
 
@@ -419,12 +418,6 @@ class Metrics:
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
-        # Instruments a library created before the provider was installed
-        # are proxies, and they record only once bound to a real provider.
-        proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
-        if proxy is not None:  # pragma: no branch
-            self._prior_proxy_target = proxy._real_meter_provider  # noqa: SLF001
-            proxy.on_set_meter_provider(self._provider)
         _hub.activate(self)
         return self
 
@@ -467,8 +460,6 @@ class Metrics:
         finally:
             _hub.deactivate(self)
             otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
-            _restore_proxy(otel_internal, self._prior_proxy_target)
-            self._prior_proxy_target = None
             self._entered = False
             self._resolved = None
             self._provider = None
@@ -476,22 +467,6 @@ class Metrics:
             self._prometheus_registry = None
             self._meters = {}
         return None
-
-
-def _restore_proxy(otel_internal: Any, target: Any) -> None:  # noqa: ANN401
-    """Point the OTel proxy meter provider back at `target`.
-
-    With no earlier target, the proxy hands out proxy meters again, so a
-    later `Metrics` binds them.
-    """
-    proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
-    if proxy is None:  # pragma: no cover
-        return
-    if target is not None:
-        proxy.on_set_meter_provider(target)
-        return
-    with proxy._lock:  # noqa: SLF001
-        proxy._real_meter_provider = None  # noqa: SLF001
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109
