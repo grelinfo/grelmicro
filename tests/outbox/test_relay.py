@@ -14,7 +14,7 @@ from grelmicro.clock import VirtualClock
 from grelmicro.outbox import Cancel, Message, Outbox, Retry
 from grelmicro.outbox._config import OutboxConfig
 from grelmicro.outbox._registry import OutboxRegistry
-from grelmicro.outbox._relay import Relay
+from grelmicro.outbox._relay import Relay, _settle
 from grelmicro.outbox.memory import MemoryOutboxAdapter
 from tests._clock import until_asleep
 from tests.outbox.spies import PurgeSpy
@@ -682,3 +682,13 @@ async def test_a_cancelled_shutdown_cancels_the_running_handlers() -> None:
         await closing
 
     assert backend.handler_running_at_close is False
+
+
+async def test_settle_past_its_deadline_cancels_at_once() -> None:
+    """With the deadline already passed, the running tasks are cancelled."""
+    task = asyncio.create_task(asyncio.sleep(60))
+    past = asyncio.get_running_loop().time() - 1
+
+    await _settle({task}, past)
+
+    assert task.cancelled()
