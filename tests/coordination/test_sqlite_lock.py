@@ -462,6 +462,42 @@ async def test_failed_setup_closes_the_owned_provider(
         _ = provider.client
 
 
+@pytest.mark.parametrize(
+    "adapter_type",
+    [
+        SQLiteLockAdapter,
+        SQLiteReadWriteLockAdapter,
+        SQLiteScheduleAdapter,
+        SQLiteLeaderElectionAdapter,
+    ],
+)
+async def test_failed_setup_leaves_a_given_provider_open(
+    tmp_path: Path,
+    adapter_type: type[
+        SQLiteLockAdapter
+        | SQLiteReadWriteLockAdapter
+        | SQLiteScheduleAdapter
+        | SQLiteLeaderElectionAdapter
+    ],
+) -> None:
+    """A table setup that fails leaves open a provider the caller passed in."""
+    # Arrange
+    async with SQLiteProvider(tmp_path / "coordination.db") as provider:
+        adapter = adapter_type(provider=provider, table_name="coordination")
+        broken = "CREATE TABLE {table_name} (;"
+        if isinstance(adapter, SQLiteReadWriteLockAdapter):
+            adapter._SQL_CREATE_TABLES = (broken, broken)
+        else:
+            adapter._SQL_CREATE_TABLE_IF_NOT_EXISTS = broken
+
+        # Act
+        with pytest.raises(sqlite3.OperationalError):
+            await adapter.__aenter__()
+
+        # Assert
+        assert provider.client is not None
+
+
 async def test_failed_shutdown_cleanup_still_closes_the_owned_provider(
     tmp_path: Path, mocker: MockerFixture
 ) -> None:

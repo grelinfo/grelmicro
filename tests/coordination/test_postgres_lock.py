@@ -151,6 +151,42 @@ async def test_failed_setup_closes_the_owned_provider(
     closed.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "adapter_type",
+    [
+        PostgresLockAdapter,
+        PostgresReadWriteLockAdapter,
+        PostgresScheduleAdapter,
+        PostgresLeaderElectionAdapter,
+    ],
+)
+async def test_failed_setup_leaves_a_given_provider_open(
+    adapter_type: type[
+        PostgresLockAdapter
+        | PostgresReadWriteLockAdapter
+        | PostgresScheduleAdapter
+        | PostgresLeaderElectionAdapter
+    ],
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails leaves open a provider the caller passed in."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = adapter_type(provider=provider, table_name="coordination")
+    adapter._owns_provider = False
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_not_awaited()
+
+
 async def test_failed_shutdown_cleanup_still_closes_the_owned_provider(
     mocker: MockerFixture,
 ) -> None:
