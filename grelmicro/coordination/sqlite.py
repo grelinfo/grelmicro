@@ -265,19 +265,26 @@ class SQLiteLockAdapter(LockBackend):
         )
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        async with self._provider.connection_lock:
-            await self._provider.client.execute(
-                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                    table_name=self._table_name
-                ),
-            )
-            await _warn_split_tables(
-                self._provider.client,
-                self._table_name,
-                adapter="SQLiteLockAdapter",
-                at=self._default_site,
-            )
+        try:
+            self._loop = asyncio.get_running_loop()
+            async with self._provider.connection_lock:
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                        table_name=self._table_name
+                    ),
+                )
+                await _warn_split_tables(
+                    self._provider.client,
+                    self._table_name,
+                    adapter="SQLiteLockAdapter",
+                    at=self._default_site,
+                )
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def __aexit__(
@@ -286,15 +293,20 @@ class SQLiteLockAdapter(LockBackend):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Close the provider when owned. External providers are left alone."""
-        async with self._provider.connection_lock:
-            await self._provider.client.execute(
-                self._SQL_RELEASE_ALL_EXPIRED.format(
-                    table_name=self._table_name, **_TIME_SQL
-                ),
-            )
-        if self._owns_provider:
-            await self._provider.__aexit__(exc_type, exc_value, traceback)
+        """Close the provider when owned. External providers are left alone.
+
+        The provider closes even when the expired-lease cleanup fails.
+        """
+        try:
+            async with self._provider.connection_lock:
+                await self._provider.client.execute(
+                    self._SQL_RELEASE_ALL_EXPIRED.format(
+                        table_name=self._table_name, **_TIME_SQL
+                    ),
+                )
+        finally:
+            if self._owns_provider:
+                await self._provider.__aexit__(exc_type, exc_value, traceback)
 
     async def acquire(
         self, *, name: str, token: str, duration: timedelta
@@ -536,18 +548,25 @@ class SQLiteReadWriteLockAdapter(ReadWriteLockBackend):
         )
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        async with self._provider.connection_lock:
-            for sql in self._SQL_CREATE_TABLES:
-                await self._provider.client.execute(
-                    sql.format(table_name=self._table_name)
+        try:
+            self._loop = asyncio.get_running_loop()
+            async with self._provider.connection_lock:
+                for sql in self._SQL_CREATE_TABLES:
+                    await self._provider.client.execute(
+                        sql.format(table_name=self._table_name)
+                    )
+                await _warn_split_tables(
+                    self._provider.client,
+                    self._table_name,
+                    adapter="SQLiteReadWriteLockAdapter",
+                    at=self._default_site,
                 )
-            await _warn_split_tables(
-                self._provider.client,
-                self._table_name,
-                adapter="SQLiteReadWriteLockAdapter",
-                at=self._default_site,
-            )
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def __aexit__(
@@ -826,19 +845,26 @@ class SQLiteScheduleAdapter(ScheduleBackend):
         )
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        async with self._provider.connection_lock:
-            await self._provider.client.execute(
-                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                    table_name=self._table_name
-                ),
-            )
-            await _warn_split_tables(
-                self._provider.client,
-                self._table_name,
-                adapter="SQLiteScheduleAdapter",
-                at=self._default_site,
-            )
+        try:
+            self._loop = asyncio.get_running_loop()
+            async with self._provider.connection_lock:
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                        table_name=self._table_name
+                    ),
+                )
+                await _warn_split_tables(
+                    self._provider.client,
+                    self._table_name,
+                    adapter="SQLiteScheduleAdapter",
+                    at=self._default_site,
+                )
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def __aexit__(
@@ -896,8 +922,8 @@ class SQLiteLeaderElectionAdapter(LeaderElectionBackend):
     up to the millisecond.
 
     The expired row is kept in place so a takeover can read the previous
-    holder and bump `transitions`. Release deletes the row, so the next
-    holder starts at zero. Only `acquire_or_renew`, `release`, and `get`
+    holder and bump `transitions`. Release expires the row in place, so the
+    next holder counts a transition too. Only `acquire_or_renew`, `release`, and `get`
     treat an expired lease as vacant.
 
     The provider's lock serializes the single connection within the process,
@@ -971,7 +997,8 @@ class SQLiteLeaderElectionAdapter(LeaderElectionBackend):
         """
 
     _SQL_RELEASE = """
-        DELETE FROM {table_name}
+        UPDATE {table_name}
+        SET expire_at = {now}
         WHERE name = ? AND holder = ? AND expire_at > {now}
         RETURNING 1;
         """
@@ -1042,12 +1069,19 @@ class SQLiteLeaderElectionAdapter(LeaderElectionBackend):
         """Open the provider when owned, then create the table."""
         if self._owns_provider:
             await self._provider.__aenter__()
-        async with self._provider.connection_lock:
-            await self._provider.client.execute(
-                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                    table_name=self._table_name
-                ),
-            )
+        try:
+            async with self._provider.connection_lock:
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                        table_name=self._table_name
+                    ),
+                )
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def __aexit__(

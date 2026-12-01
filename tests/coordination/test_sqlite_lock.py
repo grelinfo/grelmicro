@@ -1,16 +1,23 @@
 """Tests for SQLite Backends."""
 
 import asyncio
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 
 import aiosqlite
 import pytest
+from pytest_mock import MockerFixture
 
 from grelmicro.cache.sqlite import SQLiteCacheAdapter
 from grelmicro.coordination.errors import LockAcquireError
 from grelmicro.coordination.lock import Lock
-from grelmicro.coordination.sqlite import SQLiteLockAdapter
+from grelmicro.coordination.sqlite import (
+    SQLiteLeaderElectionAdapter,
+    SQLiteLockAdapter,
+    SQLiteReadWriteLockAdapter,
+    SQLiteScheduleAdapter,
+)
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -281,6 +288,95 @@ async def test_acquire_cancelled_during_begin_leaves_no_transaction_open(
         assert provider.client.in_transaction is False
 
 
+async def test_acquire_cancelled_while_begin_waits_leaves_no_transaction_open(
+    tmp_path: Path,
+) -> None:
+    """A cancel while the begin waits for a writer rolls back, keeping the connection usable."""
+    # Arrange
+    path = tmp_path / "locks.db"
+    provider = SQLiteProvider(path)
+    async with (
+        provider,
+        SQLiteLockAdapter(provider=provider, table_name="locks") as backend,
+    ):
+        other = sqlite3.connect(path, isolation_level=None)
+        other.execute("BEGIN IMMEDIATE;")
+        task = asyncio.create_task(
+            backend.acquire(
+                name="lock", token="first", duration=timedelta(seconds=1)
+            )
+        )
+        await asyncio.sleep(0.1)
+
+        # Act
+        task.cancel()
+        other.execute("COMMIT;")
+        other.close()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Assert
+        assert provider.client.in_transaction is False
+        fence = await backend.acquire(
+            name="lock", token="second", duration=timedelta(seconds=1)
+        )
+        assert fence is not None
+
+
+@pytest.mark.parametrize("commit_runs", [False, True])
+async def test_acquire_cancelled_during_commit_leaves_no_transaction_open(
+    tmp_path: Path,
+    commit_runs: bool,  # noqa: FBT001
+) -> None:
+    """A cancel while the commit waits rolls back, so the connection stays usable."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "locks.db")
+    async with (
+        provider,
+        SQLiteLockAdapter(provider=provider, table_name="locks") as backend,
+    ):
+        conn = provider.client
+        execute = conn.execute
+        committing = asyncio.Event()
+
+        async def commit_late(sql: str) -> object:
+            committing.set()
+            if commit_runs:
+                result = await execute(sql)
+                await asyncio.sleep(1)
+                return result
+            await asyncio.sleep(1)
+            return await execute(sql)
+
+        def slow_commit(sql: str, *args: object) -> object:
+            if sql == "COMMIT;":
+                return commit_late(sql)
+            return execute(sql, *args)
+
+        conn.execute = slow_commit  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+        task = asyncio.create_task(
+            backend.acquire(
+                name="lock", token="first", duration=timedelta(seconds=1)
+            )
+        )
+        await committing.wait()
+
+        # Act
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        conn.execute = execute  # type: ignore[method-assign]
+
+        # Assert
+        assert conn.in_transaction is False
+        fence = await backend.acquire(
+            name="lock",
+            token="first" if commit_runs else "second",
+            duration=timedelta(seconds=1),
+        )
+        assert fence is not None
+
+
 async def test_tasklock_holder_takes_back_its_own_hold(tmp_path: Path) -> None:
     """A hold rounded up to the millisecond lets its own holder back in on time.
 
@@ -323,3 +419,68 @@ async def test_lock_on_a_closed_provider_names_opening_it() -> None:
     assert isinstance(error.value.__cause__, OutOfContextError)
     assert "The backend is not open." in msg
     assert "retry" not in msg
+
+
+@pytest.mark.parametrize(
+    "adapter_type",
+    [
+        SQLiteLockAdapter,
+        SQLiteReadWriteLockAdapter,
+        SQLiteScheduleAdapter,
+        SQLiteLeaderElectionAdapter,
+    ],
+)
+async def test_failed_setup_closes_the_owned_provider(
+    tmp_path: Path,
+    adapter_type: type[
+        SQLiteLockAdapter
+        | SQLiteReadWriteLockAdapter
+        | SQLiteScheduleAdapter
+        | SQLiteLeaderElectionAdapter
+    ],
+    mocker: MockerFixture,
+) -> None:
+    """A table setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "coordination.db")
+    adapter = adapter_type(provider=provider, table_name="coordination")
+    adapter._owns_provider = True
+    closed = mocker.spy(provider, "__aexit__")
+    broken = "CREATE TABLE {table_name} (;"
+    if isinstance(adapter, SQLiteReadWriteLockAdapter):
+        adapter._SQL_CREATE_TABLES = (broken, broken)
+    else:
+        adapter._SQL_CREATE_TABLE_IF_NOT_EXISTS = broken
+
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_awaited_once()
+    with pytest.raises(OutOfContextError):
+        _ = provider.client
+
+
+async def test_failed_shutdown_cleanup_still_closes_the_owned_provider(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    """A failing expired-lease cleanup on exit still closes the owned provider."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "locks.db")
+    adapter = SQLiteLockAdapter(provider=provider, table_name="locks")
+    adapter._owns_provider = True
+    await adapter.__aenter__()
+    mocker.patch.object(
+        aiosqlite.Connection,
+        "execute",
+        side_effect=sqlite3.OperationalError("cleanup failed"),
+    )
+
+    # Act
+    with pytest.raises(sqlite3.OperationalError, match="cleanup failed"):
+        await adapter.__aexit__(None, None, None)
+
+    # Assert
+    with pytest.raises(OutOfContextError):
+        _ = provider.client

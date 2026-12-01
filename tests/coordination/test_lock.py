@@ -1120,6 +1120,7 @@ async def test_reconfigure_while_held_keeps_release_working(
         "-leading-dash",
         "/leading-slash",
         ":leading-colon",
+        "cart\n",
         "a" * 201,
     ],
 )
@@ -1793,3 +1794,70 @@ async def test_from_thread_on_another_loop_is_served(
         return asyncio.run(inner())
 
     assert await asyncio.to_thread(acquire_on_a_second_loop) is True
+
+
+async def test_acquire_timeout_ends_before_the_next_retry(
+    backend: LockBackend,
+) -> None:
+    """A wait that times out raises at its deadline, not one retry later."""
+    # Arrange
+    lock = Lock(
+        LOCK_NAME,
+        backend=backend,
+        lease_duration=5,
+        retry_interval=0.1,
+        retry_jitter=0,
+    )
+    await backend.acquire(
+        name=BACKEND_LOCK_NAME, token="holder", duration=timedelta(seconds=5)
+    )
+
+    async def let_go() -> None:
+        await sleep(0.03)
+        await backend.release(name=BACKEND_LOCK_NAME, token="holder")
+
+    releasing = asyncio.create_task(let_go())
+    started = time.monotonic()
+
+    # Act
+    with pytest.raises(LockTimeoutError):
+        await lock.acquire(timeout=BOUNDED_WAIT)
+
+    # Assert
+    assert time.monotonic() - started < 0.05  # noqa: PLR2004
+    await releasing
+
+
+@pytest.mark.parametrize("nowait", [False, True])
+async def test_acquire_cancelled_after_the_grant_leaves_the_lock_free(
+    backend: LockBackend,
+    mocker: MockerFixture,
+    nowait: bool,  # noqa: FBT001
+) -> None:
+    """A cancel landing after the backend granted the acquire releases the lease."""
+    # Arrange
+    lock = Lock(LOCK_NAME, backend=backend, lease_duration=5)
+    acquire = backend.acquire
+    applied = asyncio.Event()
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        granted = await acquire(name=name, token=token, duration=duration)
+        applied.set()
+        await sleep(1)
+        return granted
+
+    mocker.patch.object(backend, "acquire", side_effect=slow_answer)
+
+    # Act
+    task = asyncio.create_task(
+        lock.acquire_nowait() if nowait else lock.acquire()
+    )
+    await applied.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Assert
+    assert await lock.locked() is False

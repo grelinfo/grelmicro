@@ -1036,3 +1036,168 @@ async def test_expired_intent_is_reaped(
         )
         is not None
     )
+
+
+_SLOW_ANSWER = 0.2
+
+
+async def test_read_guard_expiry_counts_from_the_request(
+    backend: MemoryReadWriteLockAdapter, mocker: MockerFixture
+) -> None:
+    """A read guard's expiry counts from when the request was sent."""
+    # Arrange
+    lock = ReadWriteLock("catalog", backend=backend, lease_duration=1)
+    acquire_read = backend.acquire_read
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        await asyncio.sleep(_SLOW_ANSWER)
+        return await acquire_read(name=name, token=token, duration=duration)
+
+    mocker.patch.object(backend, "acquire_read", side_effect=slow_answer)
+
+    # Act
+    guard = await lock.read.acquire()
+
+    # Assert
+    assert guard.expires_in <= 1 - _SLOW_ANSWER
+    await lock.read.release()
+
+
+async def test_write_guard_expiry_counts_from_the_request(
+    backend: MemoryReadWriteLockAdapter, mocker: MockerFixture
+) -> None:
+    """A write guard's expiry counts from when the request was sent."""
+    # Arrange
+    lock = ReadWriteLock("catalog", backend=backend, lease_duration=1)
+    acquire_write = backend.acquire_write
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta, intent: bool = True
+    ) -> WriteGrant | None:
+        await asyncio.sleep(_SLOW_ANSWER)
+        return await acquire_write(
+            name=name, token=token, duration=duration, intent=intent
+        )
+
+    mocker.patch.object(backend, "acquire_write", side_effect=slow_answer)
+
+    # Act
+    guard = await lock.write.acquire()
+
+    # Assert
+    assert guard.expires_in <= 1 - _SLOW_ANSWER
+    await guard.extend()
+    assert guard.expires_in <= 1 - _SLOW_ANSWER
+    await lock.write.release()
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+async def test_acquire_timeout_ends_before_the_next_retry(
+    backend: MemoryReadWriteLockAdapter, mode: str
+) -> None:
+    """A wait that times out raises at its deadline, not one retry later."""
+    # Arrange
+    lock = ReadWriteLock(
+        "catalog",
+        backend=backend,
+        lease_duration=5,
+        retry_interval=0.1,
+        retry_jitter=0,
+    )
+    key = lock._lock_name
+    lease = timedelta(seconds=5)
+    if mode == "read":
+        await backend.acquire_write(name=key, token="holder", duration=lease)
+    else:
+        await backend.acquire_read(name=key, token="holder", duration=lease)
+
+    async def let_go() -> None:
+        await asyncio.sleep(0.03)
+        if mode == "read":
+            await backend.release_write(name=key, token="holder")
+        else:
+            await backend.release_read(name=key, token="holder")
+
+    releasing = asyncio.create_task(let_go())
+    view = lock.read if mode == "read" else lock.write
+    started = asyncio.get_running_loop().time()
+
+    # Act
+    with pytest.raises(LockTimeoutError):
+        await view.acquire(timeout=0.01)
+
+    # Assert
+    assert asyncio.get_running_loop().time() - started < 0.05  # noqa: PLR2004
+    await releasing
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+async def test_acquire_cancelled_after_the_grant_leaves_no_lease(
+    lock: ReadWriteLock,
+    backend: MemoryReadWriteLockAdapter,
+    mocker: MockerFixture,
+    mode: str,
+) -> None:
+    """A cancel landing after the backend granted the acquire releases the lease."""
+    # Arrange
+    applied = asyncio.Event()
+    original = getattr(backend, f"acquire_{mode}")
+
+    async def slow_answer(**kwargs: object) -> object:
+        granted = await original(**kwargs)
+        applied.set()
+        await asyncio.sleep(1)
+        return granted
+
+    mocker.patch.object(backend, f"acquire_{mode}", side_effect=slow_answer)
+    view = lock.read if mode == "read" else lock.write
+
+    # Act
+    task = asyncio.create_task(view.acquire())
+    await applied.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Assert
+    state = await lock.state()
+    assert state.readers == 0
+    assert not state.writing
+    assert state.waiting_writers == 0
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+async def test_release_bound_follows_the_held_lease(
+    backend: MemoryReadWriteLockAdapter,
+    mocker: MockerFixture,
+    mode: str,
+) -> None:
+    """A failed release keeps the guard while the held lease runs, even after a shorter lease."""
+    # Arrange
+    lock = ReadWriteLock("catalog", backend=backend, lease_duration=60)
+    view = lock.read if mode == "read" else lock.write
+    await view.acquire()
+    await lock.reconfigure(
+        lock.config.model_copy(
+            update={"lease_duration": timedelta(milliseconds=50)}
+        )
+    )
+    release = getattr(backend, f"release_{mode}")
+
+    async def stalled(**_kwargs: object) -> bool:
+        await asyncio.sleep(0.2)
+        raise CoordinationBackendError
+
+    patched = mocker.patch.object(
+        backend, f"release_{mode}", side_effect=stalled
+    )
+
+    # Act
+    with pytest.raises(LockReleaseError):
+        await view.release()
+
+    # Assert
+    patched.side_effect = release
+    await view.release()

@@ -6,9 +6,11 @@ writer on every retry, a Lease that vanishes mid-operation, and an API
 error that is not a conflict.
 """
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from time import monotonic
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,6 +19,8 @@ from lightkube.models.coordination_v1 import LeaseSpec
 from lightkube.models.meta_v1 import ObjectMeta, Status
 from lightkube.resources.coordination_v1 import Lease
 
+from grelmicro.coordination import LockAcquireError, ReadWriteLock
+from grelmicro.coordination._guards import WriteGuard
 from grelmicro.coordination.kubernetes import (
     _INTENTS_ANNOTATION,
     _READERS_ANNOTATION,
@@ -265,39 +269,64 @@ async def test_release_read_by_a_non_holder() -> None:
     assert not await adapter.release_read(name="catalog", token=TOKEN)
 
 
-async def test_release_write_gives_up_after_repeated_conflicts() -> None:
-    """A release that loses every write race reports failure."""
+async def test_release_write_raises_after_repeated_conflicts() -> None:
+    """A release that loses every write race raises, since the lease may still be live."""
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(holder=TOKEN)),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
     )
 
-    assert not await adapter.release_write(name="catalog", token=TOKEN)
+    with pytest.raises(RuntimeError, match="409 Conflict"):
+        await adapter.release_write(name="catalog", token=TOKEN)
 
 
-async def test_release_read_gives_up_after_repeated_conflicts() -> None:
-    """A reader release that loses every write race reports failure."""
+async def test_release_read_raises_after_repeated_conflicts() -> None:
+    """A reader release that loses every write race raises, since the lease may still be live."""
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(readers={TOKEN: _live()})),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
     )
 
-    assert not await adapter.release_read(name="catalog", token=TOKEN)
+    with pytest.raises(RuntimeError, match="409 Conflict"):
+        await adapter.release_read(name="catalog", token=TOKEN)
 
 
-async def test_downgrade_gives_up_after_repeated_conflicts() -> None:
-    """A downgrade that loses every write race reports failure."""
+async def test_downgrade_raises_after_repeated_conflicts() -> None:
+    """A downgrade that loses every write race raises, since the writer may still hold the lease."""
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(holder=TOKEN)),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
     )
 
-    assert (
+    with pytest.raises(RuntimeError, match="409 Conflict"):
         await adapter.downgrade(
             name="catalog", token=TOKEN, duration=timedelta(seconds=1)
         )
-        is None
+
+
+async def test_write_mode_downgrade_after_repeated_conflicts_raises_acquire_error() -> (
+    None
+):
+    """A downgrade that loses every write race raises `LockAcquireError`, not "not owned"."""
+    # Arrange
+    adapter = _adapter(
+        get=AsyncMock(return_value=_lease(holder=TOKEN)),
+        replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
     )
+    lock = ReadWriteLock("catalog", backend=adapter)
+    guard = WriteGuard(
+        owner=lock.write,
+        name="catalog",
+        token=TOKEN,
+        fencing_token=0,
+        poisoned=False,
+        expires_at=monotonic() + 60,
+    )
+    lock.write._task_guards[asyncio.current_task()] = guard  # type: ignore[index]  # ty: ignore[invalid-assignment]
+
+    # Act / Assert
+    with pytest.raises(LockAcquireError):
+        await guard.downgrade()
 
 
 async def test_an_expired_writer_reads_as_free() -> None:

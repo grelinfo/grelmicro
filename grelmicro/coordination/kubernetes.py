@@ -468,6 +468,14 @@ _INTENTS_ANNOTATION = f"{_METADATA_ANNOTATION_PREFIX}intents"
 _CONFLICT_RETRIES = 5
 
 
+def _conflicts_exhausted(lease_name: str) -> RuntimeError:
+    """Return the error for a write that lost every conflict retry."""
+    return RuntimeError(
+        f"Lease {lease_name!r} kept answering 409 Conflict after"
+        f" {_CONFLICT_RETRIES} attempts"
+    )
+
+
 class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     """Kubernetes Read-Write Lock Adapter.
 
@@ -481,7 +489,9 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     Atomicity comes from Kubernetes optimistic concurrency. Every operation
     reads the Lease with its `resourceVersion` and writes it back with the
     same one, so a concurrent writer loses with a 409 Conflict and the call
-    retries. A refused acquire that needs no write costs one read.
+    retries. A refused acquire that needs no write costs one read. A release
+    or downgrade that loses every retry raises, so the lock reports a backend
+    error and keeps the lease to release again.
 
     This backend is coarse-grained on purpose. Every reader acquire and
     renewal is a full object write against the API server and etcd, and the
@@ -817,7 +827,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 intents=intents,
             ):
                 return True
-        return False
+        raise _conflicts_exhausted(lease_name)
 
     async def release_read(self, *, name: str, token: str) -> bool:
         """Drop a read lease."""
@@ -847,7 +857,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 intents=self._live_holders(lease, _INTENTS_ANNOTATION, now),
             ):
                 return True
-        return False
+        raise _conflicts_exhausted(lease_name)
 
     async def downgrade(
         self, *, name: str, token: str, duration: timedelta
@@ -874,7 +884,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 intents=self._live_holders(lease, _INTENTS_ANNOTATION, now),
             ):
                 return generation
-        return None
+        raise _conflicts_exhausted(lease_name)
 
     async def state(self, *, name: str) -> ReadWriteLockState:
         """Return a point-in-time view of the lock."""

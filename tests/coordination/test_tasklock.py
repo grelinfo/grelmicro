@@ -1239,3 +1239,70 @@ async def test_tasklock_without_name_unopened_from_thread_raises_settings_valida
     # Act / Assert
     with pytest.raises(SettingsValidationError, match="TaskLock has no name"):
         await asyncio.to_thread(enter)
+
+
+_HOLD = timedelta(milliseconds=100)
+_ROUNDED_UP = timedelta(seconds=5)
+
+
+async def test_holder_takes_back_its_own_hold_from_another_task(
+    backend: LockBackend, mocker: MockerFixture
+) -> None:
+    """The instance that set a hold gets back in from another asyncio task once the hold ran out."""
+    # Arrange
+    acquire = backend.acquire
+
+    async def rounded_up(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        return await acquire(
+            name=name, token=token, duration=duration + _ROUNDED_UP
+        )
+
+    mocker.patch.object(backend, "acquire", side_effect=rounded_up)
+    task_lock = TaskLock(
+        LOCK_NAME, backend=backend, min_hold_duration=_HOLD, lease_duration=10
+    )
+
+    async def run_once() -> None:
+        async with task_lock:
+            pass
+
+    await asyncio.create_task(run_once())
+    await sleep(_HOLD.total_seconds())
+
+    # Act / Assert
+    await asyncio.create_task(run_once())
+
+
+async def test_enter_cancelled_after_the_grant_leaves_the_lock_free(
+    task_lock: TaskLock, backend: LockBackend, mocker: MockerFixture
+) -> None:
+    """A cancel landing after the backend granted the claim releases it."""
+    # Arrange
+    acquire = backend.acquire
+    applied = asyncio.Event()
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        granted = await acquire(name=name, token=token, duration=duration)
+        applied.set()
+        await sleep(1)
+        return granted
+
+    mocker.patch.object(backend, "acquire", side_effect=slow_answer)
+
+    async def enter() -> None:
+        async with task_lock:
+            pass
+
+    # Act
+    task = asyncio.create_task(enter())
+    await applied.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Assert
+    assert await task_lock.locked() is False

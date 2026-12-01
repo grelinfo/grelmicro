@@ -282,6 +282,26 @@ async def test_reacquire_after_expiry_keeps_transitions(
 
 
 @pytest.mark.integration
+async def test_a_handover_after_release_counts_as_a_transition(
+    backend: RedisLeaderElectionAdapter,
+) -> None:
+    """The holder after a release starts one transition later, not at zero."""
+    name = "handover" + uuid4().hex
+    holder = uuid4().hex
+    successor = uuid4().hex
+
+    await backend.acquire_or_renew(name=name, token=holder, duration=DURATION)
+    assert await backend.release(name=name, token=holder) is True
+    assert await backend.get(name=name) is None
+    record = await backend.acquire_or_renew(
+        name=name, token=successor, duration=DURATION
+    )
+
+    assert record.holder == successor
+    assert record.transitions == 1
+
+
+@pytest.mark.integration
 async def test_release_held_lease(
     backend: RedisLeaderElectionAdapter,
 ) -> None:

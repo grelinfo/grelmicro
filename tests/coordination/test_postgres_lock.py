@@ -3,8 +3,14 @@
 from datetime import timedelta
 
 import pytest
+from pytest_mock import MockerFixture
 
-from grelmicro.coordination.postgres import PostgresLockAdapter
+from grelmicro.coordination.postgres import (
+    PostgresLeaderElectionAdapter,
+    PostgresLockAdapter,
+    PostgresReadWriteLockAdapter,
+    PostgresScheduleAdapter,
+)
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.postgres import PostgresProvider
 
@@ -106,3 +112,66 @@ def test_custom_table_name() -> None:
     )
 
     assert backend._table_name == "my_locks"
+
+
+@pytest.mark.parametrize(
+    "adapter_type",
+    [
+        PostgresLockAdapter,
+        PostgresReadWriteLockAdapter,
+        PostgresScheduleAdapter,
+        PostgresLeaderElectionAdapter,
+    ],
+)
+async def test_failed_setup_closes_the_owned_provider(
+    adapter_type: type[
+        PostgresLockAdapter
+        | PostgresReadWriteLockAdapter
+        | PostgresScheduleAdapter
+        | PostgresLeaderElectionAdapter
+    ],
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = adapter_type(provider=provider, table_name="coordination")
+    adapter._owns_provider = True
+    mocker.patch.object(provider, "__aenter__", new=mocker.AsyncMock())
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_awaited_once()
+
+
+async def test_failed_shutdown_cleanup_still_closes_the_owned_provider(
+    mocker: MockerFixture,
+) -> None:
+    """A failing expired-lease cleanup on exit still closes the owned provider."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresLockAdapter(provider=provider, table_name="locks")
+    adapter._owns_provider = True
+    pool = mocker.Mock()
+    pool.execute = mocker.AsyncMock(side_effect=RuntimeError("cleanup failed"))
+    mocker.patch.object(
+        PostgresProvider,
+        "client",
+        new_callable=mocker.PropertyMock,
+        return_value=pool,
+    )
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+
+    # Act
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        await adapter.__aexit__(None, None, None)
+
+    # Assert
+    closed.assert_awaited_once()

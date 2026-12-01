@@ -352,9 +352,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             record_coordination(self, self._backend, "lock")
         self._acquired_at: float | None = None
         self._token_nonce = generate_token_nonce()
-        # The nonce and local end of the hold this instance last set, so it
-        # can take the hold back once it ran out (see `_take_back_hold`).
-        self._hold_nonce: str | None = None
+        # The token and local end of the hold this instance last set, so
+        # it can end the hold once it ran out (see `_end_own_hold`).
+        self._hold_token: str | None = None
         self._held_token: str | None = None
         self._held_fence: int | None = None
         self._hold_ends = 0.0
@@ -476,9 +476,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         if self._acquired_at is not None:
             raise LockReentrantError(name=self._named)
 
-        self._take_back_hold()
+        await self._end_own_hold()
         token = generate_task_token(config.worker, self._token_nonce)
-        if not await self.do_acquire(token, duration=config.lease_duration):
+        if not await self._enter(token, config.lease_duration):
             msg = f"Task lock not acquired: name={self._named}, token={token}"
             raise WouldBlockError(msg)
         self._held_token = token
@@ -595,7 +595,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         acquired = fencing_token is not None
         if acquired:
             self._held_fence = fencing_token
-            self._hold_nonce = None
+            self._hold_token = None
             self._acquired_at = monotonic()
             self._metrics.attempt(ACQUIRED)
             self._metrics.hold(1)
@@ -722,11 +722,11 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         if self._acquired_at is not None:
             raise LockReentrantError(name=self._named)
 
-        self._take_back_hold()
+        await self._end_own_hold()
         token = generate_thread_token(
             config.worker, self._token_nonce, identity=owner
         )
-        if not await self.do_acquire(token, duration=config.lease_duration):
+        if not await self._enter(token, config.lease_duration):
             msg = f"Task lock not acquired: name={self._named}, token={token}"
             raise WouldBlockError(msg)
         self._held_token = token
@@ -756,17 +756,39 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         assert_worker_unchanged(self._config, new_config)
         _check_min_hold(new_config, self._min_hold_floor)
 
-    def _take_back_hold(self) -> None:
-        """Enter with the token of this instance's own hold once it ran out.
+    async def _end_own_hold(self) -> None:
+        """Release this instance's own hold once it ran out on its clock.
 
-        A backend that rounds lease times up keeps a hold
-        past `min_hold_duration`. Once the hold ran out on this
-        instance's clock, reusing its token lets the instance that set
-        it through, while every other holder still waits for the
-        backend to expire it.
+        A backend that rounds lease times up keeps a hold past
+        `min_hold_duration`. Once the hold ran out on this instance's
+        clock, releasing it by its token lets the instance that set it
+        through, from any task or thread, while every other holder still
+        waits for the backend to expire it. The release runs to its end
+        and drops its own failure.
         """
-        if self._hold_nonce is not None and monotonic() >= self._hold_ends:
-            self._token_nonce = self._hold_nonce
+        token = self._hold_token
+        if token is None or monotonic() < self._hold_ends:
+            return
+        self._hold_token = None
+        with suppress(LockReleaseError):
+            await run_to_completion(self.do_release(token))
+
+    async def _enter(self, token: str, duration: timedelta) -> bool:
+        """Ask the backend once to hold the lock for `token`.
+
+        An attempt that ends early, by a cancel or a backend error,
+        releases the claim the backend may have granted before it
+        re-raises. That release runs to its end and drops its own failure.
+
+        Raises:
+            LockAcquireError: If the backend call fails.
+        """
+        try:
+            return await self.do_acquire(token, duration=duration)
+        except BaseException:
+            with suppress(LockReleaseError):
+                await run_to_completion(self.do_release(token))
+            raise
 
     async def do_exit(
         self, token: str, *, min_hold_duration: timedelta
@@ -794,7 +816,6 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         self._held_token = None
         fence = self._held_fence
         self._held_fence = None
-        nonce = self._token_nonce
         self._token_nonce = generate_token_nonce()
         self._metrics.hold(-1)
 
@@ -812,7 +833,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             )
             if not re_acquired:
                 raise LockNotOwnedError(name=self._named)
-            self._hold_nonce = nonce
+            self._hold_token = token
             self._hold_ends = monotonic() + remaining.total_seconds()
 
 

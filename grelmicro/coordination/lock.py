@@ -87,7 +87,7 @@ def validate_lock_name(name: str) -> None:
     if (
         not name
         or len(name) > LOCK_NAME_MAX_LENGTH
-        or not _NAME_PATTERN.match(name)
+        or not _NAME_PATTERN.fullmatch(name)
     ):
         msg = (
             f"Invalid lock name {name!r}: must match "
@@ -625,29 +625,65 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if task in self._held_by_tasks:
             raise LockReentrantError(name=self._name)
         token = generate_task_token(config.worker)
-        duration = config.lease_duration
-        # Stamped whether or not a timeout is set, so the deadline is
-        # `started + timeout` and the guard narrows `timeout` where it
-        # reports the wait that elapsed.
-        started = asyncio.get_running_loop().time()
-        jitter = config.retry_jitter
-        fencing_token = await self.do_acquire(token=token, duration=duration)
-        while fencing_token is None:
-            if (
-                timeout is not None
-                and asyncio.get_running_loop().time() >= started + timeout
-            ):
-                raise LockTimeoutError(name=self._name, timeout=timeout)
-            interval = jittered_interval(config.retry_interval, jitter)
-            await asyncio.sleep(interval)
-            fencing_token = await self.do_acquire(
-                token=token, duration=duration
-            )
+        fencing_token = await self._acquire_until(token, config, timeout)
         self._held_by_tasks[task] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
             name=self._name, token=token, fencing_token=fencing_token
         )
+
+    async def _acquire_until(
+        self,
+        token: str,
+        config: LockConfig,
+        timeout: Seconds | None,  # noqa: ASYNC109
+    ) -> int:
+        """Ask the backend for the lease of `token` until it grants it.
+
+        A retry sleep ends at the deadline at the latest.
+
+        Raises:
+            LockAcquireError: If the backend call fails.
+            LockTimeoutError: If `timeout` elapsed before the grant.
+        """
+        duration = config.lease_duration
+        loop = asyncio.get_running_loop()
+        # Stamped whether or not a timeout is set, so the deadline is
+        # `started + timeout` and the guard narrows `timeout` where it
+        # reports the wait that elapsed.
+        started = loop.time()
+        fencing_token = await self._acquire_once(token, duration)
+        while fencing_token is None:
+            interval = jittered_interval(
+                config.retry_interval, config.retry_jitter
+            )
+            if timeout is not None:
+                left = started + timeout - loop.time()
+                if left <= 0:
+                    raise LockTimeoutError(name=self._name, timeout=timeout)
+                interval = min(interval, left)
+            await asyncio.sleep(interval)
+            fencing_token = await self._acquire_once(token, duration)
+        return fencing_token
+
+    async def _acquire_once(
+        self, token: str, duration: timedelta
+    ) -> int | None:
+        """Ask the backend once for the lease of `token`.
+
+        An attempt that ends early, by a cancel or a backend error,
+        releases the lease the backend may have granted before it
+        re-raises. That release runs to its end and drops its own failure.
+
+        Raises:
+            LockAcquireError: If the backend call fails.
+        """
+        try:
+            return await self.do_acquire(token=token, duration=duration)
+        except BaseException:
+            with suppress(LockReleaseError):
+                await run_to_completion(self.do_release(token))
+            raise
 
     async def extend(self) -> LockHandle:
         """Extend the lease for another `lease_duration` without releasing.
@@ -692,9 +728,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if task in self._held_by_tasks:
             raise LockReentrantError(name=self._name)
         token = generate_task_token(config.worker)
-        fencing_token = await self.do_acquire(
-            token=token, duration=config.lease_duration
-        )
+        fencing_token = await self._acquire_once(token, config.lease_duration)
         if fencing_token is None:
             msg = f"Lock not acquired: name={self._name}, token={token}"
             raise WouldBlockError(msg)
@@ -929,24 +963,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if owner in self._held_by_threads:
             raise LockReentrantError(name=self._name)
         token = generate_thread_token(config.worker, identity=owner)
-        duration = config.lease_duration
-        # Stamped whether or not a timeout is set, so the deadline is
-        # `started + timeout` and the guard narrows `timeout` where it
-        # reports the wait that elapsed.
-        started = asyncio.get_running_loop().time()
-        jitter = config.retry_jitter
-        fencing_token = await self.do_acquire(token=token, duration=duration)
-        while fencing_token is None:
-            if (
-                timeout is not None
-                and asyncio.get_running_loop().time() >= started + timeout
-            ):
-                raise LockTimeoutError(name=self._name, timeout=timeout)
-            interval = jittered_interval(config.retry_interval, jitter)
-            await asyncio.sleep(interval)
-            fencing_token = await self.do_acquire(
-                token=token, duration=duration
-            )
+        fencing_token = await self._acquire_until(token, config, timeout)
         self._held_by_threads[owner] = fencing_token
         self._metrics.hold(1)
         return LockHandle(
@@ -992,9 +1009,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         if owner in self._held_by_threads:
             raise LockReentrantError(name=self._name)
         token = generate_thread_token(config.worker, identity=owner)
-        fencing_token = await self.do_acquire(
-            token=token, duration=config.lease_duration
-        )
+        fencing_token = await self._acquire_once(token, config.lease_duration)
         if fencing_token is None:
             msg = f"Lock not acquired: name={self._name}, token={token}"
             raise WouldBlockError(msg)

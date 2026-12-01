@@ -1139,7 +1139,7 @@ async def test_lead_cancelled_with_a_body_failing_its_cleanup_leaves_no_loss_wai
             task
             for task in asyncio.all_tasks()
             if not task.done()
-            and task.get_coro().__qualname__.endswith("wait_lose_leader")  # type: ignore[union-attr]  # ty: ignore[possibly-missing-attribute]
+            and task.get_coro().__qualname__.endswith("wait_lose_leader")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         ]
 
     # Act

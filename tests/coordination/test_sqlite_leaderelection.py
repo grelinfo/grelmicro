@@ -320,19 +320,6 @@ async def test_release_of_an_expired_lease_is_refused(
     assert await backend.release(name="e", token="a") is False
 
 
-async def test_acquire_after_release_starts_over(
-    backend: SQLiteLeaderElectionAdapter,
-) -> None:
-    """A released election is vacant, the next holder starts at zero."""
-    await backend.acquire_or_renew(name="e", token="a", duration=LEASE)
-    await backend.release(name="e", token="a")
-
-    record = await backend.acquire_or_renew(name="e", token="b", duration=LEASE)
-
-    assert record.holder == "b"
-    assert record.transitions == 0
-
-
 async def test_get_live_and_expired(
     backend: SQLiteLeaderElectionAdapter,
 ) -> None:
@@ -505,3 +492,20 @@ async def test_leader_gated_task_runs_on_sqlite(tmp_path: Path) -> None:
     assert isinstance(backend, SQLiteLeaderElectionAdapter)
     assert record is not None
     assert record.holder == str(leader.config.worker)
+
+
+async def test_a_handover_after_release_counts_as_a_transition(
+    backend: SQLiteLeaderElectionAdapter,
+) -> None:
+    """The holder after a release starts one transition later, not at zero."""
+    lease = timedelta(seconds=10)
+    await backend.acquire_or_renew(name=ELECTION, token="w1", duration=lease)
+    await backend.release(name=ELECTION, token="w1")
+
+    record = await backend.acquire_or_renew(
+        name=ELECTION, token="w2", duration=lease
+    )
+
+    assert record.holder == "w2"
+    assert record.transitions == 1
+    assert await backend.get(name=ELECTION) == record
