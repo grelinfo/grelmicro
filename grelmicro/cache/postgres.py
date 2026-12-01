@@ -131,7 +131,7 @@ class PostgresCacheAdapter(CacheBackend):
     _SQL_DELETE_MANY = "DELETE FROM {table_name} WHERE key = ANY($1);"
 
     _SQL_DELETE_BY_TAGS = (
-        "DELETE FROM {table_name} WHERE key IN "
+        "DELETE FROM {table_name} WHERE starts_with(key, $2) AND key IN "
         "(SELECT key FROM {table_name}_tags WHERE tag = ANY($1));"
     )
 
@@ -266,12 +266,22 @@ class PostgresCacheAdapter(CacheBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the cache connection, install the schema, start the janitor."""
+        """Open the cache connection, install the schema, start the janitor.
+
+        A failing schema setup closes the provider again when owned.
+        """
         self._loop = asyncio.get_running_loop()
         if self._owns_provider:
             await self._provider.__aenter__()
         if self._auto_migrate:
-            await self._migrate()
+            try:
+                await self._migrate()
+            except BaseException as error:
+                if self._owns_provider:
+                    await self._provider.__aexit__(
+                        type(error), error, error.__traceback__
+                    )
+                raise
         if self._cleanup_interval is not None:
             self._janitor_task = asyncio.create_task(self._janitor_loop())
         return self
@@ -403,7 +413,7 @@ class PostgresCacheAdapter(CacheBackend):
         if not tags:
             return
         await self._provider.client.execute(
-            self._delete_by_tags_sql, list(tags)
+            self._delete_by_tags_sql, list(tags), self._key_prefix
         )
 
     async def clear(self) -> None:

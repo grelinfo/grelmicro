@@ -66,7 +66,8 @@ redis.cache_backend(prefix="users:") # keys under "myapp:users:cache:"
 ```
 
 The lock, read-write lock, schedule, cache and job stores add their kind
-after the prefixes, so no store reaches into the keys of another. A cache `clear()`
+after the prefixes, so no store reaches into the keys of another. A cache
+with no prefix at all keeps its keys under `cache:`. A cache `clear()`
 deletes only the cache keys, never a lock beside them. The other stores
 already mark their keys, such as `myapp:cb:` for the circuit breaker.
 
@@ -74,7 +75,7 @@ already mark their keys, such as `myapp:cb:` for the circuit breaker.
 |---|---|---|
 | Lock | `cart`, `fence:cart` | `myapp:lock:cart`, `myapp:lock:fence:cart` |
 | Read-write lock | `cart`, `cart:r`, `cart:i` | `myapp:rwlock:cart`, ... |
-| Cache | `user:1`, `cache:tag:users` | `myapp:cache:user:1`, ... |
+| Cache | `cache:user:1`, ... | `myapp:cache:user:1`, ... |
 | Job | `job:deadlines`, `job:id:...` | `myapp:job:deadlines`, `myapp:job:id:...` |
 | Leader election | `le_us:primary` | `myapp:le_us:primary` |
 | Schedule | `nightly` | `myapp:schedule:nightly` |

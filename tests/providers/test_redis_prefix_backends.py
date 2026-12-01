@@ -73,3 +73,33 @@ async def test_cache_clear_leaves_the_lock_and_its_fence(
     assert kept == [1, 1, None]
     assert await lock.owned(name="cart", token=token) is True
     assert fence == 1
+
+
+async def test_cache_clear_with_no_provider_prefix_leaves_the_lock(
+    redis_url: str,
+) -> None:
+    """With no provider prefix, `clear` on the cache never deletes a lock."""
+    # Arrange
+    provider = RedisProvider(redis_url.removesuffix("/0") + "/1")
+    async with provider:
+        await provider.client.flushdb()
+        lock = provider.lock_backend()
+        cache = provider.cache_backend()
+        token = secrets.token_hex(8)
+        await lock.acquire(
+            name="cart", token=token, duration=timedelta(seconds=30)
+        )
+        await cache.set(key="k", value=b"v", ttl=timedelta(seconds=30))
+
+        # Act
+        await cache.clear()
+
+        # Assert
+        client = provider.client
+        kept = [
+            await client.exists(lock._key("cart")),
+            await client.exists(lock._fence_key("cart")),
+            await cache.get(key="k"),
+        ]
+        assert kept == [1, 1, None]
+        assert await lock.owned(name="cart", token=token) is True

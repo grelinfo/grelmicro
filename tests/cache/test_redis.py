@@ -75,7 +75,7 @@ class TestRedisCacheAdapterAsyncMethods:
         result = await backend.get(key="mykey")
 
         assert result == b"value"
-        client.get.assert_awaited_once_with("mykey")
+        client.get.assert_awaited_once_with("cache:mykey")
 
     async def test_get_miss_returns_none(self) -> None:
         """`get` returns None for a missing key."""
@@ -104,18 +104,18 @@ class TestRedisCacheAdapterAsyncMethods:
 
         # script, numkeys, value key, reverse-tag set, value, px.
         client.eval.assert_awaited_once_with(
-            ANY, 2, "p:key", "p:cache:rtag:key", b"value", "30000"
+            ANY, 2, "p:key", "p:\x1frtag:key", b"value", "30000"
         )
 
     async def test_set_without_prefix(self) -> None:
-        """`set` uses the bare key when no prefix is configured."""
+        """`set` puts the key under `cache:` when no prefix is configured."""
         backend, client = _build()
         client.eval = AsyncMock()
 
         await backend.set(key="bare", value=b"data", ttl=timedelta(seconds=60))
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "bare", "cache:rtag:bare", b"data", "60000"
+            ANY, 2, "cache:bare", "cache:\x1frtag:bare", b"data", "60000"
         )
 
     async def test_set_float_ttl(self) -> None:
@@ -126,7 +126,7 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.set(key="k", value=b"v", ttl=timedelta(milliseconds=500))
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "k", "cache:rtag:k", b"v", "500"
+            ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", "500"
         )
 
     async def test_delete(self) -> None:
@@ -137,9 +137,7 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.delete(key="key")
 
         # script, numkeys, value key, reverse-tag set.
-        client.eval.assert_awaited_once_with(
-            ANY, 2, "p:key", "p:cache:rtag:key"
-        )
+        client.eval.assert_awaited_once_with(ANY, 2, "p:key", "p:\x1frtag:key")
 
     async def test_delete_missing_key_is_no_op(self) -> None:
         """`delete` on a missing key does not raise."""
@@ -149,7 +147,7 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.delete(key="nonexistent")
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "nonexistent", "cache:rtag:nonexistent"
+            ANY, 2, "cache:nonexistent", "cache:\x1frtag:nonexistent"
         )
 
     async def test_clear(self) -> None:
@@ -166,6 +164,44 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.clear()
 
         client.delete.assert_awaited_once_with(b"p:a", b"p:b")
+
+    async def test_clear_scans_the_cache_keys_when_no_prefix_is_set(
+        self,
+    ) -> None:
+        """`clear` with no prefix at all scans `cache:*`, never every key."""
+        backend, client = _build()
+        client.delete = AsyncMock()
+        patterns: list[str] = []
+
+        async def mock_scan_iter(*, match: str) -> AsyncIterator[bytes]:
+            patterns.append(match)
+            return
+            yield
+
+        client.scan_iter = mock_scan_iter
+
+        await backend.clear()
+
+        assert patterns == ["cache:*"]
+
+    async def test_clear_matches_glob_characters_in_the_prefix_literally(
+        self,
+    ) -> None:
+        """`clear` escapes `*`, `?`, `[`, `]` and backslash in the prefix."""
+        backend, client = _build(prefix="t[ab]*?\\:")
+        client.delete = AsyncMock()
+        patterns: list[str] = []
+
+        async def mock_scan_iter(*, match: str) -> AsyncIterator[bytes]:
+            patterns.append(match)
+            return
+            yield
+
+        client.scan_iter = mock_scan_iter
+
+        await backend.clear()
+
+        assert patterns == ["t\\[ab\\]\\*\\?\\\\:*"]
 
     async def test_clear_large_batch(self) -> None:
         """`clear` deletes in batches when keys exceed batch size."""

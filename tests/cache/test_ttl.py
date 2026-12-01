@@ -369,6 +369,64 @@ class TestEviction:
         assert await cache.get("b") == b"2"
         assert await cache.get("c") == b"3"
 
+    async def test_set_many_past_maxsize_stores_only_what_it_tracks(
+        self, backend: MemoryCacheAdapter
+    ) -> None:
+        """`set_many` over `maxsize` keeps the backend within `maxsize`."""
+        # Arrange
+        cache = TTLCache(maxsize=1, ttl=60, backend=backend)
+
+        # Act
+        await cache.set_many({"a": b"1", "b": b"2"})
+        await cache.set("c", b"3")
+
+        # Assert
+        assert await backend.get(key=f"{_CACHE_PREFIX}:a") is None
+        assert await backend.get(key=f"{_CACHE_PREFIX}:b") is None
+        assert await cache.get("c") == b"3"
+        assert cache.cache_info().currsize == 1
+
+    async def test_read_hits_keep_the_tracked_keys_within_maxsize(
+        self, backend: MemoryCacheAdapter
+    ) -> None:
+        """Hits on keys another writer stored never grow past `maxsize`."""
+        # Arrange
+        writer = TTLCache(ttl=60, backend=backend)
+        for name in "abcde":
+            await writer.set(name, b"v")
+        reader = TTLCache(maxsize=1, ttl=60, backend=backend)
+
+        # Act
+        for name in "abcde":
+            assert await reader.get(name) == b"v"
+        await reader.get_many(list("abcde"))
+
+        # Assert
+        assert reader.cache_info().currsize <= 1
+
+    async def test_eviction_under_an_override_spares_the_outer_backend(
+        self,
+    ) -> None:
+        """A key tracked on one backend is never evicted from another."""
+        # Arrange
+        outer = MemoryCacheAdapter()
+        inner = MemoryCacheAdapter()
+        micro = Grelmicro(uses=[Cache(outer)])
+        cache = TTLCache(maxsize=1, ttl=60)
+        async with micro:
+            await cache.set("a", b"outer")
+            async with micro.override(Cache(inner)):
+                await inner.set(
+                    key=f"{_CACHE_PREFIX}:a", value=b"inner", ttl=timedelta(60)
+                )
+
+                # Act
+                await cache.set("b", b"2")
+
+                # Assert
+                assert await inner.get(key=f"{_CACHE_PREFIX}:a") == b"inner"
+            assert await cache.get("a") == b"outer"
+
     async def test_eviction_drops_stale_sidecar(
         self, backend: MemoryCacheAdapter
     ) -> None:
@@ -1053,6 +1111,68 @@ class TestStaleReserve:
             pytest.raises(RuntimeError, match="down"),
         ):
             await cache.get_or_set("k", boom, stale_ttl=100)
+
+    @pytest.mark.parametrize("overwrite", ["set", "set_many"])
+    async def test_an_overwrite_without_a_reserve_drops_the_older_reserve(
+        self, overwrite: str
+    ) -> None:
+        """A rewrite with no `stale_ttl` leaves no older value to serve."""
+        cache = self._cache()
+
+        now = monotonic_ns()
+        with patch("grelmicro.cache.memory.monotonic_ns", return_value=now):
+            await cache.set("k", "old", stale_ttl=100)
+            if overwrite == "set":
+                await cache.set("k", "new")
+            else:
+                await cache.set_many({"k": "new"})
+
+        def boom() -> str:
+            msg = "down"
+            raise RuntimeError(msg)
+
+        with (
+            patch(
+                "grelmicro.cache.memory.monotonic_ns",
+                return_value=now + 10 * 10**9,
+            ),
+            pytest.raises(RuntimeError, match="down"),
+        ):
+            await cache.get_or_set("k", boom, stale_ttl=100)
+
+    async def test_a_key_shaped_like_a_reserve_keeps_its_own_entry(
+        self,
+    ) -> None:
+        """A key ending in the reserve suffix never reads or writes a reserve."""
+        cache = self._cache()
+        reserve_shaped = f"a{_STALE_SUFFIX}"
+        await cache.set("a", "value", stale_ttl=100)
+
+        assert await cache.get(reserve_shaped) is None
+        assert await cache.get_many([reserve_shaped]) == {}
+
+        await cache.set(reserve_shaped, "other")
+        await cache.set_many({f"b{_STALE_SUFFIX}": "third"})
+        await cache.delete(reserve_shaped)
+        await cache.delete_many([f"b{_STALE_SUFFIX}"])
+
+        assert await cache.get("a") == "value"
+        assert await cache._read_stale("a") == "value"
+
+    async def test_a_key_holding_the_separator_round_trips(self) -> None:
+        """A key holding `U+001F` is stored and read back as given."""
+        cache = self._cache()
+        key = "tenant\x1fkey"
+
+        await cache.set(key, "value")
+        await cache.set_many({"x\x1fy": "other"})
+
+        assert await cache.get(key) == "value"
+        assert await cache.get_many([key, "x\x1fy"]) == {
+            key: "value",
+            "x\x1fy": "other",
+        }
+        assert await cache.get_or_set(key, lambda: "fresh") == "value"
 
 
 class TestSerializerInference:

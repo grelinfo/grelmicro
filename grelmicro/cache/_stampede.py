@@ -16,7 +16,7 @@ import hashlib
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from grelmicro._app import resolve_ambient
@@ -36,7 +36,7 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.types import BackendScope
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import Awaitable, Callable
 
     from grelmicro.cache.ttl import TTLCache
     from grelmicro.coordination.lock import Lock
@@ -250,11 +250,13 @@ def _evict_idle_locks(locks: OrderedDict[str, asyncio.Lock]) -> None:
 
     Caller must hold the per-owner guard lock. A held lock is kept so a
     concurrent computation cannot lose its mutual-exclusion barrier even
-    if the dict has grown past the budget.
+    if the dict has grown past the budget. The newest entry is kept too,
+    so the registry grows past the budget while every other lock is held.
     """
+    newest = next(reversed(locks), None)
     while len(locks) > _PER_KEY_LOCK_BUDGET:
         for stale_key, stale_lock in locks.items():
-            if not stale_lock.locked():
+            if stale_key != newest and not stale_lock.locked():
                 del locks[stale_key]
                 break
         else:  # pragma: no cover - every entry currently held
@@ -322,11 +324,11 @@ async def compute_with_stampede(
 async def stream_with_stampede(
     cache: TTLCache,
     key: str,
-    produce: Callable[[], AsyncIterator[Any]],
+    produce: Callable[[], AsyncGenerator[Any]],
     guard: AsyncStampedeGuard,
     *,
     fold: Fold | None,
-) -> AsyncIterator[Any]:
+) -> AsyncGenerator[Any]:
     """Stream ``produce`` once for ``key`` under stampede protection.
 
     The streaming twin of `compute_with_stampede`, holding the same locks
@@ -336,8 +338,9 @@ async def stream_with_stampede(
     storing anything, and releases the locks on its way out.
     """
     if fold is None:
-        async for item in produce():
-            yield item
+        async with aclosing(produce()) as source:
+            async for item in source:
+                yield item
         return
 
     the_lock = await guard.get_lock(key)
@@ -354,5 +357,6 @@ async def stream_with_stampede(
                     for item in shared:
                         yield item
                     return
-            async for item in produce():
-                yield item
+            async with aclosing(produce()) as source:
+                async for item in source:
+                    yield item

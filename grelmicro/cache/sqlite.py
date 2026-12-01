@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import math
 import re
+import sqlite3
 from datetime import timedelta
 from logging import getLogger
 from time import time, time_ns
@@ -41,10 +42,29 @@ def _expires_at(now_ns: int, ttl: timedelta) -> float:
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncGenerator, Mapping, Sequence
     from types import TracebackType
 
+    import aiosqlite
+
     from grelmicro.types import BackendScope
+
+
+@contextlib.asynccontextmanager
+async def _transaction(conn: aiosqlite.Connection) -> AsyncGenerator[None]:
+    """Run the body inside `BEGIN IMMEDIATE`, and commit when it returns.
+
+    Any exception rolls the transaction back and propagates, including a
+    cancellation while the `BEGIN` or the `COMMIT` waits.
+    """
+    try:
+        await conn.execute("BEGIN IMMEDIATE;")
+        yield
+        await conn.execute("COMMIT;")
+    except BaseException:
+        with contextlib.suppress(sqlite3.OperationalError):
+            await conn.execute("ROLLBACK;")
+        raise
 
 
 class SQLiteCacheAdapter(CacheBackend):
@@ -128,11 +148,13 @@ class SQLiteCacheAdapter(CacheBackend):
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = ?;"
 
     _SQL_DELETE_BY_TAG = (
-        "DELETE FROM {table_name} WHERE key IN "
-        "(SELECT key FROM {table_name}_tags WHERE tag = ?);"
+        "DELETE FROM {table_name} WHERE substr(key, 1, length(?2)) = ?2 "
+        "AND key IN (SELECT key FROM {table_name}_tags WHERE tag = ?1);"
     )
 
-    _SQL_CLEAR_PREFIX = "DELETE FROM {table_name} WHERE key LIKE ? ESCAPE '\\';"
+    _SQL_CLEAR_PREFIX = (
+        "DELETE FROM {table_name} WHERE substr(key, 1, length(?1)) = ?1;"
+    )
 
     _SQL_CLEAR_ALL = "DELETE FROM {table_name};"
 
@@ -251,10 +273,27 @@ class SQLiteCacheAdapter(CacheBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the cache connection, install the schema, start the janitor."""
+        """Open the cache connection, install the schema, start the janitor.
+
+        A failing schema setup closes the provider again when owned.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
         self._loop = asyncio.get_running_loop()
+        try:
+            await self._install_schema()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
+        if self._cleanup_interval is not None:
+            self._janitor_task = asyncio.create_task(self._janitor_loop())
+        return self
+
+    async def _install_schema(self) -> None:
+        """Turn on foreign keys and, with `auto_migrate`, create the tables."""
         # The provider's lock is held for the whole schema init, because
         # another component sharing the connection may have a transaction
         # open. `executescript` commits before it runs, which fails while
@@ -268,9 +307,6 @@ class SQLiteCacheAdapter(CacheBackend):
                 await self._provider.client.executescript(
                     self._SQL_CREATE_TABLE.format(table_name=self._table_name)
                 )
-        if self._cleanup_interval is not None:
-            self._janitor_task = asyncio.create_task(self._janitor_loop())
-        return self
 
     async def __aexit__(
         self,
@@ -318,20 +354,14 @@ class SQLiteCacheAdapter(CacheBackend):
         full_key = f"{self._key_prefix}{key}"
         expires_at = _expires_at(time_ns(), ttl)
         conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute("BEGIN IMMEDIATE;")
-            try:
-                await conn.execute(self._set_sql, (full_key, value, expires_at))
-                await conn.execute(self._delete_tags_of_key_sql, (full_key,))
-                if tags:
-                    await conn.executemany(
-                        self._insert_tag_sql,
-                        [(full_key, tag) for tag in tags],
-                    )
-                await conn.execute("COMMIT;")
-            except BaseException:
-                await conn.execute("ROLLBACK;")
-                raise
+        async with self._provider.connection_lock, _transaction(conn):
+            await conn.execute(self._set_sql, (full_key, value, expires_at))
+            await conn.execute(self._delete_tags_of_key_sql, (full_key,))
+            if tags:
+                await conn.executemany(
+                    self._insert_tag_sql,
+                    [(full_key, tag) for tag in tags],
+                )
 
     async def get_many(self, *, keys: Sequence[str]) -> dict[str, bytes]:
         """Get raw bytes for many keys, returning only found entries."""
@@ -365,26 +395,16 @@ class SQLiteCacheAdapter(CacheBackend):
             return
         expires_at = _expires_at(time_ns(), ttl)
         conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute("BEGIN IMMEDIATE;")
-            try:
-                for key, value in items.items():
-                    full_key = f"{self._key_prefix}{key}"
-                    await conn.execute(
-                        self._set_sql, (full_key, value, expires_at)
+        async with self._provider.connection_lock, _transaction(conn):
+            for key, value in items.items():
+                full_key = f"{self._key_prefix}{key}"
+                await conn.execute(self._set_sql, (full_key, value, expires_at))
+                await conn.execute(self._delete_tags_of_key_sql, (full_key,))
+                if tags:
+                    await conn.executemany(
+                        self._insert_tag_sql,
+                        [(full_key, tag) for tag in tags],
                     )
-                    await conn.execute(
-                        self._delete_tags_of_key_sql, (full_key,)
-                    )
-                    if tags:
-                        await conn.executemany(
-                            self._insert_tag_sql,
-                            [(full_key, tag) for tag in tags],
-                        )
-                await conn.execute("COMMIT;")
-            except BaseException:
-                await conn.execute("ROLLBACK;")
-                raise
 
     async def delete(self, *, key: str) -> None:
         """Delete a key (no-op if absent).
@@ -414,15 +434,11 @@ class SQLiteCacheAdapter(CacheBackend):
         if not tags:
             return
         conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute("BEGIN IMMEDIATE;")
-            try:
-                for tag in tags:
-                    await conn.execute(self._delete_by_tag_sql, (tag,))
-                await conn.execute("COMMIT;")
-            except BaseException:
-                await conn.execute("ROLLBACK;")
-                raise
+        async with self._provider.connection_lock, _transaction(conn):
+            for tag in tags:
+                await conn.execute(
+                    self._delete_by_tag_sql, (tag, self._key_prefix)
+                )
 
     async def clear(self) -> None:
         """Remove all entries matching the configured prefix.
@@ -433,10 +449,7 @@ class SQLiteCacheAdapter(CacheBackend):
         conn = self._provider.client
         async with self._provider.connection_lock:
             if self._key_prefix:
-                await conn.execute(
-                    self._clear_prefix_sql,
-                    (f"{_escape_like(self._key_prefix)}%",),
-                )
+                await conn.execute(self._clear_prefix_sql, (self._key_prefix,))
             else:
                 await conn.execute(self._clear_all_sql)
 
@@ -459,8 +472,3 @@ class SQLiteCacheAdapter(CacheBackend):
                     )
             except Exception:
                 logger.warning("Cache cleanup sweep failed", exc_info=True)
-
-
-def _escape_like(value: str) -> str:
-    r"""Escape `%`, `_`, and `\` for a SQL `LIKE` pattern."""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

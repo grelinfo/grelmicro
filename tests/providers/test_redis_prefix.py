@@ -52,7 +52,7 @@ _CLASSES: dict[str, type] = {
 MULTI_KEY: dict[str, list[str]] = {
     "lock": ["cart", "fence:cart"],
     "rwlock": ["cart", "cart:r", "cart:i"],
-    "cache": ["k", "cache:tag:t", "cache:rtag:k"],
+    "cache": ["k", "\x1ftag:t", "\x1frtag:k"],
     "job": ["job:deadlines", "job:id:j1", "job:queue:send", "job:wait:send"],
 }
 """Each store that touches several keys at once, and its keys with no prefix."""
@@ -139,15 +139,19 @@ def _inner(store: str) -> list[str]:
 def test_standalone_and_sentinel_keys_are_unchanged(
     url: str, store: str, own: str
 ) -> None:
-    """With no provider prefix, every key stays byte for byte as before."""
+    """With no provider prefix, each key sits under the store prefix only.
+
+    A cache with no prefix at all keeps its keys under `cache:`.
+    """
     # Arrange
     bare = STORES[store]
+    prefix = own or ("cache:" if store == "cache" else "")
 
     # Act
     found = _keys(store, RedisProvider(url), own)
 
     # Assert
-    assert found == _under(own, bare)
+    assert found == _under(prefix, bare)
 
 
 @pytest.mark.parametrize("url", [STANDALONE, SENTINEL])

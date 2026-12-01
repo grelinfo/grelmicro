@@ -336,6 +336,46 @@ class TestAsyncMethods:
         assert stub.enter_count == 1
         assert stub.exit_count == 1
 
+    async def test_aenter_closes_an_owned_provider_when_migration_fails(
+        self,
+    ) -> None:
+        """A failing schema setup closes the provider the adapter opened."""
+        stub = _StubProvider()
+        backend = PostgresCacheAdapter.__new__(PostgresCacheAdapter)
+        backend._provider = stub  # ty: ignore[invalid-assignment]
+        backend._owns_provider = True
+        backend._auto_migrate = True
+        backend._cleanup_interval = None
+        backend._janitor_task = None
+        backend._loop = None
+        backend._migrate = AsyncMock(side_effect=RuntimeError("schema"))
+
+        with pytest.raises(RuntimeError, match="schema"):
+            await backend.__aenter__()
+
+        assert stub.enter_count == 1
+        assert stub.exit_count == 1
+
+    async def test_aenter_leaves_a_given_provider_open_when_migration_fails(
+        self,
+    ) -> None:
+        """A failing schema setup leaves open a provider the caller passed in."""
+        stub = _StubProvider()
+        backend = PostgresCacheAdapter.__new__(PostgresCacheAdapter)
+        backend._provider = stub  # ty: ignore[invalid-assignment]
+        backend._owns_provider = False
+        backend._auto_migrate = True
+        backend._cleanup_interval = None
+        backend._janitor_task = None
+        backend._loop = None
+        backend._migrate = AsyncMock(side_effect=RuntimeError("schema"))
+
+        with pytest.raises(RuntimeError, match="schema"):
+            await backend.__aenter__()
+
+        assert stub.enter_count == 0
+        assert stub.exit_count == 0
+
     async def test_aenter_runs_migration(self) -> None:
         """`__aenter__` runs the create-table SQL when `auto_migrate=True`."""
         backend, pool = _build_with_mock_pool()

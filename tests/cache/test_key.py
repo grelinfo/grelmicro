@@ -5,6 +5,8 @@ from __future__ import annotations
 import functools
 import hashlib
 
+from pydantic import Secret, SecretBytes, SecretStr
+
 from grelmicro.cache._key import make_cache_key
 
 
@@ -94,3 +96,40 @@ def test_a_partial_keys_on_the_function_it_wraps() -> None:
 async def _sample(prefix: str, value: int) -> str:
     """Module-level sample for the key naming test."""
     return f"{prefix}{value}"
+
+
+def test_different_secret_strings_get_different_keys() -> None:
+    """Two `SecretStr` values with different contents never share a key."""
+    first = make_cache_key(_func, (SecretStr("alpha"),), {})
+    second = make_cache_key(_func, (SecretStr("beta"),), {})
+    assert first != second
+
+
+def test_different_secret_numbers_get_different_keys() -> None:
+    """Two `Secret[int]` values with different contents never share a key."""
+    first = make_cache_key(_func, (Secret[int](1),), {})
+    second = make_cache_key(_func, (Secret[int](2),), {})
+    assert first != second
+
+
+def test_equal_secret_strings_share_a_key() -> None:
+    """Two `SecretStr` values with the same contents share one key."""
+    first = make_cache_key(_func, (), {"token": SecretStr("alpha")})
+    second = make_cache_key(_func, (), {"token": SecretStr("alpha")})
+    assert first == second
+
+
+def test_different_secret_bytes_nested_in_a_list_get_different_keys() -> None:
+    """A `SecretBytes` inside a list is keyed on its value too."""
+    first = make_cache_key(_func, ([SecretBytes(b"a")],), {})
+    second = make_cache_key(_func, ([SecretBytes(b"b")],), {})
+    assert first != second
+
+
+def test_a_key_with_no_secret_keeps_its_digest() -> None:
+    """Arguments with no secret in them keep the same key as before."""
+    args = ([1, (2, "x")], {"a": [3]})
+    raw = repr((args, sorted({"k": (4,)}.items())))
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    expected = f"{_func.__module__}.{_func.__qualname__}:{digest}"
+    assert make_cache_key(_func, args, {"k": (4,)}) == expected
