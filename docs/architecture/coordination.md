@@ -73,7 +73,7 @@ If the process crashes without exiting the context manager, expired locks remain
 ### Backend-specific cleanup
 
 - **SQLite / PostgreSQL**: A single bulk `UPDATE ... SET token = NULL, expire_at = NULL WHERE expire_at < now` clears all stale rows before closing the connection. The row is kept so the fence counter survives across restart cycles.
-- **Kubernetes**: Lists all Lease resources labeled `app.kubernetes.io/managed-by: grelmicro` and vacates each expired lease in place by clearing `holderIdentity`, `acquireTime`, and `renewTime` via a REPLACE. The Lease object is never deleted, so `spec.leaseTransitions` survives across release and re-acquire cycles. `NOT_FOUND` errors are silently ignored.
+- **Kubernetes**: Closing the adapter leaves every Lease as it is. Read-write locks and leader elections share the same Leases, so a sweep on close would erase their state. An expired Lease is taken over by the next acquire, which bumps `spec.leaseTransitions`.
 
 ## Fencing token guarantees
 

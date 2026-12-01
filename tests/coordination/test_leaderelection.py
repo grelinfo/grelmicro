@@ -239,6 +239,89 @@ async def test_is_leader_confirmed_within_rejects_stale_age(
     assert leader_election.is_leader_confirmed_within(0.001) is False
 
 
+async def test_wait_for_leader_wakes_on_a_renewal_after_the_renew_deadline(
+    stable_leader: LeaderElection,
+) -> None:
+    """A renewal that lands after the renew deadline wakes a waiting `wait_for_leader`."""
+    # Arrange
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+    stable_leader._state_updated_at -= 95
+    assert stable_leader.is_leader() is False
+    waiter = asyncio.create_task(stable_leader.wait_for_leader())
+    await sleep(0.01)
+
+    # Act
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+
+    # Assert
+    await asyncio.wait_for(waiter, 1)
+
+
+async def test_is_leader_confirmed_within_is_false_past_the_renew_deadline(
+    stable_leader: LeaderElection,
+) -> None:
+    """Past the renew deadline the check is False whatever `max_age` allows."""
+    # Arrange
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+    stable_leader._state_updated_at -= 95
+    stable_leader._last_confirmed_at = stable_leader._state_updated_at
+
+    # Act
+    confirmed = stable_leader.is_leader_confirmed_within(1000.0)
+
+    # Assert
+    assert stable_leader.is_leader() is False
+    assert confirmed is False
+
+
+async def test_wait_lose_leader_returns_at_the_renew_deadline(
+    stable_leader: LeaderElection,
+) -> None:
+    """With no renewal, `wait_lose_leader` returns once the renew deadline passes."""
+    # Arrange
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+    stable_leader._state_updated_at -= 89.9
+
+    # Act
+    await asyncio.wait_for(stable_leader.wait_lose_leader(), 1)
+
+    # Assert
+    assert stable_leader.is_leader() is False
+
+
+async def test_release_gives_up_local_leadership_before_the_backend_release(
+    stable_leader: LeaderElection,
+    backend: LeaderElectionBackend,
+    mocker: MockerFixture,
+) -> None:
+    """`is_leader()` is already False while the backend release runs."""
+    # Arrange
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+    leading_during_release: list[bool] = []
+
+    async def release(**_: object) -> bool:
+        leading_during_release.append(stable_leader.is_leader())
+        return True
+
+    mocker.patch.object(backend, "release", side_effect=release)
+
+    # Act
+    await stable_leader._release()
+
+    # Assert
+    assert leading_during_release == [False]
+
+
 async def test_last_confirmation_age_resets_on_confirmed_loss(
     leader_election: LeaderElection,
 ) -> None:
@@ -374,6 +457,10 @@ async def test_leadership_abandon_on_backend_error(
         )
         await leader_election.wait_lose_leader()
         is_leader_after_not_renewed = leader_election.is_leader()
+        # The next failed attempt records the loss and logs it.
+        async with asyncio.timeout(1):
+            while leader_election._is_leader:  # noqa: ASYNC110
+                await sleep(0.001)
         cancel_group(tg)
 
     # Assert
@@ -600,6 +687,47 @@ async def test_error_interval(
     # Assert
     assert leader_election1_nb_errors == 1
     assert leader_election2_nb_errors >= 1
+
+
+async def test_error_interval_logs_again_during_a_long_outage(
+    backend: LeaderElectionBackend,
+    caplog: pytest.LogCaptureFixture,
+    mocker: MockerFixture,
+) -> None:
+    """Errors that keep coming faster than `error_interval` are logged once per interval."""
+    # Arrange
+    caplog.set_level("ERROR")
+    election = LeaderElection.from_config(
+        LEADER_NAME,
+        LeaderElectionConfig(
+            worker="worker_outage",
+            lease_duration=timedelta(milliseconds=20),
+            renew_deadline=timedelta(milliseconds=15),
+            retry_interval=0.005,
+            error_interval=0.03,
+            backend_timeout=0.005,
+        ),
+        backend=backend,
+    )
+    mocker.patch.object(
+        backend,
+        "acquire_or_renew",
+        side_effect=Exception("Backend Unreachable"),
+    )
+
+    # Act
+    async with asyncio.TaskGroup() as tg:
+        await start_task(tg, election)
+        await sleep(0.2)
+        cancel_group(tg)
+
+    # Assert
+    errors = [
+        record
+        for record in records_of(caplog, "grelmicro.leader_election")
+        if record.levelname == "ERROR"
+    ]
+    assert len(errors) > 1
 
 
 # --- Guard ---
@@ -986,6 +1114,44 @@ def stable_leader(backend: LeaderElectionBackend) -> LeaderElection:
         backend_timeout=5,
     )
     return LeaderElection.from_config(LEADER_NAME, config, backend=backend)
+
+
+async def test_lead_cancelled_with_a_body_failing_its_cleanup_leaves_no_loss_waiter(
+    stable_leader: LeaderElection,
+) -> None:
+    """A body that raises while it is cancelled still lets `lead()` stop its loss waiter."""
+    # Arrange
+    await stable_leader._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+    started = asyncio.Event()
+
+    async def work() -> None:
+        started.set()
+        try:
+            await sleep(10)
+        except asyncio.CancelledError:
+            msg = "cleanup failed"
+            raise RuntimeError(msg) from None
+
+    def waiting_for_loss() -> list[asyncio.Task[object]]:
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if not task.done()
+            and task.get_coro().__qualname__.endswith("wait_lose_leader")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        ]
+
+    # Act
+    leading = asyncio.create_task(stable_leader.lead(work))
+    await started.wait()
+    leading.cancel()
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        await leading
+    await sleep(0)
+
+    # Assert
+    assert waiting_for_loss() == []
 
 
 async def test_lead_runs_while_leader_and_returns_result(

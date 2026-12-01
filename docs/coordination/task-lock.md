@@ -12,8 +12,9 @@ crashed worker keeps it. Entered directly with `async with`, the lock relies on
 the TTL (`lease_duration`) set at acquire time. If the body runs longer than
 `lease_duration`, the lock expires and another node may acquire it.
 
-- **`min_hold_duration`**: minimum duration to hold the lock after the task
-  completes. Stops another node from re-executing too soon.
+- **`min_hold_duration`**: minimum duration to hold the lock, counted from
+  acquisition. A task that ends sooner keeps the lock until then. Stops
+  another node from re-executing too soon.
 - **`lease_duration`**: maximum duration to hold the lock. Acts as a TTL for
   crash and deadlock protection.
 

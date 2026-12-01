@@ -337,6 +337,27 @@ async def test_release(
 
 @pytest.mark.integration
 @pytest.mark.timeout(60)
+async def test_a_handover_after_release_counts_as_a_transition(
+    backend: PostgresLeaderElectionAdapter,
+) -> None:
+    """The holder after a release starts one transition later, not at zero."""
+    name = "test_handover" + uuid4().hex
+    token1 = uuid4().hex
+    token2 = uuid4().hex
+
+    await backend.acquire_or_renew(name=name, token=token1, duration=_DURATION)
+    assert await backend.release(name=name, token=token1) is True
+    assert await backend.get(name=name) is None
+    record = await backend.acquire_or_renew(
+        name=name, token=token2, duration=_DURATION
+    )
+
+    assert record.holder == token2
+    assert record.transitions == 1
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
 async def test_get_live_and_expired(
     backend: PostgresLeaderElectionAdapter,
 ) -> None:

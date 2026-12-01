@@ -134,3 +134,20 @@ async def test_a_lease_is_rounded_up_never_down() -> None:
     assert held is not None
     assert held.holder == token
     assert gone is None
+
+
+async def test_a_handover_after_release_counts_as_a_transition() -> None:
+    """The holder after a release starts one transition later, not at zero."""
+    backend = MemoryLeaderElectionAdapter()
+    await backend.acquire_or_renew(
+        name=NAME, token=W1, duration=timedelta(seconds=10)
+    )
+    await backend.release(name=NAME, token=W1)
+
+    record = await backend.acquire_or_renew(
+        name=NAME, token=W2, duration=timedelta(seconds=10)
+    )
+
+    assert record.holder == W2
+    assert record.transitions == 1
+    assert await backend.release(name=NAME, token=W1) is False

@@ -10,6 +10,7 @@ from grelmicro.coordination._protocol import ScheduleBackend
 from grelmicro.coordination.sqlite import SQLiteScheduleAdapter
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
+from tests._faults import cancel_midflight
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -272,3 +273,16 @@ async def test_claim_rolls_back_on_error(tmp_path: Path) -> None:
             await backend.claim("job", OLD)
 
         assert conn.in_transaction is False
+
+
+async def test_claim_cancelled_during_begin_leaves_no_transaction_open(
+    backend: SQLiteScheduleAdapter,
+) -> None:
+    """A cancel while the transaction begins rolls it back, so the next claim works."""
+    # Act
+    await cancel_midflight(lambda: backend.claim("nightly", 1.0))
+    won = await backend.claim("nightly", 2.0)
+
+    # Assert
+    assert won is True
+    assert backend.provider.client.in_transaction is False

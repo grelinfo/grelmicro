@@ -201,6 +201,78 @@ async def test_auto_extend_lost_lease_cancels_the_body_and_raises(
     assert held.fencing_token >= 1
 
 
+async def test_auto_extend_lease_taken_again_after_another_holder_cancels_the_body(
+    backend: MemoryLockAdapter, mocker: MockerFixture
+) -> None:
+    """A renewal that takes the lease again after another worker held it ends the body."""
+    # Arrange
+    lock = _lock(backend)
+    other = _lock(backend, "worker_1")
+    real = lock._backend_extend
+
+    async def after_a_takeover(token: str, duration: timedelta) -> int | None:
+        await backend.release(name="lock:orders", token=token)
+        async with other:
+            pass
+        return await real(token, duration)
+
+    _extend_with(lock, mocker, after_a_takeover)
+    reached = False
+
+    # Act
+    with pytest.raises(LockNotOwnedError):  # noqa: PT012
+        async with lock.hold(timeout=WAIT, auto_extend=True):
+            await asyncio.sleep(LEASE * 10)
+            reached = True
+
+    # Assert
+    assert not reached
+    assert not await lock.locked()
+
+
+async def test_auto_extend_hold_reused_keeps_renewing_in_the_second_block(
+    backend: MemoryLockAdapter,
+) -> None:
+    """One hold entered twice renews the lease in both blocks."""
+    # Arrange
+    lock = _lock(backend, lease=STEADY)
+    hold = lock.hold(timeout=WAIT, auto_extend=True)
+    owned: list[bool] = []
+
+    # Act
+    for _ in range(2):
+        async with hold as held:
+            await asyncio.sleep(STEADY * 2)
+            owned.append(
+                await backend.owned(name="lock:orders", token=held.token)
+            )
+
+    # Assert
+    assert owned == [True, True]
+    assert not await lock.locked()
+
+
+async def test_auto_extend_keeps_the_lock_when_the_lease_is_raised_mid_wait(
+    backend: MemoryLockAdapter,
+) -> None:
+    """A lease raised while a renewal waits is the one the next renewal asks for."""
+    # Arrange
+    lock = _lock(backend, lease=0.3)
+    raised = lock.config.model_copy(
+        update={"lease_duration": timedelta(seconds=3)}
+    )
+
+    # Act
+    async with lock.hold(timeout=WAIT, auto_extend=True) as held:
+        await asyncio.sleep(0.05)
+        await lock.reconfigure(raised)
+        await asyncio.sleep(0.6)
+        owned = await backend.owned(name="lock:orders", token=held.token)
+
+    # Assert
+    assert owned
+
+
 async def test_auto_extend_takeover_cancels_the_body_and_raises(
     backend: MemoryLockAdapter,
 ) -> None:

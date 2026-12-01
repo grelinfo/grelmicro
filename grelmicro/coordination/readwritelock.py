@@ -84,6 +84,9 @@ _NO_BACKEND: Final = (
 The lead names the miss, and the fix is given when no app is bound.
 """
 
+_RELEASE_FLOOR: Final = 1.0
+"""Seconds a release waits at least, even for a lease that already ran out."""
+
 
 class ReadWriteLockConfig(LockConfig):
     """Read-Write Lock Config.
@@ -375,29 +378,54 @@ class _Mode:
         attempt: Callable[[], Awaitable[T | None]],
         *,
         timeout: float | None,  # noqa: ASYNC109
-    ) -> T:
+    ) -> tuple[T, float]:
         """Call `attempt` until it grants, or until the deadline passes.
+
+        A retry sleep ends at the deadline at the latest. Returns the
+        grant and the `monotonic()` time its attempt was sent.
 
         Raises:
             TimeoutError: `timeout` elapsed before the lock was granted.
         """
         config = self._lock._config  # noqa: SLF001
+        loop = asyncio.get_running_loop()
         # Stamped whether or not a timeout is set, so the deadline is
         # `started + timeout` and the guard narrows `timeout` where it
         # reports the wait that elapsed.
-        started = asyncio.get_running_loop().time()
+        started = loop.time()
+        sent = monotonic()
         granted = await attempt()
         while granted is None:
-            if (
-                timeout is not None
-                and asyncio.get_running_loop().time() >= started + timeout
-            ):
-                raise LockTimeoutError(name=self.name, timeout=timeout)
-            await asyncio.sleep(
-                jittered_interval(config.retry_interval, config.retry_jitter)
+            interval = jittered_interval(
+                config.retry_interval, config.retry_jitter
             )
+            if timeout is not None:
+                left = started + timeout - loop.time()
+                if left <= 0:
+                    raise LockTimeoutError(name=self.name, timeout=timeout)
+                interval = min(interval, left)
+            await asyncio.sleep(interval)
+            sent = monotonic()
             granted = await attempt()
-        return granted
+        return granted, sent
+
+    async def _settle_interrupted(
+        self, token: str, release: Callable[..., Awaitable[bool]]
+    ) -> None:
+        """Release what an acquire of `token` that ended early may hold.
+
+        The release runs to its end even when the caller is cancelled
+        meanwhile, waits no longer than the lease, and drops its own
+        failure.
+        """
+        lease = self._lock._config.lease_duration.total_seconds()  # noqa: SLF001
+
+        async def settle() -> None:
+            async with asyncio.timeout(lease):
+                await release(name=self._lock._lock_name, token=token)  # noqa: SLF001
+
+        with suppress(Exception):
+            await run_to_completion(settle())
 
 
 class ReadMode(_Mode):
@@ -503,11 +531,10 @@ class ReadMode(_Mode):
         self._assert_free(task)
         token = generate_task_token(self._lock._config.worker)  # noqa: SLF001
         duration = self._lock._config.lease_duration  # noqa: SLF001
-        generation = await self._retry_until(
-            lambda: self.do_acquire(token, duration=duration),
-            timeout=timeout,
+        generation, sent = await self._acquire_retrying(
+            token, duration=duration, timeout=timeout
         )
-        guard = self._new_guard(token, generation, duration)
+        guard = self._new_guard(token, generation, duration, sent)
         self._task_guards[task] = guard
         return guard
 
@@ -523,11 +550,16 @@ class ReadMode(_Mode):
         self._assert_free(task)
         token = generate_task_token(self._lock._config.worker)  # noqa: SLF001
         duration = self._lock._config.lease_duration  # noqa: SLF001
-        generation = await self.do_acquire(token, duration=duration)
+        sent = monotonic()
+        try:
+            generation = await self.do_acquire(token, duration=duration)
+        except BaseException:
+            await self._settle_interrupted(token, self.backend.release_read)
+            raise
         if generation is None:
             msg = f"Read lock not acquired: name={self.name}, token={token}"
             raise WouldBlockError(msg)
-        guard = self._new_guard(token, generation, duration)
+        guard = self._new_guard(token, generation, duration, sent)
         self._task_guards[task] = guard
         return guard
 
@@ -585,16 +617,43 @@ class ReadMode(_Mode):
         return guard
 
     def _new_guard(
-        self, token: str, generation: int, duration: timedelta
+        self, token: str, generation: int, duration: timedelta, sent: float
     ) -> ReadGuard:
-        """Build a guard for a granted read lease."""
+        """Build a guard for a read lease granted to a request sent at `sent`."""
         return ReadGuard(
             owner=self,
             name=self.name,
             token=token,
             generation=generation,
-            expires_at=monotonic() + duration.total_seconds(),
+            expires_at=sent + duration.total_seconds(),
         )
+
+    async def _acquire_retrying(
+        self,
+        token: str,
+        *,
+        duration: timedelta,
+        timeout: float | None,  # noqa: ASYNC109
+    ) -> tuple[int, float]:
+        """Retry until granted, releasing the lease if the wait ends badly.
+
+        Returns the generation and the `monotonic()` time its request was
+        sent.
+
+        Raises:
+            LockAcquireError: The backend call failed.
+            TimeoutError: `timeout` elapsed before the lock was granted.
+        """
+        try:
+            return await self._retry_until(
+                lambda: self.do_acquire(token, duration=duration),
+                timeout=timeout,
+            )
+        except LockTimeoutError:
+            raise
+        except BaseException:
+            await self._settle_interrupted(token, self.backend.release_read)
+            raise
 
     async def _drop_lease[K](
         self,
@@ -627,8 +686,7 @@ class ReadMode(_Mode):
             LockReleaseError: The backend call failed.
         """
         backend = self.backend
-        lease = self._lock._config.lease_duration  # noqa: SLF001
-        bound = asyncio.timeout(lease.total_seconds())
+        bound = asyncio.timeout(max(guard.expires_in, _RELEASE_FLOOR))
         try:
             async with bound:
                 released = await backend.release_read(
@@ -741,6 +799,7 @@ class ReadMode(_Mode):
         """
         duration = self._lock._config.lease_duration  # noqa: SLF001
         metrics = self._lock._read_metrics  # noqa: SLF001
+        sent = monotonic()
         try:
             generation = await self._backend_extend(guard.token, duration)
         except LockExtendError:
@@ -751,7 +810,7 @@ class ReadMode(_Mode):
             guard._invalidate()  # noqa: SLF001
             raise LockNotOwnedError(name=self.name)
         metrics.extension(SUCCESS)
-        guard._extended(monotonic() + duration.total_seconds())  # noqa: SLF001
+        guard._extended(sent + duration.total_seconds())  # noqa: SLF001
 
     def _adopt(self, guard: ReadGuard, holder: asyncio.Task[object]) -> None:
         """Register a guard produced by a downgrade."""
@@ -778,11 +837,10 @@ class ReadMode(_Mode):
         config = self._lock._config  # noqa: SLF001
         token = generate_thread_token(config.worker, identity=owner)
         duration = config.lease_duration
-        generation = await self._retry_until(
-            lambda: self.do_acquire(token, duration=duration),
-            timeout=timeout,
+        generation, sent = await self._acquire_retrying(
+            token, duration=duration, timeout=timeout
         )
-        guard = self._new_guard(token, generation, duration)
+        guard = self._new_guard(token, generation, duration, sent)
         self._thread_guards[owner] = guard
         return guard
 
@@ -923,10 +981,10 @@ class WriteMode(_Mode):
         self._assert_free(task)
         token = generate_task_token(self._lock._config.worker)  # noqa: SLF001
         duration = self._lock._config.lease_duration  # noqa: SLF001
-        grant = await self._acquire_with_intent(
+        grant, sent = await self._acquire_with_intent(
             token, duration=duration, timeout=timeout
         )
-        guard = self._new_guard(token, grant, duration)
+        guard = self._new_guard(token, grant, duration, sent)
         self._task_guards[task] = guard
         return guard
 
@@ -946,11 +1004,18 @@ class WriteMode(_Mode):
         self._assert_free(task)
         token = generate_task_token(self._lock._config.worker)  # noqa: SLF001
         duration = self._lock._config.lease_duration  # noqa: SLF001
-        grant = await self.do_acquire(token, duration=duration, intent=False)
+        sent = monotonic()
+        try:
+            grant = await self.do_acquire(
+                token, duration=duration, intent=False
+            )
+        except BaseException:
+            await self._settle_interrupted(token, self.backend.release_write)
+            raise
         if grant is None:
             msg = f"Write lock not acquired: name={self.name}, token={token}"
             raise WouldBlockError(msg)
-        guard = self._new_guard(token, grant, duration)
+        guard = self._new_guard(token, grant, duration, sent)
         self._task_guards[task] = guard
         return guard
 
@@ -1018,16 +1083,16 @@ class WriteMode(_Mode):
         return guard
 
     def _new_guard(
-        self, token: str, grant: WriteGrant, duration: timedelta
+        self, token: str, grant: WriteGrant, duration: timedelta, sent: float
     ) -> WriteGuard:
-        """Build a guard for a granted write lease."""
+        """Build a guard for a write lease granted to a request sent at `sent`."""
         return WriteGuard(
             owner=self,
             name=self.name,
             token=token,
             fencing_token=grant.fencing_token,
             poisoned=grant.poisoned,
-            expires_at=monotonic() + duration.total_seconds(),
+            expires_at=sent + duration.total_seconds(),
         )
 
     async def _acquire_with_intent(
@@ -1036,23 +1101,30 @@ class WriteMode(_Mode):
         *,
         duration: timedelta,
         timeout: float | None,  # noqa: ASYNC109
-    ) -> WriteGrant:
+    ) -> tuple[WriteGrant, float]:
         """Retry until granted, withdrawing the intent if the wait ends badly.
+
+        A wait that ends other than by timing out also releases the write
+        lease the backend may have granted. Returns the grant and the
+        `monotonic()` time its request was sent.
 
         Raises:
             LockAcquireError: The backend call failed.
             TimeoutError: `timeout` elapsed before the lock was granted.
         """
         try:
-            grant = await self._retry_until(
+            return await self._retry_until(
                 lambda: self.do_acquire(token, duration=duration, intent=True),
                 timeout=timeout,
             )
-        except BaseException:
+        except BaseException as error:
+            if not isinstance(error, LockTimeoutError):
+                await self._settle_interrupted(
+                    token, self.backend.release_write
+                )
             with suppress(Exception):
                 await run_to_completion(self._withdraw_intent(token))
             raise
-        return grant
 
     async def _withdraw_intent(self, token: str) -> None:
         """Withdraw the write intent of `token`, so readers stop waiting on it."""
@@ -1095,8 +1167,7 @@ class WriteMode(_Mode):
             LockReleaseError: The backend call failed.
         """
         backend = self.backend
-        lease = self._lock._config.lease_duration  # noqa: SLF001
-        bound = asyncio.timeout(lease.total_seconds())
+        bound = asyncio.timeout(max(guard.expires_in, _RELEASE_FLOOR))
         try:
             async with bound:
                 released = await backend.release_write(
@@ -1207,6 +1278,7 @@ class WriteMode(_Mode):
         """
         duration = self._lock._config.lease_duration  # noqa: SLF001
         metrics = self._lock._write_metrics  # noqa: SLF001
+        sent = monotonic()
         try:
             grant = await self._backend_extend(guard.token, duration)
         except LockExtendError:
@@ -1217,13 +1289,17 @@ class WriteMode(_Mode):
             guard._invalidate()  # noqa: SLF001
             raise LockNotOwnedError(name=self.name)
         metrics.extension(SUCCESS)
-        guard._extended(monotonic() + duration.total_seconds())  # noqa: SLF001
+        guard._extended(sent + duration.total_seconds())  # noqa: SLF001
         if grant.fencing_token != guard._fencing_token:  # noqa: SLF001
             guard._fencing_token = grant.fencing_token  # noqa: SLF001
             guard._poisoned = True  # noqa: SLF001
 
     async def do_downgrade(self, guard: WriteGuard) -> ReadGuard:
         """Turn the write lease behind `guard` into a read lease.
+
+        The downgrade runs to its end even when the task is cancelled, so
+        the lease the backend answers with is always the one this task
+        holds.
 
         Raises:
             LockNotOwnedError: This task does not hold this write lease,
@@ -1233,8 +1309,20 @@ class WriteMode(_Mode):
         task = self._running_task()
         if self._task_guards.get(task) is not guard:
             raise LockNotOwnedError(name=self.name)
+        return await run_to_completion(self._downgrade(guard, task))
+
+    async def _downgrade(
+        self, guard: WriteGuard, task: asyncio.Task[object]
+    ) -> ReadGuard:
+        """Downgrade `guard` on the backend, then hand it over to `task`.
+
+        Raises:
+            LockNotOwnedError: The writer no longer holds the lock.
+            LockAcquireError: The backend call failed.
+        """
         duration = self._lock._config.lease_duration  # noqa: SLF001
         backend = self.backend
+        sent = monotonic()
         try:
             generation = await backend.downgrade(
                 name=self._lock._lock_name,  # noqa: SLF001
@@ -1255,7 +1343,7 @@ class WriteMode(_Mode):
         self._task_guards.pop(task, None)
         self._lock._write_metrics.hold(-1)  # noqa: SLF001
         read_guard = self._lock.read._new_guard(  # noqa: SLF001
-            guard.token, generation, duration
+            guard.token, generation, duration, sent
         )
         self._lock.read._adopt(read_guard, task)  # noqa: SLF001
         self._lock._read_metrics.hold(1)  # noqa: SLF001
@@ -1282,10 +1370,10 @@ class WriteMode(_Mode):
         config = self._lock._config  # noqa: SLF001
         token = generate_thread_token(config.worker, identity=owner)
         duration = config.lease_duration
-        grant = await self._acquire_with_intent(
+        grant, sent = await self._acquire_with_intent(
             token, duration=duration, timeout=timeout
         )
-        guard = self._new_guard(token, grant, duration)
+        guard = self._new_guard(token, grant, duration, sent)
         self._thread_guards[owner] = guard
         return guard
 

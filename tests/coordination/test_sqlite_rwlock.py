@@ -1,11 +1,13 @@
 """Test the SQLite read-write lock adapter paths outside the conformance suite."""
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
 from grelmicro.coordination.sqlite import SQLiteReadWriteLockAdapter
 from grelmicro.providers.sqlite import SQLiteProvider
+from tests._faults import cancel_midflight
 
 pytestmark = [pytest.mark.timeout(10, func_only=True)]
 
@@ -59,3 +61,30 @@ async def test_transaction_rolls_back_on_error() -> None:
 
         # The connection is usable again, so the rollback ran.
         assert await provider.client.execute("SELECT 1;") is not None
+
+
+async def test_acquire_read_cancelled_during_begin_leaves_no_transaction_open(
+    tmp_path: Path,
+) -> None:
+    """A cancel while the transaction begins rolls it back, so the next call works."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "rwlocks.db")
+    async with (
+        provider,
+        SQLiteReadWriteLockAdapter(
+            provider=provider, table_name="rwlocks"
+        ) as adapter,
+    ):
+        # Act
+        await cancel_midflight(
+            lambda: adapter.acquire_read(
+                name="catalog", token="r1", duration=timedelta(seconds=10)
+            )
+        )
+        generation = await adapter.acquire_read(
+            name="catalog", token="r2", duration=timedelta(seconds=10)
+        )
+
+        # Assert
+        assert generation is not None
+        assert provider.client.in_transaction is False

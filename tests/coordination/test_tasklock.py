@@ -1,6 +1,7 @@
 """Test Task Lock."""
 
 import asyncio
+import threading
 import time
 from asyncio import sleep
 from collections.abc import AsyncGenerator
@@ -610,6 +611,48 @@ async def test_tasklock_from_thread_would_block(backend: LockBackend) -> None:
     await asyncio.to_thread(sync)
 
 
+async def test_tasklock_from_thread_lets_one_of_two_threads_in(
+    backend: LockBackend, mocker: MockerFixture
+) -> None:
+    """Two threads entering one task lock at once: one runs, the other would block."""
+    # Arrange
+    task_lock = TaskLock(
+        LOCK_NAME,
+        backend=backend,
+        worker=WORKER_1,
+        min_hold_duration=1,
+        lease_duration=10,
+    )
+    acquire = backend.acquire
+
+    async def slow_acquire(**kwargs: object) -> int | None:
+        await sleep(0.05)
+        return await acquire(**kwargs)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    mocker.patch.object(backend, "acquire", side_effect=slow_acquire)
+    barrier = threading.Barrier(2)
+    entered: list[str] = []
+    refused: list[str] = []
+
+    def enter(name: str) -> None:
+        barrier.wait()
+        try:
+            with task_lock.from_thread:
+                entered.append(name)
+                time.sleep(0.1)
+        except WouldBlock:
+            refused.append(name)
+
+    # Act
+    await asyncio.gather(
+        asyncio.to_thread(enter, "a"), asyncio.to_thread(enter, "b")
+    )
+
+    # Assert
+    assert len(entered) == 1
+    assert len(refused) == 1
+
+
 async def test_tasklock_from_thread_stays_locked(backend: LockBackend) -> None:
     """Test TaskLock from thread stays locked when elapsed < min_hold_duration."""
     task_lock = TaskLock(
@@ -904,6 +947,40 @@ async def test_tasklock_extend_lease_lost_raises_lock_not_owned_error(
         await held_task_lock.extend()
 
 
+@pytest.mark.parametrize("extend", ["extend", "_extend_held"])
+async def test_tasklock_extend_after_a_peer_held_the_lease_raises_lock_not_owned_error(
+    backend: LockBackend, extend: str
+) -> None:
+    """An extension raises LockNotOwnedError once the expired lease passed to a peer."""
+
+    # Arrange
+    def short(worker: str) -> TaskLock:
+        return TaskLock(
+            LOCK_NAME,
+            backend=backend,
+            worker=worker,
+            min_hold_duration=timedelta(milliseconds=10),
+            lease_duration=timedelta(milliseconds=20),
+        )
+
+    task_lock, peer = short(WORKER_1), short(WORKER_2)
+    extended = False
+
+    # Act
+    with pytest.raises(LockNotOwnedError):  # noqa: PT012
+        async with task_lock:
+            await sleep(0.05)
+            async with peer:
+                pass
+            await sleep(0.03)
+            await getattr(task_lock, extend)()
+            extended = True
+
+    # Assert
+    assert not extended
+    assert not await backend.locked(name=BACKEND_LOCK_NAME)
+
+
 async def test_tasklock_extend_backend_failure_raises_lock_extend_error(
     held_task_lock: TaskLock, backend: LockBackend, mocker: MockerFixture
 ) -> None:
@@ -1162,3 +1239,70 @@ async def test_tasklock_without_name_unopened_from_thread_raises_settings_valida
     # Act / Assert
     with pytest.raises(SettingsValidationError, match="TaskLock has no name"):
         await asyncio.to_thread(enter)
+
+
+_HOLD = timedelta(milliseconds=100)
+_ROUNDED_UP = timedelta(seconds=5)
+
+
+async def test_holder_takes_back_its_own_hold_from_another_task(
+    backend: LockBackend, mocker: MockerFixture
+) -> None:
+    """The instance that set a hold gets back in from another asyncio task once the hold ran out."""
+    # Arrange
+    acquire = backend.acquire
+
+    async def rounded_up(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        return await acquire(
+            name=name, token=token, duration=duration + _ROUNDED_UP
+        )
+
+    mocker.patch.object(backend, "acquire", side_effect=rounded_up)
+    task_lock = TaskLock(
+        LOCK_NAME, backend=backend, min_hold_duration=_HOLD, lease_duration=10
+    )
+
+    async def run_once() -> None:
+        async with task_lock:
+            pass
+
+    await asyncio.create_task(run_once())
+    await sleep(_HOLD.total_seconds())
+
+    # Act / Assert
+    await asyncio.create_task(run_once())
+
+
+async def test_enter_cancelled_after_the_grant_leaves_the_lock_free(
+    task_lock: TaskLock, backend: LockBackend, mocker: MockerFixture
+) -> None:
+    """A cancel landing after the backend granted the claim releases it."""
+    # Arrange
+    acquire = backend.acquire
+    applied = asyncio.Event()
+
+    async def slow_answer(
+        *, name: str, token: str, duration: timedelta
+    ) -> int | None:
+        granted = await acquire(name=name, token=token, duration=duration)
+        applied.set()
+        await sleep(1)
+        return granted
+
+    mocker.patch.object(backend, "acquire", side_effect=slow_answer)
+
+    async def enter() -> None:
+        async with task_lock:
+            pass
+
+    # Act
+    task = asyncio.create_task(enter())
+    await applied.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Assert
+    assert await task_lock.locked() is False

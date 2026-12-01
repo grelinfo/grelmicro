@@ -237,8 +237,15 @@ class PostgresLockAdapter(LockBackend):
         )
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        await self._migrate()
+        try:
+            self._loop = asyncio.get_running_loop()
+            await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def _migrate(self) -> None:
@@ -296,12 +303,19 @@ class PostgresLockAdapter(LockBackend):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Close the provider when owned. External providers are left alone."""
-        await self._provider.client.execute(
-            self._SQL_RELEASE_ALL_EXPIRED.format(table_name=self._table_name),
-        )
-        if self._owns_provider:
-            await self._provider.__aexit__(exc_type, exc_value, traceback)
+        """Close the provider when owned. External providers are left alone.
+
+        The provider closes even when the expired-lease cleanup fails.
+        """
+        try:
+            await self._provider.client.execute(
+                self._SQL_RELEASE_ALL_EXPIRED.format(
+                    table_name=self._table_name
+                ),
+            )
+        finally:
+            if self._owns_provider:
+                await self._provider.__aexit__(exc_type, exc_value, traceback)
 
     async def acquire(
         self, *, name: str, token: str, duration: timedelta
@@ -677,9 +691,16 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Open the adapter and install the schema when `auto_migrate=True`."""
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        if self._auto_migrate:  # pragma: no branch
-            await self._migrate()
+        try:
+            self._loop = asyncio.get_running_loop()
+            if self._auto_migrate:  # pragma: no branch
+                await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def _migrate(self) -> None:
@@ -916,8 +937,15 @@ class PostgresScheduleAdapter(ScheduleBackend):
         )
         if self._owns_provider:
             await self._provider.__aenter__()
-        self._loop = asyncio.get_running_loop()
-        await self._migrate()
+        try:
+            self._loop = asyncio.get_running_loop()
+            await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def _migrate(self) -> None:
@@ -993,8 +1021,9 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     acquire/renew decision, and the write apply atomically across replicas.
 
     The expired row is kept in place so a takeover can read the previous
-    holder and bump `transitions`. Only `acquire_or_renew`, `release`, and
-    `get` treat an expired lease as vacant.
+    holder and bump `transitions`. Release expires the row in place, so the
+    next holder counts a transition too. Only `acquire_or_renew`, `release`,
+    and `get` treat an expired lease as vacant.
 
     Pass an explicit `provider=` to share a pool with other components, or
     rely on the default `env_prefix=` to build one from environment
@@ -1117,7 +1146,8 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     """
 
     _SQL_RELEASE = """
-        DELETE FROM {table_name}
+        UPDATE {table_name}
+        SET lease_duration = 0
         WHERE name = $1 AND holder = $2
             AND NOW() < renewed_at + make_interval(secs => lease_duration)
         RETURNING 1;
@@ -1219,8 +1249,15 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
         """Open the backend and install the schema when `auto_migrate=True`."""
         if self._owns_provider:
             await self._provider.__aenter__()
-        if self._auto_migrate:  # pragma: no branch
-            await self._migrate()
+        try:
+            if self._auto_migrate:  # pragma: no branch
+                await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def _migrate(self) -> None:

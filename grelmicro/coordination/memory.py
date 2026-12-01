@@ -361,10 +361,13 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
         return record
 
     async def release(self, *, name: str, token: str) -> bool:
-        """Release the lease when held by `token`."""
+        """Release the lease when held by `token`.
+
+        The record stays, expired, so the next holder counts a transition.
+        """
         live = self._live(name)
         if live is not None and live.holder == token:
-            del self._records[name]
+            self._records[name] = replace(live, lease_duration=timedelta(0))
             return True
         return False
 

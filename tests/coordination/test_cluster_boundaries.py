@@ -117,7 +117,9 @@ async def test_do_exit_reacquires_with_remaining_duration(
     )
     captured: dict[str, timedelta] = {}
 
-    async def fake_reacquire(_token: str, duration: timedelta) -> bool:
+    async def fake_reacquire(
+        _token: str, duration: timedelta, **_: object
+    ) -> bool:
         captured["duration"] = duration
         return True
 
@@ -145,7 +147,9 @@ async def test_do_exit_releases_at_exact_min_lock(
         calls["released"] = True
         return True
 
-    async def fake_reacquire(_token: str, _duration: timedelta) -> bool:
+    async def fake_reacquire(
+        _token: str, _duration: timedelta, **_: object
+    ) -> bool:
         calls["reacquired"] = True
         return True
 

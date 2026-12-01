@@ -726,7 +726,8 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
     `le_us:` key. Expiry is computed inside Lua from the stored renewal
     time plus the lease against the Redis server clock, not a key TTL. The
     expired record is kept on purpose so a takeover by a different holder
-    can increment `transitions`.
+    can increment `transitions`. Release expires the record in place for
+    the same reason.
 
     Pass an explicit `provider=` to share a pool with other components, or
     rely on the default `env_prefix=` to build one from environment
@@ -827,7 +828,7 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
         local live = now < (tonumber(stored[3]) + tonumber(stored[2]))
 
         if live and stored[1] == token then
-            redis.call('DEL', key)
+            redis.call('HSET', key, 'lease_us', '0')
             return 1
         end
         return 0

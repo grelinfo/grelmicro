@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
 from datetime import timedelta
 from logging import getLogger
 from time import monotonic
@@ -555,7 +554,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
                 last backend-confirmed renewal. Typical values are
                 less than `renew_deadline`.
         """
-        if not self._is_leader or self._last_confirmed_at is None:
+        if not self.is_leader() or self._last_confirmed_at is None:
             return False
         return (monotonic() - self._last_confirmed_at) <= max_age
 
@@ -569,7 +568,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         """Wait until the current worker is no longer the leader."""
         while self.is_leader():
             config = self._config
-            timeout = self._seconds_before_expiration_deadline(config)
+            timeout = self._seconds_before_renew_deadline(config)
             try:
                 async with self._state_change_condition:
                     await asyncio.wait_for(
@@ -645,11 +644,15 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
                 return work.result()
             return None
         finally:
-            for task in (work, loss):
-                if not task.done():
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
+            pending = [task for task in (work, loss) if not task.done()]
+            for task in pending:
+                task.cancel()
+            outcomes = await asyncio.gather(*pending, return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException) and not isinstance(
+                    outcome, asyncio.CancelledError
+                ):
+                    raise outcome
 
     async def __call__(
         self,
@@ -691,7 +694,12 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
     async def _update_state(
         self, *, is_leader: bool, reason_if_no_more_leader: str
     ) -> None:
-        """Update the state of the leader election."""
+        """Update the state of the leader election.
+
+        Wakes the waiters when leadership changes, and when a renewal
+        confirms leadership after the renew deadline had passed.
+        """
+        was_leading = self.is_leader()
         now = monotonic()
         self._state_updated_at = now
         if is_leader:
@@ -699,7 +707,10 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         else:
             self._last_confirmed_at = None
         if is_leader is self._is_leader:
-            return  # No change
+            if is_leader and not was_leading:
+                async with self._state_change_condition:
+                    self._state_change_condition.notify_all()
+            return
 
         self._is_leader = is_leader
 
@@ -766,23 +777,28 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             self._metric_attrs,
         )
 
-    def _seconds_before_expiration_deadline(
+    def _seconds_before_renew_deadline(
         self, config: LeaderElectionConfig
     ) -> float:
         return max(
             self._state_updated_at
-            + config.lease_duration.total_seconds()
+            + config.renew_deadline.total_seconds()
             - monotonic(),
             0,
         )
 
     def _check_error_interval(self, config: LeaderElectionConfig) -> bool:
-        """Check if the cooldown interval allows to log the error."""
+        """Check if the cooldown interval allows to log the error.
+
+        The cooldown starts again only when the error is logged.
+        """
+        now = monotonic()
         is_logging_allowed = (
             not self._error_logged_at
-            or (monotonic() - self._error_logged_at) > config.error_interval
+            or (now - self._error_logged_at) > config.error_interval
         )
-        self._error_logged_at = monotonic()
+        if is_logging_allowed:
+            self._error_logged_at = now
         return is_logging_allowed
 
     def _is_renew_deadline_reached(self, config: LeaderElectionConfig) -> bool:
@@ -809,6 +825,17 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         assert_worker_unchanged(self._config, new_config)
 
     async def _release(self) -> None:
+        """Give up leadership here, then release the lease on the backend."""
+        # Leadership is given up before the backend is asked, whether or
+        # not it answers, so the gauge reads 0 from here. A stopped
+        # election that kept reporting 1 makes a handover look like a
+        # split brain to the alert that watches the sum.
+        await self._update_state(
+            is_leader=False, reason_if_no_more_leader="released"
+        )
+        _emit.observe(
+            "grelmicro.leader_election.leading", 0, self._metric_attrs
+        )
         try:
             backend = self.backend
         except OutOfContextError:
@@ -827,17 +854,6 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         except Exception:
             logger.exception(
                 "Leader Election failed to release lock: %s", self.name
-            )
-        finally:
-            # Leadership is given up whether or not the backend answered,
-            # so the gauge reads 0 from here. A stopped election that kept
-            # reporting 1 makes a handover look like a split brain to the
-            # alert that watches the sum.
-            await self._update_state(
-                is_leader=False, reason_if_no_more_leader="released"
-            )
-            _emit.observe(
-                "grelmicro.leader_election.leading", 0, self._metric_attrs
             )
 
 

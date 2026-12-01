@@ -592,107 +592,30 @@ async def test_release_raises_on_vacate_non_conflict() -> None:
         await backend.release(name="test", token=TOKEN)
 
 
-# --- __aexit__ cleanup ---
+# --- __aexit__ ---
 
 
-async def test_aexit_vacates_expired_lease_keeping_transitions() -> None:
-    """Cleanup vacates an expired lease in place and keeps its transitions."""
+async def test_aexit_closes_client_and_leaves_every_lease_untouched() -> None:
+    """Closing the adapter rewrites no Lease, so read-write lock state survives."""
     # Arrange
-    backend = KubernetesLockAdapter(namespace="default")
+    backend = KubernetesLockAdapter(namespace="default", prefix="other-app-")
     expired_lease = _make_lease(holder=TOKEN, expired=True, transitions=6)
-    replace = AsyncMock()
-    delete = AsyncMock()
+    close = AsyncMock()
     mock_client = AsyncMock()
     mock_client.list = MagicMock(return_value=_async_iter([expired_lease]))
-    mock_client.replace = replace
-    mock_client.delete = delete
-    mock_client.close = AsyncMock()
-    backend._client = mock_client
-
-    # Act
-    await backend.__aexit__(None, None, None)
-
-    # Assert
-    delete.assert_not_called()
-    replace.assert_awaited_once()
-    assert replace.await_args is not None
-    written = replace.await_args.args[0]
-    assert written.spec.holderIdentity is None
-    assert written.spec.leaseTransitions == 6  # noqa: PLR2004
-    assert backend._client is None
-
-
-@pytest.mark.parametrize(
-    ("replace_side_effect", "should_raise"),
-    [
-        (_make_api_error(404), False),
-        (_make_api_error(409), False),
-        (_make_api_error(500), True),
-    ],
-    ids=["404-ignored", "409-ignored", "500-raises"],
-)
-async def test_aexit_cleanup_vacate_errors(
-    replace_side_effect: ApiError,
-    *,
-    should_raise: bool,
-) -> None:
-    """Test __aexit__ error handling during the cleanup vacate write."""
-    # Arrange
-    backend = KubernetesLockAdapter(namespace="default")
-    expired_lease = _make_lease(holder=TOKEN, expired=True)
-    mock_client = AsyncMock()
-    mock_client.list = MagicMock(return_value=_async_iter([expired_lease]))
-    mock_client.replace = AsyncMock(side_effect=replace_side_effect)
-    mock_client.close = AsyncMock()
-    backend._client = mock_client
-
-    # Act / Assert
-    if should_raise:
-        with pytest.raises(ApiError):
-            await backend.__aexit__(None, None, None)
-    else:
-        await backend.__aexit__(None, None, None)
-        assert backend._client is None
-
-
-async def test_aexit_skips_live_lease() -> None:
-    """Cleanup leaves a still-live lease in place and does not vacate it."""
-    # Arrange
-    backend = KubernetesLockAdapter(namespace="default")
-    live_lease = _make_lease(holder=TOKEN, expired=False)
-    mock_client = AsyncMock()
-    mock_client.list = MagicMock(return_value=_async_iter([live_lease]))
     mock_client.replace = AsyncMock()
-    mock_client.close = AsyncMock()
+    mock_client.delete = AsyncMock()
+    mock_client.close = close
     backend._client = mock_client
 
     # Act
     await backend.__aexit__(None, None, None)
 
     # Assert
+    mock_client.list.assert_not_called()
     mock_client.replace.assert_not_called()
-    assert backend._client is None
-
-
-async def test_aexit_skips_already_vacated_lease() -> None:
-    """Cleanup leaves an already-vacated (no holder) lease untouched."""
-    # Arrange
-    backend = KubernetesLockAdapter(namespace="default")
-    vacated = Lease(
-        metadata=ObjectMeta(name="test", namespace="default"),
-        spec=LeaseSpec(leaseTransitions=2),
-    )
-    mock_client = AsyncMock()
-    mock_client.list = MagicMock(return_value=_async_iter([vacated]))
-    mock_client.replace = AsyncMock()
-    mock_client.close = AsyncMock()
-    backend._client = mock_client
-
-    # Act
-    await backend.__aexit__(None, None, None)
-
-    # Assert
-    mock_client.replace.assert_not_called()
+    mock_client.delete.assert_not_called()
+    close.assert_awaited_once()
     assert backend._client is None
 
 

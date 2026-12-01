@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import pytest
 
@@ -255,8 +255,6 @@ def test_provider_without_any_adapter_constructs() -> None:
 
     Each kind raises a clear `CoordinationBackendError` only on actual use.
     """
-    from typing import Self  # noqa: PLC0415
-
     from grelmicro.providers._base import Provider  # noqa: PLC0415
 
     class _BareProvider(Provider):
@@ -447,3 +445,37 @@ def test_coordination_exports_the_job_backend_protocol() -> None:
 
     assert "JobBackend" in coordination.__all__
     assert coordination.JobBackend is JobBackend
+
+
+async def test_coordination_failed_enter_closes_the_backends_it_opened() -> (
+    None
+):
+    """A backend that fails to open closes the ones already opened."""
+    # Arrange
+    closed: list[str] = []
+
+    class RecordingLock(MemoryLockAdapter):
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_value: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
+            closed.append("lock")
+            await super().__aexit__(exc_type, exc_value, traceback)
+
+    class FailingSchedule(MemoryScheduleAdapter):
+        async def __aenter__(self) -> Self:
+            msg = "schedule backend down"
+            raise RuntimeError(msg)
+
+    coordination = Coordination(
+        lock=RecordingLock(), schedule=FailingSchedule()
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="schedule backend down"):
+        await coordination.__aenter__()
+
+    # Assert
+    assert closed == ["lock"]
