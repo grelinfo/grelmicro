@@ -7,6 +7,7 @@ identically for the public API.
 import importlib
 import io
 import logging
+import subprocess
 import sys
 from datetime import UTC, datetime
 from enum import Enum
@@ -19,7 +20,6 @@ import pytest_mock
 import structlog
 from loguru import logger as loguru_logger
 
-import grelmicro.log
 from grelmicro._json import json_default
 from grelmicro.errors import DependencyNotFoundError, SettingsValidationError
 from grelmicro.log import configure
@@ -1496,18 +1496,23 @@ class TestBackendDependencies:
         with pytest.raises(DependencyNotFoundError, match=module):
             importlib.import_module(f"grelmicro.log._{module}")
 
-    def test_otel_is_off_by_default_without_the_trace_api(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    def test_otel_is_off_by_default_without_the_trace_api(self) -> None:
         """Without the OpenTelemetry trace API, `otel_enabled` defaults off."""
-        monkeypatch.setitem(sys.modules, "opentelemetry.trace", None)
-        monkeypatch.delitem(sys.modules, "grelmicro.log.config")
-        monkeypatch.setattr(grelmicro.log, "config", grelmicro.log.config)
+        code = (
+            "import sys\n"
+            "sys.modules['opentelemetry.trace'] = None\n"
+            "from grelmicro.log.config import LogConfig\n"
+            "print(LogConfig().otel_enabled)\n"
+        )
 
-        config = importlib.import_module("grelmicro.log.config")
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
 
-        assert config.LogConfig().otel_enabled is False
+        assert result.stdout.strip() == "False"
 
 
 class TestRenderPrettyLines:

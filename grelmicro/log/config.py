@@ -11,7 +11,7 @@ from grelmicro.types import LogLevel, TimeZoneName
 
 try:
     import opentelemetry.trace as _otel_trace
-except ImportError:
+except ImportError:  # pragma: no cover
     _otel_trace: Any = None  # type: ignore[no-redef]
 
 type LogFormat = Literal["auto", "json", "logfmt", "text", "pretty"]
