@@ -42,6 +42,7 @@ def test_confirmed_within_at_exact_max_age(
     election = LeaderElection("confirm-boundary")
     election._is_leader = True
     election._last_confirmed_at = _CONFIRMED_AT
+    election._state_updated_at = _CONFIRMED_AT + _MAX_AGE
     monkeypatch.setattr(
         le_module, "monotonic", lambda: _CONFIRMED_AT + _MAX_AGE
     )
