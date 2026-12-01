@@ -179,17 +179,16 @@ def _host(scope: Scope) -> str | None:
 def _url_of(scope: Scope) -> str:
     """Return the request's full URL without its query, as it was sent."""
     host = _host(scope)
+    scheme = scope.get("scheme", "http")
     if host is None:
         address, port = scope.get("server") or _NO_SERVER
-        host = address if port == _HTTP_PORT else f"{address}:{port}"
-    return f"{scope.get('scheme', 'http')}://{host}{scope.get('path', '')}"
+        default = _DEFAULT_PORTS.get(scheme)
+        host = address if port == default else f"{address}:{port}"
+    return f"{scheme}://{host}{scope.get('path', '')}"
 
 
 _NO_SERVER: Final = ("0.0.0.0", 80)  # noqa: S104
 """The server address a request without a `Host` header or a server reads as."""
-
-_HTTP_PORT: Final = 80
-"""The port a URL leaves out."""
 
 
 def record_unhandled(scope: Scope, exc: BaseException) -> None:
@@ -502,16 +501,23 @@ class RequestTelemetry:
         span = None
         parent_token = None
         if tracing:
-            parent = propagate.extract(scope, getter=_HEADERS_GETTER)
-            parent_token = otel_context.attach(parent)
-            span = self._tracer_of(tracer_provider).start_span(
-                span_method,
-                context=parent,
-                kind=SpanKind.SERVER,
-                attributes=_span_attributes(
-                    scope, attributes, original_method=original_method
-                ),
-            )
+            try:
+                parent = propagate.extract(scope, getter=_HEADERS_GETTER)
+                parent_token = otel_context.attach(parent)
+                span = self._tracer_of(tracer_provider).start_span(
+                    span_method,
+                    context=parent,
+                    kind=SpanKind.SERVER,
+                    attributes=_span_attributes(
+                        scope, attributes, original_method=original_method
+                    ),
+                )
+            except BaseException:
+                if parent_token is not None:
+                    otel_context.detach(parent_token)
+                if active is not None:
+                    active.add(-1, active_attributes)
+                raise
         request = _Request(span, events=self._events)
         scope[_KEY] = request
         status_code: int | None = None

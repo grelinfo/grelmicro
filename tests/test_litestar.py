@@ -145,6 +145,37 @@ def test_is_bound_finds_middleware_passed_to_the_constructor() -> None:
     assert not any(isinstance(layer, GrelmicroMiddleware) for layer in layers)
 
 
+@pytest.mark.filterwarnings("ignore::grelmicro.MiddlewarePlacementWarning")
+def test_a_binding_passed_to_the_constructor_still_binds_middleware_before_the_router() -> (
+    None
+):
+    """Idempotency wrapped before the router resolves its cache with a routed binding."""
+    served: list[str] = []
+
+    @post("/write")
+    async def write() -> str:
+        served.append("write")
+        return "written"
+
+    micro = Grelmicro(
+        uses=[
+            Cache(MemoryCacheAdapter()),
+            IdempotentRequests(fingerprint_body=False, include=("/write",)),
+        ]
+    )
+    app = Litestar(
+        [write],
+        middleware=[DefineMiddleware(GrelmicroMiddleware, micro=micro)],  # ty: ignore[invalid-argument-type]
+    )
+    micro.install(app)
+    key = {"Idempotency-Key": "signup-1"}
+    with TestClient(app) as client:
+        responses = [client.post("/write", headers=key) for _ in range(2)]
+
+    assert [response.text for response in responses] == ["written"] * 2
+    assert served == ["write"]
+
+
 async def test_shutdown_before_startup_does_not_raise() -> None:
     """A shutdown hook that runs without a successful startup closes nothing.
 

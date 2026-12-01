@@ -58,8 +58,20 @@ def _instrument_broker(app: FastStream, micro: Grelmicro) -> None:
     broker = getattr(app, "broker", None)
     if broker is None:  # pragma: no cover
         return
-    # Broker family from the module path, e.g. faststream.redis.broker -> redis.
-    family = type(broker).__module__.split(".")[1]
+    # Broker family from the module path of the first FastStream class it
+    # derives from, e.g. faststream.redis.broker -> redis.
+    family = next(
+        (
+            parts[1]
+            for parts in (
+                cls.__module__.split(".") for cls in type(broker).__mro__
+            )
+            if parts[0] == "faststream" and len(parts) > 1
+        ),
+        None,
+    )
+    if family is None:  # pragma: no cover
+        return
     try:
         module = importlib.import_module(f"faststream.{family}.opentelemetry")
     except ImportError:

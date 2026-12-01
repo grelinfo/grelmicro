@@ -57,9 +57,12 @@ T = TypeVar("T", default=Any)
 
 _SENTINEL = object()
 
-# The `\x1f` separator stays out of band (no real key uses it) and, unlike
-# `\x00`, is valid in a Postgres text key.
-_FINGERPRINT_SUFFIX = "\x1ffp"
+_FINGERPRINT_PREFIX = "fp\x1f"
+"""What the storage key of a fingerprint record starts with, before the scoped key.
+
+No response record starts with it. The `\x1f` separator is valid in a
+Postgres text key.
+"""
 
 _FINGERPRINT_MARGIN = timedelta(seconds=1)
 """How much longer the fingerprint is kept than the response it guards."""
@@ -122,6 +125,12 @@ class Operation(Generic[T]):
         self._has_store = True
 
 
+def _lift_deadline(scope: asyncio.Timeout) -> None:
+    """Lift the deadline of `scope`, unless it already expired."""
+    if not scope.expired():
+        scope.reschedule(None)
+
+
 class _Block(Generic[T]):
     """Async context manager driving one `Idempotency` key.
 
@@ -144,6 +153,7 @@ class _Block(Generic[T]):
         self._key = key
         self._fingerprint = fingerprint
         self._max_wait = max_wait
+        self._ttl = idempotency._config.ttl  # noqa: SLF001
         self._operation: Operation[T] | None = None
         self._local_lock: Any = None
         self._distributed_lock: Lock | None = None
@@ -201,8 +211,11 @@ class _Block(Generic[T]):
         guard = self._idempotency._guard  # noqa: SLF001
         try:
             async with asyncio.timeout(self._max_wait) as scope:
+                deadline = scope.when()
                 self._local_lock = await guard.get_lock(self._key)
                 await self._local_lock.acquire()
+                # `max_wait` bounds the waits for the locks only.
+                _lift_deadline(scope)
                 try:
                     replay = await self._idempotency._replay(  # noqa: SLF001
                         self._key, self._fingerprint
@@ -232,7 +245,9 @@ class _Block(Generic[T]):
                                 self._idempotency._scoped(self._key)  # noqa: SLF001
                             )
                         )
+                        scope.reschedule(deadline)
                         await lock.acquire()
+                        _lift_deadline(scope)
                         self._distributed_lock = lock
                         replay = await self._idempotency._replay(  # noqa: SLF001
                             self._key, self._fingerprint
@@ -293,6 +308,7 @@ class _Block(Generic[T]):
                     self._key,
                     cast("T", operation._stored),  # noqa: SLF001
                     self._fingerprint,
+                    self._ttl,
                 )
         finally:
             await self._release()
@@ -759,23 +775,26 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
             return _SENTINEL
         if fingerprint is not None:
             saved = await cache._get_backend().get(  # noqa: SLF001
-                key=f"{_CACHE_PREFIX}:{scoped}{_FINGERPRINT_SUFFIX}"
+                key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}"
             )
             if saved is not None and saved.decode() != fingerprint:
                 raise IdempotencyConflictError(name=self._name, key=key)
         return stored
 
     async def _persist(
-        self, key: str, response: T, fingerprint: str | None
+        self,
+        key: str,
+        response: T,
+        fingerprint: str | None,
+        ttl: timedelta,
     ) -> None:
         """Store the response and the optional fingerprint under `ttl`."""
         scoped = self._scoped(key)
-        ttl = self._config.ttl
         cache = self._get_cache()
         if fingerprint is not None:
             # Store the guard first so a response never outlives its check.
             await cache._get_backend().set(  # noqa: SLF001
-                key=f"{_CACHE_PREFIX}:{scoped}{_FINGERPRINT_SUFFIX}",
+                key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}",
                 value=fingerprint.encode(),
                 ttl=ttl + _FINGERPRINT_MARGIN,
             )

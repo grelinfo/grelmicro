@@ -113,6 +113,18 @@ def test_install_wires_faststream_telemetry_with_trace() -> None:
     assert _has_telemetry_middleware(broker)
 
 
+@pytest.mark.parametrize("module", ["app.brokers", "__main__"])
+def test_install_wires_faststream_telemetry_for_a_broker_subclass(
+    module: str,
+) -> None:
+    """A broker subclass defined in the app gets its family's telemetry middleware."""
+    subclass = type("AppBroker", (RedisBroker,), {"__module__": module})
+    broker = subclass()
+    micro = Grelmicro(uses=[Trace(exporter="none")])
+    micro.install(FastStream(broker))
+    assert _has_telemetry_middleware(broker)
+
+
 def test_install_no_faststream_telemetry_without_trace() -> None:
     """Without a `Trace` component, no telemetry middleware is added."""
     broker = RedisBroker()

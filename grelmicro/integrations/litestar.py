@@ -178,12 +178,6 @@ def install(
         TypeError: If a flood limit would run behind the router, before
             anything is wired.
     """
-    limiting = _loaded("grelmicro.http._ratelimit", "RateLimitMiddleware")
-    if limiting is not None and any(
-        declared_class is limiting and arguments.get("flood") is not None
-        for declared_class, arguments in _routed_middleware(app)
-    ):
-        raise TypeError(_FLOOD_BEHIND_ROUTER)
     _refuse_flood(
         app,
         [
@@ -207,7 +201,16 @@ def install(
 
     if not ambient:
         micro._on_ambient_disabled()  # noqa: SLF001
-    elif not is_bound(app):
+    elif not is_bound(app) or (
+        not isinstance(app.asgi_handler, GrelmicroMiddleware)
+        and any(
+            hasattr(component, "asgi_middleware")
+            for component in micro.components
+        )
+    ):
+        # A binding the app passed to `Litestar(middleware=[...])` runs
+        # behind the router, so the middleware wrapped in front of it needs
+        # this one.
         # Litestar types its handler with its own ASGI aliases, which are
         # narrower than the mappings a pure-ASGI middleware accepts.
         handler = cast("ASGIApp", app.asgi_handler)
@@ -362,7 +365,8 @@ def _mounted_template(
 ) -> str | None:
     """Return the template of the mount of `app` a mounted app took the request over at.
 
-    A mounted Litestar app adds the route it matched under the mount.
+    A mounted Litestar app adds the route it matched under the mount, after
+    the mounts of the Litestar apps the request went through in between.
     Any other reads as `{path}` under it.
     """
     template = _reached_template(app, root_path, path, scope.get("method"))
@@ -376,8 +380,33 @@ def _mounted_template(
         and isinstance(inner_template, str)
         and not getattr(inner_handler, "is_mount", False)
     ):
-        return template.removesuffix("/{path}") + inner_template
+        mount = template.removesuffix("/{path}")
+        return _mounts_crossed(scope, root_path, path, mount) + inner_template
     return template
+
+
+def _mounts_crossed(scope: Scope, root_path: str, path: str, mount: str) -> str:
+    """Return the path of the mounts a request went through to reach the app that routed it.
+
+    Each Litestar mount takes its own path off the path, so this is the
+    path the request arrived with, before the path the last app routed.
+    `mount` is the first of them. Read as `mount` alone when an app in
+    between changed the root path.
+    """
+    if scope.get("root_path", "") != root_path:
+        return mount
+    routed = path.split(root_path, maxsplit=1)[-1] if root_path else path
+    routed = normalize_path(routed)
+    inner = normalize_path(scope["path"])
+    if inner == "/":
+        crossed = routed
+    elif routed.endswith(inner):
+        crossed = routed.removesuffix(inner)
+    else:
+        return mount
+    if crossed == mount or crossed.startswith(mount.rstrip("/") + "/"):
+        return crossed
+    return mount
 
 
 def _reached_template(
@@ -582,22 +611,32 @@ _FLOOD_BEHIND_ROUTER = (
 def _refuse_flood(app: Litestar, components: Sequence[Any]) -> None:
     """Refuse a flood limit that would end up behind the router, or nowhere.
 
-    Behind the router when the app passed authentication to
-    `Litestar(middleware=[...])`. Nowhere when it passed its own
+    Behind the router when the app passed it to `Litestar(middleware=[...])`
+    itself, or passed authentication there. Nowhere when it passed its own
     `RateLimitMiddleware` there, which stands in for the component's.
 
     Raises:
-        TypeError: If a component carrying a flood limit is in either case.
+        TypeError: If the app passed a flood limit to
+            `Litestar(middleware=[...])`, or a component carrying a flood
+            limit is in either case.
     """
+    limiting = _loaded("grelmicro.http._ratelimit", "RateLimitMiddleware")
+    declared = (
+        [
+            arguments
+            for declared_class, arguments in _routed_middleware(app)
+            if declared_class is limiting
+        ]
+        if limiting is not None
+        else []
+    )
+    if any(arguments.get("flood") is not None for arguments in declared):
+        raise TypeError(_FLOOD_BEHIND_ROUTER)
     behind = any(
         authenticates(component) and _declared_by_app(app, component)
         for component in components
     )
-    limiting = _loaded("grelmicro.http._ratelimit", "RateLimitMiddleware")
-    passed = limiting is not None and any(
-        declared_class is limiting
-        for declared_class, _ in _routed_middleware(app)
-    )
+    passed = bool(declared)
     if not (behind or passed):
         return
     for component in components:

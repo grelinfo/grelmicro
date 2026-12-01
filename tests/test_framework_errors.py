@@ -872,6 +872,40 @@ def test_a_kept_validation_model_keeps_what_it_points_at() -> None:
     assert _dangling(schema) == []
 
 
+def test_a_reusable_response_keeps_the_validation_model_it_points_at() -> None:
+    """A model a `components.responses` entry points at stays in the schema."""
+    # Arrange
+    app = _fastapi()
+    built = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        schema = built()
+        schema["components"]["responses"] = {
+            "Invalid": {
+                "description": "Invalid input",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "$ref": "#/components/schemas/HTTPValidationError"
+                        }
+                    }
+                },
+            }
+        }
+        return schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    # Act
+    schema = app.openapi()
+
+    # Assert
+    assert "HTTPValidationError" in schema["components"]["schemas"]
+    assert "ValidationError" in schema["components"]["schemas"]
+    assert _dangling(schema) == []
+
+
 def test_an_app_without_the_component_keeps_its_schema() -> None:
     """Nothing is rewritten, so nothing is pruned."""
     # Arrange

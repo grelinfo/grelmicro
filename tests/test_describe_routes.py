@@ -492,3 +492,21 @@ def test_check_include_url_a_mount_serves_never_warns(
 
     # Assert
     assert not [c for c in report.checks if c.name == "path-patterns"]
+
+
+def test_shadowed_routes_names_an_anonymous_route_declared_after_its_twin() -> (
+    None
+):
+    """A public route behind one with the same path and method is served by the first."""
+    # Arrange
+    app = FastAPI()
+    app.add_api_route("/status", _ok)
+    app.add_api_route("/status", _ok, dependencies=[on_fastapi.Anonymous()])
+    app.add_api_route("/health", _ok, methods=["POST"])
+    app.add_api_route("/health", _ok, dependencies=[on_fastapi.Anonymous()])
+
+    # Act
+    shadowed = on_fastapi._shadowed_routes(app)
+
+    # Assert
+    assert shadowed == frozenset({("/status", "GET")})

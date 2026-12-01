@@ -42,6 +42,7 @@ from grelmicro.http import (
     CachedResponses,
     route_template,
 )
+from grelmicro.integrations.litestar import _mounts_crossed
 from grelmicro.log import AccessLog
 from tests.test_authentication import verifier
 
@@ -266,6 +267,42 @@ async def test_route_template_fastapi_sub_app_returns_its_route() -> None:
     await drive(micro, app, "/mm/r/1")
     # Assert
     assert seen == ["/mm/r/{x}"]
+
+
+async def test_route_template_nested_litestar_mounts_returns_every_mount() -> (
+    None
+):
+    """A route of a Litestar app mounted in a mounted Litestar app joins both mounts."""
+    # Arrange
+    seen: Seen = []
+
+    @litestar_get("/items/{item_id:int}")
+    async def item(item_id: Annotated[int, Parameter()]) -> int:
+        return item_id
+
+    inner = Litestar([item], logging_config=None)
+
+    @litestar_asgi("/v1", is_mount=True, copy_scope=False)
+    async def v1(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await inner(scope, receive, send)
+
+    middle = Litestar([v1], logging_config=None)
+
+    @litestar_asgi("/api", is_mount=True, copy_scope=False)
+    async def api(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await middle(scope, receive, send)
+
+    app = Litestar(
+        [api],
+        middleware=[DefineMiddleware(cast("Any", Recorder), seen=seen)],
+        logging_config=None,
+    )
+    micro = Grelmicro()
+    micro.install(app)
+    # Act
+    await drive(micro, app, "/api/v1/items/3", "/api/items/3")
+    # Assert
+    assert seen == ["/api/v1/items/{item_id}", "/api/{path}"]
 
 
 @pytest.mark.parametrize(
@@ -648,3 +685,27 @@ async def test_route_template_documented_example_records_the_template() -> None:
     )
     # Assert
     assert namespace["seen"] == {"/api/meals/v1/recipes/{recipe_id}"}
+
+
+@pytest.mark.parametrize(
+    ("scope_root", "path", "inner", "expected"),
+    [
+        pytest.param(
+            "/moved", "/api/v1/items", "/items", "/api", id="root-changed"
+        ),
+        pytest.param("", "/api/v1", "/", "/api/v1", id="inner-at-root"),
+        pytest.param(
+            "", "/api/v1/items", "/other", "/api", id="inner-not-a-suffix"
+        ),
+        pytest.param(
+            "", "/zzz/items", "/items", "/api", id="outside-the-mount"
+        ),
+    ],
+)
+def test_mounts_crossed_falls_back_to_the_first_mount(
+    scope_root: str, path: str, inner: str, expected: str
+) -> None:
+    """The crossed mounts read as the first mount when the paths do not line up."""
+    scope = cast("Scope", {"root_path": scope_root, "path": inner})
+
+    assert _mounts_crossed(scope, "", path, "/api") == expected
