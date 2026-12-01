@@ -497,14 +497,17 @@ async def test_delete_tags_spares_a_rewrite_after_the_tagged_entry_expired(
 ) -> None:
     """An entry rewritten without a tag after it expired survives that tag."""
     await backend.set(
-        key="te_k", value=b"old", ttl=timedelta(milliseconds=100), tags=["te"]
+        key="expired_k",
+        value=b"old",
+        ttl=timedelta(milliseconds=100),
+        tags=["expired"],
     )
     await sleep(0.3)
-    await backend.set(key="te_k", value=b"new", ttl=timedelta(seconds=60))
+    await backend.set(key="expired_k", value=b"new", ttl=timedelta(seconds=60))
 
-    await backend.delete_tags(tags=["te"])
+    await backend.delete_tags(tags=["expired"])
 
-    assert await backend.get(key="te_k") == b"new"
+    assert await backend.get(key="expired_k") == b"new"
 
 
 async def test_clear_reads_glob_characters_in_the_prefix_literally(
