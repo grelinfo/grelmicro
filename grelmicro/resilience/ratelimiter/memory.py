@@ -197,7 +197,7 @@ class MemoryRateLimiterAdapter(RateLimiterBackend):
         """Initialize the rate limiter adapter."""
         # Separate per-algorithm state maps so keys never alias
         # across algorithms.
-        self._token_bucket_state: dict[str, tuple[float, float]] = {}
+        self._token_bucket_state: dict[str, tuple[float, float, float]] = {}
         self._gcra_state: dict[str, int] = {}
         self._lock = Lock()
 
@@ -243,7 +243,7 @@ class _MemoryTokenBucket(RateLimiterStrategy):
 
     def __init__(
         self,
-        state: dict[str, tuple[float, float]],
+        state: dict[str, tuple[float, float, float]],
         lock: Lock,
         config: TokenBucketConfig,
     ) -> None:
@@ -255,15 +255,18 @@ class _MemoryTokenBucket(RateLimiterStrategy):
     def _refill(self, tokens: float, last: float, now: float) -> float:
         return min(self._capacity, tokens + (now - last) * self._refill_rate)
 
+    def _store(self, key: str, tokens: float, now: float) -> None:
+        """Store `tokens` for `key`, with when its own limiter refills it."""
+        full_at = now + (self._capacity - tokens) / self._refill_rate
+        self._state[key] = (tokens, now, full_at)
+
     def _maybe_evict(self, now: float) -> None:
         if len(self._state) <= _EVICTION_THRESHOLD:
             return
-        # Evict keys that have refilled to full capacity: they
-        # behave identically to fresh keys.
+        # Evict keys that have refilled to full capacity, each by the
+        # limiter that stored it: they behave identically to fresh keys.
         to_remove = [
-            k
-            for k, (tokens, last) in self._state.items()
-            if self._refill(tokens, last, now) >= self._capacity
+            k for k, (_, _, full_at) in self._state.items() if full_at <= now
         ]
         for k in to_remove:
             del self._state[k]
@@ -277,11 +280,11 @@ class _MemoryTokenBucket(RateLimiterStrategy):
         """Async acquire (token bucket)."""
         now = monotonic()
         with self._lock:
-            tokens, last = self._state.get(key, (self._capacity, now))
+            tokens, last, _ = self._state.get(key, (self._capacity, now, now))
             tokens = self._refill(tokens, last, now)
             if tokens >= cost:
                 remaining = tokens - cost
-                self._state[key] = (remaining, now)
+                self._store(key, remaining, now)
                 self._maybe_evict(now)
                 return RateLimitResult(
                     allowed=True,
@@ -291,7 +294,7 @@ class _MemoryTokenBucket(RateLimiterStrategy):
                     reset_after=(self._capacity - remaining)
                     / self._refill_rate,
                 )
-            self._state[key] = (tokens, now)
+            self._store(key, tokens, now)
             self._maybe_evict(now)
             return RateLimitResult(
                 allowed=False,
@@ -305,7 +308,7 @@ class _MemoryTokenBucket(RateLimiterStrategy):
         """Async peek (token bucket)."""
         now = monotonic()
         with self._lock:
-            tokens, last = self._state.get(key, (self._capacity, now))
+            tokens, last, _ = self._state.get(key, (self._capacity, now, now))
             tokens = self._refill(tokens, last, now)
             if tokens >= 1.0:
                 return RateLimitResult(

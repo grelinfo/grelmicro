@@ -156,7 +156,7 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
     [`RateLimiter.token_bucket`][grelmicro.resilience.RateLimiter.token_bucket]
     for burst-friendly semantics, or
     [`RateLimiter.sliding_window`][grelmicro.resilience.RateLimiter.sliding_window]
-    for precise sliding-window semantics.
+    for a burst of `limit`, then one request every `window / limit`.
 
     When a config object already exists, pass it to
     [`RateLimiter.from_config`][grelmicro.resilience.RateLimiter.from_config]:
@@ -400,8 +400,9 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         limit: Annotated[
             PositiveInt | None,
             Doc(
-                "Maximum number of requests allowed per window. Required "
-                "unless the value comes from env."
+                "Requests an idle key admits in one burst. After the "
+                "burst, one request is admitted every `window / limit`. "
+                "Required unless the value comes from env."
             ),
         ] = None,
         window: Annotated[
@@ -678,8 +679,9 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         between attempts, until the request is admitted. A denied
         `acquire` consumes nothing, so retrying is safe.
 
-        With `max_wait` set, gives up once the budget would be exceeded
-        and raises `RateLimitExceededError`. The default waits forever:
+        With `max_wait` set, no sleep runs past the budget, and the wait
+        gives up once the budget would be exceeded and raises
+        `RateLimitExceededError`. The default waits forever:
 
         ```python
         await limiter.wait(key="user-1")
@@ -706,6 +708,7 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
             if result.allowed:
                 return result
             delay = result.retry_after
+            pause = max(delay, _MIN_POLL_INTERVAL)
             if deadline is not None:
                 remaining = deadline - clock_monotonic()
                 if remaining <= 0 or delay > remaining:
@@ -713,7 +716,8 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
                         key=key,
                         retry_after=result.retry_after,
                     )
-            await clock_sleep(max(delay, _MIN_POLL_INTERVAL))
+                pause = min(pause, remaining)
+            await clock_sleep(pause)
 
     @overload
     def __call__[**P, R](

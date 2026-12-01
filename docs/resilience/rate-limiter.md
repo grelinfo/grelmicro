@@ -122,18 +122,18 @@ Pick the algorithm whose behaviour matches how **operators describe the limit** 
 
     | | **SlidingWindowConfig** | **TokenBucketConfig** |
     |---|---|---|
-    | **Mental model** | "N requests per sliding T-second window" | "A bucket holding N tokens that refills at R tokens/sec" |
+    | **Mental model** | "A burst of N, then one request every T/N seconds" | "A bucket holding N tokens that refills at R tokens/sec" |
     | **Parameters** | `limit`, `window` (whole seconds or a `timedelta`) | `capacity`, `refill_rate` |
-    | **Burst behaviour** | Up to `limit` requests if the window is empty | Up to `capacity` if the bucket is full |
+    | **Burst behaviour** | Up to `limit` requests on an idle key, so up to `2 * limit - 1` in one `window` | Up to `capacity` if the bucket is full |
     | **Sustained rate** | `limit / window` requests per second | `refill_rate` tokens per second |
     | **HTTP header fit** | Strong. `reset_after` is a true window boundary and maps directly to the `t=` parameter of `RateLimit`. | Workable. `retry_after` is the time until the next token (continuous refill), not a window reset. |
 
     ### Worked scenarios
 
-    - **"Limit each user to 100 API calls per minute."** Use `RateLimiter.sliding_window("api", limit=100, window=60)`. The sliding window matches the natural description, and `RateLimitResult.reset_after` feeds directly into the `t=` parameter of `RateLimit`.
+    - **"Limit each user to 100 API calls per minute."** Use `RateLimiter.sliding_window("api", limit=100, window=60)`. A user gets a burst of 100, then one call every 0.6 seconds. `RateLimitResult.reset_after` feeds directly into the `t=` parameter of `RateLimit`.
     - **"Allow a burst of 20 uploads, then 2 per second."** Use `TokenBucketConfig(capacity=20, refill_rate=2)`. Each word in the sentence maps to one parameter.
     - **"Fair share. Every account gets 1 heavy job per 10 seconds but can queue up to 5."** Use `TokenBucketConfig(capacity=5, refill_rate=0.1)`.
-    - **"Throttle expensive webhook retries. At most 10 per minute per target."** Use `RateLimiter.sliding_window("webhooks", limit=10, window=60)`.
+    - **"Throttle expensive webhook retries to one every 6 seconds per target."** Use `RateLimiter.sliding_window("webhooks", limit=10, window=60)`. A target first gets a burst of 10.
 
     There is no separate `LeakyBucket` algorithm. `SlidingWindowConfig` is the leaky-bucket-as-meter formulation. Operators searching for "leaky bucket" should use `SlidingWindowConfig`.
 

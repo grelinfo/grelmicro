@@ -109,7 +109,7 @@ def test_cron_task_joins_the_thread_of_a_cancelled_sync_body(
     task = CronTask(
         expr=EVERY_MINUTE,
         function=test1,
-        sync=asyncio.Lock() if locked else None,
+        sync=asyncio.Lock() if locked else None,  # ty: ignore[invalid-argument-type]
     )
     function = task._fire._function
     assert isinstance(function, functools.partial)

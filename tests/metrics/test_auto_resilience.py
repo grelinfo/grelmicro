@@ -141,6 +141,68 @@ def test_retry_sync_emits(metrics_reader: MetricsHarness) -> None:
     )
 
 
+async def test_retry_block_form_emits_the_run_like_the_decorator(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """An `async for` run counts its attempts and records a duration."""
+    from grelmicro.resilience import ConstantBackoff  # noqa: PLC0415
+
+    policy = Retry(
+        "block",
+        when=ValueError,
+        attempts=3,
+        backoff=ConstantBackoff(delay=0.001),
+    )
+    calls = 0
+
+    async for attempt in policy:
+        async with attempt:
+            calls += 1
+            if calls < 2:  # noqa: PLR2004
+                raise ValueError
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 2  # noqa: PLR2004
+    assert attributes == {
+        "grelmicro.retry.name": "block",
+        "grelmicro.outcome": "success",
+    }
+    assert metrics_reader.points("grelmicro.retry.duration")[0][1] == {
+        "grelmicro.retry.name": "block",
+        "grelmicro.outcome": "success",
+    }
+
+
+def test_retry_sync_block_form_emits_an_exhausted_run(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A `for` run that runs out of attempts counts as an error."""
+    from grelmicro.resilience import ConstantBackoff  # noqa: PLC0415
+
+    policy = Retry(
+        "sync-block",
+        when=ValueError,
+        attempts=2,
+        backoff=ConstantBackoff(delay=0.001),
+    )
+
+    def run() -> None:
+        for attempt in policy:
+            with attempt:
+                raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        run()
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 2  # noqa: PLR2004
+    assert attributes == {
+        "grelmicro.retry.name": "sync-block",
+        "grelmicro.outcome": "error",
+        "error.type": "ValueError",
+    }
+
+
 async def test_circuit_breaker_emits_calls_and_state(
     metrics_reader: MetricsHarness,
 ) -> None:

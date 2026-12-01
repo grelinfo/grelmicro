@@ -127,6 +127,11 @@ def _store_error(row: _Row | None, name: str) -> str | None:
     return row.error if row.status is JobStatus.FAILED else None
 
 
+def _running(row: _Row | None) -> _Row | None:
+    """Return `row` while it runs, else `None`."""
+    return row if row is not None and row.status is JobStatus.RUNNING else None
+
+
 def _seq(row: _Row) -> int:
     """Return the submission order of `row`."""
     return row.seq
@@ -290,9 +295,10 @@ class MemoryJobAdapter(JobBackend):
         """Extend each held job's lease, write its progress, read its flag."""
         replies: builtins.list[BeatReply] = []
         for beat in beats:
-            stored = self._rows.get(beat.job_id)
+            running = _running(self._rows.get(beat.job_id))
             row = self._held(beat.name, beat.job_id, runner)
             if row is None:
+                stored = self._rows.get(beat.job_id) or running
                 replies.append(
                     BeatReply(
                         beat.name,
@@ -328,9 +334,10 @@ class MemoryJobAdapter(JobBackend):
         progress: ProgressUpdate | None,
     ) -> Settled:
         """End a running job, and start its retention."""
-        stored = self._rows.get(job_id)
+        running = _running(self._rows.get(job_id))
         row = self._find(name, job_id)
         if row is None or row.runner != runner:
+            stored = self._rows.get(job_id) or running
             return Settled(settled=False, error=_store_error(stored, name))
         if row.status is not JobStatus.RUNNING:
             return Settled(settled=row.status is status, error=None)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -21,6 +25,7 @@ from grelmicro.trace._component import (
     _declared_environment,
     _exporter_kwargs,
     _resolve_exporter_type,
+    _run_with_timeout,
 )
 from grelmicro.trace.errors import (
     TraceError,
@@ -428,8 +433,22 @@ def test_exporter_kwargs_injects_authorization() -> None:
     )
     kwargs = _exporter_kwargs(config)
     assert kwargs["endpoint"] == "https://obs.example.com/v1/traces"
-    assert kwargs["headers"]["X-Org"] == "default"
-    assert kwargs["headers"]["Authorization"].startswith("Basic ")
+    assert kwargs["headers"]["x-org"] == "default"
+    assert kwargs["headers"]["authorization"].startswith("Basic ")
+
+
+def test_exporter_header_names_are_lowercase_for_every_exporter() -> None:
+    """Every header name is lowercase for the HTTP and gRPC exporters alike."""
+    config = TraceConfig(
+        endpoint="https://obs.example.com/v1/traces",
+        headers={"X-Org": "default", "X-Tenant-ID": "eu"},
+        basic_auth_username="me",
+        basic_auth_password="secret",
+    )
+
+    names = list(_exporter_kwargs(config)["headers"])
+
+    assert sorted(names) == ["authorization", "x-org", "x-tenant-id"]
 
 
 def test_grpc_exporter_sends_every_header_name_in_lowercase(
@@ -600,3 +619,45 @@ def test_the_environment_is_read_without_an_active_app(
     """A `Trace` opened on its own still reads `GREL_ENVIRONMENT`."""
     monkeypatch.setenv("GREL_ENVIRONMENT", "production")
     assert _declared_environment() == "production"
+
+
+async def test_shutdown_wait_ignores_a_busy_default_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bounded shutdown wait returns on time while the default executor is busy."""
+    # Arrange
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    run_in_executor = loop.run_in_executor
+
+    def on_the_busy_pool(pool: Any, fn: Any, *args: Any) -> Any:  # noqa: ANN401
+        return run_in_executor(pool or executor, fn, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", on_the_busy_pool)
+    release = threading.Event()
+    busy = loop.run_in_executor(None, release.wait, 5)
+    started = time.monotonic()
+
+    # Act
+    finished = await _run_with_timeout(lambda: None, 0.1)
+
+    # Assert
+    elapsed = time.monotonic() - started
+    release.set()
+    await busy
+    executor.shutdown()
+    assert finished is True
+    assert elapsed < 0.5  # noqa: PLR2004
+
+
+async def test_shutdown_wait_times_out_on_a_stuck_call() -> None:
+    """The bounded shutdown wait gives up after its timeout."""
+    # Arrange
+    release = threading.Event()
+
+    # Act
+    finished = await _run_with_timeout(lambda: release.wait(5), 0.05)
+
+    # Assert
+    release.set()
+    assert finished is False

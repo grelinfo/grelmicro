@@ -1818,6 +1818,64 @@ async def test_a_borrowed_scope_is_reopened_once_its_owner_goes() -> None:
         assert opens == LIMIT
 
 
+async def test_owner_exit_waits_for_a_borrowed_call_in_flight() -> None:
+    """The owning run closes its items only once a borrowed call is done."""
+    closes = 0
+
+    class Track:
+        """A scope item that counts closes."""
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            nonlocal closes
+            closes += 1
+
+    bulkhead = Bulkhead("draining", uses=[Track()])
+    survivor = Grelmicro(allow_multiple=True)
+    inside = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def borrowed_call() -> None:
+        token = bulkhead_module._current_micro.set(survivor)
+        try:
+            async with bulkhead:
+                inside.set()
+                await finish.wait()
+        finally:
+            bulkhead_module._current_micro.reset(token)
+
+    opened = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def owner_run() -> None:
+        async with Grelmicro(allow_multiple=True):
+            async with bulkhead:
+                pass
+            opened.set()
+            await stop.wait()
+
+    async with survivor:
+        owner = asyncio.create_task(owner_run())
+        await opened.wait()
+        call = asyncio.create_task(borrowed_call())
+        await inside.wait()
+
+        # Act
+        stop.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        closed_during_call = closes
+        finish.set()
+        await call
+        await owner
+
+    # Assert
+    assert closed_during_call == 0
+    assert closes == 1
+
+
 async def test_repeated_failed_opens_arm_one_release() -> None:
     """A retried open does not stack a release callback per attempt."""
 

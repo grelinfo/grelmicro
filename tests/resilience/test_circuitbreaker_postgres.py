@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Generator
 from datetime import timedelta
 
 import pytest
+from pytest_mock import MockerFixture
 from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro._duration import microseconds, seconds_to_microseconds
@@ -807,3 +808,30 @@ async def test_success_at_the_counter_limit_still_records(
 
     assert snapshot.state is CircuitBreakerState.CLOSED
     assert snapshot.consecutive_success_count == 2147483647  # noqa: PLR2004
+
+
+async def test_failed_setup_closes_the_owned_provider(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._owns_provider = True
+    mocker.patch.object(provider, "__aenter__", new=mocker.AsyncMock())
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_awaited_once()
+    assert adapter._loop is None

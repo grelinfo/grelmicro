@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import sys
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import suppress
 from datetime import timedelta
@@ -367,6 +369,69 @@ async def test_reconfigure_propagates_to_keyed_circuits() -> None:
     await trip(cb.keyed("a"), 2)
 
     assert cb.keyed("a").state == CircuitBreakerState.OPEN
+
+
+async def test_reconfigure_reaches_a_held_circuit_already_evicted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A circuit the caller still holds after eviction takes a reconfigure."""
+    # Arrange
+    clock = 0.0
+    monkeypatch.setattr(
+        "grelmicro.resilience.circuitbreaker.monotonic", lambda: clock
+    )
+    cb = CircuitBreaker.consecutive_count(
+        "upstream", error_threshold=5, maxsize=1
+    )
+    held = cb.keyed("a")
+    clock = 1000.0
+    cb.keyed("b")
+    assert "a" not in cb._keyed
+
+    # Act
+    await cb.reconfigure(ConsecutiveCountConfig(error_threshold=2))
+    await trip(held, 2)
+
+    # Assert
+    assert held.state == CircuitBreakerState.OPEN
+
+
+def test_keyed_from_many_threads_keeps_the_map_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker threads that key circuits at once never break the map."""
+    # Arrange
+    monkeypatch.setattr(
+        "grelmicro.resilience.circuitbreaker._KEYED_RESIDENCY", 0.0
+    )
+    cb = CircuitBreaker.consecutive_count("upstream", maxsize=1)
+    errors: list[BaseException] = []
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def churn(worker: int) -> None:
+        try:
+            for index in range(2000):
+                cb.keyed(f"{worker}-{index % 7}")
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    # Act
+    try:
+        threads = [
+            threading.Thread(target=churn, args=(worker,))
+            for worker in range(8)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(switch)
+
+    # Assert
+    assert errors == []
+    assert len(cb._keyed) == 1
 
 
 async def test_keyed_circuit_cannot_be_keyed_again() -> None:

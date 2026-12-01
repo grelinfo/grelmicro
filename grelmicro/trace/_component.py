@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import threading
+from contextlib import suppress
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from typing_extensions import Doc
@@ -410,10 +411,16 @@ async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, A
     they do not surface through Python's unhandled-exception hook from
     a background thread. The thread is a daemon so an abandoned-on-
     timeout shutdown call cannot block the asyncio loop's default-
-    executor teardown or process exit.
+    executor teardown or process exit. The wait runs on the event loop,
+    so a busy default executor does not delay it.
     """
-    done = threading.Event()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
     captured: list[Exception] = []
+
+    def _settle() -> None:
+        if not done.done():
+            done.set_result(None)
 
     def _runner() -> None:
         try:
@@ -421,17 +428,21 @@ async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, A
         except Exception as exc:  # noqa: BLE001
             captured.append(exc)
         finally:
-            done.set()
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_settle)
 
     threading.Thread(target=_runner, daemon=True).start()
-    loop = asyncio.get_running_loop()
-    finished = await loop.run_in_executor(None, done.wait, timeout)
-    if finished and captured:
+    try:
+        async with asyncio.timeout(timeout):
+            await done
+    except TimeoutError:
+        return False
+    if captured:
         _logger.warning(
             "TracerProvider.shutdown raised an exception; spans may be dropped",
             exc_info=captured[0],
         )
-    return finished
+    return True
 
 
 def _declared_environment() -> Environment | None:
@@ -558,12 +569,7 @@ def _build_exporter(
         raise DependencyNotFoundError(
             module="opentelemetry-exporter-otlp-proto-grpc"
         ) from exc
-    kwargs = _exporter_kwargs(config)
-    if "headers" in kwargs:
-        kwargs["headers"] = {
-            name.lower(): value for name, value in kwargs["headers"].items()
-        }
-    return GrpcOTLPSpanExporter(**kwargs)
+    return GrpcOTLPSpanExporter(**_exporter_kwargs(config))
 
 
 def _exporter_kwargs(config: TraceConfig) -> dict[str, Any]:
@@ -571,17 +577,19 @@ def _exporter_kwargs(config: TraceConfig) -> dict[str, Any]:
 
     Merges any configured Basic-auth credentials into the headers as an
     `Authorization: Basic` value, so the credentials ride on the exporter
-    rather than the env-parsed `OTEL_EXPORTER_OTLP_HEADERS`.
+    rather than the env-parsed `OTEL_EXPORTER_OTLP_HEADERS`. Header names
+    are lowercase, the only form gRPC metadata accepts.
     """
     kwargs: dict[str, Any] = {}
     if config.endpoint is not None:
         kwargs["endpoint"] = config.endpoint.get_secret_value()
     headers = {
-        name: value.get_secret_value() for name, value in config.headers.items()
+        name.lower(): value.get_secret_value()
+        for name, value in config.headers.items()
     }
     authorization = config.authorization_header
     if authorization is not None:
-        headers["Authorization"] = authorization
+        headers["authorization"] = authorization
     if headers:
         kwargs["headers"] = headers
     return kwargs

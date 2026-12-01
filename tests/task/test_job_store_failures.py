@@ -17,7 +17,7 @@ from grelmicro.clock import VirtualClock
 from grelmicro.task import Job, JobInfo, JobStatus, Progress, Tasks
 from grelmicro.task._job import _info
 from grelmicro.task._job_loop import LEASE
-from grelmicro.task._protocol import JOB_LOST, Settled
+from grelmicro.task._protocol import JOB_LOST, JOB_TIMED_OUT, Settled
 from grelmicro.task.errors import JobRefusedError
 from grelmicro.task.memory import MemoryJobAdapter
 from tests.task._job_shared import share, shared
@@ -426,6 +426,25 @@ async def test_job_submit_answered_after_a_forced_stop_is_refused() -> None:
     with pytest.raises(JobRefusedError, match="shutting down"):
         await submitting
     assert (job._runs, job._running) == ({}, 0)
+
+
+async def test_job_claim_in_flight_at_a_forced_stop_gives_its_slots_back() -> (
+    None
+):
+    """A claim cut by a forced stop leaves no slot reserved."""
+    # Arrange
+    store = _FlakyStore()
+    tasks = Tasks(shutdown_timeout=0)
+    job = _job(tasks, store, max_concurrent=3)
+    store.gates["claim"] = asyncio.Event()
+
+    # Act
+    async with tasks:
+        while not job._reserved:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+
+    # Assert
+    assert (job._running, job._reserved) == (0, 0)
 
 
 async def test_job_beat_answered_after_the_job_ended_changes_nothing() -> None:
@@ -921,6 +940,87 @@ async def test_job_start_answered_after_its_lease_never_runs_the_body(
     assert seen == []
     assert running == 0
     assert (info.status, info.error) == (JobStatus.FAILED, JOB_LOST)
+
+
+async def test_job_start_answered_past_its_max_run_never_runs_the_body() -> (
+    None
+):
+    """A start the store answers past the job's `max_run` never runs the body."""
+    # Arrange
+    clock = VirtualClock()
+    store = _LateStartStore()
+    tasks = Tasks()
+    job = tasks.job(name="import", backend=store, max_run=5)(_notes_start)
+    seen: list[str] = []
+
+    async with clock:
+        async with tasks:
+            pending = asyncio.ensure_future(
+                job.without_owner().submit(share(seen))
+            )
+            await _settled()
+            await clock.advance(6)
+            await _settled()
+
+            # Act
+            store.gate.set()
+            submitted = await pending
+            await _advance(clock, _FEW_BEATS)
+            running = job._running
+
+        info = await _read(store, submitted.id)
+
+    # Assert
+    assert seen == []
+    assert running == 0
+    assert (info.status, info.error) == (JobStatus.FAILED, JOB_TIMED_OUT)
+
+
+class _LateStartFlakyStore(_FlakyStore):
+    """A flaky store that starts a submitted job at once, but answers on a gate."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def submit(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        answer = await super().submit(**kwargs)
+        await self.gate.wait()
+        return answer
+
+
+async def test_job_start_answered_late_stops_the_body_at_max_run_from_the_request() -> (
+    None
+):
+    """The `max_run` of a start the store answers late counts from the request."""
+    # Arrange
+    clock = VirtualClock()
+    store = _LateStartFlakyStore()
+    tasks = Tasks()
+    job = tasks.job(name="import", backend=store, max_run=5)(_records_cancel)
+    gate = asyncio.Event()
+    seen: list[str] = []
+
+    async with clock, tasks:
+        pending = asyncio.ensure_future(
+            job.without_owner().submit(share(gate), share(seen))
+        )
+        await _settled()
+        await clock.advance(3)
+        await _settled()
+        store.failing.add("beat")
+        store.gate.set()
+        await pending
+        await _settled()
+
+        # Act
+        await _advance(clock, 3)
+        stopped = list(seen)
+        store.failing.clear()
+        await _advance(clock, _FEW_BEATS)
+
+    # Assert
+    assert stopped == ["cancelled"]
 
 
 class _KeepsItsOwnMaxRun(_FlakyStore):

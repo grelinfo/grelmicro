@@ -243,38 +243,53 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the adapter and install the schema when `auto_migrate=True`."""
+        """Open the adapter and install the schema when `auto_migrate=True`.
+
+        A setup that fails closes the provider again when the adapter owns
+        it.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
         self._loop = asyncio.get_running_loop()
         if self._auto_migrate:  # pragma: no branch
-            client = self._provider.client
-            # Another component sharing the connection may have a transaction
-            # open, and `commit` below would end it. The provider's lock is
-            # held for the whole schema init so the two never interleave.
-            async with self._provider.connection_lock:
-                await client.execute(
-                    self._SQL_CREATE_TABLE.format(table_name=self._table_name)
-                )
-                # SQLite has no ADD COLUMN IF NOT EXISTS, so an existing
-                # table is widened only when the column is really missing.
-                async with client.execute(
-                    self._SQL_HAS_UPDATED_AT.format(table_name=self._table_name)
-                ) as cursor:
-                    present = await cursor.fetchone()
-                if not present or not present[0]:
-                    await client.execute(
-                        self._SQL_ADD_UPDATED_AT.format(
-                            table_name=self._table_name
-                        )
+            try:
+                await self._migrate()
+            except BaseException as error:
+                self._loop = None
+                if self._owns_provider:
+                    await self._provider.__aexit__(
+                        type(error), error, error.__traceback__
                     )
-                await client.execute(
-                    self._SQL_CREATE_INDEX.format(table_name=self._table_name)
-                )
-                await client.commit()
+                raise
         if self._cleanup_interval is not None:
             self._janitor_task = asyncio.create_task(self._janitor_loop())
         return self
+
+    async def _migrate(self) -> None:
+        """Install the schema in one write transaction.
+
+        The transaction holds the file's write lock, so processes that
+        start together widen an older table one after the other, and each
+        checks for the column inside it.
+        """
+        client = self._provider.client
+        async with write_transaction(client, self._provider.connection_lock):
+            await client.execute(
+                self._SQL_CREATE_TABLE.format(table_name=self._table_name)
+            )
+            # SQLite has no ADD COLUMN IF NOT EXISTS, so an existing
+            # table is widened only when the column is really missing.
+            async with client.execute(
+                self._SQL_HAS_UPDATED_AT.format(table_name=self._table_name)
+            ) as cursor:
+                present = await cursor.fetchone()
+            if not present or not present[0]:
+                await client.execute(
+                    self._SQL_ADD_UPDATED_AT.format(table_name=self._table_name)
+                )
+            await client.execute(
+                self._SQL_CREATE_INDEX.format(table_name=self._table_name)
+            )
 
     async def __aexit__(
         self,

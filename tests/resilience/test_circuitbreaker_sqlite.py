@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncGenerator
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from time import time, time_ns
@@ -13,7 +14,7 @@ import pytest
 from grelmicro import _duration as duration_module
 from grelmicro._duration import microseconds, seconds_to_microseconds
 from grelmicro.clock import VirtualClock
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.resilience import (
     CircuitBreaker,
@@ -734,6 +735,63 @@ async def test_migrates_a_table_created_before_updated_at(
         assert row[0] == 1
 
 
+async def test_two_processes_widen_an_old_table_once(tmp_path: Path) -> None:
+    """Two adapters that start together on an old table add its column once."""
+    # Arrange
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as legacy:
+        legacy.execute(
+            "CREATE TABLE grelmicro_circuit_breaker ("
+            "  name TEXT PRIMARY KEY,"
+            "  state TEXT NOT NULL DEFAULT 'CLOSED',"
+            "  opened_at REAL NOT NULL DEFAULT 0,"
+            "  cool_down REAL NOT NULL DEFAULT 0,"
+            "  cerr INTEGER NOT NULL DEFAULT 0,"
+            "  csucc INTEGER NOT NULL DEFAULT 0,"
+            "  ho_admit INTEGER NOT NULL DEFAULT 0"
+            ");"
+        )
+    first = SQLiteProvider(str(path))
+    second = SQLiteProvider(str(path))
+    first_done = asyncio.Event()
+    second_widening = asyncio.Event()
+
+    async with first, second:
+        execute = second.client.execute
+
+        def widen_late(sql: str, *args: object) -> object:
+            if "ADD COLUMN" not in sql:
+                return execute(sql, *args)
+
+            async def late() -> object:
+                second_widening.set()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(0.3):
+                        await first_done.wait()
+                return await execute(sql, *args)
+
+            return late()
+
+        second.client.execute = widen_late  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+
+        async def enter(provider: SQLiteProvider) -> None:
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+            ):
+                pass
+
+        # Act
+        late_one = asyncio.create_task(enter(second))
+        await second_widening.wait()
+        try:
+            await enter(first)
+        finally:
+            first_done.set()
+        await late_one
+
+
 async def test_sweep_spares_an_open_circuit_still_cooling_down(
     backend: SQLiteCircuitBreakerAdapter,
 ) -> None:
@@ -996,3 +1054,24 @@ async def test_cancel_while_waiting_for_the_write_lock_leaves_no_transaction(
     # Assert
     assert await strategy.try_acquire() is True
     assert backend.provider.client.in_transaction is False
+
+
+async def test_failed_setup_closes_the_owned_provider(tmp_path: Path) -> None:
+    """A schema setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = SQLiteProvider(str(tmp_path / "breaker.db"))
+    adapter = SQLiteCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._owns_provider = True
+    adapter._SQL_CREATE_TABLE = "CREATE TABLE {table_name} (;"
+
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await adapter.__aenter__()
+
+    # Assert
+    with pytest.raises(OutOfContextError):
+        _ = provider.client

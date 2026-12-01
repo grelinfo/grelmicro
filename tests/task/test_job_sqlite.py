@@ -132,6 +132,26 @@ def test_job_sqlite_table_name_must_be_an_identifier(table_name: str) -> None:
         )
 
 
+@pytest.mark.parametrize("table_name", ["select", "ORDER", "group"])
+def test_job_sqlite_table_name_must_not_be_a_reserved_word(
+    table_name: str,
+) -> None:
+    """A table name SQLite reserves is refused when the adapter is built."""
+    # Act and assert
+    with pytest.raises(SettingsValidationError, match="reserved word"):
+        SQLiteJobAdapter(
+            provider=SQLiteProvider(":memory:"), table_name=table_name
+        )
+
+
+@pytest.mark.parametrize("table_name", ["key", "action", "jobs"])
+def test_job_sqlite_table_name_may_be_a_word_sqlite_takes_as_a_name(
+    table_name: str,
+) -> None:
+    """A keyword SQLite still takes as a table name is accepted."""
+    SQLiteJobAdapter(provider=SQLiteProvider(":memory:"), table_name=table_name)
+
+
 async def test_job_sqlite_owned_provider_is_opened_and_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

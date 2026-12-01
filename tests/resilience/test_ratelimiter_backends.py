@@ -357,3 +357,40 @@ async def test_sliding_window_counts_a_limit_past_32_bits(
     # Assert
     assert result.allowed is True
     assert result.remaining == limit - 1
+
+
+async def test_sliding_window_weighted_refusal_reports_what_is_left(
+    backend: RateLimiterBackend,
+) -> None:
+    """A weighted refusal reports the requests still left, not zero."""
+    # Arrange
+    strategy = backend.bind(SlidingWindowConfig(limit=5, window=HOUR))
+    spent = await strategy.acquire(key="sw_weighted", cost=3)
+
+    # Act
+    refused = await strategy.acquire(key="sw_weighted", cost=3)
+
+    # Assert
+    assert spent.remaining == 2  # noqa: PLR2004
+    assert refused.allowed is False
+    assert refused.remaining == 2  # noqa: PLR2004
+
+
+async def test_token_bucket_counts_a_capacity_past_32_bits(
+    backend: RateLimiterBackend,
+) -> None:
+    """A capacity past 2**31 reports its remaining tokens exactly."""
+    # Arrange
+    capacity = 3_000_000_000
+    strategy = backend.bind(
+        TokenBucketConfig(capacity=capacity, refill_rate=REFILL_RATE)
+    )
+
+    # Act
+    result = await strategy.acquire(key="tb_wide", cost=1)
+    peeked = await strategy.peek(key="tb_wide")
+
+    # Assert
+    assert result.allowed is True
+    assert result.remaining == capacity - 1
+    assert peeked.remaining == capacity - 1

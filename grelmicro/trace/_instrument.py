@@ -234,6 +234,8 @@ def instrument[**P, R](
                         with tracer.get().start_as_current_span(
                             span_name,
                             attributes={k: str(v) for k, v in fields.items()},
+                            record_exception=False,
+                            set_status_on_exception=False,
                         ) as otel_span:
                             try:
                                 return await fn(*args, **kwargs)
@@ -255,6 +257,8 @@ def instrument[**P, R](
                     with tracer.get().start_as_current_span(
                         span_name,
                         attributes={k: str(v) for k, v in fields.items()},
+                        record_exception=False,
+                        set_status_on_exception=False,
                     ) as otel_span:
                         try:
                             return fn(*args, **kwargs)

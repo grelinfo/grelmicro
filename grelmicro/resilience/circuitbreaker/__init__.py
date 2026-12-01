@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, Any, Final, Self, overload
+from weakref import WeakSet
 
 from typing_extensions import Doc
 
@@ -569,6 +570,11 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         # Per-key circuits, most recently used last.
         self._keyed: OrderedDict[str, _KeyedCircuitBreaker] = OrderedDict()
         self._keyed_maxsize = maxsize
+        # Every per-key circuit still referenced, evicted or not, so a
+        # reconfigure reaches a circuit a caller holds past its eviction.
+        self._keyed_live: WeakSet[_KeyedCircuitBreaker] = WeakSet()
+        # Guards the per-key maps against worker threads keying at once.
+        self._keyed_lock = threading.Lock()
         self._touched = 0.0
         if register:
             self._track_reconfigure(default_env_prefix("CIRCUITBREAKER", name))
@@ -679,16 +685,18 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         so the next call on that key rebinds and reads the same `OPEN`
         back.
         """
-        keyed = self._keyed
-        circuit = keyed.get(key)
-        if circuit is not None:
-            keyed.move_to_end(key)
-            circuit._touched = monotonic()  # noqa: SLF001
+        with self._keyed_lock:
+            keyed = self._keyed
+            circuit = keyed.get(key)
+            if circuit is not None:
+                keyed.move_to_end(key)
+                circuit._touched = monotonic()  # noqa: SLF001
+                return circuit
+            circuit = _KeyedCircuitBreaker(self, key)
+            keyed[key] = circuit
+            self._keyed_live.add(circuit)
+            self._evict_keyed()
             return circuit
-        circuit = _KeyedCircuitBreaker(self, key)
-        keyed[key] = circuit
-        self._evict_keyed()
-        return circuit
 
     def _evict_keyed(self) -> None:
         """Drop least recently used circuits while over the budget.
@@ -1013,9 +1021,12 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         # Clear the cached strategy. The next call rebinds it through
         # `_resolve_strategy` with the freshly published config.
         self._state = _State(config=new_config, strategy=None)
-        # Per-key circuits track the breaker's config, so clear theirs
-        # too and let the next call on each key rebind.
-        for circuit in self._keyed.values():
+        # Per-key circuits track the breaker's config, evicted ones a
+        # caller still holds included, so clear theirs too and let the
+        # next call on each key rebind.
+        with self._keyed_lock:
+            circuits = list(self._keyed_live)
+        for circuit in circuits:
             circuit._config = new_config  # noqa: SLF001
             circuit._state = _State(config=new_config, strategy=None)  # noqa: SLF001
 
@@ -1085,6 +1096,8 @@ class _KeyedCircuitBreaker(CircuitBreaker):
         # is not tracked for external reload (the breaker is).
         self._keyed: OrderedDict[str, _KeyedCircuitBreaker] = OrderedDict()
         self._keyed_maxsize = 0
+        self._keyed_live = WeakSet()
+        self._keyed_lock = breaker._keyed_lock  # noqa: SLF001
 
     def keyed(self, key: str) -> CircuitBreaker:  # noqa: ARG002
         """Raise, because a per-key circuit cannot be keyed again."""

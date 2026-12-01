@@ -102,3 +102,26 @@ async def test_wait_max_wait_zero_is_single_attempt(
 
     with pytest.raises(RateLimitExceededError):
         await limiter.wait(max_wait=0.0)
+
+
+@pytest.mark.usefixtures("_backend")
+async def test_wait_is_admitted_within_a_budget_shorter_than_the_poll_floor(
+    clock: VirtualClock,
+) -> None:
+    """A wait never sleeps past its `max_wait`, even below the poll floor."""
+    # Arrange
+    limiter = RateLimiter.token_bucket(
+        "wait-fast", capacity=1, refill_rate=1000
+    )
+    assert await limiter.allow()
+    task = asyncio.create_task(limiter.wait(max_wait=0.003))
+    await asyncio.sleep(0)
+
+    # Act
+    await clock.advance(0.003)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    # Assert
+    assert task.done()
+    assert (await task).allowed

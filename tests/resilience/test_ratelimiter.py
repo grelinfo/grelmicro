@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from grelmicro import Grelmicro
+from grelmicro.clock import VirtualClock
 from grelmicro.errors import OutOfContextError
 from grelmicro.resilience import RateLimiterComponent
 from grelmicro.resilience._protocol import (
@@ -725,8 +726,8 @@ async def test_token_bucket_strategy_evicts_full_keys(
     )
     # Seed two entries that are fully refilled (so eviction can drop them).
     past = monotonic() - 10000.0
-    backend._token_bucket_state["evict:idle_a"] = (CAPACITY, past)
-    backend._token_bucket_state["evict:idle_b"] = (CAPACITY, past)
+    backend._token_bucket_state["evict:idle_a"] = (CAPACITY, past, past)
+    backend._token_bucket_state["evict:idle_b"] = (CAPACITY, past, past)
 
     # Act
     await limiter.acquire(key="active")
@@ -734,6 +735,34 @@ async def test_token_bucket_strategy_evicts_full_keys(
     # Assert
     assert "evict:idle_a" not in backend._token_bucket_state
     assert "evict:idle_b" not in backend._token_bucket_state
+
+
+async def test_token_bucket_eviction_keeps_a_slow_limiter_drained(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> None:
+    """Eviction judges each bucket by its own limiter, not the one evicting."""
+    # Arrange
+    monkeypatch.setattr(
+        "grelmicro.resilience.ratelimiter.memory._EVICTION_THRESHOLD", 2
+    )
+    backend = MemoryRateLimiterAdapter()
+    slow = RateLimiter.from_config(
+        "slow",
+        TokenBucketConfig(capacity=100, refill_rate=0.01),
+        backend=backend,
+    )
+    fast = RateLimiter.from_config(
+        "fast", TokenBucketConfig(capacity=1, refill_rate=1), backend=backend
+    )
+    assert (await slow.acquire(key="k", cost=100)).allowed
+
+    # Act
+    await clock.advance(1)
+    for index in range(3):
+        await fast.acquire(key=f"k{index}")
+
+    # Assert
+    assert (await slow.acquire(key="k")).allowed is False
 
 
 @pytest.mark.usefixtures("_backend")
@@ -969,3 +998,25 @@ async def test_a_limiter_used_before_an_override_serves_the_override_backend() -
             result = await limiter.acquire()
 
     assert result.allowed
+
+
+async def test_sliding_window_admits_a_burst_then_one_per_slot(
+    clock: VirtualClock,
+) -> None:
+    """A full window admits the burst of `limit`, then one request per slot."""
+    # Arrange
+    limiter = RateLimiter.from_config(
+        "documented",
+        SlidingWindowConfig(limit=5, window=60),
+        backend=MemoryRateLimiterAdapter(),
+    )
+    admitted = 0
+
+    # Act
+    for _ in range(60):
+        while (await limiter.acquire(key="k")).allowed:
+            admitted += 1
+        await clock.advance(1)
+
+    # Assert
+    assert admitted == 2 * 5 - 1

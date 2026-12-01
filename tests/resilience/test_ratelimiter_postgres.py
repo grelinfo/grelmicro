@@ -1,9 +1,13 @@
 """Tests for the Postgres Rate Limiter Adapter."""
 
+import asyncio
+
 import pytest
+from pytest_mock import MockerFixture
 
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import PostgresProvider
+from grelmicro.resilience.ratelimiter import TokenBucketConfig
 from grelmicro.resilience.ratelimiter.postgres import PostgresRateLimiterAdapter
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -136,3 +140,83 @@ def test_advisory_lock_uses_namespaced_64bit_hash() -> None:
         rendered = sql_template.format(table_name="t", lock_namespace=ns)
         assert "pg_advisory_xact_lock" in rendered
         assert expected in rendered
+
+
+async def test_failed_setup_closes_the_owned_provider(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresRateLimiterAdapter(
+        provider=provider, table_name="grelmicro_rate_limiter"
+    )
+    adapter._owns_provider = True
+    mocker.patch.object(provider, "__aenter__", new=mocker.AsyncMock())
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_awaited_once()
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+async def test_reset_waits_for_an_acquire_in_flight_on_the_key() -> None:
+    """A reset during an acquire of the same key also clears what it wrote."""
+    from testcontainers.community.postgres import (  # noqa: PLC0415
+        PostgresContainer,
+    )
+
+    from grelmicro.resilience.ratelimiter import (  # noqa: PLC0415
+        postgres as pg_mod,
+    )
+
+    with PostgresContainer() as container:
+        port = container.get_exposed_port(5432)
+        provider = PostgresProvider(
+            f"postgresql://test:test@localhost:{port}/test"
+        )
+        async with (
+            provider,
+            PostgresRateLimiterAdapter(
+                provider=provider, table_name="grelmicro_rate_limiter"
+            ) as adapter,
+        ):
+            strategy = adapter.bind(
+                TokenBucketConfig(capacity=5, refill_rate=0.001)
+            )
+            key = "tb:held"
+            namespace = pg_mod._RATE_LIMITER_ADVISORY_NAMESPACE
+
+            # Arrange: an acquire holds the key's lock and has written
+            # its state, not yet committed.
+            async with provider.client.acquire() as conn:
+                transaction = conn.transaction()
+                await transaction.start()
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+                    key,
+                    namespace,
+                )
+                await conn.execute(
+                    "INSERT INTO grelmicro_rate_limiter (key, tokens, updated_at)"
+                    " VALUES ($1, 0, clock_timestamp())",
+                    key,
+                )
+
+                # Act
+                resetting = asyncio.create_task(strategy.reset(key="held"))
+                await asyncio.sleep(0.2)
+                await transaction.commit()
+                await resetting
+
+            # Assert
+            peeked = await strategy.peek(key="held")
+            assert peeked.remaining == 5  # noqa: PLR2004

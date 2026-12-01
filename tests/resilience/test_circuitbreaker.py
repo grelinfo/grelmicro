@@ -1558,7 +1558,7 @@ async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
                 admit = strategy.try_acquire
 
                 async def admit_then_cancel(self: object) -> bool:
-                    admitted = await admit(self)
+                    admitted = await admit(self)  # ty: ignore[invalid-argument-type]
                     scope.cancel()
                     await asyncio.sleep(0)
                     return admitted

@@ -219,3 +219,24 @@ async def test_acquire_that_cannot_take_the_write_lock_raises_its_own_error(
 
     # Assert
     assert adapter.provider.client.in_transaction is False
+
+
+async def test_failed_setup_closes_the_owned_provider(
+    tmp_path: Path,
+) -> None:
+    """A table setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = SQLiteProvider(str(tmp_path / "rate.db"))
+    adapter = SQLiteRateLimiterAdapter(
+        provider=provider, table_name="grelmicro_rate_limiter"
+    )
+    adapter._owns_provider = True
+    adapter._SQL_CREATE_TABLE = "CREATE TABLE {table_name} (;"
+
+    # Act
+    with pytest.raises(sqlite3.OperationalError):
+        await adapter.__aenter__()
+
+    # Assert
+    with pytest.raises(OutOfContextError):
+        _ = provider.client

@@ -1005,7 +1005,7 @@ async def test_interval_task_keeps_sync_lock_until_cancelled_thread_ends() -> (
     release = _BLOCKING_RELEASE
     started.clear()
     release.clear()
-    task = IntervalTask(interval=60, function=_blocking_body, sync=lock)
+    task = IntervalTask(interval=60, function=_blocking_body, sync=lock)  # ty: ignore[invalid-argument-type]
     async with asyncio.TaskGroup() as tg:
         handle = await start_task(tg, task)
         await asyncio.to_thread(started.wait, 5)
@@ -1022,7 +1022,7 @@ async def test_interval_task_keeps_sync_lock_across_repeated_cancels() -> None:
     lock = asyncio.Lock()
     _BLOCKING_STARTED.clear()
     _BLOCKING_RELEASE.clear()
-    task = IntervalTask(interval=60, function=_blocking_failing_body, sync=lock)
+    task = IntervalTask(interval=60, function=_blocking_failing_body, sync=lock)  # ty: ignore[invalid-argument-type]
     async with asyncio.TaskGroup() as tg:
         handle = await start_task(tg, task)
         await asyncio.to_thread(_BLOCKING_STARTED.wait, 5)

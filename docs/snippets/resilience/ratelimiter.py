@@ -1,6 +1,6 @@
 from grelmicro.resilience import RateLimiter
 
-# Sliding window for precise API throttling.
+# Sliding window: a burst of 5, then one login every 12 seconds.
 auth_limiter = RateLimiter.sliding_window("auth", limit=5, window=60)
 
 # Token bucket for burst-friendly "N then 1/sec" semantics.

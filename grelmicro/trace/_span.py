@@ -37,28 +37,32 @@ def span(name: str, **fields: object) -> Generator[None]:
         **fields: Structured fields added to both OTel span and log context.
     """
     otel = _get_otel()
-    token = _push_context(dict(fields))
     otel_cm = (
         otel.trace.get_tracer(__name__).start_as_current_span(
-            name, attributes={k: str(v) for k, v in fields.items()}
+            name,
+            attributes={k: str(v) for k, v in fields.items()},
+            record_exception=False,
+            set_status_on_exception=False,
         )
         if otel is not None
         else nullcontext()
     )
-    with otel_cm as otel_span:
-        try:
-            yield
-        except BaseException:
-            if (
-                otel is not None
-                and otel_span is not None
-                and hasattr(otel_span, "is_recording")
-                and otel_span.is_recording()
-            ):
-                exc = sys.exc_info()[1]
-                if exc is not None:  # pragma: no branch
-                    otel_span.set_status(otel.status_code.ERROR, str(exc))
-                    otel_span.record_exception(exc)
-            raise
-        finally:
-            _pop_context(token)
+    token = _push_context(dict(fields))
+    try:
+        with otel_cm as otel_span:
+            try:
+                yield
+            except BaseException:
+                if (
+                    otel is not None
+                    and otel_span is not None
+                    and hasattr(otel_span, "is_recording")
+                    and otel_span.is_recording()
+                ):
+                    exc = sys.exc_info()[1]
+                    if exc is not None:  # pragma: no branch
+                        otel_span.set_status(otel.status_code.ERROR, str(exc))
+                        otel_span.record_exception(exc)
+                raise
+    finally:
+        _pop_context(token)
