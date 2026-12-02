@@ -2,6 +2,9 @@
 
 ## 0.45.2 - 2026-11-26
 
+### Breaking
+* 💥 An `Idempotency` used as a decorator, such as `@idem` on a function or a method, raises `TypeError` when decorating. It used to fail at the first call with `'_Block' object is not callable`. Decorate with `@idempotent(idem, key=...)`, or open the block with `async with idem(key) as op:`. ([#1360](https://github.com/grelinfo/grelmicro/issues/1360))
+
 ### Fixed
 * 🐛 `Trace(instrument=True)` skips a library instrumentor whose package is not installed, instead of logging an ERROR at every start. An app on `RedisProvider` without valkey-py no longer logs `ValkeyInstrumentor only instruments "valkey >= 6.0.0"`. ([#1393](https://github.com/grelinfo/grelmicro/issues/1393))
 * 🐛 `Trace(instrument=True)` leaves alone a library instrumentor the app attached itself. Shutdown no longer removes it. ([#1408](https://github.com/grelinfo/grelmicro/issues/1408))
