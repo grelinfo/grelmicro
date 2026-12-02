@@ -2,6 +2,9 @@
 
 ## 0.45.2 - 2026-11-26
 
+### Breaking
+* 💥 `@cached` checks `key_template=` and `tags=` at decoration time, as `@limiter` does. A template that no call could render raises `ValueError` there, with a message that says what to write. That covers a positional field such as `{0}`, a name the function does not take, an unmatched brace, and an unknown conversion such as `!z`. A name the function does not take used to raise `KeyError` on each call. `@limiter` now refuses an unknown conversion where it is written too. ([#1358](https://github.com/grelinfo/grelmicro/issues/1358))
+
 ### Fixed
 * 🐛 `Trace(instrument=True)` skips a library instrumentor whose package is not installed, instead of logging an ERROR at every start. An app on `RedisProvider` without valkey-py no longer logs `ValkeyInstrumentor only instruments "valkey >= 6.0.0"`. ([#1393](https://github.com/grelinfo/grelmicro/issues/1393))
 * 🐛 `Trace(instrument=True)` leaves alone a library instrumentor the app attached itself. Shutdown no longer removes it. ([#1408](https://github.com/grelinfo/grelmicro/issues/1408))
