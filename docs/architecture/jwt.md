@@ -7,9 +7,32 @@ measured before it was made.
 This is the worked example for [Rust](rust.md), which has the rule the
 measurements here produced, and what else does and does not clear it.
 
-Numbers come from an Apple M4, macOS arm64, CPython 3.12.12, RS256 with a
-2048-bit key, best of seven runs with the garbage collector off. Treat the
-ratios as the result and the absolute figures as one machine's.
+The cross-library and other historical measurements below retain their original
+benchmark conditions. The `benchmarks/jwt_benchmark.py` results were measured on
+an Apple M4, macOS 26.3.1 arm64, using CPython 3.14.10. The script uses
+best-of-seven runs with the garbage collector disabled.
+
+## Current verifier benchmark (CPython 3.14.10)
+
+The following results measure grelmicro's own JWT verifier. They are not a reproduction of the cross-library comparison below.
+
+**Verification with cache disabled (ns/op)**
+
+| Algorithm | Time |
+|---|---:|
+| HS256 | 4,725 |
+| RS256 | 14,660 |
+| ES256 | 30,523 |
+| EdDSA | 21,852 |
+
+**Verification with cache (ns/op)**
+
+| Algorithm | Cache miss | Cache hit | Speedup |
+|---|---:|---:|---:|
+| HS256 | 4,772 | 253 | 19x |
+| RS256 | 14,622 | 347 | 42x |
+| ES256 | 31,391 | 271 | 116x |
+| EdDSA | 22,058 | 276 | 80x |
 
 ## Why a compiled core
 
