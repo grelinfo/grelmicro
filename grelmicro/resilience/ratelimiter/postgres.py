@@ -42,8 +42,8 @@ space, isolated from any other advisory lock in the same database.
 
 _TABLE_NAME_MAX = _longest_table_name(
     "_updated_at_idx",
-    "_tb_acquire_v2",
-    "_tb_peek_v2",
+    "_tb_acquire",
+    "_tb_peek",
     "_gcra_us_acquire",
     "_gcra_us_peek",
 )
@@ -93,14 +93,14 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_TB_ACQUIRE = """
-        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire(
             p_key TEXT,
             p_capacity DOUBLE PRECISION,
             p_refill_rate DOUBLE PRECISION,
             p_cost DOUBLE PRECISION
         ) RETURNS TABLE(
             allowed BOOLEAN,
-            remaining BIGINT,
+            remaining INT,
             retry_after DOUBLE PRECISION,
             reset_after DOUBLE PRECISION
         ) AS $$
@@ -130,7 +130,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
                     SET tokens = EXCLUDED.tokens, updated_at = EXCLUDED.updated_at;
                 RETURN QUERY SELECT
                     TRUE,
-                    FLOOR(v_new - p_cost)::BIGINT,
+                    LEAST(FLOOR(v_new - p_cost), 2147483647)::INT,
                     0::double precision,
                     (p_capacity - (v_new - p_cost)) / p_refill_rate;
             ELSE
@@ -140,7 +140,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
                     SET tokens = EXCLUDED.tokens, updated_at = EXCLUDED.updated_at;
                 RETURN QUERY SELECT
                     FALSE,
-                    FLOOR(v_new)::BIGINT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     (p_cost - v_new) / p_refill_rate,
                     (p_capacity - v_new) / p_refill_rate;
             END IF;
@@ -149,13 +149,13 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_TB_PEEK = """
-        CREATE OR REPLACE FUNCTION {table_name}_tb_peek_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_tb_peek(
             p_key TEXT,
             p_capacity DOUBLE PRECISION,
             p_refill_rate DOUBLE PRECISION
         ) RETURNS TABLE(
             allowed BOOLEAN,
-            remaining BIGINT,
+            remaining INT,
             retry_after DOUBLE PRECISION,
             reset_after DOUBLE PRECISION
         ) AS $$
@@ -178,13 +178,13 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             IF v_new >= 1 THEN
                 RETURN QUERY SELECT
                     TRUE,
-                    FLOOR(v_new)::BIGINT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     0::double precision,
                     (p_capacity - v_new) / p_refill_rate;
             ELSE
                 RETURN QUERY SELECT
                     FALSE,
-                    FLOOR(v_new)::BIGINT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     (1 - v_new) / p_refill_rate,
                     (p_capacity - v_new) / p_refill_rate;
             END IF;
@@ -538,8 +538,8 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     _ALGO_PREFIX = "tb:"
 
-    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire_v2($1, $2, $3, $4);"
-    _SQL_PEEK = "SELECT * FROM {table_name}_tb_peek_v2($1, $2, $3);"
+    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire($1, $2, $3, $4);"
+    _SQL_PEEK = "SELECT * FROM {table_name}_tb_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
     def __init__(
