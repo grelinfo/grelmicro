@@ -75,7 +75,7 @@ class TestRedisCacheAdapterAsyncMethods:
         result = await backend.get(key="mykey")
 
         assert result == b"value"
-        client.get.assert_awaited_once_with("cache:mykey")
+        client.get.assert_awaited_once_with("cache:\x1fkey:mykey")
 
     async def test_get_miss_returns_none(self) -> None:
         """`get` returns None for a missing key."""
@@ -104,7 +104,13 @@ class TestRedisCacheAdapterAsyncMethods:
 
         # script, numkeys, value key, reverse-tag set, value, px.
         client.eval.assert_awaited_once_with(
-            ANY, 2, "p:key", "p:\x1frtag:key", b"value", "30000"
+            ANY,
+            3,
+            "p:key",
+            "p:\x1frtag:key",
+            "p:cache:rtag:key",
+            b"value",
+            "30000",
         )
 
     async def test_set_without_prefix(self) -> None:
@@ -115,8 +121,73 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.set(key="bare", value=b"data", ttl=timedelta(seconds=60))
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "cache:bare", "cache:\x1frtag:bare", b"data", "60000"
+            ANY,
+            2,
+            "cache:\x1fkey:bare",
+            "cache:\x1frtag:\x1fkey:bare",
+            b"data",
+            "60000",
         )
+
+    async def test_stored_key_is_unchanged_without_prefix(self) -> None:
+        """A key already under `cache:` is read where 0.45.1 stored it."""
+        backend, client = _build()
+        client.get = AsyncMock(return_value=b"stored by 0.45.1")
+
+        result = await backend.get(key="cache:idempotency:pay:k1")
+
+        assert result == b"stored by 0.45.1"
+        client.get.assert_awaited_once_with("cache:idempotency:pay:k1")
+
+    def test_keys_never_collide_without_prefix(self) -> None:
+        """Different keys keep different Redis keys, all under `cache:`."""
+        backend, _ = _build()
+        keys = [
+            "x",
+            "cache:x",
+            "cache:cache:x",
+            "\x1fkey:x",
+            "cache:\x1fkey:x",
+            "cache:\x1fkey:cache:\x1fkey:x",
+            "cache:\x1ftag:x",
+            "cache:\x1frtag:x",
+        ]
+
+        stored = [backend._full(key) for key in keys]
+        reserved = [backend._tag_key("x"), backend._rtag_key("x")]
+
+        assert len({*stored, *reserved}) == len(stored) + len(reserved)
+        assert len({backend._rtag_key(key) for key in keys}) == len(keys)
+        assert all(key.startswith("cache:") for key in stored)
+
+    @pytest.mark.parametrize("prefix", ["", "p:"])
+    @pytest.mark.parametrize("kind", ["tag", "rtag"])
+    def test_key_never_meets_a_tag_record_of_0_45_1(
+        self, prefix: str, kind: str
+    ) -> None:
+        """A key that spells an old tag record is stored apart from it."""
+        backend, _ = _build(prefix=prefix)
+
+        assert backend._full(f"cache:{kind}:x") != f"{prefix}cache:{kind}:x"
+
+    def test_keys_never_collide_with_prefix(self) -> None:
+        """Different keys keep different Redis keys under a prefix."""
+        backend, _ = _build(prefix="p:")
+        keys = [
+            "x",
+            "cache:x",
+            "cache:tag:x",
+            "cache:rtag:x",
+            "\x1fkey:x",
+            "\x1fkey:cache:tag:x",
+            "\x1ftag:x",
+            "\x1frtag:x",
+        ]
+
+        stored = [backend._full(key) for key in keys]
+        reserved = [backend._tag_key("x"), backend._rtag_key("x")]
+
+        assert len({*stored, *reserved}) == len(stored) + len(reserved)
 
     async def test_set_float_ttl(self) -> None:
         """`set` passes fractional TTL values through to Redis."""
@@ -126,7 +197,7 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.set(key="k", value=b"v", ttl=timedelta(milliseconds=500))
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", "500"
+            ANY, 2, "cache:\x1fkey:k", "cache:\x1frtag:\x1fkey:k", b"v", "500"
         )
 
     async def test_delete(self) -> None:
@@ -137,7 +208,9 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.delete(key="key")
 
         # script, numkeys, value key, reverse-tag set.
-        client.eval.assert_awaited_once_with(ANY, 2, "p:key", "p:\x1frtag:key")
+        client.eval.assert_awaited_once_with(
+            ANY, 3, "p:key", "p:\x1frtag:key", "p:cache:rtag:key"
+        )
 
     async def test_delete_missing_key_is_no_op(self) -> None:
         """`delete` on a missing key does not raise."""
@@ -147,7 +220,10 @@ class TestRedisCacheAdapterAsyncMethods:
         await backend.delete(key="nonexistent")
 
         client.eval.assert_awaited_once_with(
-            ANY, 2, "cache:nonexistent", "cache:\x1frtag:nonexistent"
+            ANY,
+            2,
+            "cache:\x1fkey:nonexistent",
+            "cache:\x1frtag:\x1fkey:nonexistent",
         )
 
     async def test_clear(self) -> None:

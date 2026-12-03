@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -127,27 +128,41 @@ _CACHE_PREFIX = "cache"
 
 # Suffix for the stale-reserve copy stored next to a value. The copy
 # outlives the value by `stale_ttl` so `get_or_set` and `@cached`
-# can serve it when a later recompute fails. The `\x1f` separator stays
-# out of band (no real key uses it) and, unlike `\x00`, is valid in a
+# can serve it when a later recompute fails. `_stored_key` keeps any key
+# from ending with it. Unlike `\x00`, the `\x1f` separator is valid in a
 # Postgres text key.
 _STALE_SUFFIX = "\x1fst"
 
 # Suffix for the XFetch metadata sidecar written by `@cached(early=...)`.
 # It carries the last recompute timing next to a value and shares the
-# same out-of-band `\x1f` separator.
+# same `\x1f` separator.
 _XFETCH_SUFFIX = "\x1fxf"
 
-_SEPARATOR = "\x1f"
-_ESCAPED_SEPARATOR = "\x1f\x1e"
+_ESCAPE = "\x1f\x1e"
+
+_RECORD_SHAPED_START = re.compile(r"(?:\x1f\x1e)*fp\x1f")
+"""A key that starts like the fingerprint record of `Idempotency`."""
+
+_RECORD_SHAPED_END = re.compile(r"\x1f(?:st|xf|fp)(?:\x1f\x1e)*\Z")
+"""A key that ends like a record stored beside a value.
+
+`fp` is how 0.45.1 ended a fingerprint record.
+"""
 
 
 def _stored_key(key: str) -> str:
     """Return the backend key of `key`.
 
-    A `U+001F` in `key` is stored as `U+001F U+001E`, so no key can end
-    in a reserve or sidecar suffix. Keys without it are stored as is.
+    A key that starts or ends like a record stored beside a value gets
+    `U+001F U+001E` on that side, so no key can name such a record. Any
+    other key is stored as is.
     """
-    return f"{_CACHE_PREFIX}:{key.replace(_SEPARATOR, _ESCAPED_SEPARATOR)}"
+    if "\x1f" in key:
+        if _RECORD_SHAPED_START.match(key):
+            key = f"{_ESCAPE}{key}"
+        if _RECORD_SHAPED_END.search(key):
+            key = f"{key}{_ESCAPE}"
+    return f"{_CACHE_PREFIX}:{key}"
 
 
 class TTLCache(Generic[T]):

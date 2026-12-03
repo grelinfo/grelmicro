@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import UTC, datetime, timedelta
 from time import monotonic_ns
 from typing import cast
@@ -24,8 +25,10 @@ from grelmicro.cache.serializers import (
 from grelmicro.cache.ttl import (
     _CACHE_PREFIX,
     _STALE_SUFFIX,
+    _XFETCH_SUFFIX,
     CacheInfo,
     TTLCache,
+    _stored_key,
 )
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 
@@ -1173,6 +1176,37 @@ class TestStaleReserve:
             "x\x1fy": "other",
         }
         assert await cache.get_or_set(key, lambda: "fresh") == "value"
+
+
+class TestStoredKey:
+    """Test the backend key of a cache key."""
+
+    @pytest.mark.parametrize(
+        "key", ["user:1", "tenant\x1fkey", "/charge\x1fkey-1", "\x1f", "st"]
+    )
+    def test_key_is_stored_where_0_45_1_stored_it(self, key: str) -> None:
+        """A key that spells no reserved record keeps its 0.45.1 key."""
+        assert _stored_key(key) == f"cache:{key}"
+
+    def test_keys_never_collide_with_each_other_or_a_record(self) -> None:
+        """Every key has its own backend key, apart from every record."""
+        parts = ["a", "\x1f", "\x1e", "st", "xf", "fp"]
+        keys = {
+            "".join(combo)
+            for size in range(6)
+            for combo in itertools.product(parts, repeat=size)
+        }
+
+        stored = {_stored_key(key) for key in keys}
+        records = {
+            f"{key}{suffix}"
+            for key in stored
+            for suffix in (_STALE_SUFFIX, _XFETCH_SUFFIX, "\x1ffp")
+        }
+
+        assert len(stored) == len(keys)
+        assert not stored & records
+        assert not any(key.startswith("cache:fp\x1f") for key in stored)
 
 
 class TestSerializerInference:

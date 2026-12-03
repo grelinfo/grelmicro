@@ -64,6 +64,12 @@ No response record starts with it. The `\x1f` separator is valid in a
 Postgres text key.
 """
 
+_OLD_FINGERPRINT_SUFFIX = "\x1ffp"
+"""What 0.45.1 and earlier put after the scoped key of a fingerprint record.
+
+`TTLCache` never stores a value under a key that ends with it.
+"""
+
 _FINGERPRINT_MARGIN = timedelta(seconds=1)
 """How much longer the fingerprint is kept than the response it guards."""
 
@@ -774,9 +780,14 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         if stored is _SENTINEL:
             return _SENTINEL
         if fingerprint is not None:
-            saved = await cache._get_backend().get(  # noqa: SLF001
+            backend = cache._get_backend()  # noqa: SLF001
+            saved = await backend.get(
                 key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}"
             )
+            if saved is None:
+                saved = await backend.get(
+                    key=f"{_CACHE_PREFIX}:{scoped}{_OLD_FINGERPRINT_SUFFIX}"
+                )
             if saved is not None and saved.decode() != fingerprint:
                 raise IdempotencyConflictError(name=self._name, key=key)
         return stored

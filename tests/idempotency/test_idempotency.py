@@ -325,6 +325,28 @@ class TestFingerprint:
             async with idem("key-1", fingerprint="xyz"):
                 pass
 
+    @pytest.mark.parametrize("sent", ["abc", "xyz"])
+    async def test_fingerprint_stored_by_0_45_1_is_checked(
+        self, cache: TTLCache, sent: str
+    ) -> None:
+        """A record of 0.45.1 replays only the payload it was stored for."""
+        idem = Idempotency("charge", cache=cache)
+        await idem.run("key-1", lambda: "stored")
+        await cache._get_backend().set(
+            key=f"{_CACHE_PREFIX}:idempotency:charge:key-1\x1ffp",
+            value=b"abc",
+            ttl=timedelta(seconds=60),
+        )
+
+        if sent == "abc":
+            assert (
+                await idem.run("key-1", lambda: "again", fingerprint=sent)
+                == "stored"
+            )
+        else:
+            with pytest.raises(IdempotencyConflictError):
+                await idem.run("key-1", lambda: "again", fingerprint=sent)
+
     async def test_no_fingerprint_no_check(self, cache: TTLCache) -> None:
         """Without a fingerprint, no conflict check runs."""
         idem = Idempotency("charge", ttl=3600, cache=cache)
