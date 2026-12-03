@@ -30,6 +30,15 @@ _TAG_SCAN_BATCH_SIZE = 500
 _DEFAULT_KEY_PREFIX = "cache:"
 """The key prefix of a cache with no provider prefix and no store prefix."""
 
+_KEY_SEGMENT = "\x1fkey:"
+"""The segment of a key that cannot be stored as is."""
+
+_OLD_TAG_SEGMENT = "cache:tag:"
+"""The segment that held the tag sets in 0.45.1 and earlier."""
+
+_OLD_RTAG_SEGMENT = "cache:rtag:"
+"""The segment that held the reverse-tag records in 0.45.1 and earlier."""
+
 _TAG_SEGMENT = "\x1ftag:"
 """The segment after the key prefix that holds the tag sets."""
 
@@ -40,14 +49,31 @@ _GLOB_SPECIAL = re.compile(r"([\\*?\[\]])")
 """The characters that SCAN MATCH reads as a pattern."""
 
 
-def _key_prefix(provider: RedisProvider, prefix: str) -> str:
-    """Return the key prefix of a cache built on `provider`.
+def _key_prefix(provider: RedisProvider, prefix: str) -> tuple[str, bool]:
+    """Return the key prefix of a cache, and whether one was configured.
 
     With no provider prefix and no store prefix, the keys go under
     `cache:`, so `clear` reaches the cache keys only.
     """
-    return store_prefix(provider, prefix, kind="cache") or _DEFAULT_KEY_PREFIX
+    composed = store_prefix(provider, prefix, kind="cache")
+    return composed or _DEFAULT_KEY_PREFIX, bool(composed)
 
+
+# Take a value key out of the tags 0.45.1 and earlier gave it.
+#
+# KEYS[1]      value key
+# KEYS[3]      reverse-tag set of 0.45.1 and earlier, when the key had one
+_FORGET_OLD_TAGS = """
+if KEYS[3] and redis.call('TYPE', KEYS[3]).ok == 'set' then
+    local tags = redis.call('SMEMBERS', KEYS[3])
+    for i = 1, #tags do
+        if redis.call('TYPE', tags[i]).ok == 'set' then
+            redis.call('SREM', tags[i], KEYS[1])
+        end
+    end
+    redis.call('UNLINK', KEYS[3])
+end
+"""
 
 # Atomic value write with tag association.
 #
@@ -56,9 +82,11 @@ def _key_prefix(provider: RedisProvider, prefix: str) -> str:
 # ARGV[1]      serialized value
 # ARGV[2]      TTL in milliseconds
 # ARGV[3..]    tag set keys to add the value key to
+# KEYS[3]      reverse-tag set of 0.45.1 and earlier, when the key had one
 #
 # Each tag set lives at least as long as its longest-lived member.
-_SET_WITH_TAGS_SCRIPT = """
+_SET_WITH_TAGS_SCRIPT = f"""
+{_FORGET_OLD_TAGS}
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 local old = redis.call('SMEMBERS', KEYS[2])
 for i = 1, #old do
@@ -81,7 +109,9 @@ return 1
 #
 # KEYS[1]      value key
 # KEYS[2]      reverse-tag set for the value key
-_DELETE_WITH_TAGS_SCRIPT = """
+# KEYS[3]      reverse-tag set of 0.45.1 and earlier, when the key had one
+_DELETE_WITH_TAGS_SCRIPT = f"""
+{_FORGET_OLD_TAGS}
 local tags = redis.call('SMEMBERS', KEYS[2])
 for i = 1, #tags do
     redis.call('SREM', tags[i], KEYS[1])
@@ -96,10 +126,17 @@ return 1
 # member is deleted only while its reverse-tag record still lists the
 # tag, so a key rewritten without the tag after it expired stays.
 #
+# The entries tagged by 0.45.1 and earlier are deleted the same way. Their
+# tag set and reverse-tag records sit at plain keys that a value of that
+# version can also use, so each is read only when it holds a set.
+#
 # KEYS[1]      tag set key
+# KEYS[2]      tag set key of 0.45.1 and earlier
 # ARGV[1]      SSCAN COUNT batch size
 # ARGV[2]      key prefix of the value keys
 # ARGV[3]      reverse-tag segment after the key prefix
+# ARGV[4]      reverse-tag key prefix of 0.45.1 and earlier
+# ARGV[5]      key prefix of the value keys in 0.45.1 and earlier
 _DELETE_TAG_SCRIPT = """
 local skip = #ARGV[2] + 1
 local cursor = '0'
@@ -122,6 +159,31 @@ repeat
     end
 until cursor == '0'
 redis.call('DEL', KEYS[1])
+if redis.call('TYPE', KEYS[2]).ok == 'set' then
+    local old_skip = #ARGV[5] + 1
+    cursor = '0'
+    repeat
+        local res = redis.call('SSCAN', KEYS[2], cursor, 'COUNT', ARGV[1])
+        cursor = res[1]
+        local members = res[2]
+        for i = 1, #members do
+            local member = members[i]
+            local rtag = ARGV[4] .. string.sub(member, old_skip)
+            if redis.call('TYPE', rtag).ok == 'set'
+                and redis.call('SISMEMBER', rtag, KEYS[2]) == 1 then
+                local tags = redis.call('SMEMBERS', rtag)
+                for j = 1, #tags do
+                    if tags[j] ~= KEYS[2]
+                        and redis.call('TYPE', tags[j]).ok == 'set' then
+                        redis.call('SREM', tags[j], member)
+                    end
+                end
+                redis.call('UNLINK', member, rtag)
+            end
+        end
+    until cursor == '0'
+    redis.call('DEL', KEYS[2])
+end
 return 1
 """
 
@@ -175,7 +237,7 @@ class RedisCacheAdapter(CacheBackend):
                 Prefix for every Redis key (cache namespace), after the provider's
                 `prefix`. On a Redis Cluster with no hash tag in either, the
                 keys go under `{<prefix>cache}:`. With neither prefix set,
-                the keys go under `cache:`.
+                every key stays under `cache:`.
                 """
             ),
         ] = "",
@@ -189,7 +251,7 @@ class RedisCacheAdapter(CacheBackend):
             self._owns_provider = False
         self._env_prefix = env_prefix
         self._prefix = prefix
-        self._key_prefix = _key_prefix(self._provider, prefix)
+        self._key_prefix, self._prefixed = _key_prefix(self._provider, prefix)
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
@@ -201,7 +263,7 @@ class RedisCacheAdapter(CacheBackend):
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
         self._provider = provider
         self._owns_provider = False
-        self._key_prefix = _key_prefix(provider, self._prefix)
+        self._key_prefix, self._prefixed = _key_prefix(provider, self._prefix)
 
     async def __aenter__(self) -> Self:
         """Open the cache connection."""
@@ -221,8 +283,33 @@ class RedisCacheAdapter(CacheBackend):
             await self._provider.__aexit__(exc_type, exc_value, traceback)
 
     def _full(self, key: str) -> str:
-        """Return the Redis key for a fully qualified cache key."""
-        return f"{self._key_prefix}{key}"
+        """Return the Redis key for a fully qualified cache key.
+
+        With no prefix at all, a key already under `cache:` is stored as
+        is. A key that is not, or that would meet a tag record, goes in a
+        segment of its own, so two keys never share one Redis key.
+        """
+        plain = f"{self._old_key_prefix}{key}"
+        if (
+            not plain.startswith(self._key_prefix)
+            or plain.startswith("\x1f", len(self._key_prefix))
+            or key.startswith((_OLD_TAG_SEGMENT, _OLD_RTAG_SEGMENT))
+        ):
+            return f"{self._key_prefix}{_KEY_SEGMENT}{key}"
+        return plain
+
+    @property
+    def _old_key_prefix(self) -> str:
+        """The key prefix of 0.45.1 and earlier."""
+        return self._key_prefix if self._prefixed else ""
+
+    def _record_keys(self, key: str) -> list[str]:
+        """Return the value key, its reverse-tag key, and the old one if any."""
+        full, old_prefix = self._full(key), self._old_key_prefix
+        keys = [full, self._rtag_key(key)]
+        if full == f"{old_prefix}{key}":
+            keys.append(f"{old_prefix}{_OLD_RTAG_SEGMENT}{key}")
+        return keys
 
     def _tag_key(self, tag: str) -> str:
         """Return the Redis set key holding the members of a tag."""
@@ -230,7 +317,8 @@ class RedisCacheAdapter(CacheBackend):
 
     def _rtag_key(self, key: str) -> str:
         """Return the Redis set key holding the tags of a value key."""
-        return f"{self._key_prefix}{_RTAG_SEGMENT}{key}"
+        member = self._full(key)[len(self._key_prefix) :]
+        return f"{self._key_prefix}{_RTAG_SEGMENT}{member}"
 
     async def _run_script(
         self, script: str, numkeys: int, *args: str | bytes
@@ -257,16 +345,15 @@ class RedisCacheAdapter(CacheBackend):
 
         The TTL is rounded up to the millisecond.
         """
-        full_key = self._full(key)
         px = round_up(ttl, MILLISECOND)
+        records = self._record_keys(key)
         # Always reconcile tags, even when empty, so re-setting a previously
         # tagged key drops its stale tag membership. The script handles the
         # no-tag case (it clears the old reverse-tag set and adds nothing).
         await self._run_script(
             _SET_WITH_TAGS_SCRIPT,
-            2,
-            full_key,
-            self._rtag_key(key),
+            len(records),
+            *records,
             value,
             str(px),
             *(self._tag_key(tag) for tag in tags),
@@ -305,11 +392,11 @@ class RedisCacheAdapter(CacheBackend):
         # tagged key without tags drops its stale membership. The script
         # clears the old reverse-tag set and adds only the new tags.
         for key, value in items.items():
+            records = self._record_keys(key)
             await self._run_script(
                 _SET_WITH_TAGS_SCRIPT,
-                2,
-                self._full(key),
-                self._rtag_key(key),
+                len(records),
+                *records,
                 value,
                 str(px),
                 *tag_keys,
@@ -317,12 +404,8 @@ class RedisCacheAdapter(CacheBackend):
 
     async def delete(self, *, key: str) -> None:
         """Delete a key and clean its tag membership (no-op if absent)."""
-        await self._run_script(
-            _DELETE_WITH_TAGS_SCRIPT,
-            2,
-            self._full(key),
-            self._rtag_key(key),
-        )
+        records = self._record_keys(key)
+        await self._run_script(_DELETE_WITH_TAGS_SCRIPT, len(records), *records)
 
     async def delete_many(self, *, keys: Sequence[str]) -> None:
         """Delete many keys and clean their tag membership."""
@@ -331,14 +414,18 @@ class RedisCacheAdapter(CacheBackend):
 
     async def delete_tags(self, *, tags: Sequence[str]) -> None:
         """Delete every key associated with any of the given tags."""
+        old_prefix = self._old_key_prefix
         for tag in tags:
             await self._run_script(
                 _DELETE_TAG_SCRIPT,
-                1,
+                2,
                 self._tag_key(tag),
+                f"{old_prefix}{_OLD_TAG_SEGMENT}{tag}",
                 str(_TAG_SCAN_BATCH_SIZE),
                 self._key_prefix,
                 _RTAG_SEGMENT,
+                f"{old_prefix}{_OLD_RTAG_SEGMENT}",
+                old_prefix,
             )
 
     async def clear(self) -> None:

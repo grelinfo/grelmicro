@@ -141,17 +141,23 @@ def test_standalone_and_sentinel_keys_are_unchanged(
 ) -> None:
     """With no provider prefix, each key sits under the store prefix only.
 
-    A cache with no prefix at all keeps its keys under `cache:`.
+    A cache with no prefix at all keeps its keys under `cache:`, with a key
+    that is not under it already in a segment of its own.
     """
     # Arrange
-    bare = STORES[store]
-    prefix = own or ("cache:" if store == "cache" else "")
+    expected = _under(own, STORES[store])
+    if store == "cache" and not own:
+        expected = [
+            "cache:\x1fkey:k",
+            "cache:\x1ftag:t",
+            "cache:\x1frtag:\x1fkey:k",
+        ]
 
     # Act
     found = _keys(store, RedisProvider(url), own)
 
     # Assert
-    assert found == _under(prefix, bare)
+    assert found == expected
 
 
 @pytest.mark.parametrize("url", [STANDALONE, SENTINEL])

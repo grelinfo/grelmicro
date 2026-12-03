@@ -552,6 +552,100 @@ async def test_redis_prefix_isolation() -> None:
             assert await beta.get(key="k") == b"beta"
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("store_prefix", ["", "s:"])
+@pytest.mark.parametrize("provider_prefix", ["", "app:"])
+async def test_redis_reads_and_untags_what_0_45_1_stored(
+    provider_prefix: str, store_prefix: str
+) -> None:
+    """Entries of 0.45.1 are read, and `delete_tags` reaches the tagged ones."""
+    base = f"{provider_prefix}{store_prefix}"
+    if provider_prefix:
+        base += "cache:"
+    with RedisContainer() as container:
+        port = container.get_exposed_port(6379)
+        async with RedisProvider(
+            f"redis://localhost:{port}/0", prefix=provider_prefix
+        ) as provider:
+            client = provider.client
+            await client.set(f"{base}cache:idempotency:pay:1", b"done")
+            await client.set(f"{base}cache:u1", b"tagged")
+            await client.sadd(f"{base}cache:tag:g", f"{base}cache:u1")
+            await client.sadd(
+                f"{base}cache:rtag:cache:u1", f"{base}cache:tag:g"
+            )
+            backend = RedisCacheAdapter(provider=provider, prefix=store_prefix)
+
+            before = await backend.get(key="cache:u1")
+            await backend.delete_tags(tags=["g"])
+
+            assert before == b"tagged"
+            assert await backend.get(key="cache:u1") is None
+            assert await backend.get(key="cache:idempotency:pay:1") == b"done"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("image", ["redis:8", "valkey/valkey:8.1"])
+@pytest.mark.parametrize("prefix", ["", "s:"])
+async def test_redis_write_forgets_the_0_45_1_tags(
+    prefix: str, image: str
+) -> None:
+    """A rewrite or a delete takes the entry out of its 0.45.1 tags."""
+    ttl = timedelta(seconds=60)
+    with RedisContainer(image=image) as container:
+        port = container.get_exposed_port(6379)
+        async with RedisProvider(f"redis://localhost:{port}/0") as provider:
+            client = provider.client
+            backend = RedisCacheAdapter(provider=provider, prefix=prefix)
+            for key in ("untagged", "retagged", "deleted", "swept"):
+                await client.set(f"{prefix}cache:{key}", b"old")
+                for tag in ("g", "h"):
+                    tag_key = f"{prefix}cache:tag:{tag}"
+                    await client.sadd(tag_key, f"{prefix}cache:{key}")
+                    await client.sadd(
+                        f"{prefix}cache:rtag:cache:{key}", tag_key
+                    )
+
+            await backend.set(key="cache:untagged", value=b"new", ttl=ttl)
+            await backend.set(
+                key="cache:retagged", value=b"new", ttl=ttl, tags=["other"]
+            )
+            await backend.delete(key="cache:deleted")
+            await backend.delete_tags(tags=["g"])
+
+            assert await backend.get(key="cache:untagged") == b"new"
+            assert await backend.get(key="cache:retagged") == b"new"
+            assert await backend.get(key="cache:swept") is None
+            assert await client.exists(f"{prefix}cache:tag:h") == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("prefix", ["", "s:"])
+async def test_redis_key_spelling_a_0_45_1_tag_set_is_a_plain_key(
+    prefix: str,
+) -> None:
+    """A key named like an old tag set is read and written beside it."""
+    with RedisContainer() as container:
+        port = container.get_exposed_port(6379)
+        async with RedisProvider(f"redis://localhost:{port}/0") as provider:
+            client = provider.client
+            await client.set(f"{prefix}cache:u1", b"old")
+            await client.sadd(f"{prefix}cache:tag:g", f"{prefix}cache:u1")
+            await client.sadd(
+                f"{prefix}cache:rtag:cache:u1", f"{prefix}cache:tag:g"
+            )
+            backend = RedisCacheAdapter(provider=provider, prefix=prefix)
+            cache = TTLCache(ttl=60, backend=backend)
+
+            before = await cache.get("tag:g")
+            await cache.set("tag:g", b"value")
+            await backend.delete_tags(tags=["g"])
+
+            assert before is None
+            assert await cache.get("tag:g") == b"value"
+            assert await backend.get(key="cache:u1") is None
+
+
 # --- End-to-end: TTLCache + @cached ---
 
 

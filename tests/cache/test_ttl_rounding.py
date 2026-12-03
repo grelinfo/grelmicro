@@ -52,7 +52,7 @@ async def test_redis_cache_set_rounds_ttl_up_to_the_millisecond(
 
     # Assert
     client.eval.assert_awaited_once_with(
-        ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", px
+        ANY, 2, "cache:\x1fkey:k", "cache:\x1frtag:\x1fkey:k", b"v", px
     )
 
 
@@ -69,7 +69,7 @@ async def test_redis_cache_set_many_rounds_ttl_up_to_the_millisecond(
 
     # Assert
     client.eval.assert_awaited_once_with(
-        ANY, 2, "cache:k", "cache:\x1frtag:k", b"v", px
+        ANY, 2, "cache:\x1fkey:k", "cache:\x1frtag:\x1fkey:k", b"v", px
     )
 
 
