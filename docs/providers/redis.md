@@ -149,9 +149,9 @@ Sentinel.
 The same value is available as `sentinel_password=` on the constructor
 and on `RedisConfig`.
 
-Credentials in the URL userinfo apply to both the Sentinel connections
-and the data connections. Use the factory methods when you need to pass
-other Sentinel connection settings:
+Credentials in the URL userinfo apply to the data connections only. Use
+the factory methods when you need to pass other Sentinel connection
+settings:
 
 ```python
 RedisProvider.sentinel(

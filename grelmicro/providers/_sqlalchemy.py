@@ -97,6 +97,16 @@ def validate_engine(engine: object) -> AsyncEngine:
     if engine.dialect.driver != _DRIVER:
         msg = f"engine: driver should be {_DRIVER!r}, got {engine.dialect.driver!r}"
         raise SettingsValidationError(msg)
+    from sqlalchemy.pool import AssertionPool, StaticPool  # noqa: PLC0415
+
+    if isinstance(engine.pool, (StaticPool, AssertionPool)):
+        msg = (
+            f"engine: its pool ({type(engine.pool).__name__}) hands the same "
+            f"connection to every checkout, so grelmicro would run inside "
+            f"the application's open transaction. Give grelmicro a pooled "
+            f"engine, or its own."
+        )
+        raise SettingsValidationError(msg)
     return engine
 
 
@@ -303,7 +313,7 @@ class EnginePool:
         while not task.done():
             try:
                 await asyncio.shield(task)
-            except asyncio.CancelledError as error:  # pragma: no cover
+            except asyncio.CancelledError as error:
                 cancelled = error
         if task.cancelled():
             # The cleanup itself was cancelled, which says the connection
@@ -448,14 +458,14 @@ class EnginePool:
                 # driving it. Handing it to the application now would put two
                 # coroutines on one connection.
                 await self.release(conn, discard=True)
-            except asyncio.CancelledError as error:  # pragma: no cover
+            except asyncio.CancelledError as error:
                 cancelled = error
             except Exception:
                 logger.warning(
                     "Could not return a Postgres connection to the engine.",
                     exc_info=True,
                 )
-        if cancelled is not None:  # pragma: no cover
+        if cancelled is not None:
             raise cancelled
 
     async def shutdown(self, *, dispose: bool) -> None:
@@ -472,11 +482,15 @@ class EnginePool:
         application's engine with nothing left to give them back.
         """
         self._closed = True
-        await self.release_all()
-        if self._releasing:
-            await asyncio.gather(*self._releasing, return_exceptions=True)
-        if dispose:
-            await self._engine.dispose()
+        try:
+            await self.release_all()
+        finally:
+            # A cancel re-raised by `release_all` still waits for the
+            # releases in flight and disposes an owned engine.
+            if self._releasing:
+                await asyncio.gather(*self._releasing, return_exceptions=True)
+            if dispose:
+                await self._engine.dispose()
 
     async def close(self) -> None:
         """Give every outstanding connection back and dispose the engine."""

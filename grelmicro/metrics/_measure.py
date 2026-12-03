@@ -12,6 +12,7 @@ from grelmicro._async import is_async_callable
 from grelmicro._wrapping import refuse_registered
 from grelmicro.metrics import _emit
 from grelmicro.metrics._naming import (
+    _NAME_LIMIT,
     callable_name,
     metric_name,
     unwrap_callable,
@@ -42,6 +43,10 @@ def _default_name(fn: Callable[..., Any]) -> str:
     return ".".join(parts).lower()
 
 
+_LONGEST_SUFFIX = ".duration"
+"""Longest suffix added to the base name of a measured function."""
+
+
 class _Instruments:
     """The three metric names bound once at decoration time."""
 
@@ -53,9 +58,10 @@ class _Instruments:
         The base passes through `metric_name`, so a name the
         specification refuses never reaches the SDK and `@measure`
         never raises into the call it was added to watch. A name that
-        is already valid is untouched.
+        is already valid is untouched unless it is too long to carry the
+        `.duration` suffix, in which case it is cut to fit.
         """
-        base = metric_name(base)
+        base = metric_name(base)[: _NAME_LIMIT - len(_LONGEST_SUFFIX)]
         self.duration = f"{base}.duration"
         self.calls = f"{base}.calls"
         self.active = f"{base}.active"

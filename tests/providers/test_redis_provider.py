@@ -122,6 +122,28 @@ class TestConstruction:
 
         assert RedisProvider().url == "redis://test_host:6379/0"
 
+    def test_a_password_reaches_a_unix_socket_url(self) -> None:
+        """`password=` is applied to a `unix://` URL too."""
+        provider = RedisProvider("unix:///run/redis.sock", password="pw")
+
+        kwargs = provider._client.connection_pool.connection_kwargs
+        assert kwargs["password"] == "pw"
+        assert kwargs["path"] == "/run/redis.sock"
+
+    def test_kwargs_beside_an_env_host_win_over_the_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A db or port passed without `host` is still applied."""
+        monkeypatch.delenv("REDIS_URL", raising=False)
+        monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+        monkeypatch.setenv("REDIS_HOST", "cache")
+        monkeypatch.setenv("REDIS_PORT", "1111")
+        monkeypatch.setenv("REDIS_DB", "1")
+
+        provider = RedisProvider(db=3, port=2222)
+
+        assert provider.url == "redis://cache:2222/3"
+
     def test_a_link_kubernetes_did_not_set_names_the_fix(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -666,6 +688,16 @@ class TestSentinelUrl:
         """The factory composes a host-less URL, which the parser refuses."""
         with pytest.raises(SettingsValidationError, match="at least one host"):
             RedisProvider.sentinel(sentinels=[], service_name="mymaster")
+
+    def test_factories_accept_an_ipv6_host(self) -> None:
+        """An IPv6 seed is written in brackets and read back as given."""
+        sentinel = RedisProvider.sentinel(
+            sentinels=[("2001:db8::1", 26379)], service_name="m"
+        )
+        cluster = RedisProvider.cluster(nodes=[("::1", 7000)])
+
+        assert sentinel.url == "redis+sentinel://[2001:db8::1]:26379/m/0"
+        assert cluster.url == "redis+cluster://[::1]:7000"
 
     def test_cluster_factory_with_an_empty_host_raises(self) -> None:
         """A node with no host name is refused rather than silently dropped."""

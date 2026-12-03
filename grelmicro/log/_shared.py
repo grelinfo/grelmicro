@@ -417,16 +417,34 @@ def render_text_line(
     caller = record.get("caller")
     source = f"{logger}:{caller}" if caller else logger
     msg = record["msg"]
+    fields = [
+        f"{key}={record[key]}"
+        for key in ("trace_id", "span_id")
+        if record.get(key) is not None
+    ]
     extras = format_extras(record, extra_skip)
-    extras_suffix = f" {extras}" if extras else ""
+    if extras:
+        fields.append(extras)
+    error = record.get("error")
+    stack = ""
+    if isinstance(error, dict):
+        fields.append(
+            f"error.type={error.get('type', '')} "
+            f"error.message={error.get('message', '')}"
+        )
+        if error.get("stack"):
+            stack = "\n" + error["stack"].rstrip()
+    extras_suffix = f" {' '.join(fields)}" if fields else ""
 
     if colors:
         return (
             f"{dim(localtime)} {colorize_level(level)}{padding} "
             f"{colorize_caller(source)} - {msg}"
-            f"{dim(extras_suffix)}"
+            f"{dim(extras_suffix)}{_RED + stack + _RESET if stack else ''}"
         )
-    return f"{localtime} {level}{padding} {source} - {msg}{extras_suffix}"
+    return (
+        f"{localtime} {level}{padding} {source} - {msg}{extras_suffix}{stack}"
+    )
 
 
 def _render_pretty_field(key: str, value: object, *, colors: bool) -> str:

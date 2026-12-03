@@ -375,3 +375,71 @@ class TestLoguruSpecificFeatures:
 
         assert log_record["error"]["type"] == "ZeroDivisionError"
         assert log_record["error"]["message"] == "division by zero"
+
+
+class TestLoguruFormatSafety:
+    """Loguru keeps writing records whatever they contain."""
+
+    @pytest.mark.parametrize("log_format", ["text", "pretty"])
+    def test_a_message_with_braces_is_written(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        log_format: str,
+    ) -> None:
+        """A message holding braces is written as it reads."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_FORMAT", log_format)
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        configure()
+
+        # Act
+        logger.info("payload={}", {"a": 1})
+        logger.info("plain {x}")
+
+        # Assert
+        captured = capsys.readouterr()
+        assert "payload={'a': 1}" in captured.out
+        assert "plain {x}" in captured.out
+        assert "Logging error" not in captured.err
+
+    def test_a_refused_format_keeps_the_previous_sink(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A format loguru refuses leaves the earlier sink writing."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_FORMAT", "text")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        configure()
+        monkeypatch.setenv("GREL_LOG_FORMAT", "<red>{message}")
+
+        # Act
+        with pytest.raises(ValueError, match="color markups"):
+            configure()
+        logger.info("after")
+
+        # Assert
+        assert "after" in capsys.readouterr().out
+
+    def test_the_logfmt_template_writes_one_line_for_an_exception(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The logfmt template writes an exception on the logfmt line only."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_FORMAT", "{extra[logfmt_serialized]}")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        configure()
+
+        # Act
+        try:
+            1 / 0  # noqa: B018
+        except ZeroDivisionError:
+            logger.exception("failed")
+
+        # Assert
+        [line] = capsys.readouterr().out.splitlines()
+        assert "ZeroDivisionError" in line

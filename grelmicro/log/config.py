@@ -10,9 +10,9 @@ from grelmicro._timezone import UTC_NAME
 from grelmicro.types import LogLevel, TimeZoneName
 
 try:
-    import opentelemetry
+    import opentelemetry.trace as _otel_trace
 except ImportError:  # pragma: no cover
-    opentelemetry: Any = None  # type: ignore[no-redef]
+    _otel_trace: Any = None  # type: ignore[no-redef]
 
 type LogFormat = Literal["auto", "json", "logfmt", "text", "pretty"]
 """Built-in log format, matched in any case."""
@@ -67,7 +67,7 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
     otel_enabled: Annotated[
         bool,
         Doc("Extract OpenTelemetry trace context into log records."),
-    ] = opentelemetry is not None
+    ] = _otel_trace is not None
     uvicorn_enabled: Annotated[
         bool,
         Doc(

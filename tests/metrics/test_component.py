@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from typing import Any
 
 import pytest
 from opentelemetry import metrics as otel_metrics
@@ -17,8 +18,10 @@ from grelmicro.metrics import (
 )
 from grelmicro.metrics import _hub as hub
 from grelmicro.metrics._component import (
+    _build_exporter,
     _exporter_kwargs,
     _resolve_exporter_type,
+    _run_with_timeout,
 )
 from grelmicro.metrics.errors import (
     MetricsError,
@@ -170,6 +173,29 @@ async def test_metrics_prometheus_registry_present() -> None:
     assert micro.metrics.prometheus_registry is None
 
 
+def _sample(registry: Any, name: str) -> float | None:  # noqa: ANN401
+    """Return the value of the first sample named `name`, whatever its labels."""
+    for family in registry.collect():
+        for sample in family.samples:
+            if sample.name == name:
+                return sample.value
+    return None
+
+
+async def test_the_prometheus_collector_stays_off_the_default_registry() -> (
+    None
+):
+    """The app metrics are exposed only on the component's own registry."""
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    micro = Grelmicro(uses=[Metrics(exporter="prometheus")])
+    async with micro:
+        micro.metrics.counter("private.calls").add(1)
+        own = micro.metrics.prometheus_registry
+        assert _sample(own, "private_calls_total") == 1
+        assert _sample(REGISTRY, "private_calls_total") is None
+
+
 async def test_metrics_meter_cached_per_name() -> None:
     """`meter(name)` returns the same instance for the same scope name."""
     micro = Grelmicro(uses=[Metrics(exporter="none")])
@@ -225,6 +251,33 @@ async def test_metrics_shutdown_timeout_logs_warning(
         "MeterProvider.shutdown timed out" in record.message
         for record in caplog.records
     )
+
+
+def test_shutdown_wait_does_not_queue_behind_a_busy_executor() -> None:
+    """The shutdown bound holds while the default executor is busy."""
+    import asyncio  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    async def scenario() -> tuple[bool, float]:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        busy = loop.run_in_executor(None, release.wait, 5.0)
+        try:
+            start = time.monotonic()
+            finished = await _run_with_timeout(lambda: None, 2.0)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+            await busy
+        return finished, elapsed
+
+    finished, elapsed = asyncio.run(scenario())
+
+    assert finished is True
+    assert elapsed < 1.0
 
 
 async def test_metrics_shutdown_exception_logged_not_propagated(
@@ -425,8 +478,50 @@ def test_exporter_kwargs_injects_authorization() -> None:
     )
     kwargs = _exporter_kwargs(config)
     assert kwargs["endpoint"] == "https://obs.example.com/v1/metrics"
-    assert kwargs["headers"]["X-Org"] == "default"
-    assert kwargs["headers"]["Authorization"].startswith("Basic ")
+    assert kwargs["headers"]["x-org"] == "default"
+    assert kwargs["headers"]["authorization"].startswith("Basic ")
+
+
+def test_exporter_header_names_are_lowercase_for_grpc() -> None:
+    """Every header name is lowercase, the only form gRPC metadata accepts."""
+    config = MetricsConfig(
+        exporter="otlp-grpc",
+        endpoint="http://localhost:4317",
+        headers={"X-Org": "default"},
+        basic_auth_username="me",
+        basic_auth_password="secret",
+    )
+
+    exporter = _build_exporter(config, "otlp-grpc")
+
+    names = [name for name, _ in exporter._headers]
+    assert sorted(names) == ["authorization", "x-org"]
+
+
+def test_basic_auth_keeps_the_env_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With only `basic_auth` set, the env headers are still sent."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-tenant=acme")
+    config = MetricsConfig(basic_auth_username="me", basic_auth_password="pw")
+
+    headers = _exporter_kwargs(config)["headers"]
+
+    assert headers["x-tenant"] == "acme"
+    assert headers["authorization"].startswith("Basic ")
+
+
+def test_basic_auth_prefers_the_metrics_env_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The metrics env headers win over the shared ones, as in OTel."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-tenant=shared")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "x-tenant=own")
+    config = MetricsConfig(basic_auth_username="me", basic_auth_password="pw")
+
+    headers = _exporter_kwargs(config)["headers"]
+
+    assert headers["x-tenant"] == "own"
 
 
 def test_exporter_kwargs_empty_without_endpoint_or_headers() -> None:

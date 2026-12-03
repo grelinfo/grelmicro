@@ -88,7 +88,7 @@ class PostgresOutboxAdapter(OutboxBackend):
             (id, topic, key, payload, headers, dedup_key, available_at)
         VALUES
             ($1, $2, $3, $4::jsonb, $5::jsonb, $6,
-             NOW() + make_interval(secs => $7))
+             clock_timestamp() + make_interval(secs => $7))
         ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
         RETURNING id;
     """
@@ -99,7 +99,7 @@ class PostgresOutboxAdapter(OutboxBackend):
         VALUES
             (:id, :topic, :key, CAST(:payload AS jsonb),
              CAST(:headers AS jsonb), :dedup_key,
-             NOW() + make_interval(secs => :delay))
+             clock_timestamp() + make_interval(secs => :delay))
         ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
         RETURNING id;
     """
@@ -135,9 +135,14 @@ class PostgresOutboxAdapter(OutboxBackend):
     )
 
     _SQL_DEAD = (
-        "UPDATE {table} SET state = 'dead', last_error = $2 "
-        "WHERE id = $1 AND attempts = $3;"
+        "UPDATE {table} SET state = 'dead', last_error = $2, "
+        "available_at = NOW() WHERE id = $1 AND attempts = $3;"
     )
+    """Dead-letter a message.
+
+    A dead row is never claimed, so `available_at` records when it was
+    dead-lettered, which is what `purge` ages it from.
+    """
 
     _SQL_REDRIVE = (
         "UPDATE {table} SET state = 'pending', available_at = NOW(), "
@@ -148,7 +153,8 @@ class PostgresOutboxAdapter(OutboxBackend):
         "DELETE FROM {table} "
         "WHERE state = ANY($2) "
         "AND ($1::bigint IS NULL "
-        "OR COALESCE(delivered_at, created_at) "
+        "OR CASE WHEN state = 'dead' THEN available_at "
+        "ELSE COALESCE(delivered_at, created_at) END "
         "< NOW() - $1::bigint * INTERVAL '1 microsecond');"
     )
 
@@ -306,7 +312,7 @@ class PostgresOutboxAdapter(OutboxBackend):
         conn = await self._provider.client.acquire()
         try:
             await conn.add_listener(self._channel, self._on_notify)
-        except Exception:  # pragma: no cover
+        except BaseException:
             await self._provider.client.release(conn)
             raise
         conn.add_termination_listener(self._on_listener_lost)

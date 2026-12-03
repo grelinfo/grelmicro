@@ -8,6 +8,7 @@ from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING, Any
 
 from grelmicro._context import merge_context_into as _merge_context_into
+from grelmicro.errors import DependencyNotFoundError
 from grelmicro.log._queue import get_stream
 from grelmicro.log._shared import (
     LOGURU_JSON_FORMAT,
@@ -25,9 +26,8 @@ from grelmicro.log.types import ErrorDict
 
 try:
     import loguru
-except ImportError as exc:  # pragma: no cover
-    msg = "loguru is required for the loguru logging backend"
-    raise ImportError(msg) from exc
+except ImportError as exc:
+    raise DependencyNotFoundError(module="loguru") from exc
 
 if TYPE_CHECKING:
     from loguru import FormatFunction, Record
@@ -196,8 +196,16 @@ def _logfmt_formatter(record: Record) -> str:  # noqa: ARG001
 
 
 def _escape_loguru_tags(text: str) -> str:
-    """Escape angle brackets so loguru's colorizer does not interpret them."""
-    return text.replace("<", r"\<")
+    """Escape the line so loguru writes it as it reads.
+
+    Angle brackets are escaped for loguru's colorizer, and braces for the
+    `format_map` loguru runs on the returned string.
+    """
+    return text.replace("<", r"\<").replace("{", "{{").replace("}", "}}")
+
+
+def _discard(_message: object) -> None:
+    """Sink that drops every message."""
 
 
 def _make_text_formatter(
@@ -273,7 +281,9 @@ def configure(config: LogConfig | None = None) -> None:
     ):
         log_format = _json_formatter
         needs_json = True
-    elif log_format == "logfmt":
+    elif log_format == "logfmt" or (
+        isinstance(log_format, str) and log_format.strip() == LOGFMT_FORMAT
+    ):
         log_format = _logfmt_formatter
         needs_logfmt = True
     elif log_format == "pretty":
@@ -288,6 +298,11 @@ def configure(config: LogConfig | None = None) -> None:
         needs_json = "extra[serialized]" in log_format
         needs_logfmt = "extra[logfmt_serialized]" in log_format
         needs_localtime = "extra[localtime]" in log_format
+
+    # Loguru checks a format when a sink is added. A probe sink runs that
+    # check before anything is replaced, so a refused format leaves the
+    # earlier patcher and sinks in place.
+    logger.remove(logger.add(_discard, level=settings.level, format=log_format))
 
     if needs_localtime or needs_json or needs_logfmt or settings.otel_enabled:
         patcher = _LoguruPatcher(

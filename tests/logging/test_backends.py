@@ -4,8 +4,10 @@ These tests verify that loguru, structlog, and stdlib backends behave
 identically for the public API.
 """
 
+import importlib
 import io
 import logging
+import subprocess
 import sys
 from datetime import UTC, datetime
 from enum import Enum
@@ -1340,6 +1342,177 @@ class TestRenderTextLine:
         }
         result = render_text_line(record, colors=True)
         assert "\033[" in result  # ANSI escape codes present
+
+    def test_with_error_and_trace_ids(self) -> None:
+        """The text line shows the trace ids, the error and its stack."""
+        record = {
+            "time": datetime(2026, 4, 1, 10, 30, 0, tzinfo=UTC),
+            "level": "ERROR",
+            "msg": "fail",
+            "logger": "mod",
+            "trace_id": "t1",
+            "span_id": "s1",
+            "error": {
+                "type": "ValueError",
+                "message": "bad",
+                "stack": "line1\nline2\n",
+            },
+        }
+
+        result = render_text_line(record, colors=False)
+
+        first, *stack = result.splitlines()
+        assert first.endswith(
+            "fail trace_id=t1 span_id=s1 error.type=ValueError"
+            " error.message=bad"
+        )
+        assert stack == ["line1", "line2"]
+
+    def test_with_error_without_a_stack_colored(self) -> None:
+        """An error with no stack stays on the one line."""
+        record = {
+            "time": datetime(2026, 4, 1, 10, 30, 0, tzinfo=UTC),
+            "level": "ERROR",
+            "msg": "fail",
+            "logger": "mod",
+            "error": {"type": "ValueError", "message": "bad"},
+        }
+
+        result = render_text_line(record, colors=True)
+
+        assert "error.type=ValueError error.message=bad" in result
+        assert "\n" not in result
+
+
+class TestTextFormatException:
+    """The text format shows an exception on every backend."""
+
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_an_exception_is_written(
+        self,
+        backend: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """`logger.exception` in text writes the error type and stack."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", backend)
+        monkeypatch.setenv("GREL_LOG_FORMAT", "text")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        configure()
+
+        # Act
+        try:
+            1 / 0  # noqa: B018
+        except ZeroDivisionError:
+            if backend == "loguru":
+                loguru_logger.exception("operation failed")
+            elif backend == "structlog":
+                structlog.get_logger().exception("operation failed")
+            else:
+                logging.getLogger("test_text").exception("operation failed")
+
+        # Assert
+        output = capsys.readouterr().out
+        assert "error.type=ZeroDivisionError" in output
+        assert "Traceback" in output
+
+
+class TestStructlogRecords:
+    """Structlog records keep their logger name and accept every exc_info."""
+
+    def test_the_module_is_the_logger_without_caller(self) -> None:
+        """With caller off, the module still names the logger."""
+        processor = _add_caller_info(caller_enabled=False)
+
+        result: dict[str, object] = processor(None, "info", {"module": "m"})  # ty: ignore[invalid-assignment]
+
+        assert result["logger"] == "m"
+        assert "caller" not in result
+
+    def test_an_exception_instance_as_exc_info(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """An exception instance passed as `exc_info` is logged as the error."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", "structlog")
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        configure()
+
+        # Act
+        structlog.get_logger().error("failed", exc_info=ValueError("bad"))
+
+        # Assert
+        log_record = parse_json_log(capsys.readouterr().out)
+        assert log_record["error"]["type"] == "ValueError"
+        assert log_record["error"]["message"] == "bad"
+
+    def test_a_used_logger_follows_a_reconfigure(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """A logger used before a reconfigure takes the new level and format."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", "structlog")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        monkeypatch.setenv("GREL_LOG_LEVEL", "WARNING")
+        monkeypatch.setenv("GREL_LOG_FORMAT", "text")
+        configure()
+        log = structlog.get_logger()
+        log.warning("first")
+        capsys.readouterr()
+        monkeypatch.setenv("GREL_LOG_LEVEL", "DEBUG")
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        configure()
+
+        # Act
+        log.debug("second")
+
+        # Assert
+        log_record = parse_json_log(capsys.readouterr().out)
+        assert log_record["msg"] == "second"
+
+
+class TestBackendDependencies:
+    """A missing dependency raises the documented error."""
+
+    @pytest.mark.parametrize("module", ["loguru", "structlog"])
+    def test_a_missing_backend_raises_dependency_not_found(
+        self,
+        module: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A backend whose library is missing raises `DependencyNotFoundError`."""
+        monkeypatch.setitem(sys.modules, module, None)
+        monkeypatch.delitem(sys.modules, f"grelmicro.log._{module}")
+
+        with pytest.raises(DependencyNotFoundError, match=module):
+            importlib.import_module(f"grelmicro.log._{module}")
+
+    def test_otel_is_off_by_default_without_the_trace_api(self) -> None:
+        """Without the OpenTelemetry trace API, `otel_enabled` defaults off."""
+        code = (
+            "import sys\n"
+            "sys.modules['opentelemetry.trace'] = None\n"
+            "from grelmicro.log.config import LogConfig\n"
+            "print(LogConfig().otel_enabled)\n"
+        )
+
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        assert result.stdout.strip() == "False"
 
 
 class TestRenderPrettyLines:

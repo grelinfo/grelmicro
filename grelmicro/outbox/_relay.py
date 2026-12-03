@@ -49,6 +49,23 @@ def _report_task_crash(task: asyncio.Task[None], *, what: str) -> None:
         )
 
 
+async def _settle(tasks: set[asyncio.Task[None]], deadline: float) -> None:
+    """Wait for `tasks` until `deadline`, then cancel the ones still running."""
+    pending = tasks
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining > 0:
+        _, pending = await asyncio.wait(tasks, timeout=remaining)
+    await _cancel_all(pending)
+
+
+async def _cancel_all(tasks: set[asyncio.Task[None]]) -> None:
+    """Cancel `tasks` and wait until each has ended."""
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 _RANDOM = secrets.SystemRandom()
 _MAX_BACKOFF_EXPONENT = 63
 
@@ -103,37 +120,43 @@ class Relay:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        """Stop the loop and drain in-flight handlers."""
+        """Stop the loop and drain in-flight handlers.
+
+        The loop, the janitor and the handlers share `shutdown_timeout`. A
+        loop or janitor still waiting on the backend past it is cancelled.
+        A cancelled shutdown cancels every task it was waiting on before it
+        propagates, so no handler outlives the relay.
+        """
         self._stop.set()
         self._slot_freed.set()
-        if self._loop_task is not None:
-            # `wait` returns when the loop task ends and never raises for the
-            # task's own error or cancellation. An external cancellation of
-            # this await still propagates, as it should.
-            await asyncio.wait({self._loop_task})
+        deadline = asyncio.get_running_loop().time() + self._shutdown_timeout
+        workers = {
+            task
+            for task in (self._loop_task, self._purge_task)
+            if task is not None
+        }
+        try:
+            if workers:
+                # `wait` never raises for a task's own error or
+                # cancellation, only for a cancellation of this await.
+                await _settle(workers, deadline)
             self._loop_task = None
-        if self._purge_task is not None:
-            await asyncio.wait({self._purge_task})
             self._purge_task = None
-        await self._drain()
+            await self._drain(deadline)
+        except asyncio.CancelledError:
+            await _cancel_all(workers | self._inflight)
+            self._inflight.clear()
+            raise
 
-    async def _drain(self) -> None:
-        """Let in-flight handlers finish, cancelling stragglers after the timeout.
+    async def _drain(self, deadline: float) -> None:
+        """Let in-flight handlers finish, cancelling stragglers at `deadline`.
 
         A cancelled handler leaves its message claimed. The lease lapses and
         another relay reclaims it, so cancelling is always safe.
         """
-        handles = list(self._inflight)
-        if handles and self._shutdown_timeout > 0:
-            _, pending = await asyncio.wait(
-                handles, timeout=self._shutdown_timeout
-            )
-        else:
-            pending = set(handles)
-        for handle in pending:
-            handle.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        handles = set(self._inflight)
+        if handles:
+            await _settle(handles, deadline)
         self._inflight.clear()
 
     async def _run(self) -> None:
@@ -212,6 +235,17 @@ class Relay:
             return
         try:
             message = self._registry.build_message(record)
+        except ValidationError as error:
+            # A payload that cannot validate never will, so retrying only
+            # burns attempts. Dead-letter it at once.
+            await self._settle_dead(record, f"invalid payload: {error}")
+            return
+        except Exception as error:  # noqa: BLE001  # pragma: no cover
+            await self._settle_retry(
+                record, f"{type(error).__name__}: {error}", None
+            )
+            return
+        try:
             entry = self._registry.get(record.topic)
             started = time.monotonic()
             with consumer_span(
@@ -224,10 +258,6 @@ class Relay:
             raise
         except Cancel as cancel:
             await self._settle_dead(record, cancel.reason)
-        except ValidationError as error:
-            # A payload that cannot validate never will, so retrying only
-            # burns attempts. Dead-letter it at once.
-            await self._settle_dead(record, f"invalid payload: {error}")
         except Retry as retry:
             await self._settle_retry(record, "retry requested", retry.delay)
         except Exception as error:  # noqa: BLE001

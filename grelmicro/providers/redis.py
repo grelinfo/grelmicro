@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -394,8 +393,9 @@ class RedisProvider(Provider):
             str | None,
             Doc(
                 """
-                Password for both the Sentinel and data connections. Use
-                `sentinel_kwargs` when the Sentinel password differs.
+                Password for the data connections only. Pass
+                `sentinel_kwargs={"password": ...}` when the Sentinels
+                need one.
                 """,
             ),
         ] = None,
@@ -746,15 +746,20 @@ def _resolve_url(
             resolved_sentinel,
         )
     if settings.host is not None:
+        # A kwarg passed beside the env host wins over its env variable.
         return (
             _compose_url(
                 host=settings.host,
-                port=settings.port,
-                db=settings.db,
+                port=port if port is not None else settings.port,
+                db=db if db is not None else settings.db,
                 password=(
-                    settings.password.get_secret_value()
-                    if settings.password
-                    else None
+                    password
+                    if password is not None
+                    else (
+                        settings.password.get_secret_value()
+                        if settings.password
+                        else None
+                    )
                 ),
             ),
             resolved_sentinel,
@@ -816,7 +821,7 @@ def _apply_password(url: str, password: str | None, *, source: str) -> str:
     # path would otherwise fold the query into the authority, and a query
     # value containing `@` would read as userinfo.
     parts = urlsplit(url)
-    if not parts.netloc:
+    if not parts.netloc and parts.scheme.lower() != "unix":
         return url
     if "@" in parts.netloc:
         msg = (
@@ -960,7 +965,7 @@ def _compose_sentinel_url(
     password: str | None,
 ) -> str:
     """Compose a `redis+sentinel://` URL from decomposed parts."""
-    authority = ",".join(f"{host}:{port}" for host, port in sentinels)
+    authority = ",".join(_host_port(host, port) for host, port in sentinels)
     userinfo = f":{_quote_credential(password)}@" if password else ""
     return f"{_SENTINEL_SCHEME}://{userinfo}{authority}/{service_name}/{db}"
 
@@ -971,9 +976,16 @@ def _compose_cluster_url(
     password: str | None,
 ) -> str:
     """Compose a `redis+cluster://` URL from decomposed parts."""
-    authority = ",".join(f"{host}:{port}" for host, port in nodes)
+    authority = ",".join(_host_port(host, port) for host, port in nodes)
     userinfo = f":{_quote_credential(password)}@" if password else ""
     return f"{_CLUSTER_SCHEME}://{userinfo}{authority}"
+
+
+def _host_port(host: str, port: int) -> str:
+    """Return `host:port`, with an IPv6 host in brackets."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
 
 
 def _quote_credential(value: str) -> str:
@@ -1023,8 +1035,14 @@ def _checked_prefix(prefix: str) -> str:
     return prefix
 
 
-_HASH_TAG_RE = re.compile(r"\{[^}]+\}")
-"""A `{name}` anywhere in a store prefix, the check stores have always run."""
+def _has_hash_tag(prefix: str) -> bool:
+    """Return whether Redis Cluster hashes `prefix` by a tag.
+
+    Redis Cluster hashes what sits between the first `{` and the first `}`
+    after it, when that is not empty.
+    """
+    start = prefix.find("{")
+    return start >= 0 and prefix.find("}", start + 1) > start + 1
 
 
 def store_prefix(
@@ -1072,7 +1090,7 @@ def kind_prefix(
     segment = (
         (f"{composed}{kind}:", True) if provider.prefix else (composed, False)
     )
-    if not tag or not provider.is_cluster or _HASH_TAG_RE.search(composed):
+    if not tag or not provider.is_cluster or _has_hash_tag(composed):
         return segment
     if "{" in composed or "}" in composed:
         msg = (

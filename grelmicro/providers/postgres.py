@@ -175,6 +175,9 @@ class PostgresProvider(Provider):
     Read more in the [Providers](../providers/index.md) docs.
     """
 
+    _from_client = False
+    """Whether the pool came from `from_client`."""
+
     short_name: ClassVar[str] = "postgres"
     _asyncpg_instrumented: ClassVar[bool] = False
 
@@ -342,6 +345,7 @@ class PostgresProvider(Provider):
         self._pool = client
         self._engine = None
         self._own = own
+        self._from_client = True
         return self
 
     @classmethod
@@ -612,6 +616,13 @@ class PostgresProvider(Provider):
         if self._engine is not None:
             self._pool = cast("Pool", EnginePool(self._engine))
             return self
+        if self._from_client:
+            msg = (
+                "PostgresProvider: the client given to from_client() was closed when "
+                "the provider exited, so it cannot be opened again. Build a "
+                "new provider from a new client."
+            )
+            raise OutOfContextError(msg)
         self._pool = await create_pool(
             self._url, command_timeout=self._command_timeout
         )
@@ -629,15 +640,20 @@ class PostgresProvider(Provider):
         it is handed back so the application can dispose it cleanly.
         """
         if self._own and self._pool is not None:
-            await self._pool.close()
-            self._pool = None
-        elif isinstance(self._pool, EnginePool):
-            await self._pool.shutdown(dispose=False)
-            # A closed facade never serves again, so the next `__aenter__`
-            # has to build a fresh one over the same engine rather than
-            # find this one and hand back a pool that refuses everything.
-            if self._engine is not None:
+            try:
+                await self._pool.close()
+            finally:
                 self._pool = None
+        elif isinstance(self._pool, EnginePool):
+            try:
+                await self._pool.shutdown(dispose=False)
+            finally:
+                # A closed facade never serves again, so the next
+                # `__aenter__` has to build a fresh one over the same engine
+                # rather than find this one and hand back a pool that
+                # refuses everything.
+                if self._engine is not None:
+                    self._pool = None
 
 
 def _resolve_command_timeout(
@@ -722,15 +738,24 @@ def _resolve_url(
             settings.url.get_secret_value().unicode_string()
         )
     if settings.host is not None:
+        # A kwarg passed beside the env host wins over its env variable.
         return _compose_url(
             host=settings.host,
-            port=settings.port,
-            database=settings.db or settings.database,
-            user=settings.user,
+            port=port if port is not None else settings.port,
+            database=(
+                database
+                if database is not None
+                else settings.db or settings.database
+            ),
+            user=user if user is not None else settings.user,
             password=(
-                settings.password.get_secret_value()
-                if settings.password
-                else None
+                password
+                if password is not None
+                else (
+                    settings.password.get_secret_value()
+                    if settings.password
+                    else None
+                )
             ),
         )
     msg = f"either {env_prefix}URL or {env_prefix}HOST must be set"

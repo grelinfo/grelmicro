@@ -233,3 +233,49 @@ async def test_purge_measures_delivered_age_from_delivery_time() -> None:
         == 0
     )
     assert record.id in backend._rows
+
+
+async def test_purge_measures_dead_age_from_the_dead_letter_time() -> None:
+    """A dead row ages from when it was dead-lettered, not when staged."""
+    backend = MemoryOutboxAdapter()
+    record = _record()
+    await backend.enqueue(None, record)
+    backend._rows[record.id].created_at = _now() - timedelta(days=2)
+    (claimed,) = await backend.claim(
+        topics=["job"], limit=10, lease=timedelta(seconds=60)
+    )
+    await backend.reschedule(
+        message_id=claimed.id,
+        attempts=claimed.attempts,
+        delay=0,
+        error="boom",
+        dead=True,
+    )
+
+    removed = await backend.purge(older_than=timedelta(days=1))
+
+    assert removed == 0
+    assert record.id in backend._rows
+
+
+async def test_a_stored_payload_is_independent_of_the_caller() -> None:
+    """Mutating the published or claimed payload leaves the stored one alone."""
+    backend = MemoryOutboxAdapter()
+    payload = {"items": [1]}
+    record = OutboxRecord(
+        id=uuid7(), topic="job", payload=payload, headers={"h": "1"}
+    )
+    await backend.enqueue(None, record)
+    payload["items"].append(99)
+    (first,) = await backend.claim(
+        topics=["job"], limit=10, lease=timedelta(seconds=0)
+    )
+    first.payload["items"].append(7)
+    first.headers["h"] = "2"  # ty: ignore[invalid-assignment]
+
+    (second,) = await backend.claim(
+        topics=["job"], limit=10, lease=timedelta(seconds=0)
+    )
+
+    assert second.payload == {"items": [1]}
+    assert second.headers == {"h": "1"}
