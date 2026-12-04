@@ -3,18 +3,18 @@
 ## 0.45.2 - 2026-11-26
 
 ### Changed
-* ♻️ A Redis or Valkey cache with no prefix keeps its keys under `cache:`. A value stored straight through the adapter under another key is not found after the upgrade. Neither is one whose `TTLCache` key starts with `tag:` or `rtag:`, under any prefix. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
+* ♻️ A Redis or Valkey cache with no prefix, on a standalone or Sentinel server, keeps its keys under `cache:`. A value stored straight through the adapter under another key is not found after the upgrade. A value whose `TTLCache` key starts with `tag:` or `rtag:` is not found either, under any prefix. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
 * ♻️ Redis and Valkey cache tags move to new keys. `delete_tags` still reaches the entries 0.45.1 tagged. During a rolling upgrade, a 0.45.1 replica does not delete the tagged entries of a 0.45.2 replica, so they can be served until they expire. A 0.45.2 replica can delete a newer entry that a 0.45.1 replica wrote without the tag. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
-* ♻️ A `TTLCache` or `Idempotency` key that ends in `\x1fst`, `\x1fxf` or `\x1ffp` moves to a new key, and so does a `TTLCache` key that starts with `fp\x1f`. A record stored under one is not found after the upgrade. On Redis and Valkey with no prefix, neither is a `TTLCache` key that starts with `\x1f`. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
+* ♻️ A `TTLCache` or `Idempotency` key that ends in `\x1fst`, `\x1fxf` or `\x1ffp` moves to a new key, and so does a `TTLCache` key that starts with `fp\x1f`. A record stored under one is not found after the upgrade. On a standalone or Sentinel Redis or Valkey server with no prefix, neither is a `TTLCache` key that starts with `\x1f`. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
 * ♻️ `Idempotency` stores a fingerprint under a new key, and still checks the ones 0.45.1 stored. During a rolling upgrade, a 0.45.1 replica does not check the fingerprint of a record that a 0.45.2 replica stored. ([#1452](https://github.com/grelinfo/grelmicro/pull/1452))
 * ♻️ `Lock.extend` and `TaskLock.extend` raise `LockNotOwnedError` when the lease was lost, and auto-extend cancels the body. Before, they could report success. ([#1459](https://github.com/grelinfo/grelmicro/pull/1459))
 * ♻️ A lock name that ends in a newline is refused. ([#1459](https://github.com/grelinfo/grelmicro/pull/1459))
 * ♻️ A Kubernetes read-write lock raises a backend error when a release or a downgrade keeps losing write conflicts. ([#1459](https://github.com/grelinfo/grelmicro/pull/1459))
 * ♻️ The `transitions` of a leader count a graceful handover, instead of starting again at 0. ([#1459](https://github.com/grelinfo/grelmicro/pull/1459))
 * ♻️ An `Idempotency-Key` padded with anything but spaces and tabs answers `400`. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
-* ♻️ A request whose `If-Match` and `If-None-Match` both match answers `412`. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
+* ♻️ `check_precondition` answers `412` to a write whose `If-Match` and `If-None-Match` both match. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
 * ♻️ A cached GET with `If-Match` or `If-Unmodified-Since` runs the handler. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
-* ♻️ An empty `HEAD` body, or a `206` without an `ETag` of its own, gets no generated `ETag`. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
+* ♻️ An empty `HEAD` body, or a `206` without an `ETag` of its own, gets no `ETag` computed from its body. An `ETag` recorded with `check_freshness` is still sent. ([#1451](https://github.com/grelinfo/grelmicro/pull/1451))
 * ♻️ On Litestar, `install_middleware` refuses a `flood=` limit passed to the app, as `micro.install(app)` does. ([#1452](https://github.com/grelinfo/grelmicro/pull/1452))
 * ♻️ The outbox stores a payload model under its aliases. Rows stored before still decode. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
 * ♻️ `PostgresProvider.from_engine` refuses an engine with a `StaticPool` or an `AssertionPool`. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
