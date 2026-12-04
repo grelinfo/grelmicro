@@ -145,11 +145,13 @@ class TestAsyncCachedBasic:
         assert await for_a(1) == "A:1"
         assert await for_b(1) == "B:1"
 
-    def test_a_bound_method_on_a_shared_cache_is_refused(self) -> None:
-        """A bound method needs a key, because its receiver is not an argument.
+    def test_a_bound_method_on_a_shared_cache_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A bound method with the default key is logged, not refused.
 
-        Without this guard two instances wrapped on one cache share every
-        entry, so one tenant reads another's result.
+        Two instances wrapped on one cache share every entry, so one tenant
+        can read another's result.
         """
 
         class Client:
@@ -159,8 +161,11 @@ class TestAsyncCachedBasic:
             async def lookup(self, item: int) -> str:
                 return f"{self.tenant}:{item}"
 
-        with pytest.raises(TypeError, match="needs an explicit key="):
-            cached(_make_cache())(Client("A").lookup)
+        with caplog.at_level(logging.WARNING, logger="grelmicro.cache"):
+            wrapped = cached(_make_cache())(Client("A").lookup)
+
+        assert wrapped is not None
+        assert "leaves out the instance" in caplog.text
 
     def test_a_method_bound_to_a_class_is_accepted(self) -> None:
         """A class is the same object for every caller."""

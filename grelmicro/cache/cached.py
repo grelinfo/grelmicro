@@ -360,32 +360,28 @@ def _takes_self(func: Callable[..., Any]) -> bool:
     return first is not None and first.name == "self"
 
 
-def _refuse_a_bound_method(
+def _report_a_bound_method(
     func: Callable[..., Any], *, keyed: bool, private: bool
 ) -> None:
-    """Refuse a method bound to an instance, which the default key leaves out.
+    """Log a method bound to an instance, which the default key leaves out.
 
-    A method bound to a class is accepted, because a class is the same
-    object for every caller. So is one with its own key, and one on a
-    private cache, which serves that one bound method only.
-
-    Raises:
-        TypeError: If `func` is a method bound to an instance, with the
-            default key, on a shared cache.
+    Two instances wrapped on one cache then share every entry. A method
+    bound to a class is not logged, because a class is the same object
+    for every caller. Nor is one with its own key, or one on a private
+    cache, which serves that one bound method only.
     """
     if keyed or private:
         return
     target = unwrap_callable(func)
     if not inspect.ismethod(target) or isinstance(target.__self__, type):
         return
-    msg = (
-        f"@cached on the bound method {callable_name(func)} needs an "
-        f"explicit key= or key_template=, because the default key leaves "
-        f"out the instance it is bound to. Two instances wrapped on one "
-        f"cache then share every entry. Name what identifies the entry, "
-        f"for example key_template='user:{{user_id}}'."
+    logger.warning(
+        "@cached on the bound method %s uses the default key, which leaves "
+        "out the instance it is bound to. Two instances wrapped on one "
+        "cache then share every entry. Pass key= or key_template= to name "
+        "what identifies the entry, for example key_template='user:{user_id}'.",
+        callable_name(func),
     )
-    raise TypeError(msg)
 
 
 def cached(  # noqa: PLR0913, C901
@@ -634,7 +630,7 @@ def cached(  # noqa: PLR0913, C901
                 f"from the cache, or return a list to cache it whole."
             )
             raise TypeError(msg)
-        _refuse_a_bound_method(
+        _report_a_bound_method(
             func,
             keyed=key is not None or key_template is not None,
             private=is_private_cache,
