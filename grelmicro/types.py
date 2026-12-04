@@ -1,5 +1,6 @@
 """Shared types used across grelmicro modules and in user configuration."""
 
+import re
 from typing import Any, Generic, Literal, LiteralString, TypeVar, cast
 
 from pydantic import (
@@ -104,6 +105,10 @@ UrlType = TypeVar("UrlType", default=AnyUrl)
 """The URL type carried by a `SecretUrl`, defaulting to `AnyUrl`."""
 
 
+_URL_SHAPE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+"""The start of a URL, whose credentials `redact_url` can find."""
+
+
 class _RedactedInput:
     """A `SecretUrl` input that a validation error shows redacted."""
 
@@ -113,10 +118,14 @@ class _RedactedInput:
         self.value = value
 
     def __repr__(self) -> str:
-        """Return the input with its credentials replaced by `***`."""
+        """Return the input with its credentials replaced by `***`.
+
+        A string without a `scheme://` is masked whole, since a keyword
+        DSN or a bare password has no URL shape to redact by.
+        """
         if isinstance(self.value, Secret):
             return repr(self.value)
-        if isinstance(self.value, str):
+        if isinstance(self.value, str) and _URL_SHAPE.match(self.value):
             return repr(redact_url(self.value, multi_host=True))
         return "'**********'"
 

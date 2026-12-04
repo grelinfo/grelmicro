@@ -1020,3 +1020,26 @@ async def test_sliding_window_admits_a_burst_then_one_per_slot(
 
     # Assert
     assert admitted == 2 * 5 - 1
+
+
+async def test_a_limiter_bound_in_an_app_keeps_working_after_it() -> None:
+    """Outside any app, a limiter uses the backend it was last bound to."""
+    limiter = RateLimiter.token_bucket(
+        "after-the-app", capacity=5, refill_rate=1
+    )
+    async with Grelmicro(
+        uses=[RateLimiterComponent(MemoryRateLimiterAdapter())]
+    ):
+        await limiter.acquire(key="k")
+
+    result = await limiter.acquire(key="k")
+
+    assert result.allowed
+
+
+async def test_a_limiter_never_bound_still_needs_an_app() -> None:
+    """Outside any app, a limiter never bound raises `OutOfContextError`."""
+    limiter = RateLimiter.token_bucket("never-bound", capacity=5, refill_rate=1)
+
+    with pytest.raises(OutOfContextError):
+        await limiter.acquire(key="k")

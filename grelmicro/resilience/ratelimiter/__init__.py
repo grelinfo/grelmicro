@@ -35,6 +35,7 @@ from grelmicro._key_checks import KeyFunction, check_key_choice
 from grelmicro._wrapping import named, refuse_generator, refuse_registered
 from grelmicro.clock import monotonic as clock_monotonic
 from grelmicro.clock import sleep as clock_sleep
+from grelmicro.errors import OutOfContextError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._protocol import (
     RateLimiterBackend,
@@ -262,9 +263,15 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         """Return the strategy of `state` bound to the backend of this call.
 
         A strategy bound to another backend, such as one an override block
-        replaced, is bound again.
+        replaced, is bound again. Outside any app, a strategy already bound
+        is used as it is.
         """
-        backend = self.backend
+        try:
+            backend = self.backend
+        except OutOfContextError:
+            if state.strategy is None:
+                raise
+            return state.strategy
         if state.strategy is not None and state.backend is backend:
             return state.strategy
         return self._resolve_strategy(state, backend)

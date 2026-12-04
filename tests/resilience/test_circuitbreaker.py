@@ -1567,6 +1567,8 @@ async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
                 async with cb:
                     pytest.fail("Expected not reached")
 
+        for _ in range(10):
+            await asyncio.sleep(0)
         async with cb:
             pass
         assert cb.state is not CircuitBreakerState.OPEN
@@ -1677,3 +1679,44 @@ async def test_a_breaker_used_by_one_app_serves_the_next_app_from_its_backend() 
         ).get_snapshot()
 
     assert snapshot.state is CircuitBreakerState.FORCED_OPEN
+
+
+async def test_a_timeout_ends_the_call_while_the_backend_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled caller returns at once, and the probe slot is given back later."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "hanging-backend",
+            error_threshold=1,
+            backend=backend,
+            reset_timeout=timedelta(milliseconds=10),
+        )
+        with pytest.raises(RuntimeError):
+            async with cb:
+                raise RuntimeError
+        await asyncio.sleep(0.02)
+        strategy = cb_memory_module._MemoryConsecutiveCountStrategy
+        admit = strategy.try_acquire
+        released = asyncio.Event()
+
+        async def slow_admit(self: Any) -> bool:  # noqa: ANN401
+            await released.wait()
+            return await admit(self)
+
+        monkeypatch.setattr(strategy, "try_acquire", slow_admit)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05), cb:
+                pytest.fail("Expected not reached")
+
+        assert loop.time() - started < 1
+        monkeypatch.setattr(strategy, "try_acquire", admit)
+        released.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        async with cb:
+            pass
+        assert cb.state is not CircuitBreakerState.OPEN

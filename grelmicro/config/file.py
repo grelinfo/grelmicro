@@ -140,8 +140,9 @@ class FileConfigAdapter(ConfigBackend):
 def _yaml_load(text: str) -> object:
     """Parse YAML with PyYAML, raising `DependencyNotFoundError` when absent.
 
-    A document that fails to parse raises `ValueError` with its line and
-    column only, never the text of the line.
+    A document that fails to parse raises an error that is both a
+    `ValueError` and a `yaml.YAMLError`, with its line and column only,
+    never the text of the line.
     """
     try:
         import yaml  # noqa: PLC0415
@@ -159,7 +160,11 @@ def _yaml_load(text: str) -> object:
             else ""
         )
         msg = f"The document is not valid YAML{where}"
-        raise ValueError(msg) from None
+
+        class InvalidYamlError(ValueError, yaml.YAMLError):
+            """A YAML document that does not parse."""
+
+        raise InvalidYamlError(msg) from None
 
 
 def _flatten_document(data: object, path: Path) -> dict[str, str]:

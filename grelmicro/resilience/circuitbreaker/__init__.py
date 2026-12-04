@@ -33,6 +33,7 @@ from grelmicro._config import (
 from grelmicro._guards import is_subclass
 from grelmicro._wrapping import refuse_registered
 from grelmicro.clock import monotonic
+from grelmicro.errors import OutOfContextError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._match import matches_raised_type
 from grelmicro.resilience._outcome import Outcome
@@ -69,35 +70,60 @@ the cool-down it is waiting out.
 """
 
 
+_FINISHING: set[asyncio.Task[Any]] = set()
+"""Backend calls still finishing after the caller that started them was cancelled."""
+
+
+def _finish_in_background(task: asyncio.Task[Any]) -> None:
+    """Keep `task` alive until it ends, and retrieve its outcome."""
+    _FINISHING.add(task)
+
+    def _done(ended: asyncio.Task[Any]) -> None:
+        _FINISHING.discard(ended)
+        if not ended.cancelled() and ended.exception() is not None:
+            logger.debug(
+                "A circuit breaker call finished after its caller was "
+                "cancelled, with %s",
+                type(ended.exception()).__name__,
+            )
+
+    task.add_done_callback(_done)
+
+
 async def _to_the_end[T](
     work: Coroutine[Any, Any, T],
     undo: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> T:
-    """Await `work` to its end, even when the caller is cancelled meanwhile.
+    """Await `work`, which runs to its end even when the caller is cancelled.
 
-    `work` starts at once, in a task of its own, and the caller keeps
-    waiting for it through every cancellation delivered in the meantime.
-    Once `work` has ended, a cancellation the caller received is raised,
-    after `undo` has run to its end when `work` returned a true value.
+    `work` starts at once, in a task of its own. A cancellation of the
+    caller is raised at once, and `work` goes on in the background. When
+    it then returns a true value, `undo` runs in the background too.
     Otherwise the result of `work` is returned, or its error raised.
     """
     task = asyncio.Task(work, eager_start=True)
-    cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.wait((task,))
-        except asyncio.CancelledError as error:
-            cancelled = error
-    if cancelled is None:
-        return task.result()
-    if (
-        undo is not None
-        and not task.cancelled()
-        and task.exception() is None
-        and task.result()
-    ):
-        await _to_the_end(undo())
-    raise cancelled
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            _finish_in_background(task)
+        if undo is not None:
+
+            def _undo(ended: asyncio.Task[T]) -> None:
+                if (
+                    not ended.cancelled()
+                    and ended.exception() is None
+                    and ended.result()
+                ):
+                    _finish_in_background(
+                        asyncio.Task(undo(), eager_start=True)
+                    )
+
+            if task.done():
+                _undo(task)
+            else:
+                task.add_done_callback(_undo)
+        raise
 
 
 def _counts_as_success(
@@ -775,11 +801,17 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
 
         `backend` is the one already resolved for this call, if any. A
         strategy bound to another backend, such as one an override block
-        replaced, is bound again.
+        replaced, is bound again. Outside any app, a strategy already bound
+        is used as it is.
         """
-        if backend is None:
-            backend = self.backend
         state = self._state
+        if backend is None:
+            try:
+                backend = self.backend
+            except OutOfContextError:
+                if state.strategy is None:
+                    raise
+                return state.strategy
         if state.strategy is not None and state.backend is backend:
             return state.strategy
         return self._resolve_strategy(state, backend)

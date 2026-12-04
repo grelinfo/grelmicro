@@ -475,11 +475,10 @@ def _reject_cross_arm_env(
     """
     if kind_env_prefix is None:
         return
-    present = {key.upper() for key in os.environ}
     found = sorted(
         f"{env_prefix}{field.upper()}"
         for field in sibling
-        if f"{env_prefix}{field.upper()}" in present
+        if f"{env_prefix}{field.upper()}" in os.environ
     )
     if not found:
         return

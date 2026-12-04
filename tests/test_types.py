@@ -212,6 +212,8 @@ class TestValidation:
             ("redis", "https://app:hunter2@cache:6379/0"),
             ("postgres", "mysql://app:hunter2@a:5432,b:5432/db"),
             ("generic", "not a url:hunter2@"),
+            ("postgres", "host=db user=app password=hunter2"),
+            ("generic", "hunter2"),
             ("redis", 42),
         ],
     )

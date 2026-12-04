@@ -132,6 +132,8 @@ async def test_malformed_yaml_raises_value_error_without_its_text(
     assert secret_value not in str(info.value)
     assert info.value.__cause__ is None
     assert info.value.__suppress_context__
+    yaml = pytest.importorskip("yaml")
+    assert isinstance(info.value, yaml.YAMLError)
 
 
 async def test_yaml_missing_dependency_raises(
