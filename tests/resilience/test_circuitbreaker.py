@@ -1,6 +1,7 @@
 """Test CircuitBreaker implementation."""
 
 import asyncio
+import contextvars
 import logging
 import sys
 import threading
@@ -17,7 +18,7 @@ import pytest
 from freezegun import freeze_time
 
 from grelmicro import Grelmicro
-from grelmicro.errors import EventLoopDeadlockError
+from grelmicro.errors import EventLoopDeadlockError, OutOfContextError
 from grelmicro.resilience import CircuitBreakerComponent, Match
 from grelmicro.resilience._protocol import (
     CircuitBreakerSnapshot,
@@ -30,6 +31,7 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerMetrics,
     CircuitBreakerState,
     ErrorDetails,
+    _to_the_end,
     _TransitionCause,
 )
 from grelmicro.resilience.circuitbreaker import memory as cb_memory_module
@@ -1720,3 +1722,117 @@ async def test_a_timeout_ends_the_call_while_the_backend_hangs(
         async with cb:
             pass
         assert cb.state is not CircuitBreakerState.OPEN
+
+
+async def _settle_background() -> None:
+    """Let the work and undo tasks a cancelled caller left behind finish."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_a_caller_cancelled_as_its_work_ends_still_undoes_it() -> None:
+    """Work that already returned true when its caller was cancelled is undone."""
+    # Arrange
+    caller: list[asyncio.Task[bool]] = []
+    undone: list[bool] = []
+
+    async def work() -> bool:
+        await asyncio.sleep(0)
+        caller[0].cancel()
+        return True
+
+    async def undo() -> None:
+        undone.append(True)
+
+    # Act
+    caller.append(asyncio.create_task(_to_the_end(work(), undo)))
+    with pytest.raises(asyncio.CancelledError):
+        await caller[0]
+    await _settle_background()
+
+    # Assert
+    assert undone == [True]
+
+
+async def test_work_that_ends_false_after_its_caller_left_is_not_undone() -> (
+    None
+):
+    """Work that returns false once its caller was cancelled needs no undo."""
+    # Arrange
+    caller: list[asyncio.Task[bool]] = []
+    release = asyncio.Event()
+    undone: list[bool] = []
+
+    async def work() -> bool:
+        caller[0].cancel()
+        await release.wait()
+        return False
+
+    async def undo() -> None:
+        undone.append(True)
+
+    # Act
+    caller.append(asyncio.create_task(_to_the_end(work(), undo)))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await caller[0]
+    release.set()
+    await _settle_background()
+
+    # Assert
+    assert undone == []
+
+
+async def test_work_that_fails_after_its_caller_left_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Work that raises once its caller was cancelled logs the error type."""
+    # Arrange
+    caller: list[asyncio.Task[None]] = []
+    release = asyncio.Event()
+
+    async def work() -> None:
+        caller[0].cancel()
+        await release.wait()
+        raise SentinelError
+
+    # Act
+    with caplog.at_level(logging.DEBUG, logger="grelmicro"):
+        caller.append(asyncio.create_task(_to_the_end(work())))
+        await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await caller[0]
+        release.set()
+        await _settle_background()
+
+    # Assert
+    assert any(
+        "finished after its caller was cancelled, with SentinelError"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_a_breaker_never_bound_refuses_outside_any_app() -> None:
+    """A breaker with no strategy yet raises when no app serves the call."""
+    # Arrange
+    cb = CircuitBreaker("never-bound")
+
+    # Act / Assert
+    with pytest.raises(OutOfContextError):
+        contextvars.Context().run(cb._bound_strategy)
+
+
+async def test_a_bound_breaker_keeps_its_strategy_outside_any_app() -> None:
+    """A breaker already bound uses that strategy when no app serves the call."""
+    # Arrange
+    cb = CircuitBreaker("bound-once")
+    async with cb:
+        pass
+    bound = cb._bound_strategy()
+
+    # Act
+    outside = contextvars.Context().run(cb._bound_strategy)
+
+    # Assert
+    assert outside is bound

@@ -1250,6 +1250,30 @@ class TestDefaultFetcher:
         # Assert
         assert peak < BOMB // 8
 
+    async def test_a_body_that_grows_past_the_cap_on_the_final_flush_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bytes the decoder only gives back when flushed still count to the cap."""
+
+        # Arrange
+        class HoldingDecoder:
+            """A decoder that keeps every byte until it is flushed."""
+
+            unconsumed_tail = b""
+
+            def decompress(self, data: bytes, max_length: int) -> bytes:  # noqa: ARG002
+                return b""
+
+            def flush(self) -> bytes:
+                return b"x" * 101
+
+        monkeypatch.setattr(zlib, "decompressobj", lambda *_: HoldingDecoder())
+        self.client(monkeypatch, compressed(b"{}", "gzip"))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="larger than"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=100)
+
     @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
     async def test_a_body_that_does_not_decode_is_refused(
         self, monkeypatch: pytest.MonkeyPatch, encoding: str

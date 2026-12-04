@@ -104,3 +104,15 @@ def test_stable_hash_keeps_plain_arguments_unchanged() -> None:
     payload = repr((1, [2])) + repr([("k", {"x": 3})])
     expected = hashlib.sha256(payload.encode()).hexdigest()[:16]
     assert stable_hash((1, [2]), {"k": {"x": 3}}) == expected
+
+
+class _Plain(BaseModel):
+    count: int
+
+
+def test_stable_hash_keeps_a_model_without_secrets_unchanged() -> None:
+    """A Pydantic model that holds no secret hashes as its `repr`."""
+    model = _Plain(count=1)
+    payload = repr((model,)) + repr([])
+    expected = hashlib.sha256(payload.encode()).hexdigest()[:16]
+    assert stable_hash((model,), {}) == expected

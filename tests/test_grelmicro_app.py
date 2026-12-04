@@ -903,6 +903,32 @@ async def test_override_closed_under_a_later_one_is_never_restored() -> None:
         assert micro.rec is real
 
 
+async def test_a_component_overridden_twice_stays_while_one_override_holds_it() -> (
+    None
+):
+    """The first override to close keeps a component a later one still serves."""
+    # Arrange
+    real = _RecordingComponent(name="default")
+    shared = _RecordingComponent(name="default")
+    micro = Grelmicro(uses=[real])
+    async with micro:
+        outer = micro.override(shared)
+        inner = micro.override(shared)
+        await outer.__aenter__()
+        await inner.__aenter__()
+
+        # Act
+        await outer.__aexit__(None, None, None)
+
+        # Assert
+        assert micro.rec is shared
+        assert shared in micro.components
+
+        await inner.__aexit__(None, None, None)
+        assert micro.rec is real
+        assert shared not in micro.components
+
+
 async def test_provider_public_export() -> None:
     """`grelmicro.providers.Provider` is importable as the base class."""
     from grelmicro.providers import Provider  # noqa: PLC0415

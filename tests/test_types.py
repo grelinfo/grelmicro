@@ -1,14 +1,19 @@
 """Tests for `grelmicro.types`."""
 
+from typing import Any
+
 import pytest
 from pydantic import (
     AnyUrl,
     BaseModel,
+    GetJsonSchemaHandler,
     PostgresDsn,
     RedisDsn,
+    Secret,
     ValidationError,
 )
-from pydantic_core import MultiHostUrl
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import MultiHostUrl, core_schema
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from grelmicro.types import SecretUrl
@@ -183,6 +188,31 @@ class TestSerialization:
 
         assert schema["anyOf"][0]["writeOnly"] is True
 
+    def test_json_schema_of_a_plain_inner_schema_marks_write_only(
+        self,
+    ) -> None:
+        """A core schema that is not the redacting chain is marked as it is."""
+
+        # Arrange
+        class Handler(GetJsonSchemaHandler):
+            """Turn a core schema into a JSON schema of its type."""
+
+            def __call__(self, schema: Any, /) -> JsonSchemaValue:  # noqa: ANN401
+                return {"type": schema["type"]}
+
+            def resolve_ref_schema(
+                self, maybe_ref_json_schema: JsonSchemaValue
+            ) -> JsonSchemaValue:
+                return maybe_ref_json_schema
+
+        # Act
+        schema = SecretUrl.__get_pydantic_json_schema__(
+            core_schema.str_schema(), Handler()
+        )
+
+        # Assert
+        assert schema == {"type": "str", "writeOnly": True}
+
 
 class TestAccess:
     """`get_secret_value` is the only way back to the credential."""
@@ -229,6 +259,14 @@ class TestValidation:
         assert "hunter2" not in error.json()
         assert "hunter2" not in repr(error.errors())
         assert error.errors()[0]["loc"] == (field,)
+
+    def test_rejected_secret_input_shows_as_its_own_masked_repr(self) -> None:
+        """A rejected `Secret` input shows in the error as the secret masks it."""
+        with pytest.raises(ValidationError) as info:
+            Model(redis=Secret[str]("hunter2"))
+
+        assert "hunter2" not in str(info.value)
+        assert "input_value=Secret('**********')" in str(info.value)
 
     def test_rejected_url_keeps_the_inner_error_type(self) -> None:
         """The error still names what the inner URL type refused."""

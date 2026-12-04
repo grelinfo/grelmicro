@@ -2818,3 +2818,15 @@ def test_bulkhead_config_max_wait_none_is_refused() -> None:
     # Act / Assert
     with pytest.raises(ValueError, match="max_wait"):
         BulkheadConfig(max_wait=None)  # ty: ignore[invalid-argument-type]
+
+
+def test_a_call_outside_any_app_counts_no_borrowed_scope() -> None:
+    """A bulkhead with no app running borrows no scope to count a call on."""
+    # Arrange
+    bulkhead = Bulkhead("no-app", uses=[MemoryProvider()])
+
+    # Act
+    held = contextvars.Context().run(bulkhead._count_borrowed_call)
+
+    # Assert
+    assert held is None

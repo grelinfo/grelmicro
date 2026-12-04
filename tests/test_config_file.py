@@ -355,3 +355,20 @@ async def test_a_list_json_has_no_form_for_is_still_written(
     # Assert
     assert loaded is not None
     assert "GREL_OUTBOX_SEEDS" in loaded
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+async def test_a_path_that_is_neither_file_nor_directory_reads_empty(
+    tmp_path: Path,
+) -> None:
+    """A path such as a named pipe holds no config and reads as empty."""
+    # Arrange
+    path = tmp_path / "config.env"
+    os.mkfifo(path)
+    adapter = FileConfigAdapter(path)
+
+    # Act
+    loaded = await adapter.load()
+
+    # Assert
+    assert loaded == {}

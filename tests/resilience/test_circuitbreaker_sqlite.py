@@ -1075,3 +1075,26 @@ async def test_failed_setup_closes_the_owned_provider(tmp_path: Path) -> None:
     # Assert
     with pytest.raises(OutOfContextError):
         _ = provider.client
+
+
+async def test_failed_setup_leaves_a_borrowed_provider_open(
+    tmp_path: Path,
+) -> None:
+    """A schema setup that fails leaves a provider the adapter borrows open."""
+    # Arrange
+    provider = SQLiteProvider(str(tmp_path / "breaker.db"))
+    adapter = SQLiteCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._SQL_CREATE_TABLE = "CREATE TABLE {table_name} (;"
+
+    async with provider:
+        # Act
+        with pytest.raises(sqlite3.OperationalError):
+            await adapter.__aenter__()
+
+        # Assert
+        async with provider.client.execute("SELECT 1;") as cursor:
+            assert await cursor.fetchone() == (1,)
