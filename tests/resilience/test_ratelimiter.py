@@ -1043,3 +1043,18 @@ async def test_a_limiter_never_bound_still_needs_an_app() -> None:
 
     with pytest.raises(OutOfContextError):
         await limiter.acquire(key="k")
+
+
+async def test_a_limiter_bound_before_refuses_an_app_without_a_backend() -> (
+    None
+):
+    """An open app that registers no limiter raises, never reusing another's."""
+    limiter = RateLimiter.token_bucket("other-app", capacity=5, refill_rate=1)
+    async with Grelmicro(
+        uses=[RateLimiterComponent(MemoryRateLimiterAdapter())]
+    ):
+        await limiter.acquire(key="k")
+
+    async with Grelmicro():
+        with pytest.raises(OutOfContextError):
+            await limiter.acquire(key="k")

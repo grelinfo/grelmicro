@@ -14,7 +14,7 @@ _USERINFO_RE = re.compile(r"(\A|://|:/|//)([^:/?#]*:)([^/?#]+)(@)")
 _NESTED_USERINFO_RE = re.compile(r"(\A|://|:/|//|=)([^:/?#]*:)([^/?#]+)(@)")
 """Userinfo in a nested URL, including a scheme-less value after `=`."""
 _SLASHED_PASSWORD_RE = re.compile(
-    r"\A([A-Za-z][A-Za-z0-9+.-]*://)([^:/?#@]*:)[^/?#@]*/[^?#]*(@)"
+    r"\A([A-Za-z][A-Za-z0-9+.-]*://)([^:/?#@]*:)[^/?#]*/[^?#]*(@)"
 )
 """Userinfo whose password holds a raw `/`, masked up to the last `@`."""
 _MULTI_HOST_USERINFO_RE = re.compile(

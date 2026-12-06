@@ -116,3 +116,58 @@ def test_stable_hash_keeps_a_model_without_secrets_unchanged() -> None:
     payload = repr((model,)) + repr([])
     expected = hashlib.sha256(payload.encode()).hexdigest()[:16]
     assert stable_hash((model,), {}) == expected
+
+
+def test_stable_hash_accepts_a_container_that_holds_itself() -> None:
+    """A self-referencing argument hashes as its `repr`, without recursing."""
+    loop: list[Any] = [SecretStr("a")]
+    loop.append(loop)
+    other: list[Any] = [SecretStr("b")]
+    other.append(other)
+
+    assert stable_hash((loop,), {}) != stable_hash((other,), {})
+
+
+def test_stable_hash_tells_extra_model_fields_apart() -> None:
+    """Values in the extra fields of a model count in the hash."""
+
+    class Open(BaseModel, extra="allow"):
+        secret: SecretStr
+
+    left = Open.model_validate({"secret": "s", "tenant": "a"})
+    right = Open.model_validate({"secret": "s", "tenant": "b"})
+
+    assert stable_hash((left,), {}) != stable_hash((right,), {})
+
+
+def test_stable_hash_of_nested_models_grows_linearly() -> None:
+    """A deep chain of models that ends in a secret hashes quickly."""
+
+    class Node(BaseModel):
+        child: Node | None = None
+        secret: SecretStr | None = None
+
+    node = Node(secret=SecretStr("s"))
+    for _ in range(200):
+        node = Node(child=node)
+
+    assert len(stable_hash((node,), {})) == 16  # noqa: PLR2004
+
+
+async def _profile(tenant: str, user: int) -> str:
+    return f"{tenant}:{user}"
+
+
+def test_default_cache_key_folds_the_arguments_a_partial_binds() -> None:
+    """Partials of one function bound to different values never share a key."""
+    import functools  # noqa: PLC0415
+
+    left = functools.partial(_profile, "a")
+    right = functools.partial(_profile, "b")
+
+    assert default_cache_key("s", left, (1,), {}) != default_cache_key(
+        "s", right, (1,), {}
+    )
+    assert default_cache_key("s", left, (1,), {}) == default_cache_key(
+        "s", _profile, ("a", 1), {}
+    )

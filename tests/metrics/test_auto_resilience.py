@@ -375,3 +375,23 @@ async def test_shield_cache_write_emits_both_outcomes(
         attrs for _, attrs in points if attrs["grelmicro.outcome"] == "error"
     ]
     assert errors[0]["error.type"] == "RuntimeError"
+
+
+async def test_retry_block_form_emits_a_run_ended_by_an_unretried_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A block run ended by an exception the filter skips still records."""
+    policy = Retry("block-skip", when=OSError, attempts=3)
+
+    async def run() -> None:
+        async for attempt in policy:
+            async with attempt:
+                raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        await run()
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 1
+    assert attributes["grelmicro.outcome"] == "error"
+    assert metrics_reader.points("grelmicro.retry.duration")

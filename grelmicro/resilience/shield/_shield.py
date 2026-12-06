@@ -809,12 +809,13 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         task.add_done_callback(self._pending_tasks.discard)
 
     def _report_cache_error(
-        self, key: str, error_type: str, *, read: bool = False
+        self, _key: str, error_type: str, *, read: bool = False
     ) -> None:
         """Warn about a failing cache, at most once per interval.
 
         The counter records every failed write. This log exists to name the
-        key and the error once, not once per request. `read` reports a
+        error once, not once per request. It never names the key, which a
+        custom `cache_key` can build from a secret. `read` reports a
         failed lookup on give-up instead of a failed write.
         """
         now = self._time()
@@ -824,21 +825,19 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         self._cache_error_logged_at = now
         if read:
             logger.warning(
-                "Shield %r cache read failed for key %r with %s, so the "
-                "give-up served no cached copy. Further cache failures are "
-                "logged at most every %.0fs.",
+                "Shield %r cache read failed with %s, so the give-up served "
+                "no cached copy. Further cache failures are logged at most "
+                "every %.0fs.",
                 self.name,
-                key,
                 error_type,
                 _CACHE_ERROR_LOG_INTERVAL,
             )
             return
         logger.warning(
-            "Shield %r cache write failed for key %r with %s, there will be "
-            "no fallback copy to serve. Further failures are counted on "
+            "Shield %r cache write failed with %s, there will be no fallback "
+            "copy to serve. Further failures are counted on "
             "grelmicro.shield.cache_writes and logged at most every %.0fs.",
             self.name,
-            key,
             error_type,
             _CACHE_ERROR_LOG_INTERVAL,
         )

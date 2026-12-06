@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from collections.abc import Callable
 from typing import Any
@@ -29,33 +30,53 @@ class _Revealed:
         return f"{type(self._value).__qualname__}({secret!r})"
 
 
-def _reveal(value: Any) -> Any:  # noqa: ANN401
+def _reveal(value: Any, active: set[int] | None = None) -> Any:  # noqa: ANN401
     """Return `value` with every secret it holds made visible to `repr`.
 
-    Walks tuples, lists, dicts and Pydantic models. A value that holds no
-    secret is returned unchanged, so its `repr` is the same as before.
+    Walks tuples, lists, dicts and Pydantic models, their extra fields
+    included. A value that holds no secret is returned unchanged, so its
+    `repr` is the same as before. A container met again inside itself is
+    left as it is, as `repr` shows it.
     """
-    revealed = value
     if isinstance(value, _SECRET_TYPES):
-        revealed = _Revealed(value)
-    elif type(value) in (tuple, list):
-        items = [_reveal(item) for item in value]
-        if any(new is not old for new, old in zip(items, value, strict=True)):
-            revealed = type(value)(items)
-    elif type(value) is dict:
-        pairs = [(_reveal(k), _reveal(v)) for k, v in value.items()]
-        if any(
-            nk is not k or nv is not v
-            for (nk, nv), (k, v) in zip(pairs, value.items(), strict=True)
-        ):
-            revealed = dict(pairs)
-    elif isinstance(value, BaseModel):
-        fields = {
-            name: getattr(value, name) for name in type(value).model_fields
-        }
-        if _reveal(fields) is not fields:
-            revealed = (type(value).__qualname__, _reveal(fields))
-    return revealed
+        return _Revealed(value)
+    kind = type(value)
+    if kind not in (tuple, list, dict) and not isinstance(value, BaseModel):
+        return value
+    if active is None:
+        active = set()
+    if id(value) in active:
+        return value
+    active.add(id(value))
+    try:
+        revealed = value
+        if kind in (tuple, list):
+            items = [_reveal(item, active) for item in value]
+            if any(
+                new is not old for new, old in zip(items, value, strict=True)
+            ):
+                revealed = kind(items)
+        elif kind is dict:
+            pairs = [
+                (_reveal(k, active), _reveal(v, active))
+                for k, v in value.items()
+            ]
+            if any(
+                nk is not k or nv is not v
+                for (nk, nv), (k, v) in zip(pairs, value.items(), strict=True)
+            ):
+                revealed = dict(pairs)
+        else:
+            fields = {
+                name: getattr(value, name) for name in type(value).model_fields
+            }
+            fields.update(value.model_extra or {})
+            shown = _reveal(fields, active)
+            if shown is not fields:
+                revealed = (type(value).__qualname__, shown)
+        return revealed
+    finally:
+        active.discard(id(value))
 
 
 def stable_hash(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
@@ -82,8 +103,14 @@ def default_cache_key(
     """Return the default cache key for a `Shield` call.
 
     Format: `f"{name}:{module}.{qualname}:{stable_hash(args, kwargs)}"`,
-    where `module` and `qualname` name the function the Shield runs.
+    where `module` and `qualname` name the function the Shield runs. A
+    `functools.partial` is keyed on the function it wraps, with the
+    arguments it binds folded into `args` and `kwargs`.
     """
+    while isinstance(fn, functools.partial):
+        args = (*fn.args, *args)
+        kwargs = {**fn.keywords, **kwargs}
+        fn = fn.func
     target = unwrap_callable(fn)
     module = getattr(target, "__module__", "")
     return (

@@ -1190,6 +1190,12 @@ def test_a_nested_dsn_masks_whatever_its_username_holds(value: str) -> None:
             f"redis://:{MASK}@host:6379/0",
             id="password-only",
         ),
+        pytest.param(
+            "postgresql://alice:LEAK@OTHER/SECRET@db/app",
+            False,
+            f"postgresql://alice:{MASK}@db/app",
+            id="at-before-the-slash",
+        ),
     ],
 )
 def test_a_slash_in_the_password_cannot_end_the_masked_part(

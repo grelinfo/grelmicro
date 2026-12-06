@@ -248,6 +248,7 @@ async def test_cache_get_failure_is_reported_as_a_read(
     messages = [r.message for r in caplog.records]
     assert any("cache read failed" in m for m in messages), messages
     assert not any("write" in m for m in messages), messages
+    assert not any(f"{s.name}:" in m for m in messages), messages
 
 
 async def test_repeated_cache_failures_log_once_per_interval(

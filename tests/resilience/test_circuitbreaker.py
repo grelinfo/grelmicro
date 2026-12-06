@@ -1836,3 +1836,21 @@ async def test_a_bound_breaker_keeps_its_strategy_outside_any_app() -> None:
 
     # Assert
     assert outside is bound
+
+
+async def test_a_breaker_bound_before_refuses_an_app_without_a_backend() -> (
+    None
+):
+    """An open app that registers no breaker raises, never reusing another's."""
+    cb = CircuitBreaker("other-app")
+    async with (
+        Grelmicro(
+            uses=[CircuitBreakerComponent(MemoryCircuitBreakerAdapter())]
+        ),
+        cb,
+    ):
+        pass
+
+    async with Grelmicro():
+        with pytest.raises(OutOfContextError):
+            await cb.isolate()

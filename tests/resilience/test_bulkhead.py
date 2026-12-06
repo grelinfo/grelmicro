@@ -2826,7 +2826,52 @@ def test_a_call_outside_any_app_counts_no_borrowed_scope() -> None:
     bulkhead = Bulkhead("no-app", uses=[MemoryProvider()])
 
     # Act
-    held = contextvars.Context().run(bulkhead._count_borrowed_call)
+    counted = contextvars.Context().run(bulkhead._count_borrowed_call)
+
+    # Assert
+    assert counted == (True, None)
+
+
+def test_a_call_on_a_scope_closed_since_its_check_is_not_counted() -> None:
+    """A scope that closed after it was checked asks to be opened again."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from grelmicro._current_app import _current_micro  # noqa: PLC0415
+
+    # Arrange
+    bulkhead = Bulkhead("closed-since", uses=[MemoryProvider()])
+    record = SimpleNamespace(opened=False, borrowed_from=None)
+    micro = SimpleNamespace(_scoped_uses={bulkhead: record})
+
+    def count() -> tuple[bool, object]:
+        _current_micro.set(micro)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        return bulkhead._count_borrowed_call()
+
+    # Act
+    counted = contextvars.Context().run(count)
+
+    # Assert
+    assert counted == (False, None)
+
+
+async def test_a_call_opens_the_scope_again_when_it_closed_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call reopens a scope that closed between its check and its count."""
+    # Arrange
+    bulkhead = Bulkhead("reopen", uses=[MemoryProvider()])
+    answers = iter([(False, None), (True, None)])
+    opened: list[bool] = []
+    monkeypatch.setattr(bulkhead, "_count_borrowed_call", lambda: next(answers))
+
+    async def open_uses() -> None:
+        opened.append(True)
+
+    monkeypatch.setattr(bulkhead, "_open_uses", open_uses)
+
+    # Act
+    held = await bulkhead._open_and_count_call()
 
     # Assert
     assert held is None
+    assert opened == [True, True]

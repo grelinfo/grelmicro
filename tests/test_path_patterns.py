@@ -823,3 +823,10 @@ def test_an_app_mounted_under_litestar_is_read_by_its_own_router() -> None:
     }
 
     assert route_path(scope) == "/public/"
+
+
+def test_a_zero_padded_port_past_the_integer_digit_limit_is_read() -> None:
+    """A port of thousands of leading zeros reads as the port it names."""
+    from grelmicro._paths import _canonical_port  # noqa: PLC0415
+
+    assert _canonical_port("0" * 5000 + "8080", "http") == 8080  # noqa: PLR2004

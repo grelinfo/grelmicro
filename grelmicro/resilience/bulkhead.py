@@ -383,14 +383,7 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
                 # Falls back to the run holding the scope when this context
                 # carries no binding. Ownership is exclusive, so that run is
                 # the only one it can be.
-                micro = _current_micro.get(self._scoped_to)
-                if (
-                    micro is None
-                    or (record := micro._scoped_uses.get(self)) is None  # noqa: SLF001
-                    or not record.opened
-                ):
-                    await self._open_uses()
-                held = self._count_borrowed_call()
+                held = await self._open_and_count_call()
             if self._overrides:
                 token = _active_bulkhead.set(
                     enter_bulkhead_scope(
@@ -670,21 +663,45 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
             exit_stack.callback(self._drop_borrow, borrowed)
         return True
 
-    def _count_borrowed_call(self) -> _Scope | None:
+    async def _open_and_count_call(self) -> _Scope | None:
+        """Open the `uses=` scope if needed, and count this call on it.
+
+        Returns the borrowed scope the call is counted on, or `None` when
+        this run owns the scope.
+        """
+        while True:
+            micro = _current_micro.get(self._scoped_to)
+            if (
+                micro is None
+                or (record := micro._scoped_uses.get(self)) is None  # noqa: SLF001
+                or not record.opened
+            ):
+                await self._open_uses()
+            counted, held = self._count_borrowed_call()
+            if counted:
+                return held
+
+    def _count_borrowed_call(self) -> tuple[bool, _Scope | None]:
         """Count a call on the scope this run borrows, and return that scope.
 
-        Returns `None` when this run owns the scope or borrows nothing.
+        Returns `(True, None)` when this run owns the scope or borrows
+        nothing, and `(False, None)` when the scope this run used was closed
+        since it was checked, so it must be opened again. The check and the
+        count share the owner's lock, so a scope never closes under a call
+        it did not count.
         """
         micro = _current_micro.get(self._scoped_to)
         if micro is None:
-            return None
+            return True, None
         record = micro._scoped_uses.get(self)  # noqa: SLF001
         with self._owner_lock:
+            if record is not None and not record.opened:
+                return False, None
             held = None if record is None else record.borrowed_from
             if held is None:
-                return None
+                return True, None
             held.borrowed_calls += 1
-        return held
+        return True, held
 
     def _end_borrowed_call(self, held: _Scope | None) -> None:
         """End a call counted on the borrowed scope `held`, if there is one."""

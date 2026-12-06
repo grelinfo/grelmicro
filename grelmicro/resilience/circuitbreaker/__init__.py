@@ -33,7 +33,7 @@ from grelmicro._config import (
 from grelmicro._guards import is_subclass
 from grelmicro._wrapping import refuse_registered
 from grelmicro.clock import monotonic
-from grelmicro.errors import OutOfContextError
+from grelmicro.errors import _AmbientMissError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._match import matches_raised_type
 from grelmicro.resilience._outcome import Outcome
@@ -803,14 +803,14 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         `backend` is the one already resolved for this call, if any. A
         strategy bound to another backend, such as one an override block
         replaced, is bound again. Outside any app, a strategy already bound
-        is used as it is.
+        is used as it is. An app that registers no backend raises.
         """
         state = self._state
         if backend is None:
             try:
                 backend = self.backend
-            except OutOfContextError:
-                if state.strategy is None:
+            except _AmbientMissError as miss:
+                if miss.bound or state.strategy is None:
                     raise
                 return state.strategy
         if state.strategy is not None and state.backend is backend:

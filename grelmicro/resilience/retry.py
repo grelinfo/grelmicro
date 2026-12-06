@@ -224,6 +224,13 @@ class RetryAttempt:
         if not isinstance(exc, Exception):
             return False
         if not self._matcher(Outcome.from_exception(exc)):
+            _emit_retry(
+                self._loop.name,
+                started_at=self._started_at,
+                outcome="error",
+                attempts=self.number,
+                error=exc,
+            )
             return False
         elapsed = clock_monotonic() - self._started_at
         attempts_done = self.number >= self._attempts

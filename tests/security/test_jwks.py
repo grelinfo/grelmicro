@@ -1251,6 +1251,73 @@ class TestDefaultFetcher:
         # Assert
         assert peak < BOMB // 8
 
+    @staticmethod
+    def chunked(raw: bytes, encoding: str, size: int) -> Any:  # noqa: ANN401
+        """Return a handler serving `raw` in chunks of `size` bytes."""
+
+        async def stream() -> AsyncIterator[bytes]:
+            for start in range(0, len(raw), size):
+                yield raw[start : start + size]
+
+        def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+            return httpx.Response(
+                200, content=stream(), headers={"Content-Encoding": encoding}
+            )
+
+        return handle
+
+    @pytest.mark.parametrize("wbits", [15, -15], ids=["zlib", "raw"])
+    async def test_a_deflate_body_sent_byte_by_byte_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, wbits: int
+    ) -> None:
+        """How the network splits a deflate body never changes how it reads."""
+        # Arrange
+        body = b'{"keys": []}'
+        packer = zlib.compressobj(wbits=wbits)
+        raw = packer.compress(body) + packer.flush()
+        self.client(monkeypatch, self.chunked(raw, "deflate", 1))
+
+        # Act
+        fetched = await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+        # Assert
+        assert fetched == body
+
+    async def test_a_deflate_body_of_one_byte_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deflate body too short to hold a stream is refused."""
+        # Arrange
+        self.client(monkeypatch, self.chunked(b"\x03", "deflate", 1))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_second_gzip_member_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Data after the end of the stream is refused, not dropped."""
+        # Arrange
+        raw = gzip.compress(b'{"keys": []}') + gzip.compress(b"x" * 1000)
+        self.client(monkeypatch, self.chunked(raw, "gzip", 1 << 16))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_cut_off_gzip_body_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stream that stops before its end is not taken as the body."""
+        # Arrange
+        raw = gzip.compress(b'{"keys": []}' * 50)
+        self.client(monkeypatch, self.chunked(raw[: len(raw) // 2], "gzip", 64))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
     async def test_a_body_that_grows_past_the_cap_on_the_final_flush_is_refused(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1261,6 +1328,8 @@ class TestDefaultFetcher:
             """A decoder that keeps every byte until it is flushed."""
 
             unconsumed_tail = b""
+            unused_data = b""
+            eof = False
 
             def decompress(self, data: bytes, max_length: int) -> bytes:  # noqa: ARG002
                 return b""

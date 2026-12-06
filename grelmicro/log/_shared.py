@@ -302,12 +302,7 @@ def _logfmt_format_value(value: object) -> str:
         return '""'
     if _LOGFMT_SAFE.fullmatch(s):
         return s
-    escaped = (
-        s.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-    )
+    escaped = _one_line(s.replace("\\", "\\\\").replace('"', '\\"'))
     return f'"{escaped}"'
 
 

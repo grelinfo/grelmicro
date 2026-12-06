@@ -501,7 +501,7 @@ def _canonical_port(port: Any, scheme: str) -> int | object | None:  # noqa: ANN
             or len(value.lstrip("0")) > len(str(_MAX_PORT))
         ):
             return _INVALID_PORT
-        number = int(value)
+        number = int(value.lstrip("0") or "0")
     if not 0 <= number <= _MAX_PORT:
         return _INVALID_PORT
     return None if number == _DEFAULT_PORTS.get(scheme) else number

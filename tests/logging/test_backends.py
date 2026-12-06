@@ -1983,3 +1983,16 @@ class TestTextFormatStructure:
         assert f"user_id={_USER_ID}" in line
         assert "log_message:" in line
         assert " - " in line
+
+
+@pytest.mark.parametrize(
+    "text", ["a" + chr(0x2028) + "b", "a\x1b[2Kb", "a\rb", "a\nb"]
+)
+def test_a_logfmt_value_escapes_every_line_breaking_character(
+    text: str,
+) -> None:
+    """No control or line-breaking character reaches a logfmt value as is."""
+    value = _logfmt_format_value(text)
+
+    assert value.isprintable()
+    assert value.startswith('"')
