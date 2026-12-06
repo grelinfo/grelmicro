@@ -272,7 +272,11 @@ class TestDiscovery:
         ("body", "reason"),
         [
             (b"not json", "not valid JSON"),
-            (b"[" * 100_000 + b"]" * 100_000, "not valid JSON"),
+            # Whether a parser reads this depth depends on the platform's stack.
+            (
+                b"[" * 100_000 + b"]" * 100_000,
+                "not valid JSON|not a JSON object",
+            ),
             (b"[]", "not a JSON object"),
             (b'{"error": "not_found"}', "names no issuer"),
             (b'{"issuer": "https://auth.grel.info/"}', "names no jwks_uri"),

@@ -902,7 +902,8 @@ class TestDocumentLimits:
         ("body", "message"),
         [
             (b"not json", "valid JSON"),
-            (b"[" * 100_000 + b"]" * 100_000, "valid JSON"),
+            # Whether a parser reads this depth depends on the platform's stack.
+            (b"[" * 100_000 + b"]" * 100_000, "valid JSON|JSON object"),
             (b'"a string"', "JSON object"),
             (b"[]", "JSON object"),
             (b"{}", "no keys"),
