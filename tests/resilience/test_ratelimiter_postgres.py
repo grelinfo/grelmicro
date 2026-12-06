@@ -142,6 +142,29 @@ def test_advisory_lock_uses_namespaced_64bit_hash() -> None:
         assert expected in rendered
 
 
+async def test_failed_setup_leaves_a_borrowed_provider_open(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails leaves a provider the adapter borrows open."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresRateLimiterAdapter(
+        provider=provider, table_name="grelmicro_rate_limiter"
+    )
+    adapter._owns_provider = False
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_not_awaited()
+
+
 async def test_failed_setup_closes_the_owned_provider(
     mocker: MockerFixture,
 ) -> None:

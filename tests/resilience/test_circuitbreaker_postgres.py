@@ -810,6 +810,31 @@ async def test_success_at_the_counter_limit_still_records(
     assert snapshot.consecutive_success_count == 2147483647  # noqa: PLR2004
 
 
+async def test_failed_setup_leaves_a_borrowed_provider_open(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails leaves a provider the adapter borrows open."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._owns_provider = False
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_not_awaited()
+
+
 async def test_failed_setup_closes_the_owned_provider(
     mocker: MockerFixture,
 ) -> None:
