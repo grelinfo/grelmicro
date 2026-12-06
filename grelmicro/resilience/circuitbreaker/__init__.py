@@ -101,7 +101,8 @@ async def _to_the_end[T](
     it then returns a true value, `undo` runs in the background too.
     Otherwise the result of `work` is returned, or its error raised.
     """
-    task = asyncio.Task(work, eager_start=True)
+    loop = asyncio.get_running_loop()
+    task = loop.create_task(work, eager_start=True)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -116,7 +117,7 @@ async def _to_the_end[T](
                     and ended.result()
                 ):
                     _finish_in_background(
-                        asyncio.Task(undo(), eager_start=True)
+                        loop.create_task(undo(), eager_start=True)
                     )
 
             if task.done():
