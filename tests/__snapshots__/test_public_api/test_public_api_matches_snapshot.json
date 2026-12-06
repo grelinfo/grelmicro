@@ -413,8 +413,8 @@
   },
   "grelmicro.idempotency": {
     "Idempotency": {
-      "()": "(name, *, ttl=None, fingerprint=None, cache=None, serializer=None, requires=None, env_prefix=None, env_load=None) -> 'None'",
-      ".from_config": "(name, config, *, fingerprint=None, cache=None, serializer=None, requires=None) -> 'Self'"
+      "()": "(name, *, ttl=None, fingerprint=None, cache=None, serializer=None, backend=None, requires=None, env_prefix=None, env_load=None) -> 'None'",
+      ".from_config": "(name, config, *, fingerprint=None, cache=None, serializer=None, backend=None, requires=None) -> 'Self'"
     },
     "IdempotencyConfig": {
       "()": "(*, ttl=datetime.timedelta(days=1)) -> None"
@@ -423,8 +423,10 @@
       "()": "(*, name, key) -> None"
     },
     "IdempotencyError": null,
+    "IdempotencyHandleError": null,
     "IdempotencyKeyFunctionError": null,
     "IdempotencyStateError": null,
+    "IdempotencyTransactionError": null,
     "IdempotencyWaitTimeoutError": {
       "()": "(*, name, key, timeout) -> None"
     },
@@ -433,6 +435,13 @@
     },
     "idempotent": {
       "()": "(idempotency, *, key, fingerprint=None) -> 'Callable[[Callable[P, Coroutine[Any, Any, R]]], Callable[P, Coroutine[Any, Any, R]]]'"
+    }
+  },
+  "grelmicro.idempotency.postgres": {
+    "PostgresIdempotencyAdapter": {
+      "()": "(*, provider=None, env_prefix='POSTGRES_', table_name='grelmicro_idempotency', auto_migrate=True) -> 'None'",
+      ".create_table_sql": "(table_name='grelmicro_idempotency') -> 'str'",
+      ".drop_table_sql": "(table_name='grelmicro_idempotency') -> 'str'"
     }
   },
   "grelmicro.integrations": {},

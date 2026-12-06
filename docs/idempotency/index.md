@@ -9,6 +9,7 @@ This pairs with retries. Wrap a call in `Retry`, mark the operation idempotent, 
 - **[Idempotency](#the-block-form)**: an explicit block that runs the work once and replays it on repeat.
 - **[@idempotent](#decorator)**: a decorator that derives the key from the call arguments.
 - **[IdempotentRequests](../http/idempotency.md)**: replays a whole HTTP response when a request repeats its `Idempotency-Key` header.
+- **[In your transaction](#in-your-transaction)**: on Postgres, the record commits with your own work.
 
 ## Quick start
 
@@ -182,7 +183,7 @@ Guaranteed:
 Not guaranteed:
 
 - A key replays only within `ttl`. After it elapses, the same key executes fresh.
-- The work itself is not made atomic. Idempotency replays the response. Commit the transaction inside the block, before it ends. A commit that runs after the block, such as one in a FastAPI dependency, can fail after the response was stored, and every retry would replay a success for a write that never landed.
+- The work itself is not made atomic. Idempotency replays the response. Commit the transaction inside the block, before it ends. A commit that runs after the block, such as one in a FastAPI dependency, can fail after the response was stored, and every retry would replay a success for a write that never landed. On Postgres, the record can [join your transaction](#in-your-transaction) instead.
 
 ```python title="fragment"
 async with idem(key) as op:
@@ -192,6 +193,118 @@ async with idem(key) as op:
         response = await do_charge(session, amount)
     op.store(response)
     return response
+```
+
+## In your transaction
+
+The forms above store the response after your work commits. A crash between the two stores nothing, so the retry runs the work again. On Postgres, the record can join your own transaction instead. Your work and its record then commit together or not at all.
+
+```python
+import asyncpg
+from pydantic import BaseModel
+
+from grelmicro import Grelmicro
+from grelmicro.idempotency import Idempotency
+from grelmicro.providers.postgres import PostgresProvider
+
+postgres = PostgresProvider("postgresql://localhost:5432/app")
+store = postgres.idempotency_backend()
+micro = Grelmicro(uses=[store])
+
+
+class Order(BaseModel):
+    id: int
+    amount: int
+
+
+orders = Idempotency[Order]("orders", backend=store)
+
+
+async def insert_order(conn: asyncpg.Connection, amount: int) -> Order:
+    order_id = await conn.fetchval(
+        "INSERT INTO orders (amount) VALUES ($1) RETURNING id", amount
+    )
+    return Order(id=order_id, amount=amount)
+
+
+async def place_order(key: str, amount: int) -> Order:
+    async with postgres.client.acquire() as conn, conn.transaction():
+        return await orders.run_within(
+            conn,
+            key,
+            lambda: insert_order(conn, amount),
+            fingerprint=str(amount),
+        )
+```
+
+You open the transaction and you commit it. `run_within` takes your connection first, like [`outbox.publish`](../outbox/producer.md). The first call for a key runs the factory and stores its return value. A later call replays that value without running the factory.
+
+Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates the `grelmicro_idempotency` table and starts a cleanup of expired records every minute. Pass `table_name=` to `idempotency_backend()` for another name. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
+
+### The explicit form
+
+`within` opens the block that `run_within` runs. Use it to do more than one thing in the block:
+
+```python title="fragment"
+async with postgres.client.acquire() as conn, conn.transaction():
+    async with orders.within(conn, key, fingerprint=str(amount)) as op:
+        if op.replayed:
+            return op.result()
+        order = await insert_order(conn, amount)
+        await outbox.publish(conn, OrderPlaced(order_id=order.id))
+        op.store(order)
+    return order
+```
+
+The order, the message and the record commit together or not at all.
+
+On a first execution, call `op.store(...)` before the block ends. A block that ends without it raises `IdempotencyStateError`, so the transaction rolls back. This differs from the block form above, which stores nothing and goes on. If your code catches that error and commits anyway, Postgres refuses the commit.
+
+### What it guarantees
+
+At most one execution per key commits within `ttl`.
+
+- An exception in the block goes through. Your rollback undoes the work and the claim on the key together. The retry runs the work.
+- A crash before the commit loses both. The retry runs the work. A crash after it keeps both. The retry replays.
+- A duplicate that arrives while the first transaction is open waits for it, on any replica. It needs no lock backend. If the first transaction commits, the duplicate replays. If it rolls back, the duplicate runs the work.
+- `max_wait=` bounds that wait, in seconds. Past it, `IdempotencyWaitTimeoutError` is raised. `max_wait=0` answers at once. Your transaction stays usable in both cases. The wait is unbounded by default.
+- A key reused with another `fingerprint` raises `IdempotencyConflictError`. The check runs when both the stored and the given fingerprint are set.
+
+The `ttl` counts from the store. After it, the same key runs the work again.
+
+Only the database work is undone by a rollback. An email or a payment call made in the block is not. Publish it to the [outbox](../outbox/index.md) in the same transaction, or pass the key on to the service you call.
+
+### Isolation levels
+
+Under `READ COMMITTED`, the Postgres default, a waiting duplicate replays the response of the first transaction.
+
+Under `REPEATABLE READ` or `SERIALIZABLE`, a duplicate cannot see a record committed after its transaction began. Postgres then raises its own serialization error (`40001`), which asyncpg raises as `SerializationError`. Retry the whole transaction. The retry replays.
+
+### One key per transaction
+
+Claim one key per transaction, and make the claim the first write. A waiting duplicate holds its connection while it waits. Two transactions that claim keys in another order, or that hold rows the other needs, can deadlock. Postgres then cancels one of them.
+
+### What it does not support
+
+- **No transaction.** A connection outside a transaction raises `IdempotencyTransactionError`. So does a transaction that ended inside the block.
+- **Other handles.** A pool or an engine raises `IdempotencyHandleError`. Pass an asyncpg connection.
+- **Work on another connection.** Only work on `conn` joins the transaction.
+- **The same key twice before its store.** A second `within` on a key the same transaction claimed and did not store yet raises `IdempotencyStateError`. After the store, it replays.
+- **Mixing stores.** An `Idempotency` with a `backend=` refuses `cache=`. It also refuses `idem(key)`, `run`, `@idempotent` and `IdempotencyMiddleware`, because the cache holds none of its keys. An `Idempotency` without `backend=` refuses `within` and `run_within`.
+
+### Supported backends
+
+| Backend | `within` and `run_within` |
+| --- | --- |
+| Postgres | Yes, with an asyncpg connection |
+| Memory, SQLite, Redis, Valkey, Kubernetes | No |
+
+To manage the tables in your own migrations, pass `auto_migrate=False` to `idempotency_backend()`. `PostgresIdempotencyAdapter.create_table_sql()` returns the statements that create them, and `drop_table_sql()` the ones that drop them:
+
+```python
+from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
+
+sql = PostgresIdempotencyAdapter.create_table_sql()
 ```
 
 ## Configuration

@@ -1,0 +1,681 @@
+"""Public API of `Idempotency.within` and `run_within`, with no database."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import asyncpg
+import pytest
+from pydantic import BaseModel
+
+from grelmicro import Grelmicro, idempotency
+from grelmicro.errors import OutOfContextError, SettingsValidationError
+from grelmicro.http import IdempotencyMiddleware
+from grelmicro.idempotency import (
+    Idempotency,
+    IdempotencyConfig,
+    IdempotencyError,
+    IdempotencyHandleError,
+    IdempotencyStateError,
+    IdempotencyTransactionError,
+    IdempotencyWaitTimeoutError,
+    idempotent,
+)
+from grelmicro.idempotency import postgres as idempotency_postgres
+from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
+from grelmicro.providers._sqlalchemy import EnginePool
+from grelmicro.providers.postgres import PostgresProvider
+from tests._postgres import executed_statements, mock_pool
+
+pytestmark = [pytest.mark.timeout(10)]
+
+TABLE = "grelmicro_idempotency"
+
+
+class Order(BaseModel):
+    """A response to store."""
+
+    id: int
+
+
+def provider(pool: Any | None = None) -> PostgresProvider:  # noqa: ANN401
+    """Return a provider that never opens a connection."""
+    return PostgresProvider.from_client(
+        pool or MagicMock(spec=asyncpg.Pool), table_names="prefixed"
+    )
+
+
+def orders(**kwargs: Any) -> Idempotency[Order]:  # noqa: ANN401
+    """Return an `Idempotency` on a Postgres store that is not open."""
+    backend = provider().idempotency_backend()
+    return Idempotency[Order]("orders", backend=backend, **kwargs)
+
+
+class FakeConnection:
+    """An asyncpg connection that answers the claim from a script.
+
+    `inserts` answers each claim insert, `rows` each read and `takeovers`
+    each takeover. `locks` answers each try of the advisory lock.
+    """
+
+    def __init__(
+        self,
+        *,
+        inserts: list[int | None] | None = None,
+        rows: list[dict[str, Any] | None] | None = None,
+        takeovers: list[int | None] | None = None,
+        locks: list[bool] | None = None,
+        in_transaction: bool = True,
+    ) -> None:
+        """Keep the script."""
+        self.inserts = list(inserts or [1])
+        self.rows = list(rows or [])
+        self.takeovers = list(takeovers or [])
+        self.locks = list(locks or [True])
+        self.in_transaction = in_transaction
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    def is_in_transaction(self) -> bool:
+        """Say whether a transaction is open."""
+        return self.in_transaction
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:  # noqa: ANN401
+        """Answer the lock, the insert or the takeover."""
+        self.statements.append((sql, args))
+        if "pg_try_advisory_xact_lock" in sql:
+            return self.locks.pop(0) if len(self.locks) > 1 else self.locks[0]
+        if sql.lstrip().startswith("INSERT"):
+            return self.inserts.pop(0)
+        return self.takeovers.pop(0)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:  # noqa: ANN401
+        """Answer the read."""
+        self.statements.append((sql, args))
+        return self.rows.pop(0)
+
+    async def execute(self, sql: str, *args: object) -> str:
+        """Record the store."""
+        self.statements.append((sql, args))
+        return "UPDATE 1"
+
+
+def row(
+    *,
+    fingerprint: str | None = None,
+    response: bytes | None = b'{"id": 1}',
+    pending: int | None = None,
+    expired: bool = False,
+) -> dict[str, Any]:
+    """Return a stored record as the read returns it."""
+    return {
+        "fingerprint": fingerprint,
+        "response": response,
+        "pending": pending,
+        "expired": expired,
+    }
+
+
+async def open_store() -> PostgresIdempotencyAdapter:
+    """Return a store that is open on a fake pool."""
+    store = provider(mock_pool()).idempotency_backend(auto_migrate=False)
+    return await store.__aenter__()
+
+
+def test_within_signature() -> None:
+    """The handle and the key come first, the rest is keyword-only."""
+    parameters = inspect.signature(Idempotency.within).parameters
+    assert list(parameters)[1:3] == ["handle", "key"]
+    for name in ("fingerprint", "max_wait"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default is None
+
+
+def test_run_within_signature() -> None:
+    """`run_within` is `run` with the handle first."""
+    parameters = inspect.signature(Idempotency.run_within).parameters
+    assert list(parameters)[1:4] == ["handle", "key", "factory"]
+    for name in ("fingerprint", "max_wait"):
+        assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameters[name].default is None
+
+
+@pytest.mark.parametrize("door", ["__init__", "from_config"])
+def test_backend_is_keyword_only(door: str) -> None:
+    """Both doors take `backend=`."""
+    parameters = inspect.signature(getattr(Idempotency, door)).parameters
+    assert parameters["backend"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["backend"].default is None
+
+
+def test_from_config_takes_the_backend() -> None:
+    """`from_config` binds the same store as the constructor."""
+    backend = provider().idempotency_backend()
+    instance = Idempotency.from_config(
+        "orders", IdempotencyConfig(), backend=backend
+    )
+    with pytest.raises(IdempotencyStateError):
+        instance("key")
+
+
+@pytest.mark.parametrize(
+    "name", ["IdempotencyHandleError", "IdempotencyTransactionError"]
+)
+def test_public_names(name: str) -> None:
+    """The new errors are public."""
+    assert name in idempotency.__all__
+    assert getattr(idempotency, name) is not None
+
+
+@pytest.mark.parametrize(
+    ("error", "base"),
+    [
+        (IdempotencyHandleError, TypeError),
+        (IdempotencyTransactionError, RuntimeError),
+    ],
+)
+def test_error_bases(error: type[Exception], base: type[Exception]) -> None:
+    """The errors follow their outbox siblings."""
+    assert issubclass(error, IdempotencyError)
+    assert issubclass(error, base)
+
+
+def test_provider_builds_the_store() -> None:
+    """`idempotency_backend()` borrows the provider and reaches every process."""
+    source = provider()
+    store = source.idempotency_backend()
+    assert isinstance(store, PostgresIdempotencyAdapter)
+    assert store.provider is source
+    assert store.scope == "cluster"
+
+
+@pytest.fixture
+def env_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the implicit provider a URL to read."""
+    monkeypatch.setenv(
+        "IDEM_TEST_POSTGRES_URL", "postgresql://user:pw@host:5432/db"
+    )
+
+
+@pytest.mark.usefixtures("env_url")
+def test_store_owns_a_provider_of_its_own() -> None:
+    """Without `provider=`, the store builds one from the environment."""
+    store = PostgresIdempotencyAdapter(
+        env_prefix="IDEM_TEST_POSTGRES_", auto_migrate=False
+    )
+    assert store._owns_provider
+    shared = provider()
+    store._rebind_provider(shared)
+    assert store.provider is shared
+    assert not store._owns_provider
+
+
+@pytest.mark.usefixtures("env_url")
+async def test_owned_provider_opens_and_closes_with_the_store() -> None:
+    """A store that owns its provider opens and closes it."""
+    store = PostgresIdempotencyAdapter(
+        env_prefix="IDEM_TEST_POSTGRES_", auto_migrate=False
+    )
+    owned = MagicMock()
+    owned.__aenter__ = AsyncMock()
+    owned.__aexit__ = AsyncMock()
+    store._provider = owned
+    async with store:
+        owned.__aenter__.assert_awaited_once()
+    owned.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("env_url")
+async def test_failed_migration_closes_an_owned_provider() -> None:
+    """A schema that cannot be created leaves no pool open."""
+    store = PostgresIdempotencyAdapter(env_prefix="IDEM_TEST_POSTGRES_")
+    owned = MagicMock()
+    owned.__aenter__ = AsyncMock()
+    owned.__aexit__ = AsyncMock()
+    owned.client.acquire.side_effect = OSError("down")
+    store._provider = owned
+    with pytest.raises(OSError, match="down"):
+        await store.__aenter__()
+    owned.__aexit__.assert_awaited_once()
+
+
+async def test_failed_migration_leaves_a_borrowed_provider_open() -> None:
+    """A borrowed provider is the caller's to close."""
+    pool = MagicMock()
+    pool.acquire.side_effect = OSError("down")
+    source = provider(pool)
+    store = source.idempotency_backend()
+    with pytest.raises(OSError, match="down"):
+        await store.__aenter__()
+
+
+async def test_auto_migrate_creates_both_tables() -> None:
+    """Opening the store creates the record table and its guard."""
+    pool = mock_pool()
+    async with provider(pool).idempotency_backend():
+        pass
+    statements = "\n".join(executed_statements(pool))
+    assert f"CREATE TABLE IF NOT EXISTS {TABLE}_guard" in statements
+    assert f"CREATE TABLE IF NOT EXISTS {TABLE} (" in statements
+
+
+async def test_auto_migrate_off_creates_nothing() -> None:
+    """`auto_migrate=False` leaves the table to the caller."""
+    pool = mock_pool()
+    async with provider(pool).idempotency_backend(auto_migrate=False):
+        pass
+    assert executed_statements(pool) == []
+
+
+def test_create_and_drop_sql_name_both_tables() -> None:
+    """The DDL is available to a migration tool."""
+    create = PostgresIdempotencyAdapter.create_table_sql()
+    assert "id smallint PRIMARY KEY CHECK (false)" in create
+    assert f"CONSTRAINT {TABLE}_response_not_stored" in create
+    assert "DEFERRABLE INITIALLY DEFERRED" in create
+    assert "PRIMARY KEY (name, key)" in create
+    drop = PostgresIdempotencyAdapter.drop_table_sql()
+    assert drop == f"DROP TABLE IF EXISTS {TABLE}, {TABLE}_guard;"
+    assert "keys (" in PostgresIdempotencyAdapter.create_table_sql("keys")
+
+
+@pytest.mark.parametrize("table_name", ["bad name", "1st", "x;drop"])
+def test_table_name_must_be_an_identifier(table_name: str) -> None:
+    """A table name that is not a SQL identifier is refused everywhere."""
+    with pytest.raises(SettingsValidationError):
+        provider().idempotency_backend(table_name=table_name)
+    with pytest.raises(SettingsValidationError):
+        PostgresIdempotencyAdapter.create_table_sql(table_name)
+    with pytest.raises(SettingsValidationError):
+        PostgresIdempotencyAdapter.drop_table_sql(table_name)
+
+
+def test_long_table_name_is_refused() -> None:
+    """A name Postgres would cut is refused, as the job store does."""
+    provider().idempotency_backend(table_name="t" * 43)
+    with pytest.raises(SettingsValidationError, match="longer than 43"):
+        provider().idempotency_backend(table_name="t" * 44)
+    with pytest.raises(SettingsValidationError):
+        PostgresIdempotencyAdapter.create_table_sql("t" * 44)
+
+
+def test_namespace_follows_the_table() -> None:
+    """Two tables hold their keys in separate advisory lock spaces."""
+    one = provider().idempotency_backend(table_name="one")
+    two = provider().idempotency_backend(table_name="two")
+    assert one._lock_namespace != two._lock_namespace
+    assert 0 <= one._lock_namespace < 2**63
+
+
+def test_lock_key_keeps_name_and_key_apart() -> None:
+    """Namespace `a:b` with key `c` never meets namespace `a` with key `b:c`."""
+    lock_key = PostgresIdempotencyAdapter._lock_key
+    assert lock_key("a:b", "c") != lock_key("a", "b:c")
+
+
+async def test_unopened_store_raises() -> None:
+    """A store that is not open never runs the factory."""
+    instance = orders()
+    factory = MagicMock()
+    with pytest.raises(OutOfContextError, match="not open"):
+        await instance.run_within(FakeConnection(), "key", factory)
+    factory.assert_not_called()
+
+
+async def test_closed_store_raises() -> None:
+    """A store that closed again refuses too."""
+    store = await open_store()
+    await store.__aexit__(None, None, None)
+    instance = Idempotency[Order]("orders", backend=store)
+    with pytest.raises(OutOfContextError):
+        await instance.run_within(FakeConnection(), "key", MagicMock())
+
+
+async def test_within_needs_a_backend() -> None:
+    """`within` never falls back to the cache."""
+    plain = Idempotency[Order]("orders")
+    with pytest.raises(IdempotencyStateError, match="backend="):
+        plain.within(FakeConnection(), "key")
+    factory = MagicMock()
+    with pytest.raises(IdempotencyStateError, match="backend="):
+        await plain.run_within(FakeConnection(), "key", factory)
+    factory.assert_not_called()
+
+
+def test_backend_refuses_a_cache() -> None:
+    """One `Idempotency` has one store."""
+    backend = provider().idempotency_backend()
+    with pytest.raises(TypeError, match="cache="):
+        Idempotency("orders", backend=backend, cache=MagicMock())
+    with pytest.raises(TypeError, match="cache="):
+        Idempotency.from_config(
+            "orders", IdempotencyConfig(), backend=backend, cache=MagicMock()
+        )
+
+
+def test_block_form_is_refused_at_once() -> None:
+    """`idem(key)` raises before any `async with`."""
+    with pytest.raises(IdempotencyStateError, match="within"):
+        orders()("key")
+
+
+async def test_run_is_refused() -> None:
+    """`run` never reaches the cache."""
+    factory = MagicMock()
+    with pytest.raises(IdempotencyStateError, match="within"):
+        await orders().run("key", factory)
+    factory.assert_not_called()
+
+
+def test_decorator_is_refused_when_built() -> None:
+    """`@idempotent` refuses before the function is ever called."""
+    with pytest.raises(IdempotencyStateError, match="within"):
+        idempotent(orders(), key=lambda: "key")
+
+
+def test_middleware_is_refused_when_built() -> None:
+    """The HTTP middleware stores in the cache, so it refuses the table."""
+    with pytest.raises(IdempotencyStateError, match="within"):
+        IdempotencyMiddleware(MagicMock(), idempotency=orders())
+
+
+async def test_store_opens_with_the_app() -> None:
+    """`Grelmicro(uses=[store])` opens the provider found inside, then the store."""
+    pool = mock_pool()
+    source = provider(pool)
+    store = source.idempotency_backend()
+    async with Grelmicro(uses=[store]):
+        assert store._open
+    assert not store._open
+    assert any(TABLE in sql for sql in executed_statements(pool))
+
+
+async def test_no_cache_and_no_lock_needed_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store replaces the cache and the lock in the backend check."""
+    monkeypatch.setenv("GREL_ENVIRONMENT", "production")
+    backend = provider(mock_pool()).idempotency_backend()
+    instance = Idempotency[Order]("orders", backend=backend)
+    async with Grelmicro(uses=[backend]):
+        assert instance.requires == "cluster"
+
+
+class TestHandles:
+    """Only an asyncpg connection inside a transaction is taken."""
+
+    async def test_connection_outside_a_transaction_is_refused(self) -> None:
+        """The record must join the caller's transaction."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        factory = MagicMock()
+        with pytest.raises(IdempotencyTransactionError):
+            await instance.run_within(
+                FakeConnection(in_transaction=False), "key", factory
+            )
+        factory.assert_not_called()
+
+    @pytest.mark.parametrize("handle", ["pool", "engine_pool", "object"])
+    async def test_other_handles_are_refused(self, handle: str) -> None:
+        """A pool, an engine pool or anything else raises the handle error."""
+        handles: dict[str, Any] = {
+            "pool": MagicMock(spec=asyncpg.Pool),
+            "engine_pool": MagicMock(spec=EnginePool),
+            "object": object(),
+        }
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        factory = MagicMock()
+        with pytest.raises(IdempotencyHandleError):
+            await instance.run_within(handles[handle], "key", factory)
+        factory.assert_not_called()
+
+    async def test_session_is_not_taken_yet(self) -> None:
+        """A SQLAlchemy session names what is taken."""
+        from sqlalchemy.ext.asyncio import AsyncSession  # noqa: PLC0415
+
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        with pytest.raises(IdempotencyHandleError, match="asyncpg"):
+            await instance.run_within(
+                MagicMock(spec=AsyncSession), "key", MagicMock()
+            )
+
+    async def test_store_checks_the_transaction_again(self) -> None:
+        """A transaction ended inside the block refuses `op.store(...)`."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection()
+        async with instance.within(conn, "key") as op:
+            conn.in_transaction = False
+            with pytest.raises(IdempotencyTransactionError):
+                op.store(Order(id=1))
+            conn.in_transaction = True
+            op.store(Order(id=1))
+
+    async def test_exit_checks_the_transaction_again(self) -> None:
+        """A transaction ended inside the block refuses the write at exit."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection()
+        with pytest.raises(IdempotencyTransactionError):  # noqa: PT012
+            async with instance.within(conn, "key") as op:
+                op.store(Order(id=1))
+                conn.in_transaction = False
+        assert not any("SET response" in sql for sql, _ in conn.statements)
+
+
+class TestClaim:
+    """How the claim answers each state of the record, on a scripted connection."""
+
+    async def test_first_execution_stores_at_exit(self) -> None:
+        """A claimed key runs the work and writes the response at exit."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store, ttl=60)
+        conn = FakeConnection()
+        result = await instance.run_within(conn, "key", lambda: Order(id=7))
+        assert result == Order(id=7)
+        sql, args = conn.statements[-1]
+        assert "SET response" in sql
+        assert args == ("orders", "key", b'{"id":7}', 60_000_000)
+
+    async def test_replay_decodes_the_response(self) -> None:
+        """A stored response replays as the model."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(inserts=[None], rows=[row()])
+        factory = MagicMock()
+        assert await instance.run_within(conn, "key", factory) == Order(id=1)
+        factory.assert_not_called()
+
+    async def test_replay_writes_nothing_at_exit(self) -> None:
+        """A replay leaves the record alone."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(inserts=[None], rows=[row()])
+        async with instance.within(conn, "key") as op:
+            assert op.replayed
+            op.store(Order(id=2))
+        assert not any("SET response" in sql for sql, _ in conn.statements)
+
+    async def test_missing_store_raises(self) -> None:
+        """A first execution that stores nothing raises before the commit."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection()
+        with pytest.raises(IdempotencyStateError, match=r"op\.store"):
+            async with instance.within(conn, "key") as op:
+                assert not op.replayed
+
+    async def test_error_in_the_block_propagates(self) -> None:
+        """An exception in the block writes nothing and goes through."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection()
+        with pytest.raises(ValueError, match="boom"):
+            async with instance.within(conn, "key"):
+                raise ValueError("boom")  # noqa: EM101
+        assert not any("SET response" in sql for sql, _ in conn.statements)
+
+    @pytest.mark.parametrize(
+        ("stored", "given", "conflict"),
+        [
+            ("a", "b", True),
+            ("a", "a", False),
+            ("a", None, False),
+            (None, "b", False),
+        ],
+    )
+    async def test_fingerprint_compares_only_when_both_are_given(
+        self, stored: str | None, given: str | None, *, conflict: bool
+    ) -> None:
+        """A stored fingerprint and a given one must match."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(inserts=[None], rows=[row(fingerprint=stored)])
+        call = instance.run_within(conn, "key", MagicMock(), fingerprint=given)
+        if conflict:
+            with pytest.raises(idempotency.IdempotencyConflictError):
+                await call
+        else:
+            assert await call == Order(id=1)
+
+    async def test_instance_fingerprint_applies(self) -> None:
+        """The instance default fingerprint is the claim's fingerprint."""
+        store = await open_store()
+        instance = Idempotency[Order](
+            "orders", backend=store, fingerprint="body"
+        )
+        conn = FakeConnection()
+        await instance.run_within(conn, "key", lambda: Order(id=1))
+        _, args = conn.statements[1]
+        assert args[2] == "body"
+
+    async def test_same_key_claimed_twice_raises(self) -> None:
+        """A key this transaction claimed and did not store yet is a misuse."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(
+            inserts=[None], rows=[row(pending=1, response=None)]
+        )
+        with pytest.raises(IdempotencyStateError, match="twice"):
+            await instance.run_within(conn, "key", MagicMock())
+
+    async def test_expired_record_is_taken_over(self) -> None:
+        """An expired record runs the work again."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(
+            inserts=[None], rows=[row(expired=True)], takeovers=[1]
+        )
+        result = await instance.run_within(conn, "key", lambda: Order(id=9))
+        assert result == Order(id=9)
+
+    async def test_lost_takeover_claims_again(self) -> None:
+        """A record deleted before the takeover is claimed afresh."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(
+            inserts=[None, 1], rows=[row(expired=True)], takeovers=[None]
+        )
+        result = await instance.run_within(conn, "key", lambda: Order(id=9))
+        assert result == Order(id=9)
+
+    async def test_vanished_record_claims_again(self) -> None:
+        """A record deleted between the insert and the read is claimed afresh."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(inserts=[None, 1], rows=[None])
+        result = await instance.run_within(conn, "key", lambda: Order(id=3))
+        assert result == Order(id=3)
+
+
+class TestWait:
+    """`max_wait` bounds the wait for a key another transaction holds."""
+
+    async def test_zero_answers_at_once(self) -> None:
+        """`max_wait=0` tries the lock once."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False])
+        factory = MagicMock()
+        with pytest.raises(IdempotencyWaitTimeoutError) as caught:
+            await instance.run_within(conn, "key", factory, max_wait=0)
+        factory.assert_not_called()
+        assert caught.value.timeout == 0
+        assert len(conn.statements) == 1
+
+    async def test_waits_until_the_lock_frees(self) -> None:
+        """An unbounded wait polls until the holder is gone."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False, False, False, True])
+        result = await instance.run_within(conn, "key", lambda: Order(id=1))
+        assert result == Order(id=1)
+        tries = [s for s, _ in conn.statements if "advisory" in s]
+        assert len(tries) == 4  # noqa: PLR2004
+
+    async def test_bounded_wait_gives_up(self) -> None:
+        """A bounded wait raises once it elapses, without sleeping past it."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False])
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(IdempotencyWaitTimeoutError):
+            await instance.run_within(conn, "key", MagicMock(), max_wait=0.05)
+        assert loop.time() - started < 0.5  # noqa: PLR2004
+
+
+class TestJanitor:
+    """The janitor deletes expired records in batches."""
+
+    async def test_sweep_loops_until_a_short_batch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A full batch runs another one."""
+        monkeypatch.setattr(idempotency_postgres, "_JANITOR_BATCH", 2)
+        pool = mock_pool()
+        pool.execute = AsyncMock(
+            side_effect=["DELETE 2", "DELETE 2", "DELETE 1"]
+        )
+        store = provider(pool).idempotency_backend(auto_migrate=False)
+        assert await store._sweep() == 5  # noqa: PLR2004
+        assert pool.execute.await_count == 3  # noqa: PLR2004
+        sql = pool.execute.await_args_list[-1].args[0]
+        assert "pending IS NULL" in sql
+        assert "SKIP LOCKED" in sql
+
+    async def test_janitor_runs_every_interval(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The open store sweeps on its own and stops when it closes."""
+        monkeypatch.setattr(idempotency_postgres, "_JANITOR_INTERVAL", 0.01)
+        pool = mock_pool()
+        pool.execute = AsyncMock(return_value="DELETE 0")
+        async with provider(pool).idempotency_backend(auto_migrate=False):
+            for _ in range(100):
+                if pool.execute.await_count >= 2:  # noqa: PLR2004
+                    break
+                await asyncio.sleep(0.01)
+        assert pool.execute.await_count >= 2  # noqa: PLR2004
+
+    async def test_failed_sweep_logs_and_goes_on(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A sweep that fails is logged, and the next one still runs."""
+        monkeypatch.setattr(idempotency_postgres, "_JANITOR_INTERVAL", 0.01)
+        pool = mock_pool()
+        pool.execute = AsyncMock(side_effect=[OSError("down"), "DELETE 0"])
+        with caplog.at_level(logging.WARNING, logger="grelmicro"):
+            async with provider(pool).idempotency_backend(auto_migrate=False):
+                for _ in range(100):
+                    if pool.execute.await_count >= 2:  # noqa: PLR2004
+                        break
+                    await asyncio.sleep(0.01)
+        assert "Idempotency cleanup sweep failed" in caplog.text

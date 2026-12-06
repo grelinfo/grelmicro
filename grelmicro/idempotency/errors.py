@@ -18,11 +18,36 @@ class IdempotencyKeyFunctionError(IdempotencyError, ValueError):
 
 
 class IdempotencyStateError(IdempotencyError, RuntimeError):
-    """Raised when an `Operation` value is read in the wrong state.
+    """Raised when an `Idempotency` or an `Operation` is used in the wrong state.
 
     `Operation.result()` returns the stored response and is valid only
     on a replay. Calling it on a first execution, before a response is
     stored, raises this error. Guard the call with `if op.replayed:`.
+
+    An `Idempotency` built with `backend=` takes `within` and `run_within`
+    only, and one without it takes every form but those two. Calling the
+    other forms raises this error. A `within` block that ends without
+    `op.store(...)` on a first execution raises it too, and so does a key
+    claimed twice in one transaction before its response is stored.
+    """
+
+
+class IdempotencyTransactionError(IdempotencyError, RuntimeError):
+    """Raised when `within` gets a handle with no open transaction.
+
+    The record must join the caller's transaction so it commits with the
+    work. A connection outside a transaction would commit the record on its
+    own, so `within` refuses it. It is checked again at `op.store(...)` and
+    when the block ends.
+    """
+
+
+class IdempotencyHandleError(IdempotencyError, TypeError):
+    """Raised when `within` gets a handle it cannot use.
+
+    A pool or an engine hands out a fresh connection, so the record would
+    land in a separate transaction. Pass a connection that is already
+    inside your transaction.
     """
 
 

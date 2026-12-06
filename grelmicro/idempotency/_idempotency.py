@@ -52,7 +52,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from types import TracebackType
 
+    import asyncpg
+
     from grelmicro.cache.serializers import CacheSerializer
+    from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
 
 T = TypeVar("T", default=Any)
 
@@ -130,6 +133,149 @@ class Operation(Generic[T]):
             return
         self._stored = response
         self._has_store = True
+
+
+class _TransactionalOperation(Operation[T]):
+    """`Operation` of a first execution in `within`.
+
+    `store` checks that the transaction is still open, so a commit inside
+    the block raises there rather than at the end of the block.
+    """
+
+    def __init__(self, check: Callable[[], None]) -> None:
+        """Initialize a first execution that checks the transaction on store."""
+        super().__init__(replayed=False, response=None)
+        self._check = check
+
+    def store(
+        self,
+        response: Annotated[
+            T,
+            Doc("The response to store and replay on later calls."),
+        ],
+    ) -> None:
+        """Record the response, written when the block ends.
+
+        Raises:
+            IdempotencyTransactionError: If the transaction is no longer
+                open.
+        """
+        self._check()
+        super().store(response)
+
+
+def _count(name: str, outcome: str) -> None:
+    """Count one operation of `name` with its `outcome`."""
+    _emit.incr(
+        "grelmicro.idempotency.operations",
+        {"grelmicro.idempotency.name": name, "grelmicro.outcome": outcome},
+        unit="{operation}",
+    )
+
+
+class _WithinBlock(Generic[T]):
+    """Async context manager driving one key in the caller's transaction.
+
+    On enter, claims the key on the caller's connection and replays the
+    stored response when there is one. On a normal exit of a first
+    execution, writes the stored response in the same transaction. An
+    exception goes through untouched, and the caller's rollback undoes
+    the claim with the work.
+    """
+
+    def __init__(
+        self,
+        idempotency: Idempotency[T],
+        backend: PostgresIdempotencyAdapter,
+        handle: object,
+        key: str,
+        fingerprint: str | None,
+        max_wait: float | None,
+    ) -> None:
+        """Initialize the block."""
+        self._idempotency = idempotency
+        self._backend = backend
+        self._handle = handle
+        self._key = key
+        self._fingerprint = fingerprint
+        self._max_wait = max_wait
+        self._ttl = idempotency._config.ttl  # noqa: SLF001
+        self._conn: asyncpg.Connection | None = None
+        self._operation: Operation[T] | None = None
+
+    async def __aenter__(self) -> Operation[T]:
+        """Claim the key, then replay or start a first execution.
+
+        Raises:
+            OutOfContextError: The store is not open.
+            IdempotencyHandleError: The handle is not a connection.
+            IdempotencyTransactionError: The connection has no open
+                transaction.
+            IdempotencyWaitTimeoutError: Another transaction still held the
+                key after `max_wait` seconds.
+            IdempotencyConflictError: The key was stored with another
+                fingerprint.
+            IdempotencyStateError: This transaction already claimed the key
+                and stored no response yet.
+        """
+        backend = self._backend
+        conn = backend._connection(self._handle)  # noqa: SLF001
+        name = self._idempotency.name
+        stored = await backend._claim(  # noqa: SLF001
+            conn,
+            name=name,
+            key=self._key,
+            fingerprint=self._fingerprint,
+            ttl=self._ttl,
+            max_wait=self._max_wait,
+        )
+        self._conn = conn
+        if stored is not None:
+            serializer = self._idempotency._response_serializer()  # noqa: SLF001
+            response = serializer.loads(stored)
+            _count(name, "replay")
+            self._operation = Operation(replayed=True, response=response)
+            return self._operation
+        _count(name, "execute")
+        self._operation = _TransactionalOperation(
+            lambda: backend._check_transaction(conn)  # noqa: SLF001
+        )
+        return self._operation
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Write the stored response of a first execution that ended normally.
+
+        Raises:
+            IdempotencyStateError: A first execution ended without
+                `op.store(...)`.
+            IdempotencyTransactionError: The transaction is no longer open.
+        """
+        operation = cast("Operation[T]", self._operation)
+        if exc_type is not None or operation.replayed:
+            return
+        conn = cast("asyncpg.Connection", self._conn)
+        self._backend._check_transaction(conn)  # noqa: SLF001
+        if not operation._has_store:  # noqa: SLF001
+            msg = (
+                f"Idempotency({self._idempotency.name!r}) ran the work for "
+                f"key {self._key!r} and the block ended without "
+                f"op.store(...). Call op.store(response) on a first "
+                f"execution. The commit is refused, so the work is undone."
+            )
+            raise IdempotencyStateError(msg)
+        serializer = self._idempotency._response_serializer()  # noqa: SLF001
+        await self._backend._store(  # noqa: SLF001
+            conn,
+            name=self._idempotency.name,
+            key=self._key,
+            response=serializer.dumps(cast("T", operation._stored)),  # noqa: SLF001
+            ttl=self._ttl,
+        )
 
 
 def _lift_deadline(scope: asyncio.Timeout) -> None:
@@ -442,6 +588,20 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 """,
             ),
         ] = None,
+        backend: Annotated[
+            PostgresIdempotencyAdapter | None,
+            Doc(
+                """
+                A Postgres store that writes each record in your own
+                transaction, built with `postgres.idempotency_backend()`.
+
+                With it, use `within` and `run_within`, which take your
+                connection first. The cache forms (`idem(key)`, `run`,
+                `@idempotent` and `IdempotencyMiddleware`) refuse it, and
+                so does `cache=`.
+                """,
+            ),
+        ] = None,
         requires: Annotated[
             BackendScope | None,
             Doc(
@@ -497,7 +657,9 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
             kind_env_prefix=kind_prefix,
             env_load=env_load,
         )
-        self._setup(name, config, fingerprint, cache, serializer, requires)
+        self._setup(
+            name, config, fingerprint, cache, serializer, requires, backend
+        )
         self._track_reconfigure(resolved_env_prefix)
 
     @classmethod
@@ -535,6 +697,10 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 " serialize with `PydanticSerializer`."
             ),
         ] = None,
+        backend: Annotated[
+            PostgresIdempotencyAdapter | None,
+            Doc("A Postgres store that writes in your own transaction."),
+        ] = None,
         requires: Annotated[
             BackendScope | None,
             Doc("The smallest scope the cache backend must reach."),
@@ -543,7 +709,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         """Construct an `Idempotency` from a name and a pre-built config."""
         instance = cls.__new__(cls)
         instance._setup(  # noqa: SLF001
-            name, config, fingerprint, cache, serializer, requires
+            name, config, fingerprint, cache, serializer, requires, backend
         )
         return instance
 
@@ -555,13 +721,26 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         cache: TTLCache[T] | None,
         serializer: CacheSerializer[T] | type[T] | None,
         requires: BackendScope | None,
+        backend: PostgresIdempotencyAdapter | None,
     ) -> None:
-        """Wire the validated config and runtime deps onto the instance."""
+        """Wire the validated config and runtime deps onto the instance.
+
+        Raises:
+            TypeError: If both `backend` and `cache` are given.
+        """
         from grelmicro.cache.serializers import (  # noqa: PLC0415
             _resolve_serializer,
         )
 
+        if backend is not None and cache is not None:
+            msg = (
+                f"Idempotency({name!r}) takes either backend= or cache=, not "
+                f"both. backend= writes each record in your transaction, "
+                f"cache= stores responses in a cache."
+            )
+            raise TypeError(msg)
         self._name = name
+        self._backend = backend
         self._config = config
         self._reconfigure_lock = asyncio.Lock()
         self._fingerprint = fingerprint
@@ -575,12 +754,16 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         self._requires: BackendScope = required_scope(
             requires, self.default_requires
         )
+        self._lock_requirement = _LockRequirement()
+        if backend is not None:
+            # The store reaches every process and needs neither a cache
+            # nor a lock, so there is nothing to check.
+            return
         binding, lock = self._scope_bindings()
         if binding.backend is None or falls_short(
             binding.backend, self._requires
         ):
             record(self, binding)
-        self._lock_requirement = _LockRequirement()
         record(self._lock_requirement, lock)
 
     @property
@@ -628,29 +811,53 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         cache = self._cache
         if cache is not None:
             return cache
+        cache = TTLCache(
+            ttl=self._config.ttl,
+            name=self._name,
+            serializer=self._response_serializer(),
+        )
+        self._cache = cache
+        return cache
+
+    def _response_serializer(self) -> CacheSerializer[T]:
+        """Return how responses are stored, resolving it on first use.
+
+        `serializer=` wins, then the type parameter of `Idempotency[Model]`,
+        then JSON. Python sets `__orig_class__` after `__init__` returns, so
+        the type parameter is first readable here.
+        """
+        serializer = self._serializer
+        if serializer is not None:
+            return serializer
         from grelmicro.cache.serializers import (  # noqa: PLC0415
             JsonSerializer,
             _infer_serializer_from_class,
             _infer_serializer_from_instance,
         )
 
-        serializer: CacheSerializer[Any] | None = self._serializer
-        if serializer is None:
-            serializer = _infer_serializer_from_instance(
-                self
-            ) or _infer_serializer_from_class(type(self), Idempotency)
-        if serializer is None:
-            serializer = JsonSerializer()
-        cache = cast(
-            "TTLCache[T]",
-            TTLCache(
-                ttl=self._config.ttl,
-                name=self._name,
-                serializer=serializer,
-            ),
+        inferred = cast(
+            "CacheSerializer[T]",
+            _infer_serializer_from_instance(self)
+            or _infer_serializer_from_class(type(self), Idempotency)
+            or JsonSerializer(),
         )
-        self._cache = cache
-        return cache
+        self._serializer = inferred
+        return inferred
+
+    def _refuse_backend(self, form: str) -> None:
+        """Raise when this `Idempotency` has a `backend=` and `form` needs a cache.
+
+        Raises:
+            IdempotencyStateError: If a `backend=` was given.
+        """
+        if self._backend is None:
+            return
+        msg = (
+            f"Idempotency({self._name!r}) has a backend= that writes in your "
+            f"transaction, so {form} cannot use it. Use "
+            f"within(handle, key) or run_within(handle, key, factory)."
+        )
+        raise IdempotencyStateError(msg)
 
     @property
     def name(self) -> str:
@@ -699,6 +906,8 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         Raises:
             TypeError: If `key` is a function, as when the instance
                 decorates one. `@idempotent(idem, key=...)` does that.
+            IdempotencyStateError: If this `Idempotency` has a `backend=`.
+                Use `within` instead.
         """
         if callable(key):
             msg = (
@@ -708,6 +917,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 "idempotency key from the call's arguments."
             )
             raise TypeError(msg)
+        self._refuse_backend("the block form idem(key)")
         return _Block(
             self,
             key,
@@ -760,22 +970,154 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         `ttl` replays the stored response without running the `factory`
         again. A failing `factory` stores nothing, so a later retry runs
         fresh.
-        """
-        import inspect  # noqa: PLC0415
 
+        Raises:
+            IdempotencyStateError: If this `Idempotency` has a `backend=`.
+                Use `run_within` instead.
+        """
+        self._refuse_backend("run()")
         async with self(
             key, fingerprint=fingerprint, max_wait=max_wait
         ) as operation:
             if operation.replayed:
                 return operation.result()
-            response = factory()
-            # `isawaitable`, not `iscoroutine`: the annotation promises any
-            # `Awaitable[T]`, and a Future would otherwise be stored
-            # unawaited as the idempotent response.
-            if inspect.isawaitable(response):
-                response = await response
-            operation.store(cast("T", response))
-            return cast("T", response)
+            response = cast("T", await _produce(factory))
+            operation.store(response)
+            return response
+
+    def within(
+        self,
+        handle: Annotated[
+            object,
+            Doc(
+                """
+                Your asyncpg connection, already inside a transaction. The
+                record joins that transaction, so it commits with your
+                work or not at all.
+                """,
+            ),
+        ],
+        key: Annotated[
+            str,
+            Doc("The idempotency key derived from the request."),
+        ],
+        *,
+        fingerprint: Annotated[
+            str | None,
+            Doc(
+                """
+                Payload fingerprint for this call.
+
+                Overrides the instance-level `fingerprint`. A replay with
+                a different fingerprint raises `IdempotencyConflictError`.
+                When None, the instance default applies.
+                """,
+            ),
+        ] = None,
+        max_wait: Annotated[
+            float | None,
+            Doc(
+                """
+                Seconds to wait for another transaction that holds the key.
+
+                Past it, `IdempotencyWaitTimeoutError` is raised and your
+                transaction stays usable. `0` answers at once. When None
+                (the default), the wait is unbounded.
+                """,
+            ),
+        ] = None,
+    ) -> _WithinBlock[T]:
+        """Open an idempotent block for `key` inside your transaction.
+
+        Use as an async context manager. The yielded `Operation` carries
+        `replayed`, `result()`, and `store(...)`. On a first execution,
+        call `op.store(response)` before the block ends: the response is
+        written in your transaction. A block that ends without it raises
+        `IdempotencyStateError`, and the commit is refused.
+
+        Raises:
+            IdempotencyStateError: If this `Idempotency` has no `backend=`.
+        """
+        backend = self._backend
+        if backend is None:
+            msg = (
+                f"Idempotency({self._name!r}) has no backend=, so within() "
+                f"has no table to write in. Pass "
+                f"backend=postgres.idempotency_backend(), or use idem(key) "
+                f"and run() with the cache."
+            )
+            raise IdempotencyStateError(msg)
+        return _WithinBlock(
+            self,
+            backend,
+            handle,
+            key,
+            fingerprint if fingerprint is not None else self._fingerprint,
+            max_wait,
+        )
+
+    async def run_within(
+        self,
+        handle: Annotated[
+            object,
+            Doc("Your asyncpg connection, already inside a transaction."),
+        ],
+        key: Annotated[
+            str,
+            Doc("The idempotency key derived from the request."),
+        ],
+        factory: Annotated[
+            Callable[[], T] | Callable[[], Awaitable[T]],
+            Doc(
+                "Sync or async callable that produces the response on a"
+                " first execution. Awaited when it returns a coroutine."
+            ),
+        ],
+        *,
+        fingerprint: Annotated[
+            str | None,
+            Doc(
+                """
+                Payload fingerprint for this call.
+
+                Overrides the instance-level `fingerprint`. A replay with
+                a different fingerprint raises `IdempotencyConflictError`.
+                When None, the instance default applies.
+                """,
+            ),
+        ] = None,
+        max_wait: Annotated[
+            float | None,
+            Doc(
+                """
+                Seconds to wait for another transaction that holds the key.
+
+                Past it, `IdempotencyWaitTimeoutError` is raised. `0`
+                answers at once. When None (the default), the wait is
+                unbounded.
+                """,
+            ),
+        ] = None,
+    ) -> T:
+        """Run an operation once for `key` inside your transaction.
+
+        On a first execution the `factory` runs, its result is written in
+        your transaction, and the result is returned. A later call with
+        the same key within `ttl` replays the stored response without
+        running the `factory` again. A failing `factory` raises through,
+        and your rollback undoes the claim with the work.
+
+        Raises:
+            IdempotencyStateError: If this `Idempotency` has no `backend=`.
+        """
+        async with self.within(
+            handle, key, fingerprint=fingerprint, max_wait=max_wait
+        ) as operation:
+            if operation.replayed:
+                return operation.result()
+            response = cast("T", await _produce(factory))
+            operation.store(response)
+            return response
 
     def _scoped(self, key: str) -> str:
         """Return the namespace-scoped storage key."""
@@ -823,3 +1165,16 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 ttl=ttl + _FINGERPRINT_MARGIN,
             )
         await cache.set(scoped, response, ttl)
+
+
+async def _produce(factory: Callable[[], object]) -> object:
+    """Call `factory` and await its result when it is awaitable."""
+    import inspect  # noqa: PLC0415
+
+    response = factory()
+    # `isawaitable`, not `iscoroutine`: the annotation promises any
+    # `Awaitable[T]`, and a Future would otherwise be stored unawaited as
+    # the idempotent response.
+    if inspect.isawaitable(response):
+        response = await response
+    return response
