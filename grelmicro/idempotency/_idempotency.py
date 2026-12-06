@@ -598,7 +598,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 With it, use `within` and `run_within`, which take your
                 connection first. The cache forms (`idem(key)`, `run`,
                 `@idempotent` and `IdempotencyMiddleware`) refuse it, and
-                so does `cache=`.
+                so do `cache=` and `requires=`.
                 """,
             ),
         ] = None,
@@ -613,6 +613,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 single-process or single-host deployment. Checked when the
                 app opens, see
                 [the backend check](../deployment.md#the-backend-check).
+                Refused with `backend=`, which every process reaches.
                 """,
             ),
         ] = None,
@@ -726,7 +727,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         """Wire the validated config and runtime deps onto the instance.
 
         Raises:
-            TypeError: If both `backend` and `cache` are given.
+            TypeError: If `backend` is given with `cache` or `requires`.
         """
         from grelmicro.cache.serializers import (  # noqa: PLC0415
             _resolve_serializer,
@@ -737,6 +738,13 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
                 f"Idempotency({name!r}) takes either backend= or cache=, not "
                 f"both. backend= writes each record in your transaction, "
                 f"cache= stores responses in a cache."
+            )
+            raise TypeError(msg)
+        if backend is not None and requires is not None:
+            msg = (
+                f"Idempotency({name!r}) takes either backend= or requires=, "
+                f"not both. requires= is checked against the cache, and "
+                f"backend= stores in Postgres, which every process reaches."
             )
             raise TypeError(msg)
         self._name = name

@@ -59,7 +59,9 @@ class FakeConnection:
     """An asyncpg connection that answers the claim from a script.
 
     `inserts` answers each claim insert, `rows` each read and `takeovers`
-    each takeover. `locks` answers each try of the advisory lock.
+    each takeover. A read past the end of `rows` finds no record. `locks`
+    answers each try of the advisory lock. `store_status` is the status of
+    the store.
     """
 
     def __init__(
@@ -70,6 +72,7 @@ class FakeConnection:
         takeovers: list[int | None] | None = None,
         locks: list[bool] | None = None,
         in_transaction: bool = True,
+        store_status: str = "UPDATE 1",
     ) -> None:
         """Keep the script."""
         self.inserts = list(inserts or [1])
@@ -77,6 +80,7 @@ class FakeConnection:
         self.takeovers = list(takeovers or [])
         self.locks = list(locks or [True])
         self.in_transaction = in_transaction
+        self.store_status = store_status
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
 
     def is_in_transaction(self) -> bool:
@@ -95,12 +99,12 @@ class FakeConnection:
     async def fetchrow(self, sql: str, *args: Any) -> Any:  # noqa: ANN401
         """Answer the read."""
         self.statements.append((sql, args))
-        return self.rows.pop(0)
+        return self.rows.pop(0) if self.rows else None
 
     async def execute(self, sql: str, *args: object) -> str:
-        """Record the store."""
+        """Record the store or the wait."""
         self.statements.append((sql, args))
-        return "UPDATE 1"
+        return self.store_status if "SET response" in sql else "SELECT 1"
 
 
 def row(
@@ -345,6 +349,17 @@ async def test_within_needs_a_backend() -> None:
     factory.assert_not_called()
 
 
+def test_backend_refuses_requires() -> None:
+    """The store reaches every process, so `requires=` has nothing to check."""
+    backend = provider().idempotency_backend()
+    with pytest.raises(TypeError, match="requires="):
+        Idempotency("orders", backend=backend, requires="process")
+    with pytest.raises(TypeError, match="requires="):
+        Idempotency.from_config(
+            "orders", IdempotencyConfig(), backend=backend, requires="cluster"
+        )
+
+
 def test_backend_refuses_a_cache() -> None:
     """One `Idempotency` has one store."""
     backend = provider().idempotency_backend()
@@ -482,24 +497,35 @@ class TestClaim:
         assert "SET response" in sql
         assert args == ("orders", "key", b'{"id":7}', 60_000_000)
 
-    async def test_replay_decodes_the_response(self) -> None:
-        """A stored response replays as the model."""
+    async def test_replay_reads_without_the_lock(self) -> None:
+        """A stored response replays from the first read, with no lock."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(inserts=[None], rows=[row()])
+        conn = FakeConnection(rows=[row()])
         factory = MagicMock()
         assert await instance.run_within(conn, "key", factory) == Order(id=1)
         factory.assert_not_called()
+        assert len(conn.statements) == 1
+        assert "advisory" not in conn.statements[0][0]
 
     async def test_replay_writes_nothing_at_exit(self) -> None:
         """A replay leaves the record alone."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(inserts=[None], rows=[row()])
+        conn = FakeConnection(rows=[row()])
         async with instance.within(conn, "key") as op:
             assert op.replayed
             op.store(Order(id=2))
         assert not any("SET response" in sql for sql, _ in conn.statements)
+
+    async def test_replay_after_the_lock(self) -> None:
+        """A record committed between the first read and the claim replays."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(inserts=[None], rows=[None, row()])
+        assert await instance.run_within(conn, "key", MagicMock()) == Order(
+            id=1
+        )
 
     async def test_missing_store_raises(self) -> None:
         """A first execution that stores nothing raises before the commit."""
@@ -509,6 +535,14 @@ class TestClaim:
         with pytest.raises(IdempotencyStateError, match=r"op\.store"):
             async with instance.within(conn, "key") as op:
                 assert not op.replayed
+
+    async def test_undone_claim_refuses_the_store(self) -> None:
+        """A store that updates no record raises."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(store_status="UPDATE 0")
+        with pytest.raises(IdempotencyStateError, match="undone"):
+            await instance.run_within(conn, "key", lambda: Order(id=1))
 
     async def test_error_in_the_block_propagates(self) -> None:
         """An exception in the block writes nothing and goes through."""
@@ -529,13 +563,22 @@ class TestClaim:
             (None, "b", False),
         ],
     )
+    @pytest.mark.parametrize("locked", [False, True])
     async def test_fingerprint_compares_only_when_both_are_given(
-        self, stored: str | None, given: str | None, *, conflict: bool
+        self,
+        stored: str | None,
+        given: str | None,
+        *,
+        conflict: bool,
+        locked: bool,
     ) -> None:
-        """A stored fingerprint and a given one must match."""
+        """A stored fingerprint and a given one must match, on either read."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(inserts=[None], rows=[row(fingerprint=stored)])
+        rows: list[dict[str, Any] | None] = [row(fingerprint=stored)]
+        conn = FakeConnection(
+            inserts=[None], rows=[None, *rows] if locked else rows
+        )
         call = instance.run_within(conn, "key", MagicMock(), fingerprint=given)
         if conflict:
             with pytest.raises(idempotency.IdempotencyConflictError):
@@ -551,16 +594,24 @@ class TestClaim:
         )
         conn = FakeConnection()
         await instance.run_within(conn, "key", lambda: Order(id=1))
-        _, args = conn.statements[1]
-        assert args[2] == "body"
+        insert = next(a for s, a in conn.statements if "INSERT" in s)
+        assert insert[2] == "body"
 
     async def test_same_key_claimed_twice_raises(self) -> None:
         """A key this transaction claimed and did not store yet is a misuse."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(
-            inserts=[None], rows=[row(pending=1, response=None)]
-        )
+        pending = row(pending=1, response=None)
+        conn = FakeConnection(inserts=[None], rows=[pending, pending])
+        with pytest.raises(IdempotencyStateError, match="twice"):
+            await instance.run_within(conn, "key", MagicMock())
+
+    async def test_own_claim_stays_a_misuse_after_its_ttl(self) -> None:
+        """A pending record is never taken over, even once it looks expired."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        pending = row(pending=1, response=None, expired=True)
+        conn = FakeConnection(inserts=[None], rows=[pending, pending])
         with pytest.raises(IdempotencyStateError, match="twice"):
             await instance.run_within(conn, "key", MagicMock())
 
@@ -568,8 +619,9 @@ class TestClaim:
         """An expired record runs the work again."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
+        expired = row(expired=True)
         conn = FakeConnection(
-            inserts=[None], rows=[row(expired=True)], takeovers=[1]
+            inserts=[None], rows=[expired, expired], takeovers=[1]
         )
         result = await instance.run_within(conn, "key", lambda: Order(id=9))
         assert result == Order(id=9)
@@ -578,8 +630,9 @@ class TestClaim:
         """A record deleted before the takeover is claimed afresh."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
+        expired = row(expired=True)
         conn = FakeConnection(
-            inserts=[None, 1], rows=[row(expired=True)], takeovers=[None]
+            inserts=[None, 1], rows=[expired, expired], takeovers=[None]
         )
         result = await instance.run_within(conn, "key", lambda: Order(id=9))
         assert result == Order(id=9)
@@ -588,16 +641,16 @@ class TestClaim:
         """A record deleted between the insert and the read is claimed afresh."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(inserts=[None, 1], rows=[None])
+        conn = FakeConnection(inserts=[None, 1])
         result = await instance.run_within(conn, "key", lambda: Order(id=3))
         assert result == Order(id=3)
 
 
 class TestWait:
-    """`max_wait` bounds the wait for a key another transaction holds."""
+    """How a claim waits for a key another transaction holds."""
 
     async def test_zero_answers_at_once(self) -> None:
-        """`max_wait=0` tries the lock once."""
+        """`max_wait=0` reads and tries the lock once."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
         conn = FakeConnection(locks=[False])
@@ -606,17 +659,32 @@ class TestWait:
             await instance.run_within(conn, "key", factory, max_wait=0)
         factory.assert_not_called()
         assert caught.value.timeout == 0
-        assert len(conn.statements) == 1
+        assert len(conn.statements) == 2  # noqa: PLR2004
 
-    async def test_waits_until_the_lock_frees(self) -> None:
-        """An unbounded wait polls until the holder is gone."""
+    async def test_bounded_wait_polls_until_the_lock_frees(self) -> None:
+        """A bounded wait reads and tries again until the holder is gone."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
         conn = FakeConnection(locks=[False, False, False, True])
-        result = await instance.run_within(conn, "key", lambda: Order(id=1))
+        result = await instance.run_within(
+            conn, "key", lambda: Order(id=1), max_wait=5
+        )
         assert result == Order(id=1)
-        tries = [s for s, _ in conn.statements if "advisory" in s]
+        tries = [s for s, _ in conn.statements if "try_advisory" in s]
         assert len(tries) == 4  # noqa: PLR2004
+        assert not any(
+            "pg_advisory_xact_lock(" in s for s, _ in conn.statements
+        )
+
+    async def test_bounded_wait_replays_once_the_holder_commits(self) -> None:
+        """Each poll reads again, so a committed response replays at once."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False], rows=[None, None, row()])
+        factory = MagicMock()
+        result = await instance.run_within(conn, "key", factory, max_wait=5)
+        assert result == Order(id=1)
+        factory.assert_not_called()
 
     async def test_bounded_wait_gives_up(self) -> None:
         """A bounded wait raises once it elapses, without sleeping past it."""
@@ -628,6 +696,27 @@ class TestWait:
         with pytest.raises(IdempotencyWaitTimeoutError):
             await instance.run_within(conn, "key", MagicMock(), max_wait=0.05)
         assert loop.time() - started < 0.5  # noqa: PLR2004
+
+    async def test_unbounded_wait_blocks_on_the_holder(self) -> None:
+        """An unbounded wait blocks in Postgres, then reads and tries again."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False, True])
+        result = await instance.run_within(conn, "key", lambda: Order(id=1))
+        assert result == Order(id=1)
+        waits = [s for s, _ in conn.statements if "pg_advisory_xact_lock(" in s]
+        assert len(waits) == 1
+
+    async def test_unbounded_wait_replays_once_the_holder_commits(
+        self,
+    ) -> None:
+        """After the blocking wait, a committed response replays."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False], rows=[None, row()])
+        factory = MagicMock()
+        assert await instance.run_within(conn, "key", factory) == Order(id=1)
+        factory.assert_not_called()
 
 
 class TestJanitor:

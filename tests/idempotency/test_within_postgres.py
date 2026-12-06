@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
@@ -512,3 +513,156 @@ async def test_store_opens_with_the_app(url: str) -> None:
                 conn, "key", lambda: Order(amount=1)
             )
         assert result == Order(amount=1)
+
+
+async def _claim_both_in_opposite_orders(
+    db: Database, max_wait: float | None
+) -> list[BaseException | None]:
+    """Claim k1 then k2 in one transaction, k2 then k1 in another."""
+    orders = db.orders()
+    first_held = asyncio.Event()
+    second_held = asyncio.Event()
+
+    async def claim(
+        mine: str, other: str, held: asyncio.Event, peer: asyncio.Event
+    ) -> None:
+        async with (
+            db.transaction() as conn,
+            orders.within(conn, mine) as outer,
+        ):
+            held.set()
+            await peer.wait()
+            async with orders.within(conn, other, max_wait=max_wait) as inner:
+                inner.store(await insert(conn, 2))
+            outer.store(await insert(conn, 1))
+
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            claim("k1", "k2", first_held, second_held),
+            claim("k2", "k1", second_held, first_held),
+            return_exceptions=True,
+        ),
+        timeout=20,
+    )
+    return list(results)
+
+
+async def test_unbounded_opposite_claims_end_in_a_deadlock_error(
+    url: str,
+) -> None:
+    """Postgres sees the unbounded wait, finds the cycle and cancels one side."""
+    async with database(url) as db:
+        results = await _claim_both_in_opposite_orders(db, None)
+        errors = [r for r in results if r is not None]
+        assert len(errors) == 1
+        assert isinstance(errors[0], asyncpg.DeadlockDetectedError)
+        assert await db.work() == [1, 2]
+
+
+async def test_bounded_opposite_claims_end_in_a_wait_timeout(url: str) -> None:
+    """A bounded wait breaks the cycle with its own timeout."""
+    async with database(url) as db:
+        results = await _claim_both_in_opposite_orders(db, 0.3)
+        errors = [r for r in results if r is not None]
+        assert errors
+        assert all(isinstance(e, IdempotencyWaitTimeoutError) for e in errors)
+
+
+@pytest.mark.parametrize("max_wait", [None, 10])
+async def test_replays_do_not_queue_on_a_committed_key(
+    url: str, max_wait: float | None
+) -> None:
+    """Duplicates of a committed key replay at once, whatever they do next."""
+    async with database(url) as db:
+        orders = db.orders()
+        await db.once(orders, 1)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        async def replay() -> Order:
+            async with db.transaction() as conn:
+                result = await orders.run_within(
+                    conn, "key", lambda: insert(conn, 9), max_wait=max_wait
+                )
+                await asyncio.sleep(SETTLE)
+                return result
+
+        results = await asyncio.gather(*(replay() for _ in range(8)))
+        assert loop.time() - started < 4 * SETTLE
+        assert all(result == Order(amount=1) for result in results)
+        assert await db.work() == [1]
+
+
+@pytest.mark.parametrize("max_wait", [None, 10])
+async def test_waiting_duplicates_replay_together(
+    url: str, max_wait: float | None
+) -> None:
+    """Duplicates waiting on the first transaction all replay once it commits."""
+    async with database(url) as db:
+        orders = db.orders()
+        held = asyncio.Event()
+        release = asyncio.Event()
+
+        async def holder() -> None:
+            async with (
+                db.transaction() as conn,
+                orders.within(conn, "key") as op,
+            ):
+                held.set()
+                await release.wait()
+                op.store(await insert(conn, 1))
+
+        async def replay() -> Order:
+            async with db.transaction() as conn:
+                result = await orders.run_within(
+                    conn, "key", lambda: insert(conn, 9), max_wait=max_wait
+                )
+                await asyncio.sleep(SETTLE)
+                return result
+
+        task = asyncio.create_task(holder())
+        await held.wait()
+        waiting = [asyncio.create_task(replay()) for _ in range(8)]
+        await asyncio.sleep(SETTLE)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        release.set()
+        await task
+        results = await asyncio.gather(*waiting)
+        if max_wait is not None:
+            # A bounded wait polls with no lock held, so the replays overlap.
+            # An unbounded one holds the key lock until its transaction ends.
+            assert loop.time() - started < 4 * SETTLE
+        assert all(result == Order(amount=1) for result in results)
+        assert await db.work() == [1]
+
+
+async def test_store_after_an_undone_claim_raises(url: str) -> None:
+    """A claim rolled back with a savepoint refuses the store."""
+    async with database(url) as db:
+        orders = db.orders()
+        async with db.transaction() as conn:
+            savepoint = conn.transaction()
+            await savepoint.start()
+            with pytest.raises(IdempotencyStateError, match="undone"):  # noqa: PT012
+                async with orders.within(conn, "key") as op:
+                    await savepoint.rollback()
+                    op.store(Order(amount=1))
+        assert await db.records() == 0
+
+
+async def test_expiry_reads_the_clock_not_the_transaction_start(
+    url: str,
+) -> None:
+    """A transaction begun before a record expired runs fresh after it."""
+    async with database(url) as db:
+        orders = db.orders(ttl=timedelta(milliseconds=300))
+        await db.once(orders, 1)
+        async with db.transaction() as conn:
+            await conn.execute("SELECT 1")
+            await asyncio.sleep(2 * SETTLE)
+            result = await orders.run_within(
+                conn, "key", lambda: insert(conn, 2)
+            )
+        assert result == Order(amount=2)
+        assert await db.work() == [1, 2]

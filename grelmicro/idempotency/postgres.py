@@ -116,37 +116,50 @@ class PostgresIdempotencyAdapter:
             ON {table_name} (expires_at);
     """
 
-    _SQL_LOCK = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2));"
+    _SQL_TRY_LOCK = (
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2));"
+    )
+
+    _SQL_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended($1, $2));"
+    """Wait in Postgres for the transaction that holds the key, then hold it.
+
+    The wait is a lock wait, so the deadlock detector sees it. The lock is
+    held until this transaction ends, like the one `_SQL_TRY_LOCK` takes.
+    """
 
     _SQL_CLAIM = (
         "INSERT INTO {table_name} (name, key, fingerprint, expires_at) "
-        "VALUES ($1, $2, $3, now() + $4::bigint * INTERVAL '1 microsecond') "
+        "VALUES ($1, $2, $3, "
+        "clock_timestamp() + $4::bigint * INTERVAL '1 microsecond') "
         "ON CONFLICT (name, key) DO NOTHING RETURNING 1;"
     )
 
     _SQL_READ = (
-        "SELECT fingerprint, response, pending, expires_at <= now() AS expired "
+        "SELECT fingerprint, response, pending, "
+        "expires_at <= clock_timestamp() AS expired "
         "FROM {table_name} WHERE name = $1 AND key = $2;"
     )
 
     _SQL_TAKEOVER = (
         "UPDATE {table_name} SET fingerprint = $3, response = NULL, "
-        "pending = 1, expires_at = now() + $4::bigint * INTERVAL '1 microsecond' "
-        "WHERE name = $1 AND key = $2 AND expires_at <= now() RETURNING 1;"
+        "pending = 1, "
+        "expires_at = clock_timestamp() + $4::bigint * INTERVAL '1 microsecond' "
+        "WHERE name = $1 AND key = $2 AND expires_at <= clock_timestamp() "
+        "RETURNING 1;"
     )
 
     _SQL_STORE = (
         "UPDATE {table_name} SET response = $3, pending = NULL, "
         "expires_at = clock_timestamp() + $4::bigint * INTERVAL '1 microsecond' "
-        "WHERE name = $1 AND key = $2;"
+        "WHERE name = $1 AND key = $2 AND pending IS NOT NULL;"
     )
 
     _SQL_SWEEP = (
         "DELETE FROM {table_name} WHERE (name, key) IN ("
         "  SELECT name, key FROM {table_name}"
-        "    WHERE expires_at <= now() AND pending IS NULL"
+        "    WHERE expires_at <= clock_timestamp() AND pending IS NULL"
         "    LIMIT $1 FOR UPDATE SKIP LOCKED"
-        ") AND expires_at <= now() AND pending IS NULL;"
+        ") AND expires_at <= clock_timestamp() AND pending IS NULL;"
     )
 
     def __init__(
@@ -208,7 +221,6 @@ class PostgresIdempotencyAdapter:
         self._lock_namespace = _ADVISORY_NAMESPACE ^ zlib.crc32(
             table_name.encode()
         )
-        self._lock_sql = self._SQL_LOCK
         self._claim_sql = self._SQL_CLAIM.format(table_name=table_name)
         self._read_sql = self._SQL_READ.format(table_name=table_name)
         self._takeover_sql = self._SQL_TAKEOVER.format(table_name=table_name)
@@ -374,7 +386,8 @@ class PostgresIdempotencyAdapter:
         """Claim `key` in the transaction on `conn`.
 
         Returns None when this transaction now owns the key and runs the
-        work, or the stored response to replay.
+        work, or the stored response to replay. A stored response replays
+        from a read that takes no lock, so replays never queue.
 
         Raises:
             IdempotencyWaitTimeoutError: If another transaction still holds
@@ -383,8 +396,73 @@ class PostgresIdempotencyAdapter:
             IdempotencyStateError: If this transaction already claimed the
                 key and stored no response yet.
         """
-        await self._wait_for_key(conn, name=name, key=key, max_wait=max_wait)
-        whole = microseconds(ttl)
+        stored = await self._replay(conn, name, key, fingerprint)
+        if stored is not None:
+            return stored
+        lock_key = self._lock_key(name, key)
+        namespace = self._lock_namespace
+        deadline = None if max_wait is None else monotonic() + max_wait
+        pause = _POLL_FIRST
+        while not await conn.fetchval(self._SQL_TRY_LOCK, lock_key, namespace):
+            if deadline is None:
+                await conn.execute(self._SQL_LOCK, lock_key, namespace)
+                stored = await self._replay(conn, name, key, fingerprint)
+                if stored is not None:
+                    return stored
+                break
+            left = deadline - monotonic()
+            if left <= 0:
+                raise IdempotencyWaitTimeoutError(
+                    name=name, key=key, timeout=max_wait or 0
+                )
+            await sleep(min(pause, left))
+            pause = min(pause * 2, _POLL_MAX)
+            stored = await self._replay(conn, name, key, fingerprint)
+            if stored is not None:
+                return stored
+        return await self._take(
+            conn,
+            name=name,
+            key=key,
+            fingerprint=fingerprint,
+            whole=microseconds(ttl),
+        )
+
+    async def _replay(
+        self,
+        conn: asyncpg.Connection,
+        name: str,
+        key: str,
+        fingerprint: str | None,
+    ) -> bytes | None:
+        """Return the stored response of a live record, or None.
+
+        A missing, pending or expired record returns None, and the claim
+        goes on under the lock.
+
+        Raises:
+            IdempotencyConflictError: If the stored fingerprint differs.
+        """
+        row = await conn.fetchrow(self._read_sql, name, key)
+        if row is None or row["pending"] is not None or row["expired"]:
+            return None
+        _check_fingerprint(row["fingerprint"], fingerprint, name, key)
+        return row["response"]
+
+    async def _take(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        name: str,
+        key: str,
+        fingerprint: str | None,
+        whole: int,
+    ) -> bytes | None:
+        """Insert the claim of `key`, holding its advisory lock.
+
+        Returns None when this transaction owns the key, or the response
+        of a record committed meanwhile.
+        """
         while True:
             if await conn.fetchval(
                 self._claim_sql, name, key, fingerprint, whole
@@ -393,12 +471,6 @@ class PostgresIdempotencyAdapter:
             row = await conn.fetchrow(self._read_sql, name, key)
             if row is None:
                 continue
-            if row["expired"]:
-                if await conn.fetchval(
-                    self._takeover_sql, name, key, fingerprint, whole
-                ):
-                    return None
-                continue
             if row["pending"] is not None:
                 msg = (
                     f"Idempotency({name!r}) claimed key {key!r} twice in one "
@@ -406,43 +478,14 @@ class PostgresIdempotencyAdapter:
                     f"before you use the key again."
                 )
                 raise IdempotencyStateError(msg)
-            stored = row["fingerprint"]
-            if (
-                fingerprint is not None
-                and stored is not None
-                and stored != fingerprint
-            ):
-                raise IdempotencyConflictError(name=name, key=key)
+            if row["expired"]:
+                if await conn.fetchval(
+                    self._takeover_sql, name, key, fingerprint, whole
+                ):
+                    return None
+                continue
+            _check_fingerprint(row["fingerprint"], fingerprint, name, key)
             return row["response"]
-
-    async def _wait_for_key(
-        self,
-        conn: asyncpg.Connection,
-        *,
-        name: str,
-        key: str,
-        max_wait: float | None,
-    ) -> None:
-        """Take the advisory lock of `key`, polling while another holds it.
-
-        A failed try leaves the transaction usable, so a timeout does too.
-        """
-        lock_key = self._lock_key(name, key)
-        deadline = None if max_wait is None else monotonic() + max_wait
-        pause = _POLL_FIRST
-        while not await conn.fetchval(
-            self._lock_sql, lock_key, self._lock_namespace
-        ):
-            if deadline is None:
-                await sleep(pause)
-            else:
-                left = deadline - monotonic()
-                if left <= 0:
-                    raise IdempotencyWaitTimeoutError(
-                        name=name, key=key, timeout=max_wait or 0
-                    )
-                await sleep(min(pause, left))
-            pause = min(pause * 2, _POLL_MAX)
 
     async def _store(
         self,
@@ -453,11 +496,26 @@ class PostgresIdempotencyAdapter:
         response: bytes,
         ttl: timedelta,
     ) -> None:
-        """Write the response of a claimed key, which ends the claim."""
+        """Write the response of a claimed key, which ends the claim.
+
+        Raises:
+            IdempotencyTransactionError: If the transaction is no longer
+                open.
+            IdempotencyStateError: If the claim is gone, for example
+                undone by rolling back a savepoint opened before the block.
+        """
         self._check_transaction(conn)
-        await conn.execute(
+        status = await conn.execute(
             self._store_sql, name, key, response, microseconds(ttl)
         )
+        if status != "UPDATE 1":
+            msg = (
+                f"Idempotency({name!r}) found no claim of key {key!r} to "
+                f"store the response in. The claim was undone inside the "
+                f"block, for example by rolling back a savepoint opened "
+                f"before it."
+            )
+            raise IdempotencyStateError(msg)
 
     async def _sweep(self) -> int:
         """Delete expired stored records in batches. Returns the count deleted.
@@ -491,6 +549,18 @@ class PostgresIdempotencyAdapter:
                 logger.warning(
                     "Idempotency cleanup sweep failed", exc_info=True
                 )
+
+
+def _check_fingerprint(
+    stored: str | None, given: str | None, name: str, key: str
+) -> None:
+    """Raise when both fingerprints are set and differ.
+
+    Raises:
+        IdempotencyConflictError: If `stored` and `given` differ.
+    """
+    if given is not None and stored is not None and stored != given:
+        raise IdempotencyConflictError(name=name, key=key)
 
 
 def _validate_table(table_name: str) -> str:

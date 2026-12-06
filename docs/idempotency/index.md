@@ -239,7 +239,7 @@ async def place_order(key: str, amount: int) -> Order:
 
 You open the transaction and you commit it. `run_within` takes your connection first, like [`outbox.publish`](../outbox/producer.md). The first call for a key runs the factory and stores its return value. A later call replays that value without running the factory.
 
-Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates the `grelmicro_idempotency` table and starts a cleanup of expired records every minute. Pass `table_name=` to `idempotency_backend()` for another name. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
+Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates two tables, `grelmicro_idempotency` for the records and `grelmicro_idempotency_guard`, which stays empty and refuses a commit that claimed a key without storing its response. It also starts a cleanup of expired records every minute. Pass `table_name=` to `idempotency_backend()` for other names. The guard table takes that name with `_guard` added. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
 
 ### The explicit form
 
@@ -266,8 +266,10 @@ At most one execution per key commits within `ttl`.
 
 - An exception in the block goes through. Your rollback undoes the work and the claim on the key together. The retry runs the work.
 - A crash before the commit loses both. The retry runs the work. A crash after it keeps both. The retry replays.
+- A duplicate of a stored key replays at once, without waiting on other duplicates.
 - A duplicate that arrives while the first transaction is open waits for it, on any replica. It needs no lock backend. If the first transaction commits, the duplicate replays. If it rolls back, the duplicate runs the work.
 - `max_wait=` bounds that wait, in seconds. Past it, `IdempotencyWaitTimeoutError` is raised. `max_wait=0` answers at once. Your transaction stays usable in both cases. The wait is unbounded by default.
+- With the default unbounded wait, duplicates that waited for the first transaction replay one after another. Each one holds the key until its own transaction ends, so keep the transaction short after a replay. With a `max_wait=`, they replay together.
 - A key reused with another `fingerprint` raises `IdempotencyConflictError`. The check runs when both the stored and the given fingerprint are set.
 
 The `ttl` counts from the store. After it, the same key runs the work again.
@@ -282,15 +284,19 @@ Under `REPEATABLE READ` or `SERIALIZABLE`, a duplicate cannot see a record commi
 
 ### One key per transaction
 
-Claim one key per transaction, and make the claim the first write. A waiting duplicate holds its connection while it waits. Two transactions that claim keys in another order, or that hold rows the other needs, can deadlock. Postgres then cancels one of them.
+Claim one key per transaction, and make the claim the first write. A waiting duplicate holds its connection while it waits.
+
+Two transactions that claim keys in another order, or that hold rows the other needs, can deadlock. With the default unbounded wait, Postgres detects it and cancels one of the two transactions with a deadlock error (`40P01`), which asyncpg raises as `DeadlockDetectedError`. Retry that transaction. With a `max_wait=`, the wait ends with `IdempotencyWaitTimeoutError` instead, and the transaction stays usable.
 
 ### What it does not support
 
 - **No transaction.** A connection outside a transaction raises `IdempotencyTransactionError`. So does a transaction that ended inside the block.
 - **Other handles.** A pool or an engine raises `IdempotencyHandleError`. Pass an asyncpg connection.
 - **Work on another connection.** Only work on `conn` joins the transaction.
+- **`SET CONSTRAINTS ALL IMMEDIATE`.** The guard table checks the claim at commit. Under this setting it checks at once, so the claim itself fails with `ForeignKeyViolationError` on the constraint `grelmicro_idempotency_response_not_stored`. Leave the constraints deferred, or set them back with `SET CONSTRAINTS ALL DEFERRED` before the block.
+- **Undoing the claim inside the block.** Rolling back a savepoint opened before the block undoes the claim. The block then raises `IdempotencyStateError` when it stores the response.
 - **The same key twice before its store.** A second `within` on a key the same transaction claimed and did not store yet raises `IdempotencyStateError`. After the store, it replays.
-- **Mixing stores.** An `Idempotency` with a `backend=` refuses `cache=`. It also refuses `idem(key)`, `run`, `@idempotent` and `IdempotencyMiddleware`, because the cache holds none of its keys. An `Idempotency` without `backend=` refuses `within` and `run_within`.
+- **Mixing stores.** An `Idempotency` with a `backend=` refuses `cache=` and `requires=`. It also refuses `idem(key)`, `run`, `@idempotent` and `IdempotencyMiddleware`, because the cache holds none of its keys. An `Idempotency` without `backend=` refuses `within` and `run_within`.
 
 ### Supported backends
 
@@ -299,7 +305,7 @@ Claim one key per transaction, and make the claim the first write. A waiting dup
 | Postgres | Yes, with an asyncpg connection |
 | Memory, SQLite, Redis, Valkey, Kubernetes | No |
 
-To manage the tables in your own migrations, pass `auto_migrate=False` to `idempotency_backend()`. `PostgresIdempotencyAdapter.create_table_sql()` returns the statements that create them, and `drop_table_sql()` the ones that drop them:
+To manage the tables in your own migrations, pass `auto_migrate=False` to `idempotency_backend()`. `PostgresIdempotencyAdapter.create_table_sql()` returns the statements that create both tables, `grelmicro_idempotency` and `grelmicro_idempotency_guard`. `drop_table_sql()` returns the ones that drop them:
 
 ```python
 from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
