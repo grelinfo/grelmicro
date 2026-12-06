@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.45.2 - 2026-11-26
+## 0.45.2 - 2026-12-06
 
 ### Changed
 * ♻️ A Redis or Valkey cache with no prefix, on a standalone or Sentinel server, keeps its keys under `cache:`. A value stored straight through the adapter under another key is not found after the upgrade. A value whose `TTLCache` key starts with `tag:` or `rtag:` is not found either, under any prefix. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
