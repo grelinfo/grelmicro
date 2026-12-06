@@ -18,8 +18,13 @@ allows is safe. When you are ready for the next minor, read its section of the
 ## Patch releases
 
 A patch release, such as `0.44.1`, brings fixes and new features. It never
-removes anything, never changes a default or a behavior you rely on, and never
-starts raising an error or a warning. Upgrade without reading.
+removes anything and never changes a default or a behavior you rely on. Code
+that works keeps working, with no new error or warning.
+
+A fix can refuse input that never worked as documented, such as a value that
+corrupted data or bypassed a check. A security fix can change behavior at once.
+Each one is listed under **Changed** in the [changelog](changelog.md). Read it
+before you upgrade.
 
 ## Minor releases
 
@@ -27,8 +32,8 @@ A minor release, such as `0.45.0`, may break your code. Every break is listed
 under **Breaking** in the [changelog](changelog.md), with what to change in the
 [migration guide](migration.md).
 
-A fix for wrong behavior or a security fix may break at once, in the next
-minor. A removed or renamed name fails at import, so you see it right away.
+A fix that would break code that works waits for the next minor. A removed or
+renamed name fails at import, so you see it right away.
 
 ## Changed defaults warn first
 
