@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
@@ -70,6 +71,59 @@ async def test_retry_emits_error_on_exhaustion(
     assert attempts[0][1]["grelmicro.outcome"] == "error"
 
 
+async def test_retry_emits_error_on_a_non_retryable_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A run ended by an error it does not retry still counts as one run."""
+    policy = Retry("strict", when=OSError, attempts=3)
+    calls = 0
+
+    @policy
+    async def boom() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError
+        raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        await boom()
+    expected = {
+        "grelmicro.retry.name": "strict",
+        "grelmicro.outcome": "error",
+        "error.type": "ValueError",
+    }
+    attempts = metrics_reader.points("grelmicro.retry.attempts")
+    assert [(point[0], point[1]) for point in attempts] == [(2, expected)]
+    durations = metrics_reader.points("grelmicro.retry.duration")
+    assert [point[1] for point in durations] == [expected]
+
+
+def test_retry_sync_emits_error_on_a_non_retryable_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """The sync run path counts a run ended by an error it does not retry."""
+    policy = Retry("strict-sync", when=OSError, attempts=3)
+
+    @policy
+    def boom() -> None:
+        raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        boom()
+    attempts = metrics_reader.points("grelmicro.retry.attempts")
+    assert [(point[0], point[1]) for point in attempts] == [
+        (
+            1,
+            {
+                "grelmicro.retry.name": "strict-sync",
+                "grelmicro.outcome": "error",
+                "error.type": "ValueError",
+            },
+        )
+    ]
+
+
 def test_retry_sync_emits(metrics_reader: MetricsHarness) -> None:
     """The sync run path emits the same metrics."""
     policy = Retry("sync", when=ValueError, attempts=2)
@@ -85,6 +139,68 @@ def test_retry_sync_emits(metrics_reader: MetricsHarness) -> None:
         ]
         == "success"
     )
+
+
+async def test_retry_block_form_emits_the_run_like_the_decorator(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """An `async for` run counts its attempts and records a duration."""
+    from grelmicro.resilience import ConstantBackoff  # noqa: PLC0415
+
+    policy = Retry(
+        "block",
+        when=ValueError,
+        attempts=3,
+        backoff=ConstantBackoff(delay=0.001),
+    )
+    calls = 0
+
+    async for attempt in policy:
+        async with attempt:
+            calls += 1
+            if calls < 2:  # noqa: PLR2004
+                raise ValueError
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 2  # noqa: PLR2004
+    assert attributes == {
+        "grelmicro.retry.name": "block",
+        "grelmicro.outcome": "success",
+    }
+    assert metrics_reader.points("grelmicro.retry.duration")[0][1] == {
+        "grelmicro.retry.name": "block",
+        "grelmicro.outcome": "success",
+    }
+
+
+def test_retry_sync_block_form_emits_an_exhausted_run(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A `for` run that runs out of attempts counts as an error."""
+    from grelmicro.resilience import ConstantBackoff  # noqa: PLC0415
+
+    policy = Retry(
+        "sync-block",
+        when=ValueError,
+        attempts=2,
+        backoff=ConstantBackoff(delay=0.001),
+    )
+
+    def run() -> None:
+        for attempt in policy:
+            with attempt:
+                raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        run()
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 2  # noqa: PLR2004
+    assert attributes == {
+        "grelmicro.retry.name": "sync-block",
+        "grelmicro.outcome": "error",
+        "error.type": "ValueError",
+    }
 
 
 async def test_circuit_breaker_emits_calls_and_state(
@@ -128,6 +244,37 @@ async def test_circuit_breaker_emits_transition_and_rejected(
             pass
     calls = metrics_reader.points("grelmicro.circuit_breaker.calls")
     assert any(attrs["grelmicro.outcome"] == "rejected" for _, attrs in calls)
+
+
+async def test_circuit_breaker_from_thread_emits_calls(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A call from a worker thread counts like an async one."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "threaded", error_threshold=1, backend=backend
+        )
+
+        def ok() -> None:
+            with cb.from_thread:
+                pass
+
+        def fail() -> None:
+            with cb.from_thread:
+                raise RuntimeError
+
+        await asyncio.to_thread(ok)
+        with pytest.raises(RuntimeError):
+            await asyncio.to_thread(fail)
+        with pytest.raises(CircuitBreakerError):
+            await asyncio.to_thread(ok)
+
+    calls = metrics_reader.points("grelmicro.circuit_breaker.calls")
+    assert [attrs["grelmicro.outcome"] for _, attrs in calls] == [
+        "success",
+        "error",
+        "rejected",
+    ]
 
 
 async def test_rate_limiter_emits_calls(
@@ -228,3 +375,23 @@ async def test_shield_cache_write_emits_both_outcomes(
         attrs for _, attrs in points if attrs["grelmicro.outcome"] == "error"
     ]
     assert errors[0]["error.type"] == "RuntimeError"
+
+
+async def test_retry_block_form_emits_a_run_ended_by_an_unretried_exception(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A block run ended by an exception the filter skips still records."""
+    policy = Retry("block-skip", when=OSError, attempts=3)
+
+    async def run() -> None:
+        async for attempt in policy:
+            async with attempt:
+                raise ValueError
+
+    with pytest.raises(ValueError):  # noqa: PT011
+        await run()
+
+    [(amount, attributes)] = metrics_reader.points("grelmicro.retry.attempts")
+    assert amount == 1
+    assert attributes["grelmicro.outcome"] == "error"
+    assert metrics_reader.points("grelmicro.retry.duration")

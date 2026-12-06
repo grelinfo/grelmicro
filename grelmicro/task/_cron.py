@@ -270,8 +270,25 @@ class CronExpression:
         An ambiguous wall time, the hour a fall-back transition repeats,
         always resolves to its first occurrence. A wall-clock match is a
         single fire whether or not the clock passes it twice, so the
-        second pass never claims a fire the first pass already took.
+        second pass never claims a fire the first pass already took. During
+        that second pass, a first occurrence already passed is at or before
+        ``dt``.
         """
+        first = dt.replace(fold=0).utcoffset()
+        second = dt.utcoffset()
+        if first is None or second is None or first == second:
+            return self._previous_or_equal_wall(dt)
+        shift = first - second
+        # Search from the latest wall time whose first occurrence can still
+        # be at or before `dt`, then step back past any that are later.
+        instant = dt.timestamp()
+        found = self._previous_or_equal_wall(dt + shift)
+        while found is not None and found.timestamp() > instant:
+            found = self._previous_or_equal_wall(found - timedelta(minutes=1))
+        return found
+
+    def _previous_or_equal_wall(self, dt: datetime) -> datetime | None:
+        """Return the most recent match at or before the wall time of ``dt``."""
         candidate = dt.replace(second=0, microsecond=0, fold=0)
         # A timedelta bound, not `replace(year=...)`, so a Feb 29 candidate
         # never lands on a non-leap year and raises.
@@ -385,7 +402,12 @@ class CronTask(Task):
         alt_name = validate_and_generate_reference(function)
         self._name = name or alt_name
         self._function = function
-        self._fire = FireRecorder(self._name, function, clock=self._wall_clock)
+        self._fire = FireRecorder(
+            self._name,
+            function,
+            clock=self._wall_clock,
+            join_thread=sync is not None,
+        )
 
         self._misfire_grace = (
             check_duration(misfire_grace, "misfire_grace")

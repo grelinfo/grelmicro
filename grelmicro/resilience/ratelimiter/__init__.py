@@ -35,6 +35,7 @@ from grelmicro._key_checks import KeyFunction, check_key_choice
 from grelmicro._wrapping import named, refuse_generator, refuse_registered
 from grelmicro.clock import monotonic as clock_monotonic
 from grelmicro.clock import sleep as clock_sleep
+from grelmicro.errors import _AmbientMissError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._protocol import (
     RateLimiterBackend,
@@ -146,6 +147,7 @@ class _State:
 
     config: _StateConfig
     strategy: RateLimiterStrategy | None
+    backend: RateLimiterBackend | None = None
 
 
 class RateLimiter(Reconfigurable["RateLimiterConfig"]):
@@ -155,7 +157,7 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
     [`RateLimiter.token_bucket`][grelmicro.resilience.RateLimiter.token_bucket]
     for burst-friendly semantics, or
     [`RateLimiter.sliding_window`][grelmicro.resilience.RateLimiter.sliding_window]
-    for precise sliding-window semantics.
+    for a burst of `limit`, then one request every `window / limit`.
 
     When a config object already exists, pass it to
     [`RateLimiter.from_config`][grelmicro.resilience.RateLimiter.from_config]:
@@ -257,10 +259,31 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
             self._name,
         ).backend
 
-    def _resolve_strategy(self, state: _State) -> RateLimiterStrategy:
-        """Bind the algorithm config to the backend and republish the snapshot."""
-        strategy = self.backend.bind(state.config)
-        self._state = _State(config=state.config, strategy=strategy)
+    def _bound_strategy(self, state: _State) -> RateLimiterStrategy:
+        """Return the strategy of `state` bound to the backend of this call.
+
+        A strategy bound to another backend, such as one an override block
+        replaced, is bound again. Outside any app, a strategy already bound
+        is used as it is. An app that registers no backend raises.
+        """
+        try:
+            backend = self.backend
+        except _AmbientMissError as miss:
+            if miss.bound or state.strategy is None:
+                raise
+            return state.strategy
+        if state.strategy is not None and state.backend is backend:
+            return state.strategy
+        return self._resolve_strategy(state, backend)
+
+    def _resolve_strategy(
+        self, state: _State, backend: RateLimiterBackend
+    ) -> RateLimiterStrategy:
+        """Bind the algorithm config to `backend` and republish the snapshot."""
+        strategy = backend.bind(state.config)
+        self._state = _State(
+            config=state.config, strategy=strategy, backend=backend
+        )
         return strategy
 
     @classmethod
@@ -384,8 +407,9 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         limit: Annotated[
             PositiveInt | None,
             Doc(
-                "Maximum number of requests allowed per window. Required "
-                "unless the value comes from env."
+                "Requests an idle key admits in one burst. After the "
+                "burst, one request is admitted every `window / limit`. "
+                "Required unless the value comes from env."
             ),
         ] = None,
         window: Annotated[
@@ -446,16 +470,11 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         )
         return self
 
-    def _log_fail_open(
-        self,
-        key: str,
-        exc: Exception,
-    ) -> None:
-        """Log a fail-open warning for a backend error."""
+    def _log_fail_open(self, exc: Exception) -> None:
+        """Log a fail-open warning for a backend error, naming no key."""
         logger.warning(
-            "Rate limiter '%s' backend error, failing open for key '%s'",
+            "Rate limiter '%s' backend error, failing open",
             self._name,
-            key,
             exc_info=exc,
         )
 
@@ -493,12 +512,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         state = self._state
         config = state.config
         _validate_cost(cost, _config_limit(config))
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             result = await strategy.acquire(key=self._full_key(key), cost=cost)
         except Exception as exc:
             if config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return _build_fallback(config)
             raise
         _emit.incr(
@@ -599,12 +618,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         """
         state = self._state
         config = state.config
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             return await strategy.peek(key=self._full_key(key))
         except Exception as exc:
             if config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return _build_fallback(config)
             raise
 
@@ -627,12 +646,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         Idempotent: resetting a nonexistent key is a no-op.
         """
         state = self._state
-        strategy = state.strategy or self._resolve_strategy(state)
+        strategy = self._bound_strategy(state)
         try:
             await strategy.reset(key=self._full_key(key))
         except Exception as exc:
             if state.config.fail_open:
-                self._log_fail_open(key, exc)
+                self._log_fail_open(exc)
                 return
             raise
 
@@ -667,8 +686,9 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         between attempts, until the request is admitted. A denied
         `acquire` consumes nothing, so retrying is safe.
 
-        With `max_wait` set, gives up once the budget would be exceeded
-        and raises `RateLimitExceededError`. The default waits forever:
+        With `max_wait` set, no sleep runs past the budget, and the wait
+        gives up once the budget would be exceeded and raises
+        `RateLimitExceededError`. The default waits forever:
 
         ```python
         await limiter.wait(key="user-1")
@@ -695,6 +715,7 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
             if result.allowed:
                 return result
             delay = result.retry_after
+            pause = max(delay, _MIN_POLL_INTERVAL)
             if deadline is not None:
                 remaining = deadline - clock_monotonic()
                 if remaining <= 0 or delay > remaining:
@@ -702,7 +723,8 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
                         key=key,
                         retry_after=result.retry_after,
                     )
-            await clock_sleep(max(delay, _MIN_POLL_INTERVAL))
+                pause = min(pause, remaining)
+            await clock_sleep(pause)
 
     @overload
     def __call__[**P, R](

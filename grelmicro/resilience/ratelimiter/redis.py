@@ -176,7 +176,8 @@ class _RedisGCRA(RateLimiterStrategy):
         local diff = emission * limit - reset
 
         if diff < 0 then
-            return {0, 0, -diff, gap}
+            local left = math.max(0, math.floor((emission * limit - gap) / emission))
+            return {0, left, -diff, gap}
         end
 
         redis.call(

@@ -281,6 +281,28 @@ def test_check_ambient_binding_false_without_middleware() -> None:
     assert micro.check_ambient_binding(app) is False
 
 
+def test_check_ambient_binding_false_when_another_app_installed_it() -> None:
+    """The middleware another `Grelmicro` installed binds that one, not this one."""
+    installed = Grelmicro(
+        uses=[RateLimiterComponent(MemoryRateLimiterAdapter())]
+    )
+    other = Grelmicro(uses=[RateLimiterComponent(MemoryRateLimiterAdapter())])
+    app = FastAPI()
+    installed.install(app)
+
+    assert installed.check_ambient_binding(app) is True
+    assert other.check_ambient_binding(app) is False
+
+
+def test_check_ambient_binding_true_for_a_hand_added_middleware() -> None:
+    """A middleware added by hand, with no `install`, still counts as bound."""
+    micro = Grelmicro(uses=[RateLimiterComponent(MemoryRateLimiterAdapter())])
+    app = FastAPI()
+    app.add_middleware(GrelmicroMiddleware, micro=micro)
+
+    assert micro.check_ambient_binding(app) is True
+
+
 def test_check_ambient_binding_catches_an_uninstalled_mounted_app() -> None:
     """A mounted sub-app that forgot `install` is caught by the check.
 

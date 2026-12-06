@@ -304,6 +304,19 @@ async def test_reconfigure_changes_concurrency() -> None:
     assert peak == LIMIT
 
 
+async def test_reconfigure_keeping_max_concurrent_keeps_held_permits() -> None:
+    """A reconfigure that keeps `max_concurrent` still counts held permits."""
+    bulkhead = Bulkhead("api", max_concurrent=1, max_wait=0)
+    async with bulkhead:
+        await bulkhead.reconfigure(
+            bulkhead.config.model_copy(update={"max_workers": 2})
+        )
+
+        with pytest.raises(BulkheadFullError):
+            async with bulkhead:
+                pytest.fail("Expected not reached")
+
+
 async def test_reconfigure_rebuilds_executor() -> None:
     """Changing `max_workers` discards the private executor."""
     bulkhead = Bulkhead("api", max_workers=1)
@@ -1805,6 +1818,64 @@ async def test_a_borrowed_scope_is_reopened_once_its_owner_goes() -> None:
         assert opens == LIMIT
 
 
+async def test_owner_exit_waits_for_a_borrowed_call_in_flight() -> None:
+    """The owning run closes its items only once a borrowed call is done."""
+    closes = 0
+
+    class Track:
+        """A scope item that counts closes."""
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            nonlocal closes
+            closes += 1
+
+    bulkhead = Bulkhead("draining", uses=[Track()])
+    survivor = Grelmicro(allow_multiple=True)
+    inside = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def borrowed_call() -> None:
+        token = bulkhead_module._current_micro.set(survivor)
+        try:
+            async with bulkhead:
+                inside.set()
+                await finish.wait()
+        finally:
+            bulkhead_module._current_micro.reset(token)
+
+    opened = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def owner_run() -> None:
+        async with Grelmicro(allow_multiple=True):
+            async with bulkhead:
+                pass
+            opened.set()
+            await stop.wait()
+
+    async with survivor:
+        owner = asyncio.create_task(owner_run())
+        await opened.wait()
+        call = asyncio.create_task(borrowed_call())
+        await inside.wait()
+
+        # Act
+        stop.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        closed_during_call = closes
+        finish.set()
+        await call
+        await owner
+
+    # Assert
+    assert closed_during_call == 0
+    assert closes == 1
+
+
 async def test_repeated_failed_opens_arm_one_release() -> None:
     """A retried open does not stack a release callback per attempt."""
 
@@ -2747,3 +2818,60 @@ def test_bulkhead_config_max_wait_none_is_refused() -> None:
     # Act / Assert
     with pytest.raises(ValueError, match="max_wait"):
         BulkheadConfig(max_wait=None)  # ty: ignore[invalid-argument-type]
+
+
+def test_a_call_outside_any_app_counts_no_borrowed_scope() -> None:
+    """A bulkhead with no app running borrows no scope to count a call on."""
+    # Arrange
+    bulkhead = Bulkhead("no-app", uses=[MemoryProvider()])
+
+    # Act
+    counted = contextvars.Context().run(bulkhead._count_borrowed_call)
+
+    # Assert
+    assert counted == (True, None)
+
+
+def test_a_call_on_a_scope_closed_since_its_check_is_not_counted() -> None:
+    """A scope that closed after it was checked asks to be opened again."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from grelmicro._current_app import _current_micro  # noqa: PLC0415
+
+    # Arrange
+    bulkhead = Bulkhead("closed-since", uses=[MemoryProvider()])
+    record = SimpleNamespace(opened=False, borrowed_from=None)
+    micro = SimpleNamespace(_scoped_uses={bulkhead: record})
+
+    def count() -> tuple[bool, object]:
+        _current_micro.set(micro)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        return bulkhead._count_borrowed_call()
+
+    # Act
+    counted = contextvars.Context().run(count)
+
+    # Assert
+    assert counted == (False, None)
+
+
+async def test_a_call_opens_the_scope_again_when_it_closed_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call reopens a scope that closed between its check and its count."""
+    # Arrange
+    bulkhead = Bulkhead("reopen", uses=[MemoryProvider()])
+    answers = iter([(False, None), (True, None)])
+    opened: list[bool] = []
+    monkeypatch.setattr(bulkhead, "_count_borrowed_call", lambda: next(answers))
+
+    async def open_uses() -> None:
+        opened.append(True)
+
+    monkeypatch.setattr(bulkhead, "_open_uses", open_uses)
+
+    # Act
+    held = await bulkhead._open_and_count_call()
+
+    # Assert
+    assert held is None
+    assert opened == [True, True]

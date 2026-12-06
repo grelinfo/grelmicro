@@ -51,6 +51,11 @@ def test_sync_callable_class() -> None:
     assert is_async_callable(_SyncCallable()) is False
 
 
+def test_class_with_async_call_is_not_async() -> None:
+    """Calling a class builds an instance, so the class itself is sync."""
+    assert is_async_callable(_AsyncCallable) is False
+
+
 def test_partial_of_async_is_async() -> None:
     """``functools.partial(async_fn)`` is detected as async."""
     assert is_async_callable(functools.partial(_async_fn)) is True

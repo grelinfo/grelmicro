@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Generator
 from datetime import timedelta
 
 import pytest
+from pytest_mock import MockerFixture
 from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro._duration import microseconds, seconds_to_microseconds
@@ -789,3 +790,73 @@ async def test_postgres_circuit_breaker_reads_a_circuit_opened_by_the_previous_v
     # Assert
     assert snapshot.state is CircuitBreakerState.OPEN
     assert 0 < snapshot.retry_after <= RESET_TIMEOUT.total_seconds()
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_success_at_the_counter_limit_still_records(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A success on a closed circuit whose counter is at its limit records."""
+    strategy = _bind(backend, name="busy")
+    await strategy.record_outcome(success=True)
+    await backend.provider.client.execute(
+        "UPDATE grelmicro_circuit_breaker SET csucc = 2147483647;"
+    )
+
+    snapshot = await strategy.record_outcome(success=True)
+
+    assert snapshot.state is CircuitBreakerState.CLOSED
+    assert snapshot.consecutive_success_count == 2147483647  # noqa: PLR2004
+
+
+async def test_failed_setup_leaves_a_borrowed_provider_open(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails leaves a provider the adapter borrows open."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._owns_provider = False
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_not_awaited()
+
+
+async def test_failed_setup_closes_the_owned_provider(
+    mocker: MockerFixture,
+) -> None:
+    """A schema setup that fails after the owned provider opened closes it again."""
+    # Arrange
+    provider = PostgresProvider(URL)
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name="grelmicro_circuit_breaker",
+    )
+    adapter._owns_provider = True
+    mocker.patch.object(provider, "__aenter__", new=mocker.AsyncMock())
+    closed = mocker.patch.object(provider, "__aexit__", new=mocker.AsyncMock())
+    mocker.patch.object(
+        adapter, "_migrate", side_effect=RuntimeError("setup failed")
+    )
+
+    # Act
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await adapter.__aenter__()
+
+    # Assert
+    closed.assert_awaited_once()
+    assert adapter._loop is None

@@ -1,6 +1,7 @@
 """Test Interval Task."""
 
 import asyncio
+import threading
 import time
 import types
 from asyncio import sleep
@@ -976,3 +977,60 @@ async def test_interval_task_default_gate_on_a_name_env_cannot_spell() -> None:
 
     assert lock.name == "5m-sync"
     assert lock.config.min_hold_duration == timedelta(seconds=RELOAD_INTERVAL)
+
+
+_BLOCKING_STARTED = threading.Event()
+_BLOCKING_RELEASE = threading.Event()
+
+
+def _blocking_body() -> None:
+    """Block the worker thread until the test releases it."""
+    _BLOCKING_STARTED.set()
+    _BLOCKING_RELEASE.wait(5)
+
+
+def _blocking_failing_body() -> None:
+    """Block the worker thread until the test releases it, then raise."""
+    _blocking_body()
+    msg = "late failure"
+    raise RuntimeError(msg)
+
+
+async def test_interval_task_keeps_sync_lock_until_cancelled_thread_ends() -> (
+    None
+):
+    """A cancelled sync body keeps its `sync` lock until its thread returns."""
+    lock = asyncio.Lock()
+    started = _BLOCKING_STARTED
+    release = _BLOCKING_RELEASE
+    started.clear()
+    release.clear()
+    task = IntervalTask(interval=60, function=_blocking_body, sync=lock)  # ty: ignore[invalid-argument-type]
+    async with asyncio.TaskGroup() as tg:
+        handle = await start_task(tg, task)
+        await asyncio.to_thread(started.wait, 5)
+        handle.cancel()
+        await asyncio.sleep(0.05)
+        assert lock.locked()
+        release.set()
+    assert handle.cancelled()
+    assert not lock.locked()
+
+
+async def test_interval_task_keeps_sync_lock_across_repeated_cancels() -> None:
+    """A sync body cancelled twice still holds its lock until its thread ends."""
+    lock = asyncio.Lock()
+    _BLOCKING_STARTED.clear()
+    _BLOCKING_RELEASE.clear()
+    task = IntervalTask(interval=60, function=_blocking_failing_body, sync=lock)  # ty: ignore[invalid-argument-type]
+    async with asyncio.TaskGroup() as tg:
+        handle = await start_task(tg, task)
+        await asyncio.to_thread(_BLOCKING_STARTED.wait, 5)
+        handle.cancel()
+        await asyncio.sleep(0.02)
+        handle.cancel()
+        await asyncio.sleep(0.02)
+        assert lock.locked()
+        _BLOCKING_RELEASE.set()
+    assert handle.cancelled()
+    assert not lock.locked()

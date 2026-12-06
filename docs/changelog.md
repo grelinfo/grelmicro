@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.45.2 - 2026-11-26
+## 0.45.2 - 2026-12-06
 
 ### Changed
 * ♻️ A Redis or Valkey cache with no prefix, on a standalone or Sentinel server, keeps its keys under `cache:`. A value stored straight through the adapter under another key is not found after the upgrade. A value whose `TTLCache` key starts with `tag:` or `rtag:` is not found either, under any prefix. ([#1450](https://github.com/grelinfo/grelmicro/pull/1450))
@@ -22,6 +22,13 @@
 * ♻️ On Redis Cluster, a store prefix whose first hash tag is empty, such as `{}{app}`, is refused. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
 * ♻️ A missing loguru or structlog raises `DependencyNotFoundError`, which is an `ImportError`. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
 * ♻️ The `text` log format writes the stack on the lines after the error. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
+* ♻️ A value in a `.env` file loses one pair of matching quotes only. `PASS=abc'` now reads `abc'`, where it read `abc`. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ A YAML config file that does not parse raises an error that is both a `ValueError` and a `yaml.YAMLError`, and names the line and column only. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ A `Shield` `max_rate` below the lowest rate of its profile is refused when the config is built, instead of when the Shield starts. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ A SQLite job table name that SQLite reserves, such as `select`, is refused when the store is built, instead of on its first query. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ The `text` log format indents each line of a stack by four spaces. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ A JWKS or OAuth token request asks for an uncompressed body. A response in an encoding other than `gzip` or `deflate` is refused. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* ♻️ Some cached results are computed again once after the upgrade: `@cached` on a `functools.partial`, `CachedResponses` entries that vary on a header, and `Shield` caches. A `Shield` serves no cached copy on give-up until its next success. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
 
 ### Fixed
 * 🐛 `Trace(instrument=True)` skips a library instrumentor whose package is not installed, instead of logging an ERROR at every start. An app on `RedisProvider` without valkey-py no longer logs `ValkeyInstrumentor only instruments "valkey >= 6.0.0"`. ([#1393](https://github.com/grelinfo/grelmicro/issues/1393))
@@ -67,6 +74,47 @@
 * 🐛 An argument passed to a provider wins over the environment when the host comes from the environment. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
 * 🐛 `RedisProvider` applies `password=` to a `unix://` URL and accepts IPv6 Sentinel and Cluster hosts. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
 * 🐛 `ValkeyProvider` closes its Sentinel connections on exit. ([#1453](https://github.com/grelinfo/grelmicro/pull/1453))
+* 🐛 A circuit breaker call under a timeout or a cancel returns at once while the backend hangs. A cancelled probe gives its slot back. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A circuit breaker or rate limiter follows the backend of an override block or of the next app. Outside any app, it keeps the backend it was last bound to. An app that registers no backend for it raises. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A per-key circuit that a caller still holds after eviction follows `reconfigure`, and keying from many threads keeps the map whole. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A Postgres circuit breaker keeps counting successes at the integer limit. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A SQLite circuit breaker or rate limiter write cancelled while it waits for the write lock leaves no transaction open. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A Postgres or SQLite circuit breaker or rate limiter closes a provider it owns when its setup fails. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A token bucket with a capacity past 2**31 works on every backend, and a Postgres rate limiter `reset` waits for an acquire in flight on the key. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A sliding window refusal reports what is left, and `wait` keeps to a `max_wait` shorter than its poll interval. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 The memory token bucket evicts a key only once its own limiter has refilled it. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A `Bulkhead` owner waits for the calls it lent before it closes, also one that started as it began to close, and a reconfigure that keeps `max_concurrent` keeps the permits held. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 An exponential or Fibonacci backoff far past its cap stays at `max_delay`. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 `Retry` reports a non-retryable exception in its metrics, and its block form reports a run like the decorator, also one ended by an exception it does not retry. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A sync interval or cron task keeps its lock until the thread of a cancelled body ends. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A cron task in the repeated hour of a clock change compares instants, so it never fires twice. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A job submit or claim answered during a forced stop gives its slots back, and a start answered late keeps to `max_run`. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 Every exporter sends header names in lowercase. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 Shutdown keeps to its timeout when the default executor is busy or a call is stuck. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A span records a propagated exception once, and a span that fails to start leaves no fields behind. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 Overlapping external config reloads keep the newest values, and a `git://` source and a `Path` source resolve to the right adapter. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A kind-wide environment default is parsed as JSON, and an instance default wins over it. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 A component built from the environment accepts its declared config class on `reconfigure`. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 Overlapping `micro.override(...)` blocks restore the original component, and a failed startup of the global app holds its slot until it unwinds. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🐛 `VirtualClock` refuses NaN and a start that is not finite, and re-entering one clock restores the previous one. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+
+### Security
+* 🔒 `Shield` keys a `SecretStr`, `SecretBytes` or `Secret` argument on its value, also inside a tuple, list, dict or Pydantic model and its extra fields, and keys on the function it runs and the arguments a `functools.partial` binds. A give-up never serves one caller, or one function, the cached value of another. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `@cached` keys a `functools.partial` on the arguments it binds. Two partials of one function no longer share entries. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `@cached` on a method bound to an instance, with the default key on a shared cache, logs a warning: two instances share every entry. Pass `key=` or `key_template=`. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `CachedResponses` keys a varied header by its name, so two `Vary` orders, or a renamed header, never serve each other's entries. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 The `text` and `logfmt` log formats escape line breaks and control characters in the source, the message, the fields and the error, so no logged text can start a line of its own. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 A rejected `SecretUrl` shows a redacted input in the validation error. An input that is not a URL is hidden whole. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 A URL password that holds a `/` is masked, and a nested DSN masks whatever its user name holds. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 A YAML config file that does not parse keeps its text out of the error, and a failed external config reload logs the error type only. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `JWTKey`, `JWTPolicy` and a refused `Shield` key keep their input out of the validation error. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 A compressed JWKS or OAuth token response is decoded within `max_bytes`, so a small body cannot grow past the limit. One with data after its end, or cut off early, is refused. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `OAuthClient` refuses a token endpoint that is not a valid `https` URL, and an access token that cannot be sent as a header value. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 A `Content-Length`, a client IP port or a path port of thousands of digits is read without building a huge integer. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 On FastAPI, `health_router(show_details=Security(dep, scopes=[...]))` keeps the scopes. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 Request spans redact every sensitive query parameter that the OpenTelemetry conventions name. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 The rate limiter fail-open warning, the `@cached` refresh failure warning and the `Shield` cache warnings name no key. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
+* 🔒 `micro.describe()` reports a cache or idempotency on the paths that authentication leaves out. ([#1469](https://github.com/grelinfo/grelmicro/pull/1469))
 
 ## 0.45.1 - 2026-11-25
 

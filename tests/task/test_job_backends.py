@@ -995,6 +995,31 @@ async def test_job_backend_settle_past_the_lease_is_refused(
     assert (await _read(store, record.id)).error == JOB_LOST
 
 
+async def test_job_backend_answers_no_error_for_a_lost_job_already_gone(
+    store: _Store,
+) -> None:
+    """A beat or settle for a lost job its retention forgot reports no error."""
+    # Arrange
+    submitted = await store.backend.submit(
+        **store.args(start_as="r", keep=store.ticks(MARGIN))
+    )
+    record = submitted.record
+    assert record is not None
+    await store.elapse(LEASE_TICKS + MARGIN)
+    assert (await _read(store, record.id)).error == JOB_LOST
+    await store.elapse(2 * MARGIN)
+
+    # Act
+    [reply] = await store.backend.beat(
+        runner="r", beats=[Beat(NAME, record.id)], lease=store.lease
+    )
+    settled = await _settle(store, record.id)
+
+    # Assert
+    assert (reply.held, reply.error) == (False, None)
+    assert settled == Settled(settled=False, error=None)
+
+
 async def test_job_backend_reap_ends_lapsed_jobs_of_any_name(
     store: _Store,
 ) -> None:

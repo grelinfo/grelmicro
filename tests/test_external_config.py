@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Self
@@ -255,6 +256,51 @@ class _ScriptedBackend:
         return step
 
 
+class _GatedBackend(_ScriptedBackend):
+    """A scripted backend whose second load waits for `release`.
+
+    Each call returns the step of its own position in the script.
+    """
+
+    def __init__(
+        self, script: list[Mapping[str, str] | Exception | None]
+    ) -> None:
+        super().__init__(script)
+        self.calls = 0
+        self.waiting = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def load(self) -> Mapping[str, str] | None:
+        self.calls += 1
+        step = self._script[self.calls - 1]
+        if self.calls == 2:  # noqa: PLR2004
+            self.waiting.set()
+            await self.release.wait()
+        assert not isinstance(step, Exception)
+        return step
+
+
+async def test_overlapping_reloads_keep_the_newest_mapping() -> None:
+    """A slow unchanged load cannot put back the mapping a later load replaced."""
+    rl = RateLimiter.sliding_window("overlap", limit=10, window=1)
+    backend = _GatedBackend(
+        [
+            {"GREL_RATELIMITER_OVERLAP_LIMIT": "1"},
+            None,
+            {"GREL_RATELIMITER_OVERLAP_LIMIT": "2"},
+        ]
+    )
+    async with ExternalConfig(config=backend, reload_interval=999.0) as ext:
+        slow = asyncio.create_task(ext.reload())
+        await backend.waiting.wait()
+        fast = asyncio.create_task(ext.reload())
+        await asyncio.sleep(0)
+        backend.release.set()
+        await asyncio.gather(slow, fast)
+        assert isinstance(rl.config, SlidingWindowConfig)
+        assert rl.config.limit == 2  # noqa: PLR2004
+
+
 async def test_reload_applies_immediately() -> None:
     """Reload performs one deterministic load-and-apply pass."""
     rl = RateLimiter.sliding_window("deterministic", limit=10, window=1)
@@ -370,6 +416,24 @@ async def test_reload_failure_never_logs_source_values(
         assert secret_value not in caplog.text
 
 
+async def test_malformed_yaml_secrets_file_never_logs_the_secret(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A YAML secrets file that fails to parse is logged without its lines."""
+    pytest.importorskip("yaml")
+    secret_value = "hunter2-should-not-appear"
+    path = tmp_path / "secrets.yaml"
+    path.write_text(f'GREL_DB_PASSWORD: "{secret_value}\n')
+    external = ExternalConfig(secrets=path, reload_interval=999.0)
+    with caplog.at_level(logging.WARNING, logger="grelmicro"):
+        await external.reload()  # must not raise
+    assert "secrets source" in caplog.text
+    for record in caplog.records:
+        assert secret_value not in record.getMessage()
+        assert secret_value not in (record.exc_text or "")
+    assert secret_value not in caplog.text
+
+
 class _TrackingBackend:
     """A ConfigBackend that records how often it is entered and exited."""
 
@@ -476,6 +540,8 @@ def test_config_backend_protocol_accepts_adapters(tmp_path: Path) -> None:
         ("git+https://github.com/org/repo", "git"),
         ("ssh://git@host/org/repo", "git"),
         ("host.example/org/repo.git", "git"),
+        ("git://host.example/org/repo", "git"),
+        ("GIT://host.example/org/repo", "git"),
         ("/etc/grelmicro", "file"),
         ("config.env", "file"),
     ],
@@ -488,6 +554,19 @@ def test_detect_scheme(text: str, expected: str) -> None:
 def test_coerce_source_path_builds_file_adapter(tmp_path: Path) -> None:
     """A local path string builds a FileConfigAdapter."""
     assert isinstance(_coerce_source(str(tmp_path)), FileConfigAdapter)
+
+
+def test_coerce_source_path_object_is_always_a_file(tmp_path: Path) -> None:
+    """A `Path` is a local path even when its name ends in `.git`."""
+    assert isinstance(
+        _coerce_source(tmp_path / "settings.git"), FileConfigAdapter
+    )
+
+
+def test_coerce_source_git_protocol_without_extra_raises() -> None:
+    """A `git://` URL needs the git adapter, never the file adapter."""
+    with pytest.raises(AdapterNotRegisteredError):
+        _coerce_source("git://host.example/org/repo")
 
 
 def test_coerce_source_passes_through_backend() -> None:
@@ -617,7 +696,7 @@ def test_resolve_config_from_mapping_ignores_unprefixed_keys() -> None:
     assert out is cfg
 
 
-@pytest.mark.parametrize("interval", [0.0, -1.0])
+@pytest.mark.parametrize("interval", [0.0, -1.0, float("nan")])
 def test_reload_interval_must_be_positive(
     interval: float, tmp_path: Path
 ) -> None:

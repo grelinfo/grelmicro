@@ -1147,6 +1147,14 @@ class TestLogfmtSerializer:
         """Test logfmt escapes quotes in values."""
         assert _logfmt_format_value('say "hello"') == '"say \\"hello\\""'
 
+    def test_a_trailing_newline_is_quoted_and_escaped(self) -> None:
+        """A value ending in a newline never splits the record in two."""
+        assert _logfmt_format_value("ready\n") == '"ready\\n"'
+
+    def test_a_carriage_return_is_escaped(self) -> None:
+        """A carriage return never rewrites the line it is on."""
+        assert _logfmt_format_value("a\rb") == '"a\\rb"'
+
     def test_core_fields_come_first(self) -> None:
         """Test core fields appear before extras in logfmt output."""
         record = {
@@ -1264,6 +1272,40 @@ class TestShouldColorize:
 class TestRenderTextLine:
     """Test shared text line renderer."""
 
+    @pytest.mark.parametrize("colors", [False, True], ids=["plain", "colors"])
+    def test_a_control_character_never_starts_a_new_line(
+        self,
+        colors: bool,  # noqa: FBT001
+    ) -> None:
+        """A newline in the message or a field is written escaped."""
+        record = {
+            "time": datetime(2026, 4, 1, 10, 30, 0, tzinfo=UTC),
+            "level": "INFO",
+            "msg": "GET /x\n2026-04-01 INFO forged\r\u2028",
+            "logger": "mod",
+            "url.path": "/x\n\x1b[2J",
+        }
+
+        result = render_text_line(record, colors=colors)
+
+        assert "\n" not in result
+        assert "\r" not in result
+        assert "\u2028" not in result
+        assert "\x1b[2J" not in result
+        assert "/x\\n2026-04-01 INFO forged\\r\\u2028" in result
+        assert "url.path=/x\\n\\x1b[2J" in result
+
+    def test_a_tab_is_written_as_it_is(self) -> None:
+        """A tab never starts a line, so it is kept."""
+        record = {
+            "time": datetime(2026, 4, 1, 10, 30, 0, tzinfo=UTC),
+            "level": "INFO",
+            "msg": "a\tb",
+            "logger": "mod",
+        }
+
+        assert "a\tb" in render_text_line(record, colors=False)
+
     def test_basic_render(self) -> None:
         """Test basic text line rendering without colors."""
         record = {
@@ -1366,7 +1408,36 @@ class TestRenderTextLine:
             "fail trace_id=t1 span_id=s1 error.type=ValueError"
             " error.message=bad"
         )
-        assert stack == ["line1", "line2"]
+        assert stack == ["    line1", "    line2"]
+
+    @pytest.mark.parametrize("colors", [False, True])
+    def test_error_text_never_starts_a_line_of_its_own(
+        self, *, colors: bool
+    ) -> None:
+        """A line break in an error cannot forge a record."""
+        forged = "bad\n2026-04-01 INFO forged\r\x1b[2Kgone\u2028end"
+        record = {
+            "time": datetime(2026, 4, 1, 10, 30, 0, tzinfo=UTC),
+            "level": "ERROR",
+            "msg": "fail",
+            "logger": "mod",
+            "error": {
+                "type": "ValueError",
+                "message": forged,
+                "stack": f"Traceback\nValueError: {forged}",
+            },
+        }
+
+        lines = render_text_line(record, colors=colors).split("\n")
+
+        assert all(
+            "forged" not in line or line.startswith("    ")
+            for line in lines[1:]
+        )
+        assert not any(line.startswith("2026-04-01 INFO") for line in lines)
+        assert "\r" not in "".join(lines)
+        assert "\x1b[2K" not in "".join(lines)
+        assert "\u2028" not in "".join(lines)
 
     def test_with_error_without_a_stack_colored(self) -> None:
         """An error with no stack stays on the one line."""
@@ -1912,3 +1983,16 @@ class TestTextFormatStructure:
         assert f"user_id={_USER_ID}" in line
         assert "log_message:" in line
         assert " - " in line
+
+
+@pytest.mark.parametrize(
+    "text", ["a" + chr(0x2028) + "b", "a\x1b[2Kb", "a\rb", "a\nb"]
+)
+def test_a_logfmt_value_escapes_every_line_breaking_character(
+    text: str,
+) -> None:
+    """No control or line-breaking character reaches a logfmt value as is."""
+    value = _logfmt_format_value(text)
+
+    assert value.isprintable()
+    assert value.startswith('"')

@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 
 import pytest
 
@@ -12,6 +13,7 @@ from grelmicro.clock import (
     monotonic,
     sleep,
 )
+from grelmicro.clock._seam import _active_clock
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -138,3 +140,43 @@ async def test_virtual_clock_independent_deadlines() -> None:
         await clock.advance(10)
         assert woke == ["a", "b"]
         await asyncio.gather(*tasks)
+
+
+@pytest.mark.parametrize("clock_type", [RealClock, VirtualClock])
+async def test_re_entering_one_clock_restores_the_previous_clock(
+    clock_type: type[RealClock | VirtualClock],
+) -> None:
+    """Nested scopes of one clock instance unwind to the clock before them."""
+    outer = VirtualClock(start=7.0)
+    clock = clock_type()
+    async with outer:
+        async with clock:
+            async with clock:
+                pass
+            assert _active_clock.get() is clock
+        assert _active_clock.get() is outer
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda clock: clock.advance(float("nan")), id="advance"),
+        pytest.param(lambda clock: clock.sleep(float("nan")), id="sleep"),
+    ],
+)
+async def test_virtual_clock_refuses_nan(
+    call: Callable[[VirtualClock], Awaitable[None]],
+) -> None:
+    """A NaN duration is refused instead of poisoning the virtual time."""
+    async with VirtualClock() as clock:
+        with pytest.raises(ValueError, match="NaN"):
+            await call(clock)
+        assert clock.monotonic() == 0.0
+        assert clock._waiters == []
+
+
+@pytest.mark.parametrize("start", [float("nan"), float("inf"), float("-inf")])
+def test_virtual_clock_refuses_a_start_that_is_not_finite(start: float) -> None:
+    """The virtual clock starts at a finite time."""
+    with pytest.raises(ValueError, match="finite"):
+        VirtualClock(start=start)

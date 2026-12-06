@@ -352,9 +352,14 @@ def _split_host_port(  # noqa: PLR0911
 def _with_port(host: str, port: str) -> tuple[str, int | None] | None:
     """Attach a numeric port to `host`, or None when it is not one."""
     # `isdigit` alone is true for Latin-1 superscripts, which `int` rejects.
-    if not (port.isascii() and port.isdigit()) or int(port) > _MAX_PORT:
+    if not (port.isascii() and port.isdigit()):
         return None
-    return host, int(port)
+    # `int` refuses more than 4300 digits, leading zeros included, and a
+    # port has at most five significant ones.
+    digits = port.lstrip("0") or "0"
+    if len(digits) > len(str(_MAX_PORT)) or int(digits) > _MAX_PORT:
+        return None
+    return host, int(digits)
 
 
 def _warn_untrusted_peer(
@@ -394,7 +399,7 @@ def _collect_header(
     for name, value in headers:
         if name.lower() != _FORWARDED_FOR:
             continue
-        total += len(value) + 1
+        total += len(value) + (1 if parts else 0)
         if total > limit:
             return None
         parts.append(value)

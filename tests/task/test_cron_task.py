@@ -1,6 +1,7 @@
 """Test Cron Task (durable design)."""
 
 import asyncio
+import functools
 import time
 from asyncio import sleep
 from datetime import UTC, datetime
@@ -25,6 +26,7 @@ from grelmicro.errors import OutOfContextError
 from grelmicro.resilience import Bulkhead
 from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._cron import CronTask
+from grelmicro.task._fire import _in_joined_thread
 from grelmicro.task.errors import CronError
 from tests.task import samples
 from tests.task._helpers import cancel_group, start_task
@@ -97,6 +99,21 @@ def test_cron_task_init() -> None:
     task = CronTask(expr=EVERY_MINUTE, function=test1)
     # Assert
     assert task.name == "tests.task.samples:test1"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_cron_task_joins_the_thread_of_a_cancelled_sync_body(
+    *, locked: bool
+) -> None:
+    """A cron task with a `sync` lock waits for a cancelled body's thread."""
+    task = CronTask(
+        expr=EVERY_MINUTE,
+        function=test1,
+        sync=asyncio.Lock() if locked else None,  # ty: ignore[invalid-argument-type]
+    )
+    function = task._fire._function
+    assert isinstance(function, functools.partial)
+    assert (function.func is _in_joined_thread) is locked
 
 
 def test_cron_task_init_with_name() -> None:

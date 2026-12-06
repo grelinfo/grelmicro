@@ -52,7 +52,7 @@ def acquire(
             RateLimitResult(
                 allowed=False,
                 limit=limit,
-                remaining=0,
+                remaining=max(0, (emission * limit - gap) // emission),
                 retry_after=-diff / MICROSECONDS,
                 reset_after=gap / MICROSECONDS,
             ),

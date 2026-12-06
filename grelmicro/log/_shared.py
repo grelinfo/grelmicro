@@ -300,9 +300,9 @@ def _logfmt_format_value(value: object) -> str:
     s = str(value)
     if not s:
         return '""'
-    if _LOGFMT_SAFE.match(s):
+    if _LOGFMT_SAFE.fullmatch(s):
         return s
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    escaped = _one_line(s.replace("\\", "\\\\").replace('"', '\\"'))
     return f'"{escaped}"'
 
 
@@ -400,13 +400,42 @@ def _format_localtime(moment: datetime) -> str:
     return f"{rendered}{offset[:-2]}:{offset[-2:]}"
 
 
+_LINE_ESCAPES = {
+    **{
+        code: f"\\x{code:02x}"
+        for code in (*range(0x20), *range(0x7F, 0xA0))
+        if code != ord("\t")
+    },
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    0x2028: "\\u2028",
+    0x2029: "\\u2029",
+}
+"""Escapes for the characters that would break or rewrite a text line."""
+
+
+def _one_line(text: str) -> str:
+    """Return `text` with every line-breaking or control character escaped.
+
+    A tab is kept as it is.
+    """
+    if text.isprintable():
+        return text
+    return text.translate(_LINE_ESCAPES)
+
+
 def render_text_line(
     record: Mapping[str, Any],
     *,
     colors: bool,
     extra_skip: frozenset[str] = frozenset(),
 ) -> str:
-    """Render a single-line text log from a flat record dict."""
+    """Render a text log from a flat record dict.
+
+    A newline, a carriage return, or another control character in the
+    source, the message, or a field is written escaped. The stack of an
+    error follows on indented lines, so no text can start a line of its own.
+    """
     localtime = _format_localtime(record["time"])
     level = record["level"]
     # Padded after colorizing, not before. A padded level does not match
@@ -415,8 +444,8 @@ def render_text_line(
     padding = " " * max(_LEVEL_WIDTH - len(level), 0)
     logger = record["logger"]
     caller = record.get("caller")
-    source = f"{logger}:{caller}" if caller else logger
-    msg = record["msg"]
+    source = _one_line(f"{logger}:{caller}" if caller else logger)
+    msg = _one_line(str(record["msg"]))
     fields = [
         f"{key}={record[key]}"
         for key in ("trace_id", "span_id")
@@ -433,8 +462,11 @@ def render_text_line(
             f"error.message={error.get('message', '')}"
         )
         if error.get("stack"):
-            stack = "\n" + error["stack"].rstrip()
-    extras_suffix = f" {' '.join(fields)}" if fields else ""
+            stack = "".join(
+                f"\n    {_one_line(line)}"
+                for line in error["stack"].rstrip().split("\n")
+            )
+    extras_suffix = f" {_one_line(' '.join(fields))}" if fields else ""
 
     if colors:
         return (

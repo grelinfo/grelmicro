@@ -129,7 +129,9 @@ class _Scope:
        about an item part way through opening.
     3. A run that overlaps the owner borrows what is open rather than
        opening a second set. Only the owner ever enters the items, so the
-       first to exit cannot close them under the other.
+       first to exit cannot close them under the other. An owner that
+       exits first waits for the borrowed calls still in flight before it
+       closes the items.
     4. The scope stops reporting itself open the moment the unwind reaches
        its items, which is earlier than when ownership is given back.
     5. An item this run already opened, or that the app opened, is never
@@ -144,6 +146,21 @@ class _Scope:
     drop_armed: bool = False
     borrowed_from: _Scope | None = None
     borrowers: set[_Scope] = field(default_factory=set)
+    borrowed_calls: int = 0
+
+
+_DRAIN_POLL = 0.01
+"""Seconds between two looks at the borrowed calls an owner waits for."""
+
+
+async def _drain_borrowed_calls(scope: _Scope) -> None:
+    """Wait until no call borrowed from `scope` is in flight.
+
+    The borrowing run may run on another event loop, so the count is
+    polled.
+    """
+    while scope.borrowed_calls:  # noqa: ASYNC110
+        await asyncio.sleep(_DRAIN_POLL)
 
 
 class Bulkhead(Reconfigurable[BulkheadConfig]):
@@ -291,7 +308,11 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
         self._owner_lock = ThreadLock()
         self._scopes: dict[
             asyncio.Task[Any],
-            list[tuple[asyncio.Semaphore | None, Token[Any] | None]],
+            list[
+                tuple[
+                    asyncio.Semaphore | None, Token[Any] | None, _Scope | None
+                ]
+            ],
         ] = {}
 
     @property
@@ -356,18 +377,13 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
                     max_concurrent=state.config.max_concurrent,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
                 ) from None
         token: Token[Any] | None = None
+        held: _Scope | None = None
         try:
             if self._uses:
                 # Falls back to the run holding the scope when this context
                 # carries no binding. Ownership is exclusive, so that run is
                 # the only one it can be.
-                micro = _current_micro.get(self._scoped_to)
-                if (
-                    micro is None
-                    or (record := micro._scoped_uses.get(self)) is None  # noqa: SLF001
-                    or not record.opened
-                ):
-                    await self._open_uses()
+                held = await self._open_and_count_call()
             if self._overrides:
                 token = _active_bulkhead.set(
                     enter_bulkhead_scope(
@@ -378,10 +394,11 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
         except BaseException:
             if token is not None:
                 _active_bulkhead.reset(token)
+            self._end_borrowed_call(held)
             if semaphore is not None:
                 semaphore.release()
             raise
-        scope = (semaphore, token)
+        scope = (semaphore, token, held)
         stack = self._scopes.get(task)
         if stack is None:
             self._scopes[task] = [scope]
@@ -406,11 +423,12 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
         """Release the permit and override scope from the matching `__aenter__`."""
         task = _current_task()
         stack = self._scopes[task]
-        semaphore, token = stack.pop()
+        semaphore, token, held = stack.pop()
         if not stack:
             del self._scopes[task]
         if token is not None:
             _active_bulkhead.reset(token)
+        self._end_borrowed_call(held)
         if semaphore is not None:
             semaphore.release()
         _emit.add_up_down(
@@ -487,9 +505,13 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
             # is inside `__aenter__`, and open the same item twice.
             async with _opening_lock(micro, item):
                 await self._enter_item(micro, exit_stack, scope, item)
-        # Sits above every item, so the scope stops reporting itself open
-        # before anything it holds closes. Pushed once the last item is on
-        # the stack, because anything pushed after it would close first.
+        # Sits above every item, so the borrowed calls still in flight end
+        # before anything the scope holds closes.
+        exit_stack.push_async_callback(_drain_borrowed_calls, scope)
+        # Sits above that, so the scope stops reporting itself open, and
+        # takes no new borrow, before the drain. Pushed once the last item
+        # is on the stack, because anything pushed after it would close
+        # first.
         exit_stack.callback(self._forget_scope, scope)
         scope.opened = True
 
@@ -640,6 +662,53 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
             # collect a record per run that ever borrowed from it.
             exit_stack.callback(self._drop_borrow, borrowed)
         return True
+
+    async def _open_and_count_call(self) -> _Scope | None:
+        """Open the `uses=` scope if needed, and count this call on it.
+
+        Returns the borrowed scope the call is counted on, or `None` when
+        this run owns the scope.
+        """
+        while True:
+            micro = _current_micro.get(self._scoped_to)
+            if (
+                micro is None
+                or (record := micro._scoped_uses.get(self)) is None  # noqa: SLF001
+                or not record.opened
+            ):
+                await self._open_uses()
+            counted, held = self._count_borrowed_call()
+            if counted:
+                return held
+
+    def _count_borrowed_call(self) -> tuple[bool, _Scope | None]:
+        """Count a call on the scope this run borrows, and return that scope.
+
+        Returns `(True, None)` when this run owns the scope or borrows
+        nothing, and `(False, None)` when the scope this run used was closed
+        since it was checked, so it must be opened again. The check and the
+        count share the owner's lock, so a scope never closes under a call
+        it did not count.
+        """
+        micro = _current_micro.get(self._scoped_to)
+        if micro is None:
+            return True, None
+        record = micro._scoped_uses.get(self)  # noqa: SLF001
+        with self._owner_lock:
+            if record is not None and not record.opened:
+                return False, None
+            held = None if record is None else record.borrowed_from
+            if held is None:
+                return True, None
+            held.borrowed_calls += 1
+        return True, held
+
+    def _end_borrowed_call(self, held: _Scope | None) -> None:
+        """End a call counted on the borrowed scope `held`, if there is one."""
+        if held is None:
+            return
+        with self._owner_lock:
+            held.borrowed_calls -= 1
 
     def _drop_borrow(self, borrowed: _Scope) -> None:
         """Take this run's borrow off whatever scope it borrowed from.
@@ -878,9 +947,12 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
         ):
             self._executor.shutdown(wait=False)
             self._executor = None
-        self._state = _State(
-            config=new_config, semaphore=_build_semaphore(new_config)
+        semaphore = (
+            self._state.semaphore
+            if new_config.max_concurrent == self._state.config.max_concurrent
+            else _build_semaphore(new_config)
         )
+        self._state = _State(config=new_config, semaphore=semaphore)
 
 
 def _expand_uses(

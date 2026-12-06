@@ -643,10 +643,10 @@ A component is often constructed many times, and the same misconfiguration
 would otherwise be reported on every construction.
 """
 
-_pending_ignored_env: deque[str] = deque()
-"""Reported variable names still waiting for a log record.
+_pending_ignored_env: deque[tuple[str, str]] = deque()
+"""Reported variable names and their report text still waiting for a log record.
 
-A component resolves its config before logging is configured, so the names
+A component resolves its config before logging is configured, so the reports
 queue here until `flush_ignored_env_reports` drains them.
 """
 
@@ -749,12 +749,12 @@ def warn_ignored_env(
                 stacklevel=4,
             )
             if _logging_configured:
-                _log_ignored_env(name)
+                _log_ignored_env(name, message)
             else:
-                _pending_ignored_env.append(name)
+                _pending_ignored_env.append((name, message))
 
 
-def _log_ignored_env(name: str) -> None:
+def _log_ignored_env(name: str, message: str) -> None:
     """Emit one ignored-variable report on the `grelmicro` logger.
 
     Rendered before it reaches `logging`, so this channel carries the same
@@ -763,7 +763,7 @@ def _log_ignored_env(name: str) -> None:
     else. The code also travels as a structured field.
     """
     logger.warning(
-        diagnostic(ENV_LOAD_OFF, _ignored_env_message(name)),
+        diagnostic(ENV_LOAD_OFF, message),
         extra={"variable": name, "diagnostic": ENV_LOAD_OFF},
     )
 
@@ -778,7 +778,7 @@ def flush_ignored_env_reports() -> None:
     global _logging_configured  # noqa: PLW0603
     _logging_configured = True
     while _pending_ignored_env:
-        _log_ignored_env(_pending_ignored_env.popleft())
+        _log_ignored_env(*_pending_ignored_env.popleft())
     while _pending_reports:
         _pending_reports.popleft()()
 
@@ -1004,13 +1004,14 @@ class Reconfigurable[ConfigT: BaseModel]:
         current = self._config
         # The env path builds a `BaseSettings` subclass of the declared
         # config, so an instance constructed from the environment holds a
-        # `_LockConfigSettings` where the caller has a `LockConfig`. That
-        # one case, and only that one, may go the other way. A plain
-        # parent class stays rejected: it declares fewer fields, so
-        # accepting it would trade a clean `TypeError` here for an
-        # `AttributeError` deeper in `_apply_reconfigure`.
+        # `_LockConfigSettings` where the caller has a `LockConfig`. The
+        # declared class, the first base of that subclass, is accepted in
+        # its place. A parent class of it stays rejected: it declares fewer
+        # fields, so accepting it would trade a clean `TypeError` here for
+        # an `AttributeError` deeper in `_apply_reconfigure`.
         if not isinstance(new_config, type(current)) and not (
-            _is_env_settings(current) and isinstance(current, type(new_config))
+            _is_env_settings(current)
+            and isinstance(new_config, type(current).__mro__[1])
         ):
             msg = (
                 f"reconfigure requires {type(current).__name__}, "

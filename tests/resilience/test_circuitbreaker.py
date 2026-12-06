@@ -1,6 +1,7 @@
 """Test CircuitBreaker implementation."""
 
 import asyncio
+import contextvars
 import logging
 import sys
 import threading
@@ -11,12 +12,13 @@ from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, Literal, Self
 
+import anyio
 import pydantic
 import pytest
 from freezegun import freeze_time
 
 from grelmicro import Grelmicro
-from grelmicro.errors import EventLoopDeadlockError
+from grelmicro.errors import EventLoopDeadlockError, OutOfContextError
 from grelmicro.resilience import CircuitBreakerComponent, Match
 from grelmicro.resilience._protocol import (
     CircuitBreakerSnapshot,
@@ -29,6 +31,7 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerMetrics,
     CircuitBreakerState,
     ErrorDetails,
+    _to_the_end,
     _TransitionCause,
 )
 from grelmicro.resilience.circuitbreaker import memory as cb_memory_module
@@ -1514,6 +1517,65 @@ async def test_a_probe_that_records_no_outcome_gives_its_slot_back() -> None:
         assert cb.state is not CircuitBreakerState.OPEN
 
 
+def _with_a_round_trip(method: Any) -> Any:  # noqa: ANN401
+    """Wrap a strategy method so it waits once before and once after it runs."""
+
+    async def wrapper(self: object, *args: object, **kwargs: object) -> object:
+        await asyncio.sleep(0)
+        result = await method(self, *args, **kwargs)
+        await asyncio.sleep(0)
+        return result
+
+    return wrapper
+
+
+@pytest.mark.parametrize("method", ["abandon", "try_acquire"])
+async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """A probe cancelled by a scope that cancels every await gives its slot back."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "probe-scope",
+            error_threshold=1,
+            backend=backend,
+            reset_timeout=timedelta(milliseconds=10),
+        )
+        with pytest.raises(RuntimeError):
+            async with cb:
+                raise RuntimeError
+        await asyncio.sleep(0.02)
+        strategy = cb_memory_module._MemoryConsecutiveCountStrategy
+        for name in ("abandon", "try_acquire"):
+            monkeypatch.setattr(
+                strategy, name, _with_a_round_trip(getattr(strategy, name))
+            )
+
+        with anyio.CancelScope() as scope:
+            if method == "abandon":
+                async with cb:
+                    scope.cancel()
+                    await asyncio.sleep(0)
+            else:
+                admit = strategy.try_acquire
+
+                async def admit_then_cancel(self: object) -> bool:
+                    admitted = await admit(self)  # ty: ignore[invalid-argument-type]
+                    scope.cancel()
+                    await asyncio.sleep(0)
+                    return admitted
+
+                monkeypatch.setattr(strategy, "try_acquire", admit_then_cancel)
+                async with cb:
+                    pytest.fail("Expected not reached")
+
+        for _ in range(10):
+            await asyncio.sleep(0)
+        async with cb:
+            pass
+        assert cb.state is not CircuitBreakerState.OPEN
+
+
 async def test_abandon_outside_half_open_changes_nothing() -> None:
     """There is no slot to give back while the circuit is closed."""
     async with MemoryCircuitBreakerAdapter() as backend:
@@ -1601,3 +1663,194 @@ async def test_from_thread_records_nothing_for_a_non_exception() -> None:
         metrics = cb.metrics()
         assert metrics.total_error_count == 0
         assert metrics.total_success_count == 0
+
+
+async def test_a_breaker_used_by_one_app_serves_the_next_app_from_its_backend() -> (
+    None
+):
+    """A breaker follows the backend of the app that runs the call."""
+    first, second = MemoryCircuitBreakerAdapter(), MemoryCircuitBreakerAdapter()
+    cb = CircuitBreaker("follows-the-app")
+    async with Grelmicro(uses=[CircuitBreakerComponent(first)]), cb:
+        pass
+
+    async with Grelmicro(uses=[CircuitBreakerComponent(second)]):
+        await cb.isolate()
+        snapshot = await second.bind(
+            name="follows-the-app", config=cb.config
+        ).get_snapshot()
+
+    assert snapshot.state is CircuitBreakerState.FORCED_OPEN
+
+
+async def test_a_timeout_ends_the_call_while_the_backend_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled caller returns at once, and the probe slot is given back later."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "hanging-backend",
+            error_threshold=1,
+            backend=backend,
+            reset_timeout=timedelta(milliseconds=10),
+        )
+        with pytest.raises(RuntimeError):
+            async with cb:
+                raise RuntimeError
+        await asyncio.sleep(0.02)
+        strategy = cb_memory_module._MemoryConsecutiveCountStrategy
+        admit = strategy.try_acquire
+        released = asyncio.Event()
+
+        async def slow_admit(self: Any) -> bool:  # noqa: ANN401
+            await released.wait()
+            return await admit(self)
+
+        monkeypatch.setattr(strategy, "try_acquire", slow_admit)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05), cb:
+                pytest.fail("Expected not reached")
+
+        assert loop.time() - started < 1
+        monkeypatch.setattr(strategy, "try_acquire", admit)
+        released.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        async with cb:
+            pass
+        assert cb.state is not CircuitBreakerState.OPEN
+
+
+async def _settle_background() -> None:
+    """Let the work and undo tasks a cancelled caller left behind finish."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_a_caller_cancelled_as_its_work_ends_still_undoes_it() -> None:
+    """Work that already returned true when its caller was cancelled is undone."""
+    # Arrange
+    caller: list[asyncio.Task[bool]] = []
+    undone: list[bool] = []
+
+    async def work() -> bool:
+        await asyncio.sleep(0)
+        caller[0].cancel()
+        return True
+
+    async def undo() -> None:
+        undone.append(True)
+
+    # Act
+    caller.append(asyncio.create_task(_to_the_end(work(), undo)))
+    with pytest.raises(asyncio.CancelledError):
+        await caller[0]
+    await _settle_background()
+
+    # Assert
+    assert undone == [True]
+
+
+async def test_work_that_ends_false_after_its_caller_left_is_not_undone() -> (
+    None
+):
+    """Work that returns false once its caller was cancelled needs no undo."""
+    # Arrange
+    caller: list[asyncio.Task[bool]] = []
+    release = asyncio.Event()
+    undone: list[bool] = []
+
+    async def work() -> bool:
+        caller[0].cancel()
+        await release.wait()
+        return False
+
+    async def undo() -> None:
+        undone.append(True)
+
+    # Act
+    caller.append(asyncio.create_task(_to_the_end(work(), undo)))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await caller[0]
+    release.set()
+    await _settle_background()
+
+    # Assert
+    assert undone == []
+
+
+async def test_work_that_fails_after_its_caller_left_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Work that raises once its caller was cancelled logs the error type."""
+    # Arrange
+    caller: list[asyncio.Task[None]] = []
+    release = asyncio.Event()
+
+    async def work() -> None:
+        caller[0].cancel()
+        await release.wait()
+        raise SentinelError
+
+    # Act
+    with caplog.at_level(logging.DEBUG, logger="grelmicro"):
+        caller.append(asyncio.create_task(_to_the_end(work())))
+        await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await caller[0]
+        release.set()
+        await _settle_background()
+
+    # Assert
+    assert any(
+        "finished after its caller was cancelled, with SentinelError"
+        in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_a_breaker_never_bound_refuses_outside_any_app() -> None:
+    """A breaker with no strategy yet raises when no app serves the call."""
+    # Arrange
+    cb = CircuitBreaker("never-bound")
+
+    # Act / Assert
+    with pytest.raises(OutOfContextError):
+        contextvars.Context().run(cb._bound_strategy)
+
+
+async def test_a_bound_breaker_keeps_its_strategy_outside_any_app() -> None:
+    """A breaker already bound uses that strategy when no app serves the call."""
+    # Arrange
+    cb = CircuitBreaker("bound-once")
+    async with cb:
+        pass
+    bound = cb._bound_strategy()
+
+    # Act
+    outside = contextvars.Context().run(cb._bound_strategy)
+
+    # Assert
+    assert outside is bound
+
+
+async def test_a_breaker_bound_before_refuses_an_app_without_a_backend() -> (
+    None
+):
+    """An open app that registers no breaker raises, never reusing another's."""
+    cb = CircuitBreaker("other-app")
+    async with (
+        Grelmicro(
+            uses=[CircuitBreakerComponent(MemoryCircuitBreakerAdapter())]
+        ),
+        cb,
+    ):
+        pass
+
+    async with Grelmicro():
+        with pytest.raises(OutOfContextError):
+            await cb.isolate()

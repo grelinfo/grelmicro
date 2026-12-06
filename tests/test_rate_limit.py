@@ -26,7 +26,7 @@ from grelmicro.http import (
     RateLimitedRequestsConfig,
     RateLimitMiddleware,
 )
-from grelmicro.http._ratelimit import _has_less_left, _joined
+from grelmicro.http._ratelimit import _has_less_left, _joined, spend_one
 from grelmicro.integrations.fastapi import RateLimited
 from grelmicro.resilience import RateLimiter
 from grelmicro.resilience.errors import RateLimitExceededError
@@ -1798,6 +1798,37 @@ def test_a_quota_reconfigured_under_the_cost_lets_the_caller_through(
     assert "reconfigured" in caplog.text
     assert response.headers["ratelimit"] == '"api";r=0;t=0'
     assert response.headers["ratelimit-policy"] == '"api";q=1;w=60'
+
+
+@pytest.mark.parametrize("max_wait", [0.0, 1.0], ids=["acquire", "wait"])
+async def test_a_backend_value_error_is_not_read_as_a_reconfigured_quota(
+    max_wait: float,
+) -> None:
+    """A fail-closed limiter that fails stays closed.
+
+    Only a cost above the quota is a setting to fix. Any other
+    `ValueError` is the backend failing, and it reaches the caller.
+    """
+
+    # Arrange
+    class _Broken:
+        async def acquire(self, *, key: str, cost: int) -> None:  # noqa: ARG002
+            msg = "malformed backend reply"
+            raise ValueError(msg)
+
+    backend = MemoryRateLimiterAdapter()
+    limiter = RateLimiter.sliding_window(
+        "api", limit=10, window=WINDOW, backend=backend
+    )
+    limiter._state = replace(
+        limiter._state,
+        strategy=_Broken(),  # type: ignore[arg-type]
+        backend=backend,
+    )
+
+    # Act / Assert
+    with pytest.raises(ValueError, match="malformed backend reply"):
+        await spend_one(limiter, "caller", cost=1, max_wait=max_wait)
 
 
 # --- What the component exposes ---

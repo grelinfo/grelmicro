@@ -1268,7 +1268,8 @@ class CachedResponsesMiddleware:
                 directives.update(_split_field(value))
             elif lowered == b"vary":
                 varies.extend(_split_field(value))
-        if directives & _UNCACHEABLE_DIRECTIVES:
+        named = {directive.split("=", 1)[0].strip() for directive in directives}
+        if named & _UNCACHEABLE_DIRECTIVES:
             return None
         if varies:
             vary = ", ".join(varies)
@@ -1588,14 +1589,18 @@ def _query_of(scope: Scope, selected: tuple[str, ...] | None) -> str:
 
 
 def _header_of(scope: Scope, name: str) -> str:
-    """Return an injective view of all occurrences of one request header."""
+    """Return an injective view of all occurrences of one request header.
+
+    The view carries the header's name, so the value of one header is
+    never read as the value of another.
+    """
     wanted = name.encode("latin-1")
     values = [
         value.decode("latin-1")
         for key, value in scope["headers"]
         if key.lower() == wanted
     ]
-    return json.dumps(values or None, separators=(",", ":"))
+    return json.dumps([name, values or None], separators=(",", ":"))
 
 
 class CachedResponses(AnswersAtRoute, Reconfigurable[CachedResponsesConfig]):

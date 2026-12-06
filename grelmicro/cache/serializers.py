@@ -110,7 +110,9 @@ class JsonSerializer:
 
     Suitable for dicts, lists, and other JSON-native types.
     ``datetime`` objects are serialized to ISO 8601 strings but
-    deserialized back as strings (not ``datetime``).
+    deserialized back as strings (not ``datetime``). A NaN or infinite
+    float reads back as ``None`` when ``orjson`` is installed. Use
+    ``PickleSerializer`` for a value that holds one.
     """
 
     def dumps(self, value: JSONEncodable) -> bytes:

@@ -1,14 +1,19 @@
 """Tests for `grelmicro.types`."""
 
+from typing import Any
+
 import pytest
 from pydantic import (
     AnyUrl,
     BaseModel,
+    GetJsonSchemaHandler,
     PostgresDsn,
     RedisDsn,
+    Secret,
     ValidationError,
 )
-from pydantic_core import MultiHostUrl
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import MultiHostUrl, core_schema
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from grelmicro.types import SecretUrl
@@ -183,6 +188,31 @@ class TestSerialization:
 
         assert schema["anyOf"][0]["writeOnly"] is True
 
+    def test_json_schema_of_a_plain_inner_schema_marks_write_only(
+        self,
+    ) -> None:
+        """A core schema that is not the redacting chain is marked as it is."""
+
+        # Arrange
+        class Handler(GetJsonSchemaHandler):
+            """Turn a core schema into a JSON schema of its type."""
+
+            def __call__(self, schema: Any, /) -> JsonSchemaValue:  # noqa: ANN401
+                return {"type": schema["type"]}
+
+            def resolve_ref_schema(
+                self, maybe_ref_json_schema: JsonSchemaValue
+            ) -> JsonSchemaValue:
+                return maybe_ref_json_schema
+
+        # Act
+        schema = SecretUrl.__get_pydantic_json_schema__(
+            core_schema.str_schema(), Handler()
+        )
+
+        # Assert
+        assert schema == {"type": "str", "writeOnly": True}
+
 
 class TestAccess:
     """`get_secret_value` is the only way back to the credential."""
@@ -205,6 +235,48 @@ class TestValidation:
         """`SecretUrl[RedisDsn]` refuses a non-Redis scheme."""
         with pytest.raises(ValidationError):
             Model(redis="https://example.com")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("redis", "https://app:hunter2@cache:6379/0"),
+            ("postgres", "mysql://app:hunter2@a:5432,b:5432/db"),
+            ("generic", "not a url:hunter2@"),
+            ("postgres", "host=db user=app password=hunter2"),
+            ("generic", "hunter2"),
+            ("redis", 42),
+        ],
+    )
+    def test_rejected_url_is_redacted_in_the_error(
+        self, field: str, value: object
+    ) -> None:
+        """A model without `hide_input_in_errors` never shows the password."""
+        with pytest.raises(ValidationError) as info:
+            Model.model_validate({field: value})
+
+        error = info.value
+        assert "hunter2" not in str(error)
+        assert "hunter2" not in error.json()
+        assert "hunter2" not in repr(error.errors())
+        assert error.errors()[0]["loc"] == (field,)
+
+    def test_rejected_secret_input_shows_as_its_own_masked_repr(self) -> None:
+        """A rejected `Secret` input shows in the error as the secret masks it."""
+        with pytest.raises(ValidationError) as info:
+            Model(redis=Secret[str]("hunter2"))
+
+        assert "hunter2" not in str(info.value)
+        assert "input_value=Secret('**********')" in str(info.value)
+
+    def test_rejected_url_keeps_the_inner_error_type(self) -> None:
+        """The error still names what the inner URL type refused."""
+        with pytest.raises(ValidationError) as info:
+            Model(redis="https://app:hunter2@cache:6379/0")
+
+        (error,) = info.value.errors()
+        assert error["type"] == "url_scheme"
+        assert error["msg"] == "URL scheme should be 'redis' or 'rediss'"
+        assert error["ctx"]["expected_schemes"] == "'redis' or 'rediss'"
 
     def test_bare_type_validates_as_any_url(self) -> None:
         """An unparametrized `SecretUrl` still requires a valid URL."""

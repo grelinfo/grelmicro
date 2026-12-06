@@ -390,3 +390,49 @@ async def test_job_sync_body_cut_by_a_forced_stop_stops_at_its_checkpoint() -> (
 
     # Assert
     assert seen == [True, "stopped"]
+
+
+async def _slow_to_cancel(_progress: Progress, gate: str) -> None:
+    """Run until cancelled, then take a moment before it ends."""
+    try:
+        await shared(gate).wait()
+    except asyncio.CancelledError:
+        await asyncio.sleep(0.2)
+        raise
+
+
+async def test_job_submit_answered_during_a_forced_stop_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A submit the store starts while a forced stop ends the jobs is refused."""
+    # Arrange
+    submit: Any = MemoryJobAdapter.submit
+    answer = asyncio.Event()
+    calls: list[int] = []
+
+    async def _answers_late(self: MemoryJobAdapter, **kwargs: Any) -> object:  # noqa: ANN401
+        calls.append(1)
+        if len(calls) > 1:
+            await answer.wait()
+        return await submit(self, **kwargs)
+
+    monkeypatch.setattr(MemoryJobAdapter, "submit", _answers_late)
+    tasks = Tasks(shutdown_timeout=0.05)
+    job = tasks.job(max_concurrent=2)(_slow_to_cancel)
+    gate = asyncio.Event()
+    await tasks.__aenter__()
+    await job.without_owner().submit(share(gate))
+    late = asyncio.create_task(job.without_owner().submit(share(gate)))
+    await asyncio.sleep(0.01)
+    exiting = asyncio.create_task(tasks.__aexit__(None, None, None))
+    await asyncio.sleep(0.1)
+
+    # Act
+    answer.set()
+
+    # Assert
+    with pytest.raises(JobRefusedError) as refused:
+        await late
+    await exiting
+    assert refused.value.reason == "the tasks are shutting down"
+    assert job._running == 0

@@ -175,25 +175,30 @@ def _resolve_config(
             )
         return _validate(lambda: FallbackConfig.model_validate(kwargs))
 
-    _load_default_from_env(kwargs, env_prefix)
+    _load_default_from_env(kwargs, env_prefix, kind_prefix)
     settings_cls = _build_settings_cls(
         FallbackConfig, env_prefix, kind_env_prefix=kind_prefix
     )
     return _validate(lambda: settings_cls(**kwargs))
 
 
-def _load_default_from_env(kwargs: dict[str, Any], env_prefix: str) -> None:
+def _load_default_from_env(
+    kwargs: dict[str, Any], env_prefix: str, kind_prefix: str | None = None
+) -> None:
     """Pre-parse the ``DEFAULT`` env var as JSON before BaseSettings reads it.
 
     `default` accepts any value, so pydantic-settings would pass an env
     string straight through as a string. Pre-parsing here (only on the
     env path) turns ``GREL_FALLBACK_X_DEFAULT=[]`` into a list and
-    ``=null`` into ``None``. Strings that fail to parse are kept
+    ``=null`` into ``None``. The instance variable wins, then the
+    kind-wide one under `kind_prefix`. Strings that fail to parse are kept
     verbatim. Direct ``default=...`` kwargs are never reinterpreted.
     """
     if "default" in kwargs:
         return
     raw = os.environ.get(f"{env_prefix}DEFAULT")
+    if raw is None and kind_prefix is not None:
+        raw = os.environ.get(f"{kind_prefix}DEFAULT")
     if raw is None:
         return
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -117,6 +118,24 @@ async def test_yaml_non_mapping_document_raises_value_error(
         await adapter.load()
 
 
+async def test_malformed_yaml_raises_value_error_without_its_text(
+    tmp_path: Path,
+) -> None:
+    """A YAML file that fails to parse raises ValueError without its lines."""
+    pytest.importorskip("yaml")
+    secret_value = "hunter2-should-not-appear"
+    path = tmp_path / "secrets.yaml"
+    path.write_text(f'GREL_DB_PASSWORD: "{secret_value}\n')
+    adapter = FileConfigAdapter(path)
+    with pytest.raises(ValueError, match="not valid YAML") as info:
+        await adapter.load()
+    assert secret_value not in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
+    yaml = pytest.importorskip("yaml")
+    assert isinstance(info.value, yaml.YAMLError)
+
+
 async def test_yaml_missing_dependency_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -137,6 +156,52 @@ async def test_env_file_still_parses(tmp_path: Path) -> None:
     )
     adapter = FileConfigAdapter(path)
     assert await adapter.load() == {"GREL_LOCK_X": "5", "GREL_LOCK_Y": "6"}
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        pytest.param('K="abc\'"', "abc'", id="inner-quote-kept"),
+        pytest.param('K=xyz"', 'xyz"', id="unpaired-trailing-quote-kept"),
+        pytest.param("K='abc'", "abc", id="single-quoted"),
+        pytest.param('K=""', "", id="empty-quoted"),
+        pytest.param('K="', '"', id="lone-quote-kept"),
+        pytest.param("K=\"abc'", "\"abc'", id="mismatched-quotes-kept"),
+    ],
+)
+async def test_env_file_strips_one_matching_quote_pair(
+    tmp_path: Path, line: str, expected: str
+) -> None:
+    """Only one pair of matching outer quotes is removed from a value."""
+    path = tmp_path / "config.env"
+    path.write_text(f"{line}\n")
+    adapter = FileConfigAdapter(path)
+    assert await adapter.load() == {"K": expected}
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions enforced for the current user",
+)
+@pytest.mark.parametrize("name", ["secrets", "config.env"])
+async def test_path_behind_an_unreadable_directory_raises(
+    tmp_path: Path, name: str
+) -> None:
+    """A path that exists but cannot be reached raises instead of reading empty."""
+    parent = tmp_path / "mount"
+    parent.mkdir()
+    target = parent / name
+    if name == "secrets":
+        target.mkdir()
+        (target / "GREL_LOCK_X").write_text("1")
+    else:
+        target.write_text("GREL_LOCK_X=1\n")
+    parent.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            await FileConfigAdapter(target).load()
+    finally:
+        parent.chmod(0o700)
 
 
 async def test_unchanged_source_returns_none(tmp_path: Path) -> None:
@@ -290,3 +355,20 @@ async def test_a_list_json_has_no_form_for_is_still_written(
     # Assert
     assert loaded is not None
     assert "GREL_OUTBOX_SEEDS" in loaded
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+async def test_a_path_that_is_neither_file_nor_directory_reads_empty(
+    tmp_path: Path,
+) -> None:
+    """A path such as a named pipe holds no config and reads as empty."""
+    # Arrange
+    path = tmp_path / "config.env"
+    os.mkfifo(path)
+    adapter = FileConfigAdapter(path)
+
+    # Act
+    loaded = await adapter.load()
+
+    # Assert
+    assert loaded == {}

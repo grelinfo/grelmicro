@@ -17,6 +17,7 @@ from typing import Any, Final
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from grelmicro.security import (
     JWTKey,
@@ -617,3 +618,36 @@ class TestInvariants:
         token = SIGNER.token(payload)
 
         assert verifier().verify(token).subject == "victim"
+
+
+SHORT_SECRET: Final = "live-secret-below-minimum"
+"""A shared secret too short for HS256, so building a key with it fails."""
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: JWTKey(key=SHORT_SECRET, algorithm="HS256"), id="key"
+        ),
+        pytest.param(
+            lambda: JWTKey.secret(SHORT_SECRET, algorithm="HS256"),
+            id="secret",
+        ),
+        pytest.param(
+            lambda: JWTKeysConfig(
+                keys=[{"key": SHORT_SECRET, "algorithm": "HS256"}],
+                audience=AUDIENCE,
+            ),
+            id="nested-in-config",
+        ),
+    ],
+)
+def test_refused_key_keeps_its_secret_out_of_the_error(
+    build: Any,  # noqa: ANN401
+) -> None:
+    """A refused key is reported without the secret it was given."""
+    with pytest.raises(ValidationError) as caught:
+        build()
+    assert SHORT_SECRET not in str(caught.value)
+    assert SHORT_SECRET not in repr(caught.value)

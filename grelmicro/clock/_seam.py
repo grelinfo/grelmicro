@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,6 +20,23 @@ if TYPE_CHECKING:
 _active_clock: ContextVar[ClockBackend | None] = ContextVar(
     "grelmicro_active_clock", default=None
 )
+_install_tokens: ContextVar[tuple[Token[ClockBackend | None], ...]] = (
+    ContextVar("grelmicro_clock_install_tokens", default=())
+)
+"""The restore tokens of the clock scopes open in this context, innermost last."""
+
+
+def install_clock(clock: ClockBackend) -> None:
+    """Make `clock` the active clock until the matching `restore_clock`."""
+    token = _active_clock.set(clock)
+    _install_tokens.set((*_install_tokens.get(), token))
+
+
+def restore_clock() -> None:
+    """Restore the clock that was active before the innermost open scope."""
+    *outer, token = _install_tokens.get()
+    _install_tokens.set(tuple(outer))
+    _active_clock.reset(token)
 
 
 def monotonic() -> float:

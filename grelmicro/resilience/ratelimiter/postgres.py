@@ -130,7 +130,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
                     SET tokens = EXCLUDED.tokens, updated_at = EXCLUDED.updated_at;
                 RETURN QUERY SELECT
                     TRUE,
-                    FLOOR(v_new - p_cost)::INT,
+                    LEAST(FLOOR(v_new - p_cost), 2147483647)::INT,
                     0::double precision,
                     (p_capacity - (v_new - p_cost)) / p_refill_rate;
             ELSE
@@ -140,7 +140,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
                     SET tokens = EXCLUDED.tokens, updated_at = EXCLUDED.updated_at;
                 RETURN QUERY SELECT
                     FALSE,
-                    FLOOR(v_new)::INT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     (p_cost - v_new) / p_refill_rate,
                     (p_capacity - v_new) / p_refill_rate;
             END IF;
@@ -178,13 +178,13 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             IF v_new >= 1 THEN
                 RETURN QUERY SELECT
                     TRUE,
-                    FLOOR(v_new)::INT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     0::double precision,
                     (p_capacity - v_new) / p_refill_rate;
             ELSE
                 RETURN QUERY SELECT
                     FALSE,
-                    FLOOR(v_new)::INT,
+                    LEAST(FLOOR(v_new), 2147483647)::INT,
                     (1 - v_new) / p_refill_rate,
                     (p_capacity - v_new) / p_refill_rate;
             END IF;
@@ -220,7 +220,11 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             v_reset := v_gap + p_emission * p_cost;
             v_diff := p_emission * p_limit - v_reset;
             IF v_diff < 0 THEN
-                RETURN QUERY SELECT FALSE, 0::BIGINT, -v_diff, v_gap;
+                RETURN QUERY SELECT
+                    FALSE,
+                    GREATEST(0, (p_emission * p_limit - v_gap) / p_emission),
+                    -v_diff,
+                    v_gap;
             ELSE
                 INSERT INTO {table_name} (key, tokens, updated_at)
                 VALUES (p_key, v_now + v_reset, clock_timestamp())
@@ -350,11 +354,22 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the adapter and install the schema when `auto_migrate=True`."""
+        """Open the adapter and install the schema when `auto_migrate=True`.
+
+        A setup that fails closes the provider again when the adapter owns
+        it.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
-        if self._auto_migrate:  # pragma: no branch
-            await self._migrate()
+        try:
+            if self._auto_migrate:  # pragma: no branch
+                await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         return self
 
     async def _migrate(self) -> None:
@@ -423,6 +438,24 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
         raise unsupported_algorithm(config)
 
 
+_SQL_LOCK_KEY = (
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, "
+    f"{_RATE_LIMITER_ADVISORY_NAMESPACE}))"
+)
+"""Take the advisory lock an acquire of the same key takes."""
+
+
+async def _reset(pool: Pool, delete_sql: str, key: str) -> None:
+    """Delete the state of `key` while holding the lock its acquires take.
+
+    The delete waits for an acquire in flight on `key`, so the state that
+    acquire writes is deleted too.
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(_SQL_LOCK_KEY, key)
+        await conn.execute(delete_sql, key)
+
+
 class _PostgresGCRA(RateLimiterStrategy):
     """Postgres GCRA strategy. Private.
 
@@ -484,8 +517,8 @@ class _PostgresGCRA(RateLimiterStrategy):
         )
 
     async def reset(self, *, key: str) -> None:
-        """Async reset (GCRA)."""
-        await self._pool.execute(self._delete_sql, f"{self._key_prefix}{key}")
+        """Async reset (GCRA), under the key's lock."""
+        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")
 
 
 class _PostgresTokenBucket(RateLimiterStrategy):
@@ -558,5 +591,5 @@ class _PostgresTokenBucket(RateLimiterStrategy):
         )
 
     async def reset(self, *, key: str) -> None:
-        """Async reset (token bucket)."""
-        await self._pool.execute(self._delete_sql, f"{self._key_prefix}{key}")
+        """Async reset (token bucket), under the key's lock."""
+        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")

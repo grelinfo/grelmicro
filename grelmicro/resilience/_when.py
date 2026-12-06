@@ -56,7 +56,7 @@ def _coerce_shorthand(value: Any) -> Match:  # noqa: ANN401
 def _resolve_fqn(fqn: str) -> type[Exception]:
     """Resolve a fully-qualified name to an Exception class."""
     module_path, _, name = fqn.rpartition(".")
-    if not module_path:
+    if not module_path or module_path.startswith("."):
         msg = (
             "when= env entry must be a fully-qualified name, "
             "such as 'httpx.HTTPError'"

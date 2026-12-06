@@ -11,14 +11,18 @@ from grelmicro.resilience.ratelimiter._base import _BaseRateLimiterConfig
 
 
 class SlidingWindowConfig(_BaseRateLimiterConfig, frozen=True, extra="forbid"):
-    """Precise sliding-window rate limiting.
+    """Sliding-window rate limiting, metered with GCRA.
+
+    An idle key admits a burst of up to `limit` requests. After that, it
+    admits one request every `window / limit`, as a leaky bucket that
+    drains steadily. Any `window`-long stretch therefore admits up to
+    `2 * limit - 1` requests: the burst, then one per slot.
 
     Stores a single timestamp per key (about 72 bytes).
 
-    Use this when you need a precise sliding window, such as for
-    HTTP API throttling with the IETF `RateLimit` headers or the
-    legacy `X-RateLimit-*` headers. For the pattern "allow a burst
-    of N, then 1 per second", use
+    Use this for HTTP API throttling with the IETF `RateLimit` headers
+    or the legacy `X-RateLimit-*` headers. For the pattern "allow a
+    burst of N, then 1 per second", use
     [`TokenBucketConfig`][grelmicro.resilience.TokenBucketConfig]
     instead.
 
@@ -26,7 +30,7 @@ class SlidingWindowConfig(_BaseRateLimiterConfig, frozen=True, extra="forbid"):
     ```python
     from grelmicro.resilience import RateLimiter, SlidingWindowConfig
 
-    # 5 requests per 60-second sliding window.
+    # A burst of 5, then one request every 12 seconds.
     rl = RateLimiter.from_config("auth", SlidingWindowConfig(limit=5, window=60))
     ```
 
@@ -40,7 +44,12 @@ class SlidingWindowConfig(_BaseRateLimiterConfig, frozen=True, extra="forbid"):
 
     limit: Annotated[
         PositiveInt,
-        Doc("Maximum number of requests allowed per window."),
+        Doc(
+            """
+            Requests an idle key admits in one burst. After the burst,
+            one request is admitted every `window / limit`.
+            """
+        ),
     ]
 
     window: Annotated[

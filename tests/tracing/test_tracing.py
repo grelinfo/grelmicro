@@ -8,6 +8,9 @@ import asyncio
 import logging
 
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from grelmicro.log import configure
 from grelmicro.trace import add_context, get_context, instrument, span
@@ -241,6 +244,29 @@ class TestInstrument:
         assert "client_assertion" not in log_record
         assert "assertion" not in log_record
         assert "subject_token" not in log_record
+
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_filters_sensitive_names_passed_through_kwargs(
+        self,
+        backend: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """@instrument drops sensitive names that reach a `**kwargs` parameter."""
+        _setup_json_logging(monkeypatch, backend)
+
+        @instrument(skip={"internal"})
+        def send(**kwargs: str) -> None:  # noqa: ARG001
+            log_message(backend, "send")
+
+        send(token="tok-secret", internal="hidden", order_id="ORD-1")
+
+        output = capsys.readouterr().out
+        log_record = parse_json_log(output)
+        assert "tok-secret" not in output
+        assert "hidden" not in output
+        assert "ORD-1" in str(log_record["kwargs"])
 
 
 class TestSpan:
@@ -481,3 +507,77 @@ def test_instrument_foreign_warning_is_not_read_as_the_record(
     assert [log["msg"] for log in logs] == ["inside", "outside"]
     assert logs[0]["order_id"] == "ORD-1"
     assert "order_id" not in logs[1]
+
+
+def _exception_events(exporter: InMemorySpanExporter) -> list[str]:
+    """Return the event names of the one finished span."""
+    (finished,) = exporter.get_finished_spans()
+    return [event.name for event in finished.events]
+
+
+def test_span_records_a_propagated_exception_once(
+    global_spans: InMemorySpanExporter,
+) -> None:
+    """An exception leaving `span` is recorded on it once."""
+
+    def fail() -> None:
+        with span("payment"):
+            msg = "boom"
+            raise ValueError(msg)
+
+    with pytest.raises(ValueError, match="boom"):
+        fail()
+
+    assert _exception_events(global_spans) == ["exception"]
+
+
+def test_instrument_records_a_propagated_exception_once(
+    global_spans: InMemorySpanExporter,
+) -> None:
+    """An exception leaving an `@instrument` function is recorded once."""
+
+    @instrument
+    def failing() -> None:
+        msg = "boom"
+        raise ValueError(msg)
+
+    with pytest.raises(ValueError, match="boom"):
+        failing()
+
+    assert _exception_events(global_spans) == ["exception"]
+
+
+async def test_async_instrument_records_a_propagated_exception_once(
+    global_spans: InMemorySpanExporter,
+) -> None:
+    """An exception leaving an async `@instrument` function is recorded once."""
+
+    @instrument
+    async def failing() -> None:
+        msg = "boom"
+        raise ValueError(msg)
+
+    with pytest.raises(ValueError, match="boom"):
+        await failing()
+
+    assert _exception_events(global_spans) == ["exception"]
+
+
+def test_span_setup_failure_leaves_no_fields_in_the_context(
+    global_spans: InMemorySpanExporter,  # noqa: ARG001
+) -> None:
+    """A field that cannot be turned into text leaves the log context as it was."""
+
+    class Unprintable:
+        def __str__(self) -> str:
+            msg = "no text"
+            raise RuntimeError(msg)
+
+    def enter() -> None:
+        with span("t", user=Unprintable()):
+            pass
+
+    with pytest.raises(RuntimeError, match="no text"):
+        enter()
+
+    assert get_context() == {}

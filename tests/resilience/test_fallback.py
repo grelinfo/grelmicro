@@ -314,6 +314,27 @@ async def test_env_populates_when_and_default(
     assert policy.config.when(Outcome.from_exception(ValueError()))
 
 
+async def test_kind_wide_env_default_is_parsed_as_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kind-wide `GREL_FALLBACK_DEFAULT` is parsed like the instance one."""
+    monkeypatch.setenv("GREL_FALLBACK_KINDWIDE_WHEN", "builtins.ValueError")
+    monkeypatch.setenv("GREL_FALLBACK_DEFAULT", "[]")
+    policy = Fallback("kindwide")
+    assert policy.config.default == []
+
+
+async def test_instance_env_default_wins_over_the_kind_wide_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GREL_FALLBACK_{NAME}_DEFAULT` wins over `GREL_FALLBACK_DEFAULT`."""
+    monkeypatch.setenv("GREL_FALLBACK_OWN_WHEN", "builtins.ValueError")
+    monkeypatch.setenv("GREL_FALLBACK_OWN_DEFAULT", "1")
+    monkeypatch.setenv("GREL_FALLBACK_DEFAULT", "2")
+    policy = Fallback("own")
+    assert policy.config.default == 1
+
+
 async def test_kwargs_override_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Caller kwargs win over env."""
     monkeypatch.setenv("GREL_FALLBACK_BAR_DEFAULT", "1")

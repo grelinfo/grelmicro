@@ -812,14 +812,17 @@ async def _drop_body(
     # smuggled past whatever reads it differently.
     if not all(value.isdigit() for value in raw):
         raise _RefuseRequest(_HTTP_BAD_REQUEST)
-    lengths = {int(value) for value in raw}
+    lengths = {value.lstrip(b"0") or b"0" for value in raw}
     if len(lengths) > 1:
         # Repeated and agreeing is legal (RFC 9112), and only a pair that
         # disagrees is malformed.
         raise _RefuseRequest(_HTTP_BAD_REQUEST)
-    length = lengths.pop()
-    if length > _MAX_BODY:
+    digits = lengths.pop()
+    # More digits than the limit has is over it, and `int` refuses a
+    # number past a few thousand digits.
+    if len(digits) > len(str(_MAX_BODY)) or int(digits) > _MAX_BODY:
         raise _RefuseRequest(_HTTP_CONTENT_TOO_LARGE)
+    length = int(digits)
     with suppress(asyncio.IncompleteReadError):
         await reader.readexactly(length)
 

@@ -130,6 +130,16 @@ class TestFirstExecutionAndReplay:
         async with idem("key-1") as op:
             assert op.replayed is False
 
+    async def test_a_namespace_without_a_colon_keeps_its_storage_key(
+        self, cache: TTLCache, backend: MemoryCacheAdapter
+    ) -> None:
+        """A record stored before is still replayed under the same key."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        await idem.run("k:1", lambda: "first")
+
+        assert await backend.get(key=f"{_CACHE_PREFIX}:idempotency:charge:k:1")
+
 
 # ---------------------------------------------------------------------------
 # Failure semantics

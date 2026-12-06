@@ -9,9 +9,9 @@ as Pydantic fields.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Self
 
-from pydantic import BaseModel, PositiveFloat
+from pydantic import BaseModel, PositiveFloat, model_validator
 from typing_extensions import Doc
 
 from grelmicro.resilience._when import OutcomeFilter
@@ -78,6 +78,8 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
             "Optional hard ceiling on the adaptive bucket's rate in "
             "tokens per second, per worker process. Four workers each "
             "hold this ceiling, so the dependency sees four times it. "
+            "It cannot be lower than the profile's lowest rate: 1.0 for "
+            "`internal`, 0.25 for `api` and 0.05 for `slow`. "
             "`None` disables the cap."
         ),
     ] = None
@@ -97,7 +99,9 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
         Doc(
             "Optional callable that returns the cache key for a call. "
             "Receives the same `(*args, **kwargs)` as the wrapped "
-            'function. Defaults to `f"{name}:{stable_hash(args, kwargs)}"`.'
+            "function. Defaults to "
+            '`f"{name}:{module}.{qualname}:{stable_hash(args, kwargs)}"`, '
+            "where `module` and `qualname` name the function."
         ),
     ] = None
 
@@ -111,3 +115,14 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
             "exception. May be sync or async."
         ),
     ] = None
+
+    @model_validator(mode="after")
+    def _check_max_rate(self) -> Self:
+        """Refuse a `max_rate` below the profile's lowest rate."""
+        if self.max_rate is not None and self.max_rate < self.min_rate_floor:
+            msg = (
+                f"max_rate {self.max_rate} is below the lowest rate of the "
+                f"{self.profile_name} profile, {self.min_rate_floor}"
+            )
+            raise ValueError(msg)
+        return self

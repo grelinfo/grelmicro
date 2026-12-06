@@ -257,6 +257,7 @@ class ClientBans(Reconfigurable[ClientBansConfig]):
         self._name = name
         self._config = config
         self._reconfigure_lock = asyncio.Lock()
+        self._lock = threading.Lock()
         self._take(config)
         self._reasons = ABUSIVE_REASONS if reasons is None else reasons
         # `(window_started, count, banned_until)` per client, on the
@@ -266,8 +267,8 @@ class ClientBans(Reconfigurable[ClientBansConfig]):
         # lookup, safe beside a writer on a thread pool and under a
         # free-threaded interpreter.
         self._clients: OrderedDict[str, tuple[int, int, int]] = OrderedDict()
-        self._lock = threading.Lock()
-        _TABLES.add(self)
+        with _TABLES_LOCK:
+            _TABLES.add(self)
 
     @property
     def name(self) -> str:
@@ -281,11 +282,18 @@ class ClientBans(Reconfigurable[ClientBansConfig]):
             return sum(1 for seen in self._clients.values() if seen[2] > now)
 
     def _take(self, config: ClientBansConfig) -> None:
-        """Read the thresholds a request is judged against, in nanoseconds."""
-        self._failures = config.failures
-        self._window = nanoseconds(config.window)
-        self._duration = nanoseconds(config.duration)
-        self._max_clients = config.max_clients
+        """Read the thresholds a request is judged against, in nanoseconds.
+
+        All four change together under the lock, so a failure counted
+        meanwhile is judged by the old thresholds or the new ones.
+        """
+        window = nanoseconds(config.window)
+        duration = nanoseconds(config.duration)
+        with self._lock:
+            self._failures = config.failures
+            self._window = window
+            self._duration = duration
+            self._max_clients = config.max_clients
 
     async def _apply_reconfigure(self, new_config: ClientBansConfig) -> None:
         """Take the new thresholds. Clients already tracked keep their counts."""
@@ -397,6 +405,9 @@ class ClientBans(Reconfigurable[ClientBansConfig]):
 _TABLES: weakref.WeakSet[ClientBans] = weakref.WeakSet()
 """Every ban table alive, read by the active bans gauge."""
 
+_TABLES_LOCK = threading.Lock()
+"""Held to add a table to `_TABLES` and to copy it."""
+
 
 def _observe_active(options: Any) -> Iterator[Any]:  # noqa: ANN401, ARG001
     """Report the bans running under each name, when metrics are collected.
@@ -407,7 +418,9 @@ def _observe_active(options: Any) -> Iterator[Any]:  # noqa: ANN401, ARG001
     from opentelemetry.metrics import Observation  # noqa: PLC0415
 
     running: dict[str, int] = {}
-    for table in list(_TABLES):
+    with _TABLES_LOCK:
+        tables = list(_TABLES)
+    for table in tables:
         running[table.name] = running.get(table.name, 0) + table.active()
     for name, count in running.items():
         yield Observation(count, {"grelmicro.client_bans.name": name})

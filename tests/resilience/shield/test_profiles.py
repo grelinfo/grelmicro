@@ -93,6 +93,29 @@ def test_config_frozen() -> None:
         config.max_rate = 5  # ty: ignore[invalid-assignment]
 
 
+@pytest.mark.parametrize(
+    ("config_cls", "floor"),
+    [
+        pytest.param(ApiShieldConfig, "0.25", id="api"),
+        pytest.param(InternalShieldConfig, "1.0", id="internal"),
+        pytest.param(SlowShieldConfig, "0.05", id="slow"),
+    ],
+)
+def test_max_rate_below_the_profile_floor_is_refused(
+    config_cls: type[ApiShieldConfig | InternalShieldConfig | SlowShieldConfig],
+    floor: str,
+) -> None:
+    """A `max_rate` under the profile's lowest rate names both values."""
+    with pytest.raises(ValidationError, match=rf"max_rate.*{floor}"):
+        config_cls(when=TimeoutError, max_rate=0.01)
+
+
+def test_max_rate_at_the_profile_floor_is_accepted() -> None:
+    """The profile's lowest rate is itself a valid `max_rate`."""
+    config = ApiShieldConfig(when=TimeoutError, max_rate=0.25)
+    assert config.max_rate == 0.25  # noqa: PLR2004
+
+
 def test_model_dump_roundtrip() -> None:
     """`model_dump` round-trips through `model_validate`."""
     config = ApiShieldConfig(when=TimeoutError, max_rate=2.5)

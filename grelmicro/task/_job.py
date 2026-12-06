@@ -560,9 +560,14 @@ class Job[**P](Task):
                     await stopped.wait()
                 finally:
                     self._stopping = True
-                    if not _cancelling():
-                        await loop.finish_round()
-                        await self._no_submits.wait()
+                    try:
+                        if not _cancelling():
+                            await loop.finish_round()
+                            await self._no_submits.wait()
+                    finally:
+                        # A forced stop refuses every submit answered later.
+                        if _cancelling():
+                            self._group = None
         finally:
             self._group = None
             try:
@@ -651,41 +656,53 @@ class Job[**P](Task):
         self._running -= slots
         self._reserved = 0
 
-    def _accept(self, job: Claimed) -> None:
-        """Start a job the loop claimed, in a slot it reserved."""
+    def _accept(self, job: Claimed, asked_at: float) -> None:
+        """Start a job the loop claimed at `asked_at`, in a slot it reserved."""
         assert self._group is not None  # noqa: S101
-        self._start(self._group, job)
+        self._start(self._group, job, asked_at)
 
     def _wake_loop(self) -> None:
         """Look for queued jobs now that a slot is free."""
         assert self._loop is not None  # noqa: S101
         self._loop.wake()
 
-    def _start(self, group: asyncio.TaskGroup, job: Claimed) -> None:
-        """Start the body of a job this replica holds, in a slot it reserved."""
+    def _start(
+        self, group: asyncio.TaskGroup, job: Claimed, asked_at: float
+    ) -> None:
+        """Start the body of a job this replica holds, in a slot it reserved.
+
+        The job's `max_run` counts from `asked_at`, when the store was asked
+        to start it. A job whose `max_run` passed by the time the store
+        answered never calls its body and ends `failed` as not finished in
+        time.
+        """
         run = _Run(job.record.id)
+        left = None
+        if job.max_run is not None:
+            left = job.max_run.total_seconds() - (monotonic() - asked_at)
+            if left <= 0:
+                run.ended_by = JOB_TIMED_OUT
+                self._ask_to_stop(run, JOB_TIMED_OUT)
         assert self._context is not None  # noqa: S101
         run.task = group.create_task(
             self._run_in_span(run, job), context=self._context.copy()
         )
         self._runs[run.id] = run
         run.task.add_done_callback(self._release)
-        if job.max_run is not None:
+        if left is not None and left > 0:
             timer = asyncio.create_task(
-                self._time_out(run, job.max_run),
+                self._time_out(run, left),
                 context=self._context.copy(),
             )
             run.timer = timer
             run.task.add_done_callback(lambda _: timer.cancel())
 
-    async def _time_out(self, run: _Run, max_run: timedelta) -> None:
-        """Stop `run` at the `max_run` stored with the job, as the store does.
+    async def _time_out(self, run: _Run, left: float) -> None:
+        """Stop `run` once `left` seconds of its `max_run` passed, as the store does.
 
-        The time counts from the store's answer. The store started the job
-        earlier, so its own `max_run` has passed by then. This stops the
-        body also while the store is out of reach.
+        This stops the body also while the store is out of reach.
         """
-        await sleep(max_run.total_seconds())
+        await sleep(left)
         run.ended_by = run.ended_by or JOB_TIMED_OUT
         self._ask_to_stop(run, JOB_TIMED_OUT)
 
@@ -857,7 +874,7 @@ class Job[**P](Task):
         `failed` as lost.
         """
         if monotonic() - asked_at < LEASE.total_seconds():
-            self._start(group, job)
+            self._start(group, job, asked_at)
             return
         self._running -= 1
         loop.wake()
@@ -966,8 +983,9 @@ class Job[**P](Task):
     async def _run(self, run: _Run, record: JobRecord, payload: str) -> None:
         """Run one job's body and settle it.
 
-        A job asked to stop before its first step ends `cancelled` and never
-        calls the body. Arguments that cannot be loaded, whatever loading
+        A job asked to stop before its first step never calls the body. It
+        ends `cancelled`, or `failed` as not finished in time when its
+        `max_run` passed first. Arguments that cannot be loaded, whatever loading
         raises, end the job `failed`, and so does a body that returns anything
         but JSON. A body stopped by a cancel, or that returns while its task
         is being cancelled, ends `cancelled`, or `failed` as not finished in
@@ -983,7 +1001,7 @@ class Job[**P](Task):
         stopped: FireResult | None = None
         try:
             if run.cancel_requested:
-                await self._settle(run, JobStatus.CANCELLED)
+                await self._settle(run, *_stop_end(run))
                 return
             try:
                 args, kwargs = self._arguments.decode(payload)

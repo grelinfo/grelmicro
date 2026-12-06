@@ -272,6 +272,11 @@ class TestDiscovery:
         ("body", "reason"),
         [
             (b"not json", "not valid JSON"),
+            # Whether a parser reads this depth depends on the platform's stack.
+            (
+                b"[" * 100_000 + b"]" * 100_000,
+                "not valid JSON|not a JSON object",
+            ),
             (b"[]", "not a JSON object"),
             (b'{"error": "not_found"}', "names no issuer"),
             (b'{"issuer": "https://auth.grel.info/"}', "names no jwks_uri"),
@@ -285,6 +290,21 @@ class TestDiscovery:
 
         with pytest.raises(SigningKeysUnavailableError, match=reason):
             await discovering(provider).refresh()
+
+    async def test_a_document_nested_too_deep_falls_through(self) -> None:
+        """A document too deep to parse leaves the other one to try."""
+        provider = Provider(
+            {
+                OAUTH: b"[" * 100_000 + b"]" * 100_000,
+                OIDC: metadata(),
+                JWKS: key_set(),
+            }
+        )
+        verifier = discovering(provider)
+
+        await verifier.refresh()
+
+        assert verifier.ready is True
 
     async def test_no_document_names_every_url_tried(self) -> None:
         """The error says where the metadata was looked for."""

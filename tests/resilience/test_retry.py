@@ -796,6 +796,16 @@ async def test_env_when_rejects_non_dotted_name(
         Retry("bad")
 
 
+@pytest.mark.parametrize("value", [".mymod.Err", "..ValueError"])
+async def test_env_when_rejects_a_relative_name(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A relative env entry raises a settings error, not a raw `TypeError`."""
+    monkeypatch.setenv("GREL_RETRY_REL_WHEN", value)
+    with pytest.raises(SettingsValidationError):
+        Retry("rel")
+
+
 async def test_env_when_rejects_non_exception_class(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

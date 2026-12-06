@@ -211,6 +211,12 @@ class RetryAttempt:
     def _handle_exit(self, exc: BaseException | None) -> bool:
         if exc is None:
             self._loop.stop()
+            _emit_retry(
+                self._loop.name,
+                started_at=self._started_at,
+                outcome="success",
+                attempts=self.number,
+            )
             return False
         # Never retry cooperative-cancellation or shutdown signals,
         # regardless of the user's filter. Letting these propagate is
@@ -218,6 +224,13 @@ class RetryAttempt:
         if not isinstance(exc, Exception):
             return False
         if not self._matcher(Outcome.from_exception(exc)):
+            _emit_retry(
+                self._loop.name,
+                started_at=self._started_at,
+                outcome="error",
+                attempts=self.number,
+                error=exc,
+            )
             return False
         elapsed = clock_monotonic() - self._started_at
         attempts_done = self.number >= self._attempts
@@ -237,6 +250,13 @@ class RetryAttempt:
                     f"{self.number} attempt(s) in {elapsed:.2f}s "
                     f"({backoff_name} backoff)"
                 )
+            _emit_retry(
+                self._loop.name,
+                started_at=self._started_at,
+                outcome="error",
+                attempts=self.number,
+                error=exc,
+            )
             return False
         return True
 
@@ -244,11 +264,12 @@ class RetryAttempt:
 class _AttemptLoop:
     """Shared mutable state across the iterator and its yielded attempts."""
 
-    __slots__ = ("_done", "backoff_name")
+    __slots__ = ("_done", "backoff_name", "name")
 
-    def __init__(self, backoff_name: str) -> None:
+    def __init__(self, backoff_name: str, name: str) -> None:
         self._done = False
         self.backoff_name = backoff_name
+        self.name = name
 
     @property
     def done(self) -> bool:
@@ -266,10 +287,14 @@ def _backoff_name(config: RetryBackoffConfig) -> str:
 async def _async_iter(
     config: RetryConfig,
     matcher: Matcher,
+    name: str = "anonymous",
 ) -> AsyncIterator[RetryAttempt]:
-    """Yield successive ``RetryAttempt`` objects, sleeping between attempts."""
+    """Yield successive ``RetryAttempt`` objects, sleeping between attempts.
+
+    A run that ends emits the same metrics as the decorator form.
+    """
     strategy = build_retry_strategy(config.backoff)
-    loop = _AttemptLoop(_backoff_name(config.backoff))
+    loop = _AttemptLoop(_backoff_name(config.backoff), name)
     started_at = clock_monotonic()
     delay_before = 0.0
     for number in range(1, config.attempts + 1):  # pragma: no branch
@@ -292,10 +317,14 @@ async def _async_iter(
 def _sync_iter(
     config: RetryConfig,
     matcher: Matcher,
+    name: str = "anonymous",
 ) -> Iterator[RetryAttempt]:
-    """Yield successive ``RetryAttempt`` objects, sleeping between attempts."""
+    """Yield successive ``RetryAttempt`` objects, sleeping between attempts.
+
+    A run that ends emits the same metrics as the decorator form.
+    """
     strategy = build_retry_strategy(config.backoff)
-    loop = _AttemptLoop(_backoff_name(config.backoff))
+    loop = _AttemptLoop(_backoff_name(config.backoff), name)
     started_at = clock_monotonic()
     delay_before = 0.0
     for number in range(1, config.attempts + 1):  # pragma: no branch
@@ -373,6 +402,13 @@ async def _run_async(
             result = await fn(*args, **kwargs)
         except Exception as exc:
             if not matcher(Outcome.from_exception(exc)):
+                _emit_retry(
+                    name,
+                    started_at=started_at,
+                    outcome="error",
+                    attempts=number,
+                    error=exc,
+                )
                 raise
             elapsed = clock_monotonic() - started_at
             attempts_done = number >= config.attempts
@@ -447,6 +483,13 @@ def _run_sync(
             result = fn(*args, **kwargs)
         except Exception as exc:
             if not matcher(Outcome.from_exception(exc)):
+                _emit_retry(
+                    name,
+                    started_at=started_at,
+                    outcome="error",
+                    attempts=number,
+                    error=exc,
+                )
                 raise
             elapsed = clock_monotonic() - started_at
             attempts_done = number >= config.attempts
@@ -728,12 +771,12 @@ class Retry(Reconfigurable[RetryConfig]):
     def __aiter__(self) -> AsyncIterator[RetryAttempt]:
         """Yield successive attempts for async block-form usage."""
         state = self._state
-        return _async_iter(state.config, state.matcher)
+        return _async_iter(state.config, state.matcher, self._name)
 
     def __iter__(self) -> Iterator[RetryAttempt]:
         """Yield successive attempts for sync block-form usage."""
         state = self._state
-        return _sync_iter(state.config, state.matcher)
+        return _sync_iter(state.config, state.matcher, self._name)
 
     @overload
     def __call__[**P, R](

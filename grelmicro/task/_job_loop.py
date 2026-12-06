@@ -102,8 +102,8 @@ class _Member(Protocol):
         """Ask every job this member runs to stop."""
         ...  # pragma: no cover
 
-    def _accept(self, job: Claimed) -> None:
-        """Start a claimed job in a reserved slot."""
+    def _accept(self, job: Claimed, asked_at: float) -> None:
+        """Start a job claimed at `asked_at` in a reserved slot."""
         ...  # pragma: no cover
 
     def _beats(self) -> list[Beat]:
@@ -273,51 +273,66 @@ class JobStoreLoop:
     async def _claim(self) -> None:
         """Claim queued jobs for every free slot, in one store call.
 
-        A job claimed for a member that left meanwhile cannot start.
+        A job claimed for a member that left meanwhile cannot start. The
+        slots a claim did not use go back to the members that reserved
+        them, also when the claim is cut.
         """
         async with self._round:
-            slots = {
-                name: free
-                for name, member in self._members.items()
-                if (free := member._reserve_slots()) > 0
-            }
+            reserved: dict[str, _Member] = {}
+            slots: dict[str, int] = {}
+            for name, member in self._members.items():
+                if (free := member._reserve_slots()) > 0:
+                    reserved[name] = member
+                    slots[name] = free
             if not slots:
                 return
+            unstarted: list[Claimed] = []
             try:
-                claimed = await until(
-                    monotonic() + LEASE.total_seconds(),
-                    self._backend.claim(
-                        slots=slots, runner=self.runner, lease=LEASE
-                    ),
-                )
-            except Exception:
-                logger.debug("Job claim failed, retrying", exc_info=True)
-                claimed = []
-            unstarted = []
-            for job in claimed:
-                member = self._members.get(job.record.name)
-                if member is None:
-                    logger.warning(
-                        "Job could not be started, it left the store: %s",
-                        job.record.name,
-                    )
-                    unstarted.append(job)
-                    continue
+                asked_at = monotonic()
                 try:
-                    member._accept(job)
-                except Exception:
-                    logger.exception(
-                        "Job could not be started: %s", job.record.name
+                    claimed = await until(
+                        monotonic() + LEASE.total_seconds(),
+                        self._backend.claim(
+                            slots=slots, runner=self.runner, lease=LEASE
+                        ),
                     )
-                    unstarted.append(job)
-                else:
-                    slots[job.record.name] -= 1
-            for name, unused in slots.items():
-                member = self._members.get(name)
-                if member is not None:
-                    member._give_back_slots(unused)
+                except Exception:
+                    logger.debug("Job claim failed, retrying", exc_info=True)
+                    claimed = []
+                unstarted = self._start_claimed(claimed, slots, asked_at)
+            finally:
+                for name, unused in slots.items():
+                    reserved[name]._give_back_slots(unused)
             for job in unstarted:
                 await self._fail(job)
+
+    def _start_claimed(
+        self, claimed: list[Claimed], slots: dict[str, int], asked_at: float
+    ) -> list[Claimed]:
+        """Start each claimed job, counting the slot it took off `slots`.
+
+        Returns the jobs that could not start.
+        """
+        unstarted = []
+        for job in claimed:
+            member = self._members.get(job.record.name)
+            if member is None:
+                logger.warning(
+                    "Job could not be started, it left the store: %s",
+                    job.record.name,
+                )
+                unstarted.append(job)
+                continue
+            try:
+                member._accept(job, asked_at)
+            except Exception:
+                logger.exception(
+                    "Job could not be started: %s", job.record.name
+                )
+                unstarted.append(job)
+            else:
+                slots[job.record.name] -= 1
+        return unstarted
 
     async def _fail(self, job: Claimed, error: str = JOB_FAILED) -> None:
         """End a claimed job that could not start as `failed` with `error`.

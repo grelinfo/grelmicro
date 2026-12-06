@@ -1,8 +1,15 @@
 """Shared types used across grelmicro modules and in user configuration."""
 
-from typing import Any, Generic, Literal, TypeVar
+import re
+from typing import Any, Generic, Literal, LiteralString, TypeVar, cast
 
-from pydantic import AnyUrl, GetCoreSchemaHandler, GetJsonSchemaHandler, Secret
+from pydantic import (
+    AnyUrl,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
+    Secret,
+    ValidationError,
+)
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 
@@ -98,6 +105,56 @@ UrlType = TypeVar("UrlType", default=AnyUrl)
 """The URL type carried by a `SecretUrl`, defaulting to `AnyUrl`."""
 
 
+_URL_SHAPE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+"""The start of a URL, whose credentials `redact_url` can find."""
+
+
+class _RedactedInput:
+    """A `SecretUrl` input that a validation error shows redacted."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def __repr__(self) -> str:
+        """Return the input with its credentials replaced by `***`.
+
+        A string without a `scheme://` is masked whole, since a keyword
+        DSN or a bare password has no URL shape to redact by.
+        """
+        if isinstance(self.value, Secret):
+            return repr(self.value)
+        if isinstance(self.value, str) and _URL_SHAPE.match(self.value):
+            return repr(redact_url(self.value, multi_host=True))
+        return "'**********'"
+
+    __str__ = __repr__
+
+
+def _validate_redacted(
+    held: _RedactedInput, handler: core_schema.ValidatorFunctionWrapHandler
+) -> object:
+    """Validate the held input, raising an error that never carries it.
+
+    Raises:
+        PydanticCustomError: If the inner type rejects the input. It keeps
+            the type, message and context of the inner error.
+    """
+    try:
+        return handler(held.value)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_input=False)
+        raise PydanticCustomError(
+            cast("LiteralString", errors[0]["type"]),  # type: ignore[redundant-cast]
+            "{reason}",
+            {
+                **errors[0].get("ctx", {}),
+                "reason": ", ".join(error["msg"] for error in errors),
+            },
+        ) from None
+
+
 class SecretUrl(Secret[UrlType], Generic[UrlType]):
     """A URL whose embedded credentials never reach any output.
 
@@ -141,6 +198,10 @@ class SecretUrl(Secret[UrlType], Generic[UrlType]):
     Parametrized with anything that is not a URL or a string, the whole
     value is masked instead, since nothing can be redacted from it
     safely.
+
+    A value the inner type rejects shows the same redacted form in the
+    `ValidationError`, so a model needs no `hide_input_in_errors` to keep
+    the credentials out of the error.
     """
 
     def _display(self) -> str:
@@ -151,12 +212,31 @@ class SecretUrl(Secret[UrlType], Generic[UrlType]):
         return redact_url(str(value), multi_host=hasattr(value, "hosts"))
 
     @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: type[Any], handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        """Return the secret schema, with the input redacted in its errors."""
+        schema: Any = super().__get_pydantic_core_schema__(source, handler)
+        return core_schema.chain_schema(
+            [
+                core_schema.no_info_plain_validator_function(_RedactedInput),
+                core_schema.no_info_wrap_validator_function(
+                    _validate_redacted, schema
+                ),
+            ],
+            serialization=schema.get("serialization"),
+        )
+
+    @classmethod
     def __get_pydantic_json_schema__(
         cls,
         core_schema: CoreSchema,
         handler: GetJsonSchemaHandler,
     ) -> JsonSchemaValue:
         """Mark the field write-only so generated schemas flag it as secret."""
+        if core_schema["type"] == "chain":
+            chain: Any = core_schema
+            core_schema = chain["steps"][-1]["schema"]
         schema: dict[str, Any] = handler(core_schema)
         schema["writeOnly"] = True
         return schema

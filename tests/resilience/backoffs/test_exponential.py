@@ -48,6 +48,15 @@ def test_no_jitter_capped_at_max_delay() -> None:
     assert strategy.delay(10) == _CAPPED_MAX
 
 
+@pytest.mark.parametrize("attempt", [1024, 1025, 2000])
+def test_no_jitter_past_the_float_range_stays_at_max_delay(
+    attempt: int,
+) -> None:
+    """An attempt whose raw delay is too large for a float waits `max_delay`."""
+    config = ExponentialBackoff(jitter="none")
+    assert _ExponentialStrategy(config).delay(attempt) == config.max_delay
+
+
 def test_full_jitter_returns_value_within_bounds() -> None:
     """Full jitter samples from `[0, raw_delay]`."""
     config = ExponentialBackoff(

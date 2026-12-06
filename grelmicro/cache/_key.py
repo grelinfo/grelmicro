@@ -1,5 +1,6 @@
 """Cache Key Generation."""
 
+import functools
 import hashlib
 from collections.abc import Callable
 from typing import Annotated, Any
@@ -7,7 +8,7 @@ from typing import Annotated, Any
 from pydantic import Secret, SecretBytes, SecretStr
 from typing_extensions import Doc
 
-from grelmicro.metrics._naming import callable_name, unwrap_callable
+from grelmicro.metrics._naming import callable_name
 
 _SECRET_TYPES = (SecretStr, SecretBytes, Secret)
 """Pydantic secret types, whose `repr()` masks the value."""
@@ -96,6 +97,9 @@ def make_cache_key(
     where the digest is computed from ``repr((args, sorted_kwargs))``.
     A pydantic `SecretStr`, `SecretBytes` or `Secret` argument is keyed on
     a SHA-256 digest of its value, since its own `repr()` masks it.
+    A `functools.partial` is keyed on the function it wraps, with the
+    arguments it binds folded into *args* and *kwargs*, so it keys like
+    the direct call it makes.
     When *typed* is ``True``, argument types are included so that
     e.g. ``3`` and ``3.0`` produce different keys.
 
@@ -108,7 +112,11 @@ def make_cache_key(
     Returns:
         A deterministic cache key string.
     """
-    target = unwrap_callable(func)
+    target = func
+    while isinstance(target, functools.partial):
+        args = (*target.args, *args)
+        kwargs = {**target.keywords, **kwargs}
+        target = target.func
     module = getattr(target, "__module__", "")
     prefix = f"{module}.{callable_name(target)}"
     raw = repr((_key_view(args), sorted(_key_view(kwargs).items())))

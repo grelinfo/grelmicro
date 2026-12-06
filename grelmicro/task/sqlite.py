@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NamedTuple, Self
 
@@ -128,6 +129,20 @@ class _Stored(NamedTuple):
     owner: str | None
     runner: str | None
     started_at_submit: bool
+
+
+def _refuse_reserved(table_name: str) -> None:
+    """Refuse a table name SQLite does not take unquoted, such as `select`.
+
+    Raises:
+        SettingsValidationError: If SQLite reserves `table_name`.
+    """
+    with closing(sqlite3.connect(":memory:")) as probe:
+        try:
+            probe.execute(f"CREATE TABLE {table_name} (x)")
+        except sqlite3.OperationalError:
+            msg = f"Table name '{table_name}' is a reserved word in SQLite"
+            raise SettingsValidationError(msg) from None
 
 
 class SQLiteJobAdapter(JobBackend):
@@ -429,7 +444,8 @@ class SQLiteJobAdapter(JobBackend):
             Doc(
                 """
                 Table that stores the jobs. Auto-created by the first
-                job call (set `auto_migrate=False` to opt out).
+                job call (set `auto_migrate=False` to opt out). A word
+                SQLite reserves, such as `select`, is refused.
                 """,
             ),
         ] = "grelmicro_jobs",
@@ -449,6 +465,7 @@ class SQLiteJobAdapter(JobBackend):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
             msg = f"Table name '{table_name}' is not a valid SQL identifier"
             raise SettingsValidationError(msg)
+        _refuse_reserved(table_name)
 
         if provider is None:
             self._provider = SQLiteProvider(env_prefix=env_prefix)

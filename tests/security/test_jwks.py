@@ -8,10 +8,13 @@ exercises the limits without depending on a network or on a provider.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import sys
 import time
+import tracemalloc
+import zlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +61,8 @@ MAX_KEYS = 64
 MIN_RETRY_INTERVAL = 60
 LEEWAY = 30
 OVERSIZED = 5000
+BOMB = 32 << 20
+"""Decoded size of a compressed body that is a few kilobytes on the wire."""
 TEN_MS = timedelta(milliseconds=10)
 LARGER_CACHE = 4096
 
@@ -107,6 +112,28 @@ def responder(status: int, body: bytes) -> Any:  # noqa: ANN401
 
     def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
         return httpx.Response(status, content=body)
+
+    return handle
+
+
+def compressed(body: bytes, encoding: str, *, wbits: int = 15) -> Any:  # noqa: ANN401
+    """Return a mock transport handler serving `body` in `encoding`.
+
+    A negative `wbits` serves `deflate` as a raw stream, with no zlib header.
+    """
+    if encoding == "gzip":
+        raw = gzip.compress(body)
+    else:
+        packer = zlib.compressobj(wbits=wbits)
+        raw = packer.compress(body) + packer.flush()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield raw
+
+    def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        return httpx.Response(
+            200, content=stream(), headers={"Content-Encoding": encoding}
+        )
 
     return handle
 
@@ -714,6 +741,31 @@ class TestLifecycle:
             await closing
         await asyncio.wait({inflight, fetching})
 
+    async def test_a_cancelled_close_still_stops_everything(self) -> None:
+        """A close cancelled mid-wait leaves nothing running, and can reopen."""
+        endpoint = Lingering()
+        verifier = JWTVerifier.from_config(config(), fetch=endpoint)
+        opening = asyncio.create_task(verifier.__aenter__())
+        await until(lambda: endpoint.calls == 1)
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        inflight = verifier._inflight
+        assert inflight is None or inflight.done()
+
+        verifier._task = asyncio.create_task(asyncio.sleep(HOUR))
+        running = verifier._task
+        closing = asyncio.create_task(verifier.__aexit__(None, None, None))
+        await asyncio.sleep(0)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        await asyncio.wait({running})
+
+        assert running.cancelled()
+        assert verifier._task is None
+        assert verifier._inflight is None
+
     async def test_a_background_refresh_follows_a_rotation(
         self, clock: VirtualClock
     ) -> None:
@@ -850,6 +902,8 @@ class TestDocumentLimits:
         ("body", "message"),
         [
             (b"not json", "valid JSON"),
+            # Whether a parser reads this depth depends on the platform's stack.
+            (b"[" * 100_000 + b"]" * 100_000, "valid JSON|JSON object"),
             (b'"a string"', "JSON object"),
             (b"[]", "JSON object"),
             (b"{}", "no keys"),
@@ -1137,6 +1191,199 @@ class TestDefaultFetcher:
 
         # Assert
         assert fetched == b"x" * 100
+
+    async def test_it_asks_for_an_unencoded_body(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The request asks the endpoint not to compress the document."""
+        # Arrange
+        asked: list[str | None] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            asked.append(request.headers.get("accept-encoding"))
+            return httpx.Response(200, content=document())
+
+        self.client(monkeypatch, handle)
+
+        # Act
+        await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+        # Assert
+        assert asked == ["identity"]
+
+    @pytest.mark.parametrize(
+        ("encoding", "wbits"),
+        [("gzip", 15), ("deflate", 15), ("deflate", -15)],
+        ids=["gzip", "deflate", "raw-deflate"],
+    )
+    async def test_a_compressed_body_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, encoding: str, wbits: int
+    ) -> None:
+        """A server that compresses anyway still gives back the document."""
+        # Arrange
+        body = document()
+        self.client(monkeypatch, compressed(body, encoding, wbits=wbits))
+
+        # Act
+        fetched = await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+        # Assert
+        assert fetched == body
+
+    async def test_a_compression_bomb_is_abandoned_while_decoded(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`max_bytes` caps the decoded body, before it is held in memory."""
+        # Arrange
+        self.client(monkeypatch, compressed(b"\0" * BOMB, "gzip"))
+
+        # Act
+        tracemalloc.start()
+        try:
+            with pytest.raises(
+                SigningKeysUnavailableError, match="larger than"
+            ):
+                await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 10)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Assert
+        assert peak < BOMB // 8
+
+    @staticmethod
+    def chunked(raw: bytes, encoding: str, size: int) -> Any:  # noqa: ANN401
+        """Return a handler serving `raw` in chunks of `size` bytes."""
+
+        async def stream() -> AsyncIterator[bytes]:
+            for start in range(0, len(raw), size):
+                yield raw[start : start + size]
+
+        def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+            return httpx.Response(
+                200, content=stream(), headers={"Content-Encoding": encoding}
+            )
+
+        return handle
+
+    @pytest.mark.parametrize("wbits", [15, -15], ids=["zlib", "raw"])
+    async def test_a_deflate_body_sent_byte_by_byte_is_decoded(
+        self, monkeypatch: pytest.MonkeyPatch, wbits: int
+    ) -> None:
+        """How the network splits a deflate body never changes how it reads."""
+        # Arrange
+        body = b'{"keys": []}'
+        packer = zlib.compressobj(wbits=wbits)
+        raw = packer.compress(body) + packer.flush()
+        self.client(monkeypatch, self.chunked(raw, "deflate", 1))
+
+        # Act
+        fetched = await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+        # Assert
+        assert fetched == body
+
+    async def test_a_deflate_body_of_one_byte_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deflate body too short to hold a stream is refused."""
+        # Arrange
+        self.client(monkeypatch, self.chunked(b"\x03", "deflate", 1))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_second_gzip_member_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Data after the end of the stream is refused, not dropped."""
+        # Arrange
+        raw = gzip.compress(b'{"keys": []}') + gzip.compress(b"x" * 1000)
+        self.client(monkeypatch, self.chunked(raw, "gzip", 1 << 16))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_cut_off_gzip_body_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stream that stops before its end is not taken as the body."""
+        # Arrange
+        raw = gzip.compress(b'{"keys": []}' * 50)
+        self.client(monkeypatch, self.chunked(raw[: len(raw) // 2], "gzip", 64))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="DecodingError"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_body_that_grows_past_the_cap_on_the_final_flush_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bytes the decoder only gives back when flushed still count to the cap."""
+
+        # Arrange
+        class HoldingDecoder:
+            """A decoder that keeps every byte until it is flushed."""
+
+            unconsumed_tail = b""
+            unused_data = b""
+            eof = False
+
+            def decompress(self, data: bytes, max_length: int) -> bytes:  # noqa: ARG002
+                return b""
+
+            def flush(self) -> bytes:
+                return b"x" * 101
+
+        monkeypatch.setattr(zlib, "decompressobj", lambda *_: HoldingDecoder())
+        self.client(monkeypatch, compressed(b"{}", "gzip"))
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="larger than"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=100)
+
+    @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+    async def test_a_body_that_does_not_decode_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, encoding: str
+    ) -> None:
+        """A body that claims a compression it does not have is refused."""
+
+        # Arrange
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"not compressed at all"
+
+        def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+            return httpx.Response(
+                200, content=chunks(), headers={"Content-Encoding": encoding}
+            )
+
+        self.client(monkeypatch, handle)
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="Decoding"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
+
+    async def test_a_body_in_an_unknown_encoding_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A body the fetcher cannot decode within the cap is not a key set."""
+
+        # Arrange
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"..."
+
+        def handle(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+            return httpx.Response(
+                200, content=chunks(), headers={"Content-Encoding": "br"}
+            )
+
+        self.client(monkeypatch, handle)
+
+        # Act / Assert
+        with pytest.raises(SigningKeysUnavailableError, match="Decoding"):
+            await fetch_with_httpx(URL, timeout=1.0, max_bytes=1 << 20)
 
     async def test_a_body_one_byte_over_the_cap_is_refused(
         self, monkeypatch: pytest.MonkeyPatch

@@ -60,6 +60,7 @@ from grelmicro import Grelmicro
 from grelmicro.http import RateLimitedRequests
 from grelmicro.integrations._request_telemetry import (
     RequestTelemetry,
+    _query,
     _url_of,
     known_methods,
 )
@@ -1591,3 +1592,26 @@ def test_request_telemetry_url_without_host_leaves_out_the_default_port(
 
     # Assert
     assert found == url
+
+
+def test_url_query_redacts_every_semconv_sensitive_parameter() -> None:
+    """Each parameter the OpenTelemetry conventions name is `REDACTED`."""
+    # Arrange
+    names = (
+        "AWSAccessKeyId",
+        "Signature",
+        "sig",
+        "X-Goog-Signature",
+        "X-Amz-Signature",
+        "X-Amz-Credential",
+        "X-Amz-Security-Token",
+    )
+    query = "&".join(f"{name}=v" for name in names) + "&page=2"
+
+    # Act
+    recorded = _query(query.encode())
+
+    # Assert
+    assert recorded == (
+        "&".join(f"{name}=REDACTED" for name in names) + "&page=2"
+    )

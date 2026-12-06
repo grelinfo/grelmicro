@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self
 
 from typing_extensions import Doc
 
-from grelmicro.clock._seam import _active_clock
+from grelmicro.clock._seam import install_clock, restore_clock
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -34,7 +34,6 @@ class RealClock:
     ) -> None:
         """Initialize the clock."""
         self._name = name
-        self._token: Any = None
 
     @property
     def name(self) -> str:
@@ -51,7 +50,7 @@ class RealClock:
 
     async def __aenter__(self) -> Self:
         """Install this clock for the surrounding scope."""
-        self._token = _active_clock.set(self)
+        install_clock(self)
         return self
 
     async def __aexit__(
@@ -61,4 +60,4 @@ class RealClock:
         traceback: TracebackType | None,
     ) -> None:
         """Restore the previously active clock."""
-        _active_clock.reset(self._token)
+        restore_clock()

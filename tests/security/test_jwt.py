@@ -1026,6 +1026,31 @@ class TestCacheUnderThreads:
     on either is one the interpreter applies whole.
     """
 
+    async def test_a_store_during_a_shrink_leaves_no_unevictable_entry(
+        self,
+    ) -> None:
+        """A token cached while the cache shrinks can still be evicted."""
+        verifier = build(cache_size=CACHE_SIZE)
+        verifier.verify(issue(sub="before"))
+        keys = loaded(verifier)
+        late = issue(sub="during")
+
+        class _StoringDuringClear(dict):  # type: ignore[type-arg]
+            """A cache whose `clear` lets a worker thread store meanwhile."""
+
+            def clear(self) -> None:
+                super().clear()
+                verifier.verify(late)
+
+        object.__setattr__(keys, "cache", _StoringDuringClear(keys.cache))
+
+        await verifier.reconfigure(
+            verifier.config.model_copy(update={"cache_size": CACHE_SIZE - 1})
+        )
+
+        current = loaded(verifier)
+        assert set(current.cache) <= set(current.order)
+
     def test_concurrent_verification_never_raises(self) -> None:
         """Twelve threads, a cache too small to hold them, nothing escapes."""
         verifier = build(

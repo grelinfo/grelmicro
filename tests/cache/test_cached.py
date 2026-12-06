@@ -2,13 +2,14 @@
 
 import asyncio
 import contextvars
+import functools
 import inspect
 import logging
 import threading
 import time
 from contextlib import suppress
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -126,6 +127,79 @@ class TestAsyncCachedBasic:
 
         # Assert: different kwargs means different cache keys
         assert call_count == EXPECTED_CALL_COUNT_2
+
+    async def test_partials_on_one_cache_keep_their_own_results(self) -> None:
+        """Two partials of one function sharing a cache never read each other.
+
+        The arguments a `functools.partial` binds are part of the call, so
+        they are part of the key.
+        """
+
+        async def fetch(item: int, *, tenant: str) -> str:
+            return f"{tenant}:{item}"
+
+        cache = _make_cache()
+        for_a = cached(cache)(functools.partial(fetch, tenant="A"))
+        for_b = cached(cache)(functools.partial(fetch, tenant="B"))
+
+        assert await for_a(1) == "A:1"
+        assert await for_b(1) == "B:1"
+
+    def test_a_bound_method_on_a_shared_cache_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A bound method with the default key is logged, not refused.
+
+        Two instances wrapped on one cache share every entry, so one tenant
+        can read another's result.
+        """
+
+        class Client:
+            def __init__(self, tenant: str) -> None:
+                self.tenant = tenant
+
+            async def lookup(self, item: int) -> str:
+                return f"{self.tenant}:{item}"
+
+        with caplog.at_level(logging.WARNING, logger="grelmicro.cache"):
+            wrapped = cached(_make_cache())(Client("A").lookup)
+
+        assert wrapped is not None
+        assert "leaves out the instance" in caplog.text
+
+    def test_a_method_bound_to_a_class_is_accepted(self) -> None:
+        """A class is the same object for every caller."""
+
+        class Repo:
+            @classmethod
+            async def make(cls, item: int) -> str:
+                return f"{cls.__name__}:{item}"
+
+        assert cached(_make_cache())(Repo.make) is not None
+
+    def test_a_bound_method_on_its_private_cache_is_accepted(self) -> None:
+        """The private cache serves that one bound method only."""
+
+        class Client:
+            async def lookup(self, item: int) -> str:
+                return f"item:{item}"
+
+        assert cached(ttl=60)(Client().lookup) is not None
+
+    async def test_a_bound_method_with_an_explicit_key_is_accepted(
+        self,
+    ) -> None:
+        """Naming what identifies the entry is what the guard asks for."""
+
+        class Client:
+            async def lookup(self, item: int) -> str:
+                return f"item:{item}"
+
+        lookup = cached(_make_cache(), key_template="item:{item}")(
+            Client().lookup
+        )
+
+        assert await lookup(1) == "item:1"
 
 
 class TestAsyncCachedSkip:
@@ -2409,6 +2483,59 @@ class TestEarlyRefreshFailureIsObservable:
 
         # Assert
         assert failures
+
+    @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+    async def test_refresh_failure_names_the_function_not_the_key(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        is_async: bool,  # noqa: FBT001
+    ) -> None:
+        """A key built from a token never reaches the log."""
+        # Arrange
+        import sys  # noqa: PLC0415
+
+        cached_mod = sys.modules["grelmicro.cache.cached"]
+        clock = _Clock()
+        monkeypatch.setattr(cached_mod, "_now", clock)
+        monkeypatch.setattr(
+            cached_mod, "_xfetch_should_refresh", lambda *_: True
+        )
+        cache = _make_cache(ttl=60)
+        fail = False
+
+        def compute_sync(token: str) -> int:
+            if fail:
+                msg = "upstream down"
+                raise RuntimeError(msg)
+            return len(token)
+
+        async def compute_async(token: str) -> int:
+            return compute_sync(token)
+
+        compute = cached(cache, key_template="session:{token}", early=0.5)(
+            compute_async if is_async else compute_sync
+        )
+
+        async def call() -> object:
+            if is_async:
+                return await cast("Any", compute("tok-secret"))
+            return await asyncio.to_thread(compute, "tok-secret")
+
+        await call()
+        fail = True
+        clock.t = 1040
+
+        # Act
+        with caplog.at_level(logging.WARNING, logger="grelmicro.cache.cached"):
+            await call()
+            failures = await _wait_for_log(caplog, "early refresh failed")
+
+        # Assert
+        assert failures
+        message = failures[0].getMessage()
+        assert "tok-secret" not in message
+        assert "compute_" in message
 
     async def test_wait_for_log_reads_a_record_not_formatted_yet(
         self, caplog: pytest.LogCaptureFixture

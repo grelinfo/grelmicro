@@ -2421,8 +2421,19 @@ def test_a_failure_is_not_stored() -> None:
         {"Cache-Control": "private"},
         {"Cache-Control": "no-store"},
         {"Cache-Control": "max-age=0, no-cache"},
+        {"Cache-Control": 'private="x-user-id"'},
+        {"Cache-Control": 'no-cache="set-cookie"'},
+        {"Cache-Control": 'max-age=60, private="x-user-id, x-org"'},
     ],
-    ids=["set-cookie", "private", "no-store", "no-cache"],
+    ids=[
+        "set-cookie",
+        "private",
+        "no-store",
+        "no-cache",
+        "qualified-private",
+        "qualified-no-cache",
+        "qualified-private-listing-two-fields",
+    ],
 )
 def test_a_response_that_refuses_the_cache_is_not_stored(
     headers: dict[str, str],
@@ -3778,6 +3789,60 @@ def test_two_services_behind_one_gateway_are_two_resources() -> None:
     keys = {
         middleware._built(middleware._live.state, orders, "/reads"),
         middleware._built(middleware._live.state, billing, "/reads"),
+    }
+
+    # Assert
+    assert len(keys) == TWICE
+
+
+def test_two_vary_orders_on_one_store_never_cross_serve() -> None:
+    """Two configurations naming headers in another order keep apart.
+
+    A tenant A, locale B request under one order and a tenant B, locale A
+    request under the other carry the same values in the same places.
+    """
+    # Arrange
+    cache = _cache()
+    first = CachedResponsesMiddleware(
+        _nothing, cache=cache, vary_by_headers=("x-tenant", "x-locale")
+    )
+    second = CachedResponsesMiddleware(
+        _nothing, cache=cache, vary_by_headers=("x-locale", "x-tenant")
+    )
+    tenant_a = _read_scope()
+    tenant_a["headers"] = [(b"x-tenant", b"A"), (b"x-locale", b"B")]
+    tenant_b = _read_scope()
+    tenant_b["headers"] = [(b"x-tenant", b"B"), (b"x-locale", b"A")]
+
+    # Act
+    keys = {
+        first._built(first._live.state, tenant_a, "/reads"),
+        second._built(second._live.state, tenant_b, "/reads"),
+    }
+
+    # Assert
+    assert len(keys) == TWICE
+
+
+def test_a_renamed_vary_header_never_reads_the_old_entries() -> None:
+    """The value of one header is never read as the value of another."""
+    # Arrange
+    cache = _cache()
+    before = CachedResponsesMiddleware(
+        _nothing, cache=cache, vary_by_headers=("x-tenant",)
+    )
+    after = CachedResponsesMiddleware(
+        _nothing, cache=cache, vary_by_headers=("x-org",)
+    )
+    tenant = _read_scope()
+    tenant["headers"] = [(b"x-tenant", b"A")]
+    org = _read_scope()
+    org["headers"] = [(b"x-org", b"A")]
+
+    # Act
+    keys = {
+        before._built(before._live.state, tenant, "/reads"),
+        after._built(after._live.state, org, "/reads"),
     }
 
     # Assert

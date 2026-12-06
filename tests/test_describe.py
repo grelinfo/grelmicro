@@ -670,6 +670,69 @@ def test_describe_reports_cache_on_a_protected_route_declaring_shared() -> None:
     assert endpoint.applies == ("authenticated r", "cache 60s")
 
 
+def test_describe_reports_cache_on_the_paths_authentication_leaves_out() -> (
+    None
+):
+    """A cache on a URL authentication excludes reaches some paths of the route."""
+    app = FastAPI(openapi_url=None)
+
+    @app.get("/items/{item_id}")
+    async def item(item_id: str) -> str:
+        return item_id  # pragma: no cover
+
+    micro = Grelmicro(
+        uses=[
+            AuthenticatedRequests(verifier(), exclude=("/items/public",)),
+            Cache(MemoryCacheAdapter()),
+            CachedResponses(include=("/items/public",)),
+        ],
+        environment="development",
+    )
+    micro.install(app)
+
+    endpoint = next(
+        row
+        for row in micro.describe(app).endpoints
+        if row.path == "/items/{item_id}"
+    )
+
+    assert "authenticated (some paths)" in endpoint.applies
+    assert [rule for rule in endpoint.applies if rule.startswith("cache ")] == [
+        "cache 60s (some paths)"
+    ]
+
+
+def test_describe_reports_idempotency_on_the_paths_authentication_leaves_out() -> (
+    None
+):
+    """A default-keyed replay reaches only the paths authentication excludes."""
+    app = FastAPI(openapi_url=None)
+
+    @app.post("/orders/{order_id}")
+    async def order(order_id: str) -> str:
+        return order_id  # pragma: no cover
+
+    micro = Grelmicro(
+        uses=[
+            AuthenticatedRequests(verifier(), exclude=("/orders/guest",)),
+            Cache(MemoryCacheAdapter()),
+            IdempotentRequests(fingerprint_body=False),
+        ],
+        environment="development",
+    )
+    micro.install(app)
+
+    endpoint = next(
+        row
+        for row in micro.describe(app).endpoints
+        if row.path == "/orders/{order_id}"
+    )
+
+    idempotent = [r for r in endpoint.applies if r.startswith("idempotent ")]
+    assert len(idempotent) == 1
+    assert idempotent[0].endswith(" (some paths)")
+
+
 def test_dynamic_typed_dependency_report_is_stable_around_traffic() -> None:
     """A late included typed route is uncached before and after a request."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)

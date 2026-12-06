@@ -2342,3 +2342,12 @@ def test_freeze_time_after_task_import_leaves_datetime_real() -> None:
     # Assert
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["True", "JobInfo"]
+
+
+def test_job_repr_names_the_job() -> None:
+    """A job shows as `Job` with its name."""
+    # Arrange
+    job = Tasks().job(name="count")(_count)
+
+    # Act / Assert
+    assert repr(job) == "Job('count')"

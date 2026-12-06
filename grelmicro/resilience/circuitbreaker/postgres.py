@@ -335,7 +335,8 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             INSERT INTO {table_name} (name, state, cerr, csucc, updated_at)
                 VALUES (p_name, v_state, 0, 1, v_now)
                 ON CONFLICT (name) DO UPDATE
-                    SET csucc = {table_name}.csucc + 1, cerr = 0,
+                    SET csucc = LEAST({table_name}.csucc, 2147483646) + 1,
+                        cerr = 0,
                         updated_at = v_now
                 RETURNING csucc INTO v_csucc;
             IF v_state = 'HALF_OPEN' AND v_ho_admit > 0 THEN
@@ -591,12 +592,24 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the adapter and install the schema when `auto_migrate=True`."""
+        """Open the adapter and install the schema when `auto_migrate=True`.
+
+        A setup that fails closes the provider again when the adapter owns
+        it.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
         self._loop = asyncio.get_running_loop()
         if self._auto_migrate:  # pragma: no branch
-            await self._migrate()
+            try:
+                await self._migrate()
+            except BaseException as error:
+                self._loop = None
+                if self._owns_provider:
+                    await self._provider.__aexit__(
+                        type(error), error, error.__traceback__
+                    )
+                raise
         if self._cleanup_interval is not None:
             self._janitor_task = asyncio.create_task(self._janitor_loop())
         return self

@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from grelmicro import Grelmicro
+from grelmicro.clock import VirtualClock
 from grelmicro.errors import OutOfContextError
 from grelmicro.resilience import RateLimiterComponent
 from grelmicro.resilience._protocol import (
@@ -611,6 +612,20 @@ async def test_fail_open_acquire(
     assert result.remaining == LIMIT
 
 
+async def test_fail_open_warning_names_no_key(
+    failing_limiter: RateLimiter, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The fail-open warning names the limiter, never the key."""
+    caplog.set_level("WARNING")
+
+    await failing_limiter.acquire(key="session-secret")
+    await failing_limiter.peek(key="session-secret")
+    await failing_limiter.reset(key="session-secret")
+
+    assert "failing open" in caplog.text
+    assert "session-secret" not in caplog.text
+
+
 async def test_fail_open_false_acquire_propagates_error(
     failing_limiter_strict: RateLimiter,
 ) -> None:
@@ -711,8 +726,8 @@ async def test_token_bucket_strategy_evicts_full_keys(
     )
     # Seed two entries that are fully refilled (so eviction can drop them).
     past = monotonic() - 10000.0
-    backend._token_bucket_state["evict:idle_a"] = (CAPACITY, past)
-    backend._token_bucket_state["evict:idle_b"] = (CAPACITY, past)
+    backend._token_bucket_state["evict:idle_a"] = (CAPACITY, past, past)
+    backend._token_bucket_state["evict:idle_b"] = (CAPACITY, past, past)
 
     # Act
     await limiter.acquire(key="active")
@@ -720,6 +735,34 @@ async def test_token_bucket_strategy_evicts_full_keys(
     # Assert
     assert "evict:idle_a" not in backend._token_bucket_state
     assert "evict:idle_b" not in backend._token_bucket_state
+
+
+async def test_token_bucket_eviction_keeps_a_slow_limiter_drained(
+    monkeypatch: pytest.MonkeyPatch, clock: VirtualClock
+) -> None:
+    """Eviction judges each bucket by its own limiter, not the one evicting."""
+    # Arrange
+    monkeypatch.setattr(
+        "grelmicro.resilience.ratelimiter.memory._EVICTION_THRESHOLD", 2
+    )
+    backend = MemoryRateLimiterAdapter()
+    slow = RateLimiter.from_config(
+        "slow",
+        TokenBucketConfig(capacity=100, refill_rate=0.01),
+        backend=backend,
+    )
+    fast = RateLimiter.from_config(
+        "fast", TokenBucketConfig(capacity=1, refill_rate=1), backend=backend
+    )
+    assert (await slow.acquire(key="k", cost=100)).allowed
+
+    # Act
+    await clock.advance(1)
+    for index in range(3):
+        await fast.acquire(key=f"k{index}")
+
+    # Assert
+    assert (await slow.acquire(key="k")).allowed is False
 
 
 @pytest.mark.usefixtures("_backend")
@@ -937,3 +980,81 @@ async def test_reconfigure_fail_open_response_is_self_consistent() -> None:
     # the new fail_open policy, mixing two configs in one response.
     assert result.allowed is True
     assert result.limit == CAPACITY * 4
+
+
+async def test_a_limiter_used_before_an_override_serves_the_override_backend() -> (
+    None
+):
+    """A limiter follows the backend an override block puts in place."""
+    limiter = RateLimiter.token_bucket(
+        "follows-the-override", capacity=1, refill_rate=0.001
+    )
+    micro = Grelmicro(uses=[RateLimiterComponent(MemoryRateLimiterAdapter())])
+    async with micro:
+        assert (await limiter.acquire()).allowed
+        async with micro.override(
+            RateLimiterComponent(MemoryRateLimiterAdapter())
+        ):
+            result = await limiter.acquire()
+
+    assert result.allowed
+
+
+async def test_sliding_window_admits_a_burst_then_one_per_slot(
+    clock: VirtualClock,
+) -> None:
+    """A full window admits the burst of `limit`, then one request per slot."""
+    # Arrange
+    limiter = RateLimiter.from_config(
+        "documented",
+        SlidingWindowConfig(limit=5, window=60),
+        backend=MemoryRateLimiterAdapter(),
+    )
+    admitted = 0
+
+    # Act
+    for _ in range(60):
+        while (await limiter.acquire(key="k")).allowed:
+            admitted += 1
+        await clock.advance(1)
+
+    # Assert
+    assert admitted == 2 * 5 - 1
+
+
+async def test_a_limiter_bound_in_an_app_keeps_working_after_it() -> None:
+    """Outside any app, a limiter uses the backend it was last bound to."""
+    limiter = RateLimiter.token_bucket(
+        "after-the-app", capacity=5, refill_rate=1
+    )
+    async with Grelmicro(
+        uses=[RateLimiterComponent(MemoryRateLimiterAdapter())]
+    ):
+        await limiter.acquire(key="k")
+
+    result = await limiter.acquire(key="k")
+
+    assert result.allowed
+
+
+async def test_a_limiter_never_bound_still_needs_an_app() -> None:
+    """Outside any app, a limiter never bound raises `OutOfContextError`."""
+    limiter = RateLimiter.token_bucket("never-bound", capacity=5, refill_rate=1)
+
+    with pytest.raises(OutOfContextError):
+        await limiter.acquire(key="k")
+
+
+async def test_a_limiter_bound_before_refuses_an_app_without_a_backend() -> (
+    None
+):
+    """An open app that registers no limiter raises, never reusing another's."""
+    limiter = RateLimiter.token_bucket("other-app", capacity=5, refill_rate=1)
+    async with Grelmicro(
+        uses=[RateLimiterComponent(MemoryRateLimiterAdapter())]
+    ):
+        await limiter.acquire(key="k")
+
+    async with Grelmicro():
+        with pytest.raises(OutOfContextError):
+            await limiter.acquire(key="k")

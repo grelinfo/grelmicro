@@ -86,7 +86,26 @@ def _make_extract_fields(
     *,
     skip_all: bool,
 ) -> Callable[..., dict[str, Any]]:
-    """Create a field extractor closure for the given signature."""
+    """Create a field extractor closure for the given signature.
+
+    The entries of a `**kwargs` parameter go through the same name filter
+    as the named parameters.
+    """
+    var_keyword = next(
+        (
+            param.name
+            for param in sig.parameters.values()
+            if param.kind is inspect.Parameter.VAR_KEYWORD
+        ),
+        None,
+    )
+
+    def _kept(name: str) -> bool:
+        return (
+            name not in skip_set
+            and name not in _IMPLICIT_PARAMS
+            and name.lower() not in _DEFAULT_SENSITIVE_NAMES
+        )
 
     def _extract_fields(
         args: tuple[Any, ...],
@@ -99,13 +118,12 @@ def _make_extract_fields(
             bound.apply_defaults()
         except TypeError, ValueError:
             return {}
-        return {
-            k: v
-            for k, v in bound.arguments.items()
-            if k not in skip_set
-            and k not in _IMPLICIT_PARAMS
-            and k.lower() not in _DEFAULT_SENSITIVE_NAMES
-        }
+        fields = {k: v for k, v in bound.arguments.items() if _kept(k)}
+        if var_keyword in fields:
+            fields[var_keyword] = {
+                k: v for k, v in fields[var_keyword].items() if _kept(k)
+            }
+        return fields
 
     return _extract_fields
 
@@ -216,6 +234,8 @@ def instrument[**P, R](
                         with tracer.get().start_as_current_span(
                             span_name,
                             attributes={k: str(v) for k, v in fields.items()},
+                            record_exception=False,
+                            set_status_on_exception=False,
                         ) as otel_span:
                             try:
                                 return await fn(*args, **kwargs)
@@ -237,6 +257,8 @@ def instrument[**P, R](
                     with tracer.get().start_as_current_span(
                         span_name,
                         attributes={k: str(v) for k, v in fields.items()},
+                        record_exception=False,
+                        set_status_on_exception=False,
                     ) as otel_span:
                         try:
                             return fn(*args, **kwargs)

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from logging import getLogger
 from math import floor
@@ -166,7 +166,7 @@ A key of any other type is skipped. Configure a shared secret with
 """
 
 
-class JWTKey(BaseModel, frozen=True):
+class JWTKey(BaseModel, frozen=True, hide_input_in_errors=True):
     """One verification key and the algorithm it verifies.
 
     Build one with `pem`, `secret` or `jwk`. The constructor takes the same
@@ -315,7 +315,7 @@ def _material(key: bytes | str) -> bytes:
     return key.encode() if isinstance(key, str) else key
 
 
-class JWTPolicy(BaseModel, frozen=True):
+class JWTPolicy(BaseModel, frozen=True, hide_input_in_errors=True):
     """What a verifier checks, and what it remembers.
 
     Everything here is independent of where the keys came from, so a verifier
@@ -1786,6 +1786,10 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
                 source.retry_interval,
                 error,
             )
+        except BaseException:
+            # Opening was cancelled or failed, so nothing is left running.
+            await self._stop()
+            raise
         self._task = asyncio.create_task(self._keep_fresh(source))
         return self
 
@@ -1796,15 +1800,27 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
         tb: TracebackType | None,
     ) -> None:
         """Stop refreshing, and abandon a fetch still running."""
-        for task in (self._task, self._inflight):
-            if task is not None:
-                task.cancel()
-                # Waits for it to unwind without taking on its outcome, so a
-                # failed fetch never fails the close, while a cancellation
-                # aimed at the task closing the verifier still reaches it.
-                await asyncio.wait({task})
+        await self._stop()
+
+    async def _stop(self) -> None:
+        """Cancel the refresh loop and any fetch, then wait for them to end.
+
+        Both are cancelled and forgotten before the wait, so a close that is
+        itself cancelled still leaves nothing running and the verifier ready
+        to open again.
+        """
+        tasks = {
+            task for task in (self._task, self._inflight) if task is not None
+        }
         self._task = None
         self._inflight = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # Waits for them to unwind without taking on their outcome, so a
+            # failed fetch never fails the close, while a cancellation aimed
+            # at the task closing the verifier still reaches it.
+            await asyncio.wait(tasks)
 
     async def _keep_fresh(self, source: JWKSConfig | DiscoveryConfig) -> None:
         """Refresh once per `retry_interval` until cancelled.
@@ -1880,9 +1896,11 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
         if shrunk and keys is not None:
             # A smaller cache takes effect now rather than at the next store,
             # so turning it off stops answering from memory at once. The size
-            # is set first, so a store running alongside already sees it.
-            keys.cache.clear()
-            keys.order.clear()
+            # is set first, so a store running alongside already sees it. The
+            # cache and its order are replaced in one assignment, so a store
+            # running alongside writes to both of the old pair or both of the
+            # new one.
+            self._keys = replace(keys, cache={}, order=deque())
         if not isinstance(new_config, JWTKeysConfig):
             self._source = new_config
             self._ttl = nanoseconds(new_config.ttl)
@@ -2000,7 +2018,7 @@ def _document_config(
     """Turn a fetched JWKS document into keys, refusing what it should."""
     try:
         parsed = json.loads(document)
-    except ValueError:
+    except ValueError, RecursionError:
         msg = "jwks document is not valid JSON"
         raise SigningKeysUnavailableError(msg) from None
     if not isinstance(parsed, dict):
@@ -2064,7 +2082,7 @@ def _jwks_uri_of(document: bytes, issuer: str) -> str:
     """
     try:
         parsed = json.loads(document)
-    except ValueError:
+    except ValueError, RecursionError:
         not_json = "not valid JSON"
         raise _UnusableMetadataError(not_json) from None
     if not isinstance(parsed, dict):
