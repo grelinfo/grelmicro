@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 `tests/task/test_job_postgres.py::test_job_postgres_list_reads_only_the_jobs_it_scanned` is marked `integration`, so the unit tier runs again without Docker. It was left unmarked in [#1389](https://github.com/grelinfo/grelmicro/pull/1389), and `uv run pytest -m "not integration"` errored on its fixture setup.
+
 ## 0.45.2 - 2026-12-06
 
 ### Changed

@@ -592,6 +592,7 @@ async def test_job_postgres_list_never_shows_a_held_overdue_job_as_running(
     assert statuses == {"early": JobStatus.FAILED, "late": JobStatus.FAILED}
 
 
+@pytest.mark.integration
 async def test_job_postgres_list_reads_only_the_jobs_it_scanned(
     provider: PostgresProvider, table_name: str
 ) -> None:
