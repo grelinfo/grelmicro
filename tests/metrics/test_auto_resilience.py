@@ -377,6 +377,45 @@ async def test_shield_cache_write_emits_both_outcomes(
     assert errors[0]["error.type"] == "RuntimeError"
 
 
+async def test_shield_cache_read_on_give_up_emits_both_outcomes(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A shield cache read on give-up records success and failure."""
+    from typing import Any  # noqa: PLC0415
+
+    from grelmicro.resilience import Shield  # noqa: PLC0415
+
+    class _Cache:
+        async def get(self, _key: str) -> Any:  # noqa: ANN401
+            return "cached"
+
+        async def set(self, _key: str, _value: Any) -> None:  # noqa: ANN401
+            return None
+
+    class _BadCache(_Cache):
+        async def get(self, _key: str) -> Any:  # noqa: ANN401
+            msg = "nope"
+            raise RuntimeError(msg)
+
+    async def fn() -> str:
+        raise ValueError
+
+    good = Shield("ok", when=TimeoutError, cache=_Cache())
+    assert await good.run(fn) == "cached"
+    with pytest.raises(ValueError):  # noqa: PT011
+        await Shield("bad", when=TimeoutError, cache=_BadCache()).run(fn)
+
+    points = metrics_reader.points("grelmicro.shield.cache_reads")
+    assert sorted(
+        (
+            attrs["grelmicro.shield.name"],
+            attrs["grelmicro.outcome"],
+            attrs.get("error.type"),
+        )
+        for _, attrs in points
+    ) == [("bad", "error", "RuntimeError"), ("ok", "success", None)]
+
+
 async def test_retry_block_form_emits_a_run_ended_by_an_unretried_exception(
     metrics_reader: MetricsHarness,
 ) -> None:

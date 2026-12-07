@@ -214,6 +214,7 @@ that carried an exception, and never carries it on a success.
 | `grelmicro.bulkhead.active` | up_down_counter | `grelmicro.bulkhead.name` |
 | `grelmicro.timeout.exceeded` | counter | `grelmicro.timeout.name` |
 | `grelmicro.shield.cache_writes` | counter | `grelmicro.shield.name`, `grelmicro.outcome` |
+| `grelmicro.shield.cache_reads` | counter | `grelmicro.shield.name`, `grelmicro.outcome` |
 
 ### Cache, idempotency and outbox
 
@@ -425,6 +426,11 @@ or error rate, because neither has a caller to fail:
 - a failing shield cache write means there is no stored copy to serve when
   the primary next fails, which you would otherwise discover during the
   incident the shield exists for.
+
+A failing shield cache read on give-up counts on
+`grelmicro.shield.cache_reads` the same way. The caller sees the primary's
+error, not the cache's, so this series is where a store that stopped
+answering shows up.
 
 Both warnings name the cache key. A default key is a hash, but a `key_template=`
 or a custom `key=` function puts argument values in it, so those

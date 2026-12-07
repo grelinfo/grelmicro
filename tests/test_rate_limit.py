@@ -1800,6 +1800,37 @@ def test_a_quota_reconfigured_under_the_cost_lets_the_caller_through(
     assert response.headers["ratelimit-policy"] == '"api";q=1;w=60'
 
 
+async def test_a_quota_reconfigured_under_the_cost_is_said_once_per_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every served request must not repeat the reason with a traceback."""
+    # Arrange
+    limiter = _limiter("api", 10)
+    limiter._state = replace(
+        limiter._state, config=SlidingWindowConfig(limit=1, window=WINDOW)
+    )
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger="grelmicro.http.ratelimit"):
+        for _ in range(3):
+            await spend_one(limiter, "caller", cost=5, max_wait=0.0)
+        await spend_one(limiter, "caller", cost=3, max_wait=0.0)
+        limiter._state = replace(
+            limiter._state, config=SlidingWindowConfig(limit=2, window=WINDOW)
+        )
+        result = await spend_one(limiter, "caller", cost=5, max_wait=0.0)
+
+    # Assert
+    records = records_of(caplog, "grelmicro.http.ratelimit")
+    assert [record.args for record in records] == [
+        ("api", 5, 1),
+        ("api", 3, 1),
+        ("api", 5, 2),
+    ]
+    assert all(record.exc_info is None for record in records)
+    assert result.allowed
+
+
 @pytest.mark.parametrize("max_wait", [0.0, 1.0], ids=["acquire", "wait"])
 async def test_a_backend_value_error_is_not_read_as_a_reconfigured_quota(
     max_wait: float,
