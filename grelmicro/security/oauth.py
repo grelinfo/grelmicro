@@ -86,6 +86,7 @@ from grelmicro.security._events import logger as security_events
 from grelmicro.security.jwks import _UNENCODED, _httpx, _read_limited
 from grelmicro.security.jwt import _core, _metadata_urls, _UnusableMetadataError
 from grelmicro.security.principal import VerifiedToken
+from grelmicro.types import _InputHidingModel
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -505,7 +506,7 @@ def _thumbprint(certificate: bytes | str) -> str:
 
 
 class OAuthClientConfig(
-    BaseModel, frozen=True, extra="forbid", hide_input_in_errors=True
+    _InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
 ):
     """Where the authorization server is, who the service is, and how tokens are kept."""
 

@@ -69,6 +69,7 @@ from grelmicro.security.jwks import (
     SigningKeysUnavailableError,
     fetch_with_httpx,
 )
+from grelmicro.types import _InputHidingModel
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -166,7 +167,7 @@ A key of any other type is skipped. Configure a shared secret with
 """
 
 
-class JWTKey(BaseModel, frozen=True, hide_input_in_errors=True):
+class JWTKey(_InputHidingModel, frozen=True, hide_input_in_errors=True):
     """One verification key and the algorithm it verifies.
 
     Build one with `pem`, `secret` or `jwk`. The constructor takes the same
@@ -315,7 +316,7 @@ def _material(key: bytes | str) -> bytes:
     return key.encode() if isinstance(key, str) else key
 
 
-class JWTPolicy(BaseModel, frozen=True, hide_input_in_errors=True):
+class JWTPolicy(_InputHidingModel, frozen=True, hide_input_in_errors=True):
     """What a verifier checks, and what it remembers.
 
     Everything here is independent of where the keys came from, so a verifier

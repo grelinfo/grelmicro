@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, RedisDsn, SecretStr, ValidationError
+from pydantic import ConfigDict, RedisDsn, SecretStr, ValidationError
 from pydantic.networks import UrlConstraints
 from pydantic_core import MultiHostUrl, Url
 from pydantic_settings import (
@@ -27,7 +27,7 @@ from grelmicro.errors import (
 )
 from grelmicro.providers._base import Provider
 from grelmicro.providers._url import validate_url
-from grelmicro.types import SecretUrl
+from grelmicro.types import SecretUrl, _InputHidingModel
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -76,7 +76,7 @@ URLs.
 """
 
 
-class RedisConfig(BaseModel):
+class RedisConfig(_InputHidingModel):
     """Redis connection settings.
 
     Plain `BaseModel` (env-free). Pass to `RedisProvider.from_config(cfg)`

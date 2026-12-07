@@ -11,17 +11,20 @@ as an exception a caller is not told to catch.
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Final
 
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from pydantic import ValidationError
+from pydantic import ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 
 from grelmicro.security import (
     JWTKey,
     JWTKeysConfig,
+    JWTPolicy,
     JWTVerifier,
     TokenRejectedError,
 )
@@ -624,30 +627,235 @@ SHORT_SECRET: Final = "live-secret-below-minimum"
 """A shared secret too short for HS256, so building a key with it fails."""
 
 
+SHORT_JSON: Final = json.dumps({"algorithm": "HS256", "key": SHORT_SECRET})
+"""A key document carrying the short secret, as a settings file holds it."""
+
+VALID_SECRET: Final = "a-shared-secret-of-thirty-two-bytes!"
+"""A shared secret long enough for HS256."""
+
+
+class _StrictPolicy(JWTKeysConfig):
+    """A policy whose own validator raises a custom pydantic error."""
+
+    @field_validator("leeway")
+    @classmethod
+    def _check_leeway(cls, value: int) -> int:
+        if value > HOUR:
+            error_type = "leeway_too_long"
+            raise PydanticCustomError(
+                error_type, "leeway of {limit} seconds at most", {"limit": HOUR}
+            )
+        return value
+
+
+REFUSALS = [
+    pytest.param(
+        lambda: JWTKey(key=SHORT_SECRET, algorithm="HS256"), id="init"
+    ),
+    pytest.param(
+        lambda: JWTKey(key=SHORT_SECRET.encode(), algorithm="HS256"),
+        id="init-bytes",
+    ),
+    pytest.param(
+        lambda: JWTKey.model_validate(
+            {"algorithm": "HS256", "key": SHORT_SECRET.encode()}
+        ),
+        id="model_validate",
+    ),
+    pytest.param(
+        lambda: JWTKey.model_validate({"key": SHORT_SECRET}),
+        id="model_validate-missing-field",
+    ),
+    pytest.param(
+        lambda: JWTKey.model_validate_json(SHORT_JSON), id="model_validate_json"
+    ),
+    pytest.param(
+        lambda: JWTKey.model_validate_json(SHORT_JSON[:-1]),
+        id="model_validate_json-malformed",
+    ),
+    pytest.param(
+        lambda: JWTKey.model_validate_strings(
+            {"algorithm": "HS256", "key": SHORT_SECRET}
+        ),
+        id="model_validate_strings",
+    ),
+    pytest.param(
+        lambda: JWTKey.secret(SHORT_SECRET, algorithm="HS256"), id="secret"
+    ),
+    pytest.param(
+        lambda: JWTKey.pem(SHORT_SECRET, algorithm="HS256"),  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        id="pem",
+    ),
+    pytest.param(
+        lambda: JWTKey.jwk({"kty": "oct", "k": SHORT_SECRET, "alg": "HS256"}),
+        id="jwk",
+    ),
+    pytest.param(
+        lambda: JWTPolicy.model_validate(
+            {"keys": [{"algorithm": "HS256", "key": SHORT_SECRET}]}
+        ),
+        id="policy-model_validate",
+    ),
+    pytest.param(
+        lambda: JWTKeysConfig(
+            keys=[{"key": SHORT_SECRET, "algorithm": "HS256"}],
+            audience=AUDIENCE,
+        ),
+        id="nested-in-config",
+    ),
+    pytest.param(
+        lambda: JWTKeysConfig.model_validate(
+            {
+                "keys": [
+                    {"key": VALID_SECRET + SHORT_SECRET, "algorithm": "HS256"}
+                ]
+            }
+        ),
+        id="config-missing-audience",
+    ),
+    pytest.param(
+        lambda: JWTKeysConfig.model_validate_json(
+            json.dumps({"keys": [json.loads(SHORT_JSON)], "audience": AUDIENCE})
+        ),
+        id="config-model_validate_json",
+    ),
+    pytest.param(
+        lambda: _StrictPolicy(
+            keys=[
+                JWTKey.secret(VALID_SECRET + SHORT_SECRET, algorithm="HS256")
+            ],
+            audience=AUDIENCE,
+            leeway=2 * HOUR,
+            cache_key=SHORT_SECRET,
+        ),
+        id="subclass-custom-error",
+    ),
+]
+
+
+@pytest.mark.parametrize("build", REFUSALS)
+def test_refused_key_keeps_its_secret_out_of_the_error(
+    build: Any,  # noqa: ANN401
+) -> None:
+    """No rendering of the error carries the key material it was given."""
+    with pytest.raises(ValidationError) as caught:
+        build()
+    error = caught.value
+    for rendered in (
+        str(error),
+        repr(error),
+        repr(error.errors()),
+        error.json(),
+    ):
+        assert SHORT_SECRET not in rendered
+
+
+def test_refused_key_keeps_type_loc_and_msg() -> None:
+    """The redacted error still says what was wrong, and where."""
+    with pytest.raises(ValidationError) as caught:
+        JWTKeysConfig(
+            keys=[{"key": SHORT_SECRET, "algorithm": "HS256"}],
+            audience=AUDIENCE,
+        )
+    (error,) = caught.value.errors(include_url=False)
+    assert error["type"] == "value_error"
+    assert error["loc"] == ("keys", 0)
+    assert "RFC 7518" in error["msg"]
+    assert error["input"] == "**********"
+
+
+def test_refused_field_keeps_its_loc_and_type() -> None:
+    """A field error keeps its own location and pydantic type."""
+    with pytest.raises(ValidationError) as caught:
+        JWTKey.model_validate({"key": SHORT_SECRET})
+    (error,) = caught.value.errors(include_url=False)
+    assert error["type"] == "missing"
+    assert error["loc"] == ("algorithm",)
+    assert caught.value.title == "JWTKey"
+
+
+def test_custom_error_keeps_its_type_msg_and_context() -> None:
+    """A custom error from a subclass keeps its own type, message and context."""
+    with pytest.raises(ValidationError) as caught:
+        _StrictPolicy(
+            keys=[JWTKey.secret(VALID_SECRET, algorithm="HS256")],
+            audience=AUDIENCE,
+            leeway=2 * HOUR,
+        )
+    (error,) = caught.value.errors(include_url=False)
+    assert error["type"] == "leeway_too_long"
+    assert error["loc"] == ("leeway",)
+    assert error["msg"] == f"leeway of {HOUR} seconds at most"
+    assert error["ctx"] == {"limit": HOUR}
+
+
+def test_malformed_json_keeps_its_type() -> None:
+    """A document that is not JSON is still reported as invalid JSON."""
+    with pytest.raises(ValidationError) as caught:
+        JWTKey.model_validate_json(SHORT_JSON[:-1])
+    (error,) = caught.value.errors(include_url=False)
+    assert error["type"] == "json_invalid"
+
+
 @pytest.mark.parametrize(
     "build",
     [
         pytest.param(
-            lambda: JWTKey(key=SHORT_SECRET, algorithm="HS256"), id="key"
+            lambda: JWTKey(key=VALID_SECRET, algorithm="HS256"), id="init"
         ),
         pytest.param(
-            lambda: JWTKey.secret(SHORT_SECRET, algorithm="HS256"),
-            id="secret",
-        ),
-        pytest.param(
-            lambda: JWTKeysConfig(
-                keys=[{"key": SHORT_SECRET, "algorithm": "HS256"}],
-                audience=AUDIENCE,
+            lambda: JWTKey.model_validate(
+                {"algorithm": "HS256", "key": VALID_SECRET.encode()}
             ),
-            id="nested-in-config",
+            id="model_validate",
+        ),
+        pytest.param(
+            lambda: JWTKey.model_validate_json(
+                json.dumps({"algorithm": "HS256", "key": VALID_SECRET})
+            ),
+            id="model_validate_json",
+        ),
+        pytest.param(
+            lambda: JWTKey.model_validate_strings(
+                {"algorithm": "HS256", "key": VALID_SECRET}
+            ),
+            id="model_validate_strings",
+        ),
+        pytest.param(
+            lambda: JWTKey.secret(VALID_SECRET, algorithm="HS256"), id="secret"
         ),
     ],
 )
-def test_refused_key_keeps_its_secret_out_of_the_error(
-    build: Any,  # noqa: ANN401
-) -> None:
-    """A refused key is reported without the secret it was given."""
-    with pytest.raises(ValidationError) as caught:
-        build()
-    assert SHORT_SECRET not in str(caught.value)
-    assert SHORT_SECRET not in repr(caught.value)
+def test_valid_key_still_builds(build: Any) -> None:  # noqa: ANN401
+    """A key that fits its algorithm builds as before."""
+    key = build()
+    assert key.algorithm == "HS256"
+    assert key.key.get_secret_value() == VALID_SECRET.encode()
+
+
+def test_valid_pem_and_jwk_still_build() -> None:
+    """Asymmetric keys built from a PEM or a JWK still build."""
+    pem = JWTKey.pem(SIGNER.public_pem("RS256"), algorithm="RS256", kid="a")
+    jwk = JWTKey.jwk({"kty": "RSA", "n": "AQAB", "e": "AQAB", "kid": "b"})
+    assert (pem.format, pem.kid) == ("pem", "a")
+    assert (jwk.format, jwk.kid, jwk.algorithm) == ("jwk", "b", "RS256")
+
+
+def test_valid_config_still_builds_from_every_entry_point() -> None:
+    """A config with a nested key builds the same from data and JSON."""
+    data = {
+        "keys": [{"algorithm": "HS256", "key": VALID_SECRET}],
+        "audience": [AUDIENCE],
+    }
+    built = JWTKeysConfig.model_validate(data)
+    assert JWTKeysConfig.model_validate_json(json.dumps(data)) == built
+    assert JWTKeysConfig.model_validate(built) is built
+    assert built.keys[0].key.get_secret_value() == VALID_SECRET.encode()
+    assert built.audience == [AUDIENCE]
+
+
+def test_config_schema_still_references_the_key_definition() -> None:
+    """The JSON schema still names the key once, as a shared definition."""
+    schema = JWTKeysConfig.model_json_schema()
+    assert schema["properties"]["keys"]["items"] == {"$ref": "#/$defs/JWTKey"}
+    assert schema["$defs"]["JWTKey"]["properties"]["key"]["writeOnly"] is True

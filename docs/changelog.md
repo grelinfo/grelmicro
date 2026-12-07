@@ -15,6 +15,9 @@
 * 🐛 A Postgres job list never shows a job as `running` past its lease or `max_run`. It lists it as `failed`, as SQLite and memory do. ([#1473](https://github.com/grelinfo/grelmicro/pull/1473))
 * 🐛 A rate limit reconfigured below the cost a request spends says so once for each cost and quota, without a traceback, instead of on every request. ([#1472](https://github.com/grelinfo/grelmicro/pull/1472))
 
+### Security
+* 🔒 A configuration model that refuses a value keeps that value out of every part of its `ValidationError`, `errors()` and `json()` included, not only its text. This covers `JWTKey`, `JWTPolicy`, `MetricsConfig`, `TraceConfig`, `OAuthClientConfig`, `PostgresConfig`, `RedisConfig` and `ValkeyConfig`. ([#1482](https://github.com/grelinfo/grelmicro/pull/1482))
+
 ### Internal
 * ✅ Fourteen fixes from the 0.45.2 audit get a test that fails on 0.45.1. ([#1479](https://github.com/grelinfo/grelmicro/pull/1479))
 * 👷 The release audit fails entries left under Unreleased, a 💥 entry outside Breaking, a dirty tree, a commit that is not main and a version already tagged on GitHub. It keeps the date of a cut merged the next day, reports every check when one input is malformed, passes a new optional keyword argument, and matches a switched deprecation by its full name. ([#1477](https://github.com/grelinfo/grelmicro/pull/1477))

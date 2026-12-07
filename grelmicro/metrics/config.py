@@ -4,7 +4,6 @@ from base64 import b64encode
 from typing import Annotated, Literal, Self
 
 from pydantic import (
-    BaseModel,
     Field,
     PositiveFloat,
     SecretStr,
@@ -13,7 +12,7 @@ from pydantic import (
 from typing_extensions import Doc
 
 from grelmicro._config import any_case
-from grelmicro.types import SecretUrl
+from grelmicro.types import SecretUrl, _InputHidingModel
 
 type MetricsExporter = Literal[
     "auto", "otlp-http", "otlp-grpc", "prometheus", "console", "none"
@@ -22,7 +21,7 @@ type MetricsExporter = Literal[
 
 
 class MetricsConfig(
-    BaseModel, frozen=True, extra="forbid", hide_input_in_errors=True
+    _InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
 ):
     """Metrics Config."""
 
