@@ -123,21 +123,62 @@ def test_notes_returns_the_body_that_becomes_the_release() -> None:
     assert changelog.notes("0.40.0") == 0
 
 
-@pytest.mark.usefixtures("changelog_file")
-def test_a_cut_section_is_redated_rather_than_refused(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_cut_section_keeps_its_date_until_tagged(
+    changelog_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Crossing midnight between the cut and the merge is not a dead end.
+    """A cut that merges the next day passes without a new pull request.
 
-    `release` refused any date but today and `check` demanded today, so a
-    changelog PR that merged the day after the cut left no way forward:
-    re-running said "pick the next version", which is wrong because nothing
-    shipped. The distinction that matters is tagged, not dated.
+    Re-dating the section on the second run left the tree dirty on `main`,
+    so `just release` asked for another changelog pull request, every time
+    one merged after midnight.
     """
     monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
     assert changelog.release("0.40.0", "2026-08-17") == 0
+    cut = changelog_file.read_text(encoding="utf-8")
     assert changelog.release("0.40.0", "2026-08-18") == 0
+    assert changelog_file.read_text(encoding="utf-8") == cut
     assert changelog.check("0.40.0", "2026-08-18") == 0
+
+
+@pytest.mark.parametrize(
+    ("date", "message"),
+    [
+        ("2026-08-19", "after today"),
+        ("2026-08-15", "before the newest released section, 0.39.0"),
+        ("2026-02-31", "not a valid date"),
+    ],
+)
+def test_check_refuses_a_date_out_of_range(
+    changelog_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    date: str,
+    message: str,
+) -> None:
+    """A future date, a date before the last release or no real date fails."""
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
+    changelog_file.write_text(
+        SAMPLE.replace("## Unreleased", f"## 0.40.0 - {date}"),
+        encoding="utf-8",
+    )
+    assert changelog.check("0.40.0", "2026-08-18") == 1
+    assert message in capsys.readouterr().err
+
+
+def test_check_refuses_an_earlier_date_once_tagged(
+    changelog_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A tagged version is not cut again on a later day."""
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: True)
+    changelog_file.write_text(
+        SAMPLE.replace("## Unreleased", "## 0.40.0 - 2026-08-17"),
+        encoding="utf-8",
+    )
+    assert changelog.check("0.40.0", "2026-08-17") == 0
+    assert changelog.check("0.40.0", "2026-08-18") == 1
+    assert "0.40.0 is already tagged" in capsys.readouterr().err
 
 
 def test_a_tagged_section_is_never_rewritten(
@@ -271,7 +312,8 @@ def test_check_reports_each_way_a_section_is_not_ready(
     assert "carries no date" in capsys.readouterr().err
 
     changelog_file.write_text(
-        "# Changelog\n\n## 0.40.0 - 2020-01-01\n\n* ✨ Stale.\n",
+        "# Changelog\n\n## 0.40.0 - 2020-01-01\n\n* ✨ Stale.\n\n"
+        "## 0.39.0 - 2020-02-01\n\n* ✨ Older.\n",
         encoding="utf-8",
     )
     assert changelog.check("0.40.0", TODAY) == 1

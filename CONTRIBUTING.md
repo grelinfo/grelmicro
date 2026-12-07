@@ -503,7 +503,8 @@ just release-check 0.33.1
 
 It refuses unless the working tree is clean and `HEAD` is `origin/main`,
 because anything else is not what would be tagged. It then checks that
-`docs/changelog.md` has a section for the version dated today, runs the
+`docs/changelog.md` has a section for the version, dated today or, while
+the version is untagged, any day since the last release. It runs the
 full test tier, builds the docs with `--strict`, runs the tests on every
 other Python in the release matrix, and smoke-tests the demo stack. Use
 `just release-check-fast` to skip the matrix and the demo tier while
@@ -526,7 +527,9 @@ changes a name. It fails on a deprecation due at this version, and on a
 changed default that switches less than 4 weeks after the release that
 first warned about it. It fails a Python floor raised in a patch or above
 the newest supported Python minus two. It also needs a green nightly on
-`main` and a green dry run of `release.yml` at `HEAD`. It ends with READY
+`main` and a green dry run of `release.yml` at `HEAD`. It fails a tree with
+uncommitted changes, a `HEAD` that is not `main` on GitHub, and a version
+that is already tagged or not above the newest release. It ends with READY
 or NOT READY.
 
 ### Cutting a release
@@ -558,11 +561,12 @@ git checkout main && git pull
 ```
 
 Run `just release 0.40.0` again from `main`. This time it reaches the
-preflight, and on success prints:
+preflight, and on success prints the tag command. It targets the full hash
+of the commit the preflight checked, never a branch that can move:
 
 ```bash
 just release-notes 0.40.0 > /tmp/notes-0.40.0.md
-gh release create 0.40.0 --target main \
+gh release create 0.40.0 --target <full commit hash> \
     --title 0.40.0 --notes-file /tmp/notes-0.40.0.md --latest=false
 ```
 
