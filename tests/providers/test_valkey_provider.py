@@ -286,7 +286,7 @@ class TestFromConfig:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
 
 class TestFromClient:

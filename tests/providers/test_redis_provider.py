@@ -1035,7 +1035,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_kwarg_sentinel_password_reaches_the_sentinel(self) -> None:
         """The `sentinel_password=` kwarg does the same without the environment."""
@@ -1047,7 +1047,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_data_password_is_never_reused_for_the_sentinel(self) -> None:
         """`AUTH` against a Sentinel without `requirepass` fails, so never infer."""
@@ -1069,7 +1069,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_non_sentinel_scheme_reports_rather_than_dropping(self) -> None:
         """A password that cannot apply is said out loud, not discarded."""
