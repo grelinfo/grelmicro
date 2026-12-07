@@ -307,9 +307,6 @@ def _litestar_route(
     handler = litestar_route_handler(scope)
     if handler is None:
         return None
-    if getattr(handler, "is_mount", False):
-        mount = litestar_mount(scope["litestar_app"], handler)
-        return mount.rstrip("/") + "/{path}"
     outer = _litestar_app(app)
     if (
         entered is not None
@@ -323,6 +320,9 @@ def _litestar_route(
         return _mounted_template(
             outer, scope, entered.get("root_path", ""), entered["path"]
         )
+    if getattr(handler, "is_mount", False):
+        mount = litestar_mount(scope["litestar_app"], handler)
+        return mount.rstrip("/") + "/{path}"
     template = scope.get("path_template")
     return template if isinstance(template, str) else None
 

@@ -333,6 +333,49 @@ async def test_route_template_starlette_over_nested_litestar_mounts_returns_ever
     assert seen == ["/api/v1/items/{item_id}", "/api/items/{item_id}"]
 
 
+@pytest.mark.parametrize("top", ["starlette", "litestar"])
+async def test_route_template_asgi_mount_in_nested_litestar_mounts_returns_every_mount(
+    top: str,
+) -> None:
+    """An ASGI app a nested Litestar app mounts reads as `{path}` under every mount."""
+    # Arrange
+    seen: Seen = []
+
+    @litestar_asgi("/files", is_mount=True, copy_scope=False)
+    async def files(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await PlainTextResponse("file")(scope, receive, send)
+
+    inner = Litestar([files], logging_config=None)
+
+    @litestar_asgi("/v1", is_mount=True, copy_scope=False)
+    async def v1(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await inner(scope, receive, send)
+
+    middle = Litestar([v1], logging_config=None)
+    app: Any
+    if top == "starlette":
+        app = Starlette(routes=[Mount("/api", app=cast("Any", middle))])
+        app.add_middleware(Recorder, seen=seen)
+    else:
+
+        @litestar_asgi("/api", is_mount=True, copy_scope=False)
+        async def api(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+            await middle(scope, receive, send)
+
+        app = Litestar(
+            [api],
+            middleware=[DefineMiddleware(cast("Any", Recorder), seen=seen)],
+            logging_config=None,
+        )
+    micro = Grelmicro()
+    micro.install(app)
+    # Act
+    responses = await drive(micro, app, "/api/v1/files/a.txt", "/api/v1/files")
+    # Assert
+    assert [response.status_code for response in responses] == [OK, OK]
+    assert seen == ["/api/v1/files/{path}", "/api/v1/files/{path}"]
+
+
 @pytest.mark.parametrize(
     "mounted",
     [
@@ -734,6 +777,6 @@ def test_mounts_crossed_falls_back_to_the_first_mount(
     scope_root: str, path: str, inner: str, expected: str
 ) -> None:
     """The crossed mounts read as the first mount when the paths do not line up."""
-    scope = cast("Scope", {"root_path": scope_root, "path": inner})
+    scope = cast("Scope", {"root_path": scope_root})
 
-    assert _mounts_crossed(scope, "", path, "/api") == expected
+    assert _mounts_crossed(scope, "", path, "/api", inner) == expected
