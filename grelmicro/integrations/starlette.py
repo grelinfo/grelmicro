@@ -291,15 +291,35 @@ def _route_reader(app: Starlette) -> RouteReader:
     return route
 
 
-def _litestar_route(scope: Scope) -> str | None:
+def _litestar_route(
+    scope: Scope,
+    app: Any,  # noqa: ANN401
+    entered: Scope | None,
+) -> str | None:
     """Return the route a Litestar app mounted under this one matched.
 
-    A mount of an ASGI app inside it reads as `{path}` under that mount.
-    `None` when the request did not reach a Litestar app that routed it.
+    A route of a Litestar app mounted in the mounted Litestar app `app`
+    reads after the mounts the request went through in between, matched
+    in `entered`, the scope under the mount. A mount of an ASGI app
+    inside it reads as `{path}` under that mount. `None` when the request
+    did not reach a Litestar app that routed it.
     """
     handler = litestar_route_handler(scope)
     if handler is None:
         return None
+    outer = _litestar_app(app)
+    if (
+        entered is not None
+        and outer is not None
+        and outer is not scope["litestar_app"]
+    ):
+        from grelmicro.integrations.litestar import (  # noqa: PLC0415
+            _mounted_template,
+        )
+
+        return _mounted_template(
+            outer, scope, entered.get("root_path", ""), entered["path"]
+        )
     if getattr(handler, "is_mount", False):
         mount = litestar_mount(scope["litestar_app"], handler)
         return mount.rstrip("/") + "/{path}"
@@ -314,12 +334,7 @@ def _litestar_reached(app: Any, scope: Scope) -> str | None:  # noqa: ANN401
     request. `None` when the mount holds no Litestar app, when what wraps
     it loops back on itself, or when no route of it matches the path.
     """
-    seen: set[int] = set()
-    while app is not None and not hasattr(app, "asgi_router"):
-        if id(app) in seen:
-            return None
-        seen.add(id(app))
-        app = getattr(app, "app", None)
+    app = _litestar_app(app)
     if app is None:
         return None
     from grelmicro.integrations.litestar import (  # noqa: PLC0415
@@ -329,6 +344,21 @@ def _litestar_reached(app: Any, scope: Scope) -> str | None:  # noqa: ANN401
     return _reached_template(
         app, scope.get("root_path", ""), scope["path"], scope.get("method")
     )
+
+
+def _litestar_app(app: Any) -> Any | None:  # noqa: ANN401
+    """Return the Litestar app `app` is, read through any middleware wrapping it.
+
+    `None` when it holds no Litestar app, or when what wraps it loops back
+    on itself.
+    """
+    seen: set[int] = set()
+    while app is not None and not hasattr(app, "asgi_router"):
+        if id(app) in seen:
+            return None
+        seen.add(id(app))
+        app = getattr(app, "app", None)
+    return app
 
 
 def install_error_responses(
