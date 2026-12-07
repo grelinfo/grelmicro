@@ -10,6 +10,7 @@ from loguru import logger as loguru_logger
 from grelmicro import _config, _environment
 from grelmicro.clock import VirtualClock
 from grelmicro.log import _queue as log_queue
+from tests import _open_stores
 
 pytest_plugins = ["tests._redis_cluster", "tests._redis_sentinel"]
 """The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures."""
@@ -58,6 +59,34 @@ def _declare_test_environment() -> Generator[None]:
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setenv("GREL_ENVIRONMENT", "test")
         yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _track_idempotency_stores() -> Generator[None]:
+    """Record every Postgres idempotency store a test opens."""
+    with _open_stores.track_opens():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_idempotency_store_left_open(
+    request: pytest.FixtureRequest,
+) -> Generator[None]:
+    """Fail a test that leaves a Postgres idempotency store open.
+
+    The store's cleanup task would stay on the shared event loop and stall
+    a later test that advances a `VirtualClock`. A store a wider fixture
+    opened is set up before this one, so it is not counted.
+    """
+    with _open_stores.watching():
+        yield
+    left = _open_stores.left_open()
+    if left:
+        _open_stores.stop_cleanup(left)
+        pytest.fail(
+            f"{request.node.nodeid} left {len(left)} Postgres idempotency "
+            "store(s) open. Close every store a test opens."
+        )
 
 
 @pytest.fixture(autouse=True)

@@ -269,8 +269,11 @@ class TestConstruction:
         """Closing the component hands the store what ended it."""
         # Arrange
         component = _component(_provider(mock_pool()).idempotency_backend())
-        closing = AsyncMock()
-        monkeypatch.setattr(component.backend, "__aexit__", closing)
+        store = component.backend
+        assert isinstance(store, PostgresIdempotencyAdapter)
+        close = store.__aexit__
+        closing = AsyncMock(side_effect=close)
+        monkeypatch.setattr(store, "__aexit__", closing)
         try:
             raise ValueError("down")  # noqa: EM101, TRY301
         except ValueError as raised:
