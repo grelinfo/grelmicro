@@ -42,7 +42,12 @@ from grelmicro._async import (
     run_in_thread,
 )
 from grelmicro._duration import check_duration
-from grelmicro._key_checks import KeyFunction, check_key_choice
+from grelmicro._key_checks import (
+    KeyFunction,
+    check_key_choice,
+    check_template_fields,
+    template_fields,
+)
 from grelmicro._wrapping import refuse_registered
 from grelmicro.cache._key import make_cache_key
 from grelmicro.cache._stampede import (
@@ -347,6 +352,28 @@ def _private_cache(
     )
 
 
+def _check_templates(
+    func: Callable[..., Any], key_template: str | None, tags: Sequence[str]
+) -> None:
+    """Refuse a key or tag template that no call of `func` can render.
+
+    A key template with no opening brace is the key as written. Every tag
+    is rendered.
+
+    Raises:
+        ValueError: If a template cannot be read, reads a positional
+            field, or names a parameter `func` does not take.
+    """
+    templates = [("@cached tag template", tag) for tag in tags]
+    if key_template is not None and "{" in key_template:
+        templates.insert(0, ("@cached key template", key_template))
+    for what, template in templates:
+        fields = template_fields(template, what)
+        if fields:
+            parameters = inspect.signature(func).parameters
+            check_template_fields(template, fields, parameters, func, what)
+
+
 def _takes_self(func: Callable[..., Any]) -> bool:
     """Return whether `func` receives an instance as its first argument.
 
@@ -577,6 +604,9 @@ def cached(  # noqa: PLR0913, C901
             ``key_template`` are given, if the decorated function is a
             sync generator, or if the ``ttl=`` form decorates a sync
             function.
+        ValueError: If ``key_template`` or a tag template cannot be
+            read, reads a positional field, or names a parameter the
+            decorated function does not take.
         SettingsValidationError: If ``lock`` is not a backend scope or
             ``None``, if ``lock`` reaches past the process with ``ttl=``,
             if ``early`` is outside ``[0, 1)``, or if ``ttl`` or
@@ -657,6 +687,7 @@ def cached(  # noqa: PLR0913, C901
                 "functools.lru_cache for pure sync memoization."
             )
             raise TypeError(msg)
+        _check_templates(func, key_template, tags)
         fold = _declared_fold(func, scope)
         tag_spec = _TagSpec(tags, inspect.signature(func) if tags else None)
         resolved_key_function = key

@@ -23,12 +23,16 @@ from grelmicro._wrapping import (
 from grelmicro.metrics._naming import callable_name
 from grelmicro.resilience import (
     Bulkhead,
+    CircuitBreaker,
     MemoryRateLimiterAdapter,
     RateLimiter,
     Shield,
     Stack,
     Timeout,
     shield,
+)
+from grelmicro.resilience.circuitbreaker.memory import (
+    MemoryCircuitBreakerAdapter,
 )
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -265,3 +269,87 @@ async def test_shield_run_still_takes_a_generator_marked_as_a_coroutine() -> (
     sh = Shield.api("sh", when=TimeoutError)
 
     assert await sh.run(marked_coroutine) is None  # ty: ignore[invalid-argument-type]
+
+
+def _breaker() -> CircuitBreaker:
+    """Return a circuit breaker on a memory backend."""
+    return CircuitBreaker("cb", backend=MemoryCircuitBreakerAdapter())
+
+
+_ASYNC_GENERATORS = [
+    entry
+    for entry in _generators()
+    if entry[0].startswith(("async", "partial-of-async"))
+]
+"""Every spelling of an async generator function."""
+
+
+@pytest.mark.parametrize(
+    "wrap", ["decorator", "_wrap", "keyed"], ids=["decorator", "_wrap", "keyed"]
+)
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    _ASYNC_GENERATORS,
+    ids=[kind for kind, _ in _ASYNC_GENERATORS],
+)
+def test_circuit_breaker_refuses_an_async_generator(
+    wrap: str, kind: str, target: Callable[..., Any]
+) -> None:
+    """Every call would fail, so the breaker refuses it when decorating."""
+    breaker = _breaker()
+    apply = {
+        "decorator": breaker,
+        "_wrap": breaker._wrap,
+        "keyed": breaker.keyed("tenant"),
+    }[wrap]
+    by = (
+        "CircuitBreaker 'cb:tenant'"
+        if wrap == "keyed"
+        else "CircuitBreaker 'cb'"
+    )
+
+    with pytest.raises(TypeError) as caught:
+        apply(target)
+
+    assert str(caught.value) == generator_message(target, by)
+    assert kind
+
+
+async def test_circuit_breaker_still_wraps_a_sync_generator() -> None:
+    """A sync generator runs from a worker thread today, so it is still taken."""
+    backend = MemoryCircuitBreakerAdapter()
+    breaker = CircuitBreaker("cb", backend=backend)
+    wrapped = breaker(sync_gen)
+
+    async with backend:
+        assert await asyncio.to_thread(lambda: list(wrapped())) == [1]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [coroutine_function, AsyncClient(), marked_coroutine],
+    ids=["coroutine-function", "async-callable-object", "marked-coroutine"],
+)
+async def test_circuit_breaker_still_wraps_an_async_function(
+    target: Callable[..., Any],
+) -> None:
+    """A coroutine function, however spelled, runs under the breaker."""
+    backend = MemoryCircuitBreakerAdapter()
+    breaker = CircuitBreaker("cb", backend=backend)
+    wrapped = breaker(target)
+
+    async with backend:
+        await wrapped()
+
+    assert breaker.metrics().total_success_count == 1
+
+
+def test_only_an_async_generator_is_detected_without_sync() -> None:
+    """`sync=False` leaves a sync generator alone."""
+    assert is_generator(async_gen, sync=False)
+    assert is_generator(AsyncGenClient(), sync=False)
+    assert is_generator(functools.partial(async_gen), sync=False)
+    assert not is_generator(sync_gen, sync=False)
+    assert not is_generator(SyncGenClient(), sync=False)
+    assert not is_generator(functools.partial(SyncGenClient()), sync=False)
+    refuse_generator(sync_gen, "CircuitBreaker 'cb'", sync=False)
