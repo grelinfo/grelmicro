@@ -14,7 +14,6 @@ import pytest
 from pydantic import BaseModel, ValidationError, create_model
 
 from grelmicro._config import _build_settings_cls, resolve_config_from_mapping
-from grelmicro._hidden_input import HIDDEN_INPUT
 from grelmicro.errors import SettingsValidationError
 from grelmicro.metrics.config import MetricsConfig
 from grelmicro.providers.postgres import PostgresConfig, PostgresProvider
@@ -22,6 +21,7 @@ from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.providers.valkey import ValkeyConfig, ValkeyProvider
 from grelmicro.security.oauth import OAuthClientConfig
 from grelmicro.trace.config import TraceConfig
+from grelmicro.types import _HIDDEN_INPUT
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -141,7 +141,7 @@ def test_refused_config_keeps_type_loc_msg_and_ctx(
     assert error["loc"] == ()
     assert "set together" in error["msg"]
     assert isinstance(error["ctx"]["error"], ValueError)
-    assert error["input"] == HIDDEN_INPUT
+    assert error["input"] == _HIDDEN_INPUT
     assert caught.value.title == model.__name__
 
 

@@ -12,8 +12,7 @@ from pydantic import (
 from typing_extensions import Doc
 
 from grelmicro._config import any_case
-from grelmicro._hidden_input import InputHidingModel
-from grelmicro.types import SecretUrl
+from grelmicro.types import SecretUrl, _InputHidingModel
 
 type MetricsExporter = Literal[
     "auto", "otlp-http", "otlp-grpc", "prometheus", "console", "none"
@@ -22,7 +21,7 @@ type MetricsExporter = Literal[
 
 
 class MetricsConfig(
-    InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
+    _InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
 ):
     """Metrics Config."""
 

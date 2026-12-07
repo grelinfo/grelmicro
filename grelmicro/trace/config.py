@@ -12,8 +12,7 @@ from pydantic import (
 from typing_extensions import Doc
 
 from grelmicro._config import any_case
-from grelmicro._hidden_input import InputHidingModel
-from grelmicro.types import SecretUrl
+from grelmicro.types import SecretUrl, _InputHidingModel
 
 type TraceExporter = Literal[
     "auto", "otlp-http", "otlp-grpc", "console", "none"
@@ -30,7 +29,7 @@ type TraceSampler = Literal[
 
 
 class TraceConfig(
-    InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
+    _InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
 ):
     """Trace Config."""
 

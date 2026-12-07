@@ -20,7 +20,6 @@ from typing_extensions import Doc
 
 from grelmicro._config import refuse_link_shaped_port, settings_sources
 from grelmicro._diagnostics import SENTINEL_PASSWORD, diagnostic
-from grelmicro._hidden_input import InputHidingModel
 from grelmicro._redact import redact_url
 from grelmicro.errors import (
     SentinelPasswordWarning,
@@ -28,7 +27,7 @@ from grelmicro.errors import (
 )
 from grelmicro.providers._base import Provider
 from grelmicro.providers._url import validate_url
-from grelmicro.types import SecretUrl
+from grelmicro.types import SecretUrl, _InputHidingModel
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -77,7 +76,7 @@ URLs.
 """
 
 
-class RedisConfig(InputHidingModel):
+class RedisConfig(_InputHidingModel):
     """Redis connection settings.
 
     Plain `BaseModel` (env-free). Pass to `RedisProvider.from_config(cfg)`

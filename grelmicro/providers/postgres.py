@@ -24,7 +24,6 @@ from grelmicro._config import (
     refuse_link_shaped_port,
     settings_sources,
 )
-from grelmicro._hidden_input import InputHidingModel
 from grelmicro._redact import redact_url
 from grelmicro._unset import CallSite, DefaultTableName
 from grelmicro.errors import OutOfContextError, SettingsValidationError
@@ -32,7 +31,7 @@ from grelmicro.providers._base import Provider
 from grelmicro.providers._sqlalchemy import EnginePool, validate_engine
 from grelmicro.providers._table_names import resolve_table_names
 from grelmicro.providers._url import validate_url
-from grelmicro.types import SecretUrl, TableNames
+from grelmicro.types import SecretUrl, TableNames, _InputHidingModel
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -63,7 +62,7 @@ __all__ = [
 ]
 
 
-class PostgresConfig(InputHidingModel):
+class PostgresConfig(_InputHidingModel):
     """Postgres connection settings.
 
     Plain `BaseModel` (env-free). Pass to `PostgresProvider.from_config(cfg)`
