@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from grelmicro import _deprecation
 from grelmicro._deprecation import FutureChange, Moved, Removal, Rename
 from tools import changelog, release_audit
 from tools.release_audit import GitHubError
@@ -592,6 +593,14 @@ MAIN = "/git/ref/heads/main"
 TAGS = ["0.43.0", "0.43.1", "core-0.1.0"]
 
 
+REMOTE_TAGS = "/tags"
+
+
+def _tags(*names: str) -> list[dict[str, str]]:
+    """Return a GitHub tags page holding `names`."""
+    return [{"name": name} for name in names]
+
+
 def _main_at(sha: str) -> dict[str, dict[str, str]]:
     """Return the GitHub answer for `main` pointing at `sha`."""
     return {"object": {"sha": sha}}
@@ -600,7 +609,11 @@ def _main_at(sha: str) -> dict[str, dict[str, str]]:
 def test_commit_check_passes_a_clean_main_head_and_a_new_version() -> None:
     """A clean tree at main's commit, for a version above every tag, passes."""
     check = release_audit.commit_check(
-        "0.43.2", SHA, "", _fetch({MAIN: _main_at(SHA)}), TAGS
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        TAGS,
     )
     assert check.status == "PASS"
 
@@ -611,7 +624,7 @@ def test_commit_check_fails_a_dirty_tree() -> None:
         "0.43.2",
         SHA,
         " M docs/changelog.md\n?? notes.md\n",
-        _fetch({MAIN: _main_at(SHA)}),
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
         TAGS,
     )
     assert check.failures == [
@@ -625,7 +638,11 @@ def test_commit_check_fails_a_dirty_tree() -> None:
 def test_commit_check_fails_a_head_that_is_not_main() -> None:
     """A branch commit with its own green dry run is still not main."""
     check = release_audit.commit_check(
-        "0.43.2", SHA, "", _fetch({MAIN: _main_at("b" * 40)}), TAGS
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: _main_at("b" * 40), REMOTE_TAGS: _tags(*TAGS)}),
+        TAGS,
     )
     assert check.failures == [
         f"`HEAD` is `{SHA[:8]}`, but `main` is `{'b' * 8}` on GitHub"
@@ -638,7 +655,11 @@ def test_commit_check_fails_a_head_that_is_not_main() -> None:
 def test_commit_check_fails_when_main_cannot_be_read(answer: object) -> None:
     """An unknown main never reads as a match."""
     check = release_audit.commit_check(
-        "0.43.2", SHA, "", _fetch({MAIN: answer}), TAGS
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: answer, REMOTE_TAGS: _tags(*TAGS)}),
+        TAGS,
     )
     assert check.status == "FAIL"
     assert "could not read `main`" in check.failures[0]
@@ -656,7 +677,11 @@ def test_commit_check_fails_a_version_that_will_not_be_tagged(
 ) -> None:
     """A tagged version or one below the newest release cannot be cut."""
     check = release_audit.commit_check(
-        version, SHA, "", _fetch({MAIN: _main_at(SHA)}), TAGS
+        version,
+        SHA,
+        "",
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        TAGS,
     )
     assert check.failures == [message]
 
@@ -764,6 +789,7 @@ def _audit(
             NIGHTLY: _runs("success"),
             DRY_RUN: _runs("success"),
             MAIN: _main_at(SHA),
+            REMOTE_TAGS: _tags("0.45.1", RELEASED),
         }
     )
     code = release_audit.audit(AUDITED, fetch)
@@ -1021,3 +1047,143 @@ def test_keyed_names_each_entry_by_its_constant() -> None:
         "GATE": GATE,
         "Removal OldEnum": ENUM,
     }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "* 💥 `Worker.start_all` is removed.",
+        "* 💥 `Pool.Worker.start` is removed.",
+        "* 💥 `Worker.start.later` is removed.",
+    ],
+)
+def test_has_breaking_line_ignores_a_longer_name(line: str) -> None:
+    """A name that only contains the retired one does not count."""
+    entry = Removal(old="Worker.start", use="`run`", removed_in="0.45.0")
+    assert not release_audit.has_breaking_line(entry, [line])
+
+
+def test_has_breaking_line_ignores_a_longer_setting() -> None:
+    """`aggregate=None` is not `gate=None`, and `gate=leader2` is not `gate=leader`."""
+    assert not release_audit.has_breaking_line(
+        GATE, ["* 💥 Pass `aggregate=None` or `gate=leader2`."]
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "* 💥 `Worker.start` is removed.",
+        "* 💥 Worker.start is removed.",
+        "* 💥 Removed Worker.start, use `run`.",
+    ],
+)
+def test_has_breaking_line_finds_the_name_before_punctuation(line: str) -> None:
+    """The full name counts at the end of a sentence or a code span."""
+    entry = Removal(old="Worker.start", use="`run`", removed_in="0.45.0")
+    assert release_audit.has_breaking_line(entry, [line])
+
+
+def test_has_breaking_line_matches_a_setting_ending_in_a_symbol() -> None:
+    """A setting such as `checks=` counts when a value follows it."""
+    entry = Rename(old="auto_health=", new="checks=", removed_in="0.45.0")
+    assert release_audit.has_breaking_line(
+        entry, ["* 💥 `auto_health=True` is removed."]
+    )
+
+
+def test_commit_check_reads_the_tags_on_github() -> None:
+    """A clone with no tags still fails a version GitHub already tagged."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags("0.43.1", "0.43.2")}),
+        [],
+    )
+    assert "0.43.2 is already tagged" in check.failures
+
+
+@pytest.mark.parametrize(
+    "answer", [GitHubError("HTTP 500"), {"name": "0.43.1"}, [{"tag": "x"}]]
+)
+def test_commit_check_fails_when_the_tags_cannot_be_read(
+    answer: object,
+) -> None:
+    """Unknown tags never read as untagged."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: answer}),
+        TAGS,
+    )
+    assert check.status == "FAIL"
+    assert "could not read the tags on GitHub" in check.failures[0]
+
+
+def test_commit_check_fails_stale_local_tags() -> None:
+    """A local baseline older than GitHub's last release compares the wrong tag."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags("0.43.0", "0.43.1")}),
+        ["0.43.0"],
+    )
+    assert check.failures == [
+        (
+            "the local tags end at 0.43.0, but the last release on GitHub "
+            "is 0.43.1. Run `git fetch --tags`."
+        )
+    ]
+
+
+def test_remote_tags_reads_every_page() -> None:
+    """A full page asks for the next one, and a short page ends the list."""
+    full = _tags(*(f"core-0.{n}.0" for n in range(100)))
+    pages = {"1": full, "2": _tags("0.43.1")}
+
+    def fetch(path: str) -> Any:  # noqa: ANN401
+        return pages[path.rsplit("page=", 1)[1]]
+
+    assert release_audit._remote_tags(fetch)[-1] == "0.43.1"
+    with pytest.raises(GitHubError, match="more than"):
+        release_audit._remote_tags(lambda _path: full)
+
+
+def test_unchanged_entry_loaded_from_a_tag_is_not_reworded() -> None:
+    """The tag's file runs as its own module, so its classes are new ones."""
+    source = (release_audit.ROOT / release_audit.DEPRECATION).read_text(
+        encoding="utf-8"
+    )
+    previous = release_audit._load_pending(source)
+    assert previous is not None
+    current = release_audit.keyed(_deprecation.PENDING, vars(_deprecation))
+    assert release_audit.revised(previous, current) == []
+
+
+def test_audit_reports_an_unreadable_changelog_as_one_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A changelog that is not UTF-8 fails its check, and the rest run."""
+    path = tmp_path / "changelog.md"
+    path.write_bytes(b"# Changelog\n\n## 0.45.3 - \xff\n")
+    monkeypatch.setattr(changelog, "CHANGELOG", path)
+    _audit_git(monkeypatch, {})
+    fetch = _fetch(
+        {
+            NIGHTLY: _runs("success"),
+            DRY_RUN: _runs("success"),
+            MAIN: _main_at(SHA),
+            REMOTE_TAGS: _tags("0.45.1", RELEASED),
+        }
+    )
+    code = release_audit.audit(AUDITED, fetch)
+    report = capsys.readouterr().out
+    assert code == 1
+    assert len(_statuses(report)) == CHECKS + 1
+    assert "## 1. Version and changelog\n\n**FAIL**" in report
+    assert "could not read `docs/changelog.md`" in report

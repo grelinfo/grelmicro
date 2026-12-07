@@ -40,6 +40,7 @@ Run via `just release-audit <version>`.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import http.client
 import io
@@ -51,6 +52,7 @@ import tomllib
 import types
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -64,7 +66,7 @@ if str(ROOT) not in sys.path:
 from tools import changelog  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator
 
     from grelmicro._deprecation import FutureChange, Moved, Removal, Rename
 
@@ -625,6 +627,26 @@ def switched(old: Mapping[str, Entry], new: Mapping[str, Entry]) -> list[Entry]:
     return [entry for key, entry in old.items() if key not in new]
 
 
+def _described(entry: Entry) -> tuple[object, ...]:
+    """Return the type name and the descriptive fields of `entry`.
+
+    A warning class is left out, and so is the class identity, since an
+    entry loaded from a tag's file belongs to classes of its own.
+    """
+    values = [
+        (item.name, getattr(entry, item.name))
+        for item in dataclasses.fields(entry)
+    ]
+    return (
+        type(entry).__name__,
+        *(
+            (name, dict(value) if isinstance(value, Mapping) else value)
+            for name, value in values
+            if not isinstance(value, type)
+        ),
+    )
+
+
 def revised(old: Mapping[str, Entry], new: Mapping[str, Entry]) -> list[str]:
     """Return a line for each entry kept in `new` with new text or release."""
     lines: list[str] = []
@@ -635,7 +657,7 @@ def revised(old: Mapping[str, Entry], new: Mapping[str, Entry]) -> list[str]:
                 f"- `{key}`: moved from {entry_release(was)} to "
                 f"{entry_release(now)}."
             )
-        elif was != now:
+        elif _described(was) != _described(now):
             lines.append(f"- `{key}`: reworded.")
     return sorted(lines)
 
@@ -655,10 +677,24 @@ def _needles(entry: Entry) -> set[str]:
     return {needle for needle in found if needle}
 
 
+def _whole(needle: str) -> re.Pattern[str]:
+    """Return a pattern that finds `needle` as a whole name or setting.
+
+    An edge that is a name character may not continue into a longer name,
+    such as `gate=None` inside `aggregate=None` or `Worker.start` inside
+    `Worker.start_all` or `Pool.Worker.start`.
+    """
+    before = r"(?<![\w.])" if re.match(r"\w", needle) else ""
+    after = r"(?!\w|\.\w)" if re.search(r"\w$", needle) else ""
+    return re.compile(before + re.escape(needle) + after)
+
+
 def has_breaking_line(entry: Entry, breaking: Iterable[str]) -> bool:
     """Return whether any Breaking line names what `entry` retires."""
-    needles = _needles(entry)
-    return any(needle in line for line in breaking for needle in needles)
+    patterns = [_whole(needle) for needle in _needles(entry)]
+    return any(
+        pattern.search(line) for line in breaking for pattern in patterns
+    )
 
 
 def window_failures(
@@ -975,18 +1011,41 @@ def _main_sha(fetch: Callable[[str], Any]) -> str:
     return sha
 
 
+TAG_PAGES = 20
+"""How many pages of 100 tags the audit reads from GitHub at most."""
+
+
+def _remote_tags(fetch: Callable[[str], Any]) -> list[str]:
+    """Return every tag name on GitHub, page by page."""
+    names: list[str] = []
+    for page in range(1, TAG_PAGES + 1):
+        answer = fetch(f"/tags?per_page=100&page={page}")
+        if not isinstance(answer, list) or not all(
+            isinstance(tag, dict) and isinstance(tag.get("name"), str)
+            for tag in answer
+        ):
+            msg = "the answer holds no tag list"
+            raise GitHubError(msg)
+        names += [tag["name"] for tag in answer]
+        if len(answer) < 100:  # noqa: PLR2004
+            return names
+    msg = f"more than {TAG_PAGES * 100} tags"
+    raise GitHubError(msg)
+
+
 def commit_check(
     version: str,
     sha: str,
     status: str,
     fetch: Callable[[str], Any],
-    tags: Iterable[str],
+    local: Iterable[str],
 ) -> Check:
     """Check that `HEAD` is what the tag would hold.
 
-    `status` is the output of `git status --porcelain`. The tree must be
-    clean, `HEAD` must be `main` on GitHub, and `version` must be untagged
-    and above every release tag.
+    `status` is the output of `git status --porcelain`, and `local` the
+    local tags. The tree must be clean, `HEAD` must be `main` on GitHub,
+    `version` must be untagged and above every release tag on GitHub, and
+    the local tags must reach the last release on GitHub.
     """
     check = Check("6. Commit and tag")
     check.lines.append(f"- `HEAD` is `{sha}`.")
@@ -1006,6 +1065,17 @@ def commit_check(
             check.fail(
                 f"`HEAD` is `{sha[:8]}`, but `main` is `{main[:8]}` on GitHub"
             )
+    try:
+        tags = _remote_tags(fetch)
+    except GitHubError as error:
+        check.fail(f"could not read the tags on GitHub: {error}")
+        return check
+    remote, here = last_release(version, tags), last_release(version, local)
+    if remote != here:
+        check.fail(
+            f"the local tags end at {here}, but the last release on GitHub "
+            f"is {remote}. Run `git fetch --tags`."
+        )
     released = [(parsed, tag) for tag in tags if (parsed := parse_version(tag))]
     target = parse_version(version)
     if version in {tag for _, tag in released}:
@@ -1121,7 +1191,10 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
     from tests.test_public_api import build_public_api  # noqa: PLC0415
 
     today = dt.datetime.now(tz=dt.UTC).date().isoformat()
-    text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    try:
+        text, unread = changelog.CHANGELOG.read_text(encoding="utf-8"), None
+    except (OSError, ValueError) as error:
+        text, unread = "", f"could not read `docs/changelog.md`: {error}"
     tags = _git("tag", "--list").stdout.split()
     last = last_release(version, tags)
     sha = _git("rev-parse", "HEAD").stdout.strip()
@@ -1140,11 +1213,15 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
             len(breaking),
         )
 
+    def changes() -> Check:
+        if unread is None:
+            return changelog_check(version, last, text, today)
+        check = Check("1. Version and changelog")
+        check.fail(unread)
+        return check
+
     checks = [
-        guarded(
-            "1. Version and changelog",
-            lambda: changelog_check(version, last, text, today),
-        ),
+        guarded("1. Version and changelog", changes),
         guarded("2. Public API diff", api),
         guarded(
             "3. Deprecations",
