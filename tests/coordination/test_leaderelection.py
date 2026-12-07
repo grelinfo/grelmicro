@@ -148,6 +148,48 @@ def test_leader_election_config_defaults() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "key",
+    ["deployment/region", "pod name", "", "x" * 64],
+    ids=["slash", "space", "empty", "too-long"],
+)
+def test_a_metadata_key_kubernetes_cannot_store_warns_at_build(
+    backend: LeaderElectionBackend,
+    caplog: pytest.LogCaptureFixture,
+    key: str,
+) -> None:
+    """A metadata key no backend rule accepts warns when the election is built.
+
+    Every key becomes the `grelmicro.io/<key>` annotation on Kubernetes, so
+    a key that cannot be one is reported once at build, not on every
+    acquire.
+    """
+    # Arrange
+    caplog.set_level("WARNING", logger="grelmicro.leader_election")
+
+    # Act
+    LeaderElection(LEADER_NAME, backend=backend, metadata={key: "value"})
+
+    # Assert
+    assert len(caplog.messages) == 1
+    assert repr(key) in caplog.messages[0]
+
+
+def test_a_metadata_key_kubernetes_can_store_builds_silently(
+    backend: LeaderElectionBackend,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A key every backend can store builds without a warning."""
+    # Arrange
+    caplog.set_level("WARNING", logger="grelmicro.leader_election")
+
+    # Act
+    LeaderElection(LEADER_NAME, backend=backend, metadata={"region": "eu-1"})
+
+    # Assert
+    assert not caplog.messages
+
+
 def test_leader_election_config_validation_errors() -> None:
     """Test leader election Config Errors."""
     # Arrange

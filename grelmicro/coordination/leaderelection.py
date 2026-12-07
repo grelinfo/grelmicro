@@ -1,6 +1,7 @@
 """Leader Election."""
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from logging import getLogger
@@ -46,6 +47,20 @@ from grelmicro.metrics import _emit
 logger = getLogger("grelmicro.leader_election")
 
 
+_METADATA_KEY_MAX_LENGTH = 63
+"""The longest metadata key, from the Kubernetes annotation name segment."""
+
+_METADATA_KEY_PATTERN = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+)
+"""A metadata key every backend can store.
+
+Each key lands in the `grelmicro.io/<key>` annotation of the Kubernetes
+Lease, whose name segment takes letters, digits, ``.``, ``_`` and ``-``
+between an alphanumeric start and end.
+"""
+
+
 _NO_BACKEND: Final = (
     "LeaderElection({name!r}) resolved no backend.",
     (
@@ -57,6 +72,38 @@ _NO_BACKEND: Final = (
 
 The lead names the miss, and the fix is given when no app is bound.
 """
+
+
+def _is_storable_metadata_key(key: str) -> bool:
+    """Whether every backend can store `key` as the name of a record."""
+    return (
+        len(key) <= _METADATA_KEY_MAX_LENGTH
+        and _METADATA_KEY_PATTERN.fullmatch(key) is not None
+    )
+
+
+def _check_metadata_keys(name: str, metadata: Mapping[str, str] | None) -> None:
+    """Warn about metadata keys the Kubernetes backend cannot store.
+
+    Every key becomes the `grelmicro.io/<key>` annotation of the Lease, so a
+    key that is no annotation name fails on Kubernetes only, on every
+    acquire. The warning says so once, when the election is built; the other
+    backends keep any key. Per the release policy it warns now and raises in
+    the next major.
+    """
+    for key in metadata or {}:
+        if _is_storable_metadata_key(key):
+            continue
+        logger.warning(
+            "Leader Election %s metadata key %r is not a name every backend "
+            "can store: at most %d characters of letters, digits, '.', '_' "
+            "and '-', starting and ending with a letter or digit. Other "
+            "backends keep it, but Kubernetes will refuse the lease on "
+            "every acquire.",
+            name,
+            key,
+            _METADATA_KEY_MAX_LENGTH,
+        )
 
 
 class LeaderElectionConfig(BaseLockConfig):
@@ -318,6 +365,11 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
                 Free-form key/value pairs stored on the lease while this worker
                 leads, for observability (pod name, version, region). Other
                 workers read them via `LeaderElection.record`.
+
+                Keys are at most 63 characters of letters, digits, `.`, `_`
+                and `-`, starting and ending with a letter or digit, because
+                the Kubernetes backend stores each as a `grelmicro.io/<key>`
+                annotation. Any other key warns when the election is built.
                 """,
             ),
         ] = None,
@@ -388,7 +440,11 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             Doc(
                 """
                 Free-form key/value pairs stored on the lease while this worker
-                leads, for observability.
+                leads, for observability. Keys are at most 63 characters of
+                letters, digits, `.`, `_` and `-`, starting and ending with a
+                letter or digit, because the Kubernetes backend stores each as
+                a `grelmicro.io/<key>` annotation. Any other key warns when
+                the election is built.
                 """,
             ),
         ] = None,
@@ -407,6 +463,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
     ) -> None:
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
+        _check_metadata_keys(name, metadata)
         self._name = name
         self._config = config
         self._metadata: dict[str, str] = dict(metadata or {})

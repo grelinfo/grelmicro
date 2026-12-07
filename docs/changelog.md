@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 `LeaderElection(metadata=...)` warns when it is built about a key the Kubernetes backend cannot store, such as `deployment/region`, `pod name`, an empty key or one over 63 characters. Before, the API server refused the lease on every acquire with no hint at the cause. ([#1484](https://github.com/grelinfo/grelmicro/pull/1484))
+
 ## 0.45.3 - 2026-12-07
 
 ### Added
