@@ -592,6 +592,154 @@ async def test_job_postgres_list_never_shows_a_held_overdue_job_as_running(
     assert statuses == {"early": JobStatus.FAILED, "late": JobStatus.FAILED}
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [None, JobStatus.FAILED])
+async def test_job_postgres_list_ends_a_job_that_came_due_after_its_catch_up(
+    provider: PostgresProvider,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    status: JobStatus | None,
+) -> None:
+    """A job another move left past its lease after the catch-up lists `failed`.
+
+    The list ends it in a second catch-up, as the other stores do.
+    """
+    async with provider.job_backend(table_name=table_name) as backend:
+        # Arrange
+        await backend.submit(**_submit_args("j", owner="alice"))
+        catch_up_owner = backend._catch_up_owner
+        moved = False
+
+        async def catch_up_then_move(*args: Any) -> Any:  # noqa: ANN401
+            nonlocal moved
+            caught_up = await catch_up_owner(*args)
+            if not moved:
+                moved = True
+                await provider.client.execute(
+                    f"UPDATE {table_name} SET status = 'running', "  # noqa: S608
+                    "runner = 'r', started_at = clock_timestamp(), "
+                    "due_at = clock_timestamp() - interval '1 second', "
+                    "run_by = clock_timestamp() + interval '1 hour' "
+                    "WHERE id = 'j';"
+                )
+            return caught_up
+
+        monkeypatch.setattr(backend, "_catch_up_owner", catch_up_then_move)
+
+        # Act
+        listed = await backend.list(
+            name=NAME, owner="alice", status=status, limit=10, after=None
+        )
+
+    # Assert
+    assert [record.status for record in listed.records] == [JobStatus.FAILED]
+    assert listed.records[0].error == "Job lost"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [None, JobStatus.FAILED])
+async def test_job_postgres_list_ends_a_job_that_came_due_during_its_read(
+    provider: PostgresProvider,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    status: JobStatus | None,
+) -> None:
+    """A job claimed after the catch-up and past `max_run` at the read lists `failed`."""
+    async with provider.job_backend(table_name=table_name) as backend:
+        # Arrange
+        await backend.submit(**_submit_args("j", owner="alice"))
+        catch_up_owner = backend._catch_up_owner
+        moved = False
+
+        async def catch_up_then_claim(*args: Any) -> Any:  # noqa: ANN401
+            nonlocal moved
+            caught_up = await catch_up_owner(*args)
+            if not moved:
+                moved = True
+                await provider.client.execute(
+                    f"UPDATE {table_name} SET status = 'running', "  # noqa: S608
+                    "runner = 'r', started_at = clock_timestamp(), "
+                    "due_at = run.at, run_by = run.at "
+                    "FROM (SELECT clock_timestamp() + interval '50 ms' AS at) "
+                    "AS run WHERE id = 'j';"
+                )
+                await asyncio.sleep(0.2)
+            return caught_up
+
+        monkeypatch.setattr(backend, "_catch_up_owner", catch_up_then_claim)
+
+        # Act
+        listed = await backend.list(
+            name=NAME, owner="alice", status=status, limit=10, after=None
+        )
+
+    # Assert
+    assert [record.status for record in listed.records] == [JobStatus.FAILED]
+    assert listed.records[0].error == "Job not finished in time"
+
+
+@pytest.mark.integration
+async def test_job_postgres_list_retry_frees_its_locks_for_a_held_job(
+    provider: PostgresProvider,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A list that reads its page again first lets go of the name it trimmed.
+
+    A move that holds a job of the page and waits for that name goes on,
+    and neither call fails.
+    """
+    async with provider.job_backend(table_name=table_name) as backend:
+        # Arrange
+        owned = {"owner": "alice", "max_kept_failed": 10}
+        await backend.submit(
+            **_submit_args(
+                "ended", lease=timedelta(milliseconds=50), start_as="r", **owned
+            )
+        )
+        await backend.submit(**_submit_args("held", **owned))
+        await asyncio.sleep(0.2)
+        trim = backend._trim
+        moves: list[asyncio.Task[None]] = []
+
+        async def hold_and_wait_for_the_name() -> None:
+            async with provider.client.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    f"SELECT 1 FROM {table_name} WHERE id = 'held' FOR UPDATE;"  # noqa: S608
+                )
+                held.set()
+                await conn.execute(backend._sql["lock_name"], NAME)
+
+        async def trim_then_hold(*args: Any) -> None:  # noqa: ANN401
+            await trim(*args)
+            if not moves:
+                await provider.client.execute(
+                    f"UPDATE {table_name} SET status = 'running', "  # noqa: S608
+                    "runner = 'r', started_at = clock_timestamp(), "
+                    "due_at = clock_timestamp() - interval '1 second', "
+                    "run_by = clock_timestamp() + interval '1 hour' "
+                    "WHERE id = 'held';"
+                )
+                moves.append(asyncio.create_task(hold_and_wait_for_the_name()))
+                await held.wait()
+                await asyncio.sleep(0.2)
+
+        held = asyncio.Event()
+        monkeypatch.setattr(backend, "_trim", trim_then_hold)
+
+        # Act
+        listed = await backend.list(
+            name=NAME, owner="alice", status=None, limit=10, after=None
+        )
+        await moves[0]
+
+    # Assert
+    assert {record.id: record.status for record in listed.records} == {
+        "ended": JobStatus.FAILED,
+        "held": JobStatus.FAILED,
+    }
+
+
 async def test_job_postgres_list_reads_only_the_jobs_it_scanned(
     provider: PostgresProvider, table_name: str
 ) -> None:
