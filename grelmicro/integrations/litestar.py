@@ -21,7 +21,7 @@ from litestar.utils.path import normalize_path
 from typing_extensions import Doc
 
 from grelmicro._asgi import GrelmicroMiddleware
-from grelmicro._component import authenticates, observes
+from grelmicro._component import authenticates, innermost, observes
 from grelmicro._diagnostics import MIDDLEWARE_PLACEMENT, diagnostic
 from grelmicro._environment import _PACKAGE_DIR
 from grelmicro._paths import RouteReading
@@ -55,6 +55,9 @@ if TYPE_CHECKING:
         current_token,
     )
     from grelmicro.integrations._litestar_errors import error_response
+    from grelmicro.integrations._litestar_transaction import (
+        transaction_connection,
+    )
 
     Scope = MutableMapping[str, Any]
     Message = MutableMapping[str, Any]
@@ -73,6 +76,7 @@ __all__ = [
     "install_route_gate",
     "is_bound",
     "route_declarations",
+    "transaction_connection",
 ]
 
 _LAZY: dict[str, str] = {
@@ -80,6 +84,7 @@ _LAZY: dict[str, str] = {
     "Authenticated": "grelmicro.integrations._litestar_auth",
     "current_token": "grelmicro.integrations._litestar_auth",
     "error_response": "grelmicro.integrations._litestar_errors",
+    "transaction_connection": "grelmicro.integrations._litestar_transaction",
 }
 """The submodule each public name loads from."""
 
@@ -189,6 +194,7 @@ def install(
     _warn_if_metadata_unrouted(app, micro)
 
     async def _open_micro() -> None:
+        _check_request_transactions(app, micro.components)
         await micro.__aenter__()
 
     async def _close_micro() -> None:
@@ -198,6 +204,14 @@ def install(
     app.on_startup.append(_open_micro)
     app.on_shutdown.append(_close_micro)
     app.after_exception.append(cast("Any", _mark_unhandled))
+    if any(innermost(component) for component in micro.components):
+        from grelmicro.http._transaction import (  # noqa: PLC0415
+            mark_raised,
+        )
+
+        # Every exception Litestar renders passes here first, so a request
+        # whose transaction it belongs to rolls back.
+        app.after_exception.append(cast("Any", mark_raised))
 
     if not ambient:
         micro._on_ambient_disabled()  # noqa: SLF001
@@ -508,6 +522,27 @@ def _caught_on_purpose(exc: Exception, handlers: Mapping[Any, Any]) -> bool:
     return False
 
 
+def _check_request_transactions(
+    app: Litestar, components: Sequence[Any]
+) -> None:
+    """Refuse the handlers a request transaction cannot hold.
+
+    `micro.install(app)` calls it, and so does the app's startup, for a
+    handler added after `install`. It reads the handlers only when a
+    component runs requests in a transaction.
+
+    Raises:
+        RuntimeError: Naming the route and the fix.
+    """
+    if not any(innermost(component) for component in components):
+        return
+    from grelmicro.integrations._litestar_gate import (  # noqa: PLC0415
+        check_request_transactions,
+    )
+
+    check_request_transactions(app, components)
+
+
 def install_middleware(
     app: Annotated[
         Litestar,
@@ -549,7 +584,11 @@ def install_middleware(
     # registration order holds among the rest.
     _refuse_flood(app, components)
     ordered = sorted(
-        components, key=lambda component: not authenticates(component)
+        components,
+        key=lambda component: (
+            not authenticates(component),
+            innermost(component),
+        ),
     )
     for component in ordered:
         _answer_for(app, component)

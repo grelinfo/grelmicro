@@ -1618,12 +1618,30 @@ class Grelmicro:
                 wire_middleware(app, middleware)
         self._report_undeclared_routes(app, integration)
         self._install_route_gate(app, integration, errors)
+        self._check_request_transactions(app, integration)
         endpoints = getattr(integration, "health_endpoints", None)
         if endpoints is not None:
             self._health_readers.append(_HealthReader.of(app, endpoints))
         # Marked once the wiring holds, so a retry after a failure wires.
         marks, key = self._install_marks(app)
         marks.add(key)
+
+    def _check_request_transactions(
+        self, app: object, integration: Integration
+    ) -> None:
+        """Refuse the routes a request transaction cannot hold.
+
+        A component that runs requests in a transaction refuses what it
+        cannot hold. The integration checks again when the app starts, for
+        a route added after `install`. Feature-detected, like the other
+        hooks.
+
+        Raises:
+            RuntimeError: Naming the route and the fix.
+        """
+        check = getattr(integration, "_check_request_transactions", None)
+        if check is not None:
+            check(app, self.components)
 
     def _install_route_gate(
         self,

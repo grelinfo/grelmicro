@@ -89,6 +89,8 @@ client that honours the header without reading the body.
 | `IdempotencyWaitTimeoutError` | 409 | [`idempotency-in-flight`](#idempotency-in-flight) | `retry_after` |
 | a missing or malformed `Idempotency-Key` | 400 | [`idempotency-key-invalid`](#idempotency-key-invalid) | nothing |
 | a body over `max_body_size` | 413 | [`request-body-too-large`](#request-body-too-large) | nothing |
+| `TransactionUnavailableError` | 503 | [`transaction-unavailable`](#transaction-unavailable) | `retry_after` |
+| a request transaction that rolled back on its own | 500, or 503 | [`transaction-failed`](#transaction-failed) | `retry_after` with 503 |
 | `PreconditionFailedError` | 412 | [`precondition-failed`](#precondition-failed) | nothing |
 | `PreconditionRequiredError` | 428 | [`precondition-required`](#precondition-required) | nothing |
 | a request that failed validation | the framework's | [`validation-failed`](#validation-failed) | `errors` |
@@ -461,6 +463,21 @@ fresh key the service can carry, such as a UUID.
 
 `413`. `IdempotencyMiddleware` fingerprints the request body and this one is
 over `max_body_size`.
+
+### Transaction unavailable { #transaction-unavailable }
+
+`503`. `IdempotentRequests` with a Postgres source runs the request in a
+transaction, and no pool connection came free within `pool_timeout`. Nothing
+the request sent was run. Retry after the delay in `retry_after`.
+
+### Transaction failed { #transaction-failed }
+
+`500`. The request ran in a transaction that grelmicro rolled back on its own,
+so nothing it did was kept: the commit failed, the response could not be
+stored, or the route returned without finishing its response. A commit that
+failed on a serialization failure or a deadlock answers `503` with
+`retry_after` instead, since a retry clears it. See [Idempotency
+Middleware](idempotency.md#in-the-requests-transaction).
 
 ### Precondition failed { #precondition-failed }
 

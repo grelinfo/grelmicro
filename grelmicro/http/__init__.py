@@ -57,6 +57,8 @@ if _typing.TYPE_CHECKING:
         IdempotentRequests,
         IdempotentRequestsConfig,
         StoredResponse,
+        caller_scoped,
+        route_scoped,
     )
     from grelmicro.http._problem import (
         ERROR_DOCS_BASE,
@@ -82,6 +84,7 @@ if _typing.TYPE_CHECKING:
         PreconditionError,
         PreconditionFailedError,
         PreconditionRequiredError,
+        TransactionUnavailableError,
     )
 
 __all__ = [
@@ -115,10 +118,13 @@ __all__ = [
     "RouteDeclaration",
     "StoredResponse",
     "TMFError",
+    "TransactionUnavailableError",
+    "caller_scoped",
     "check_freshness",
     "check_precondition",
     "etag_of",
     "merge_headers",
+    "route_scoped",
     "route_template",
     "send_error",
 ]
@@ -154,10 +160,13 @@ _LAZY: dict[str, str] = {
     "RouteDeclaration": "grelmicro.http._routes",
     "StoredResponse": "grelmicro.http._idempotency",
     "TMFError": "grelmicro.http._tmf",
+    "TransactionUnavailableError": "grelmicro.http.errors",
+    "caller_scoped": "grelmicro.http._idempotency",
     "check_freshness": "grelmicro.http._conditional",
     "check_precondition": "grelmicro.http._conditional",
     "etag_of": "grelmicro.http._conditional",
     "merge_headers": "grelmicro.http._component",
+    "route_scoped": "grelmicro.http._idempotency",
     "route_template": "grelmicro.http._route",
     "send_error": "grelmicro.http._component",
 }

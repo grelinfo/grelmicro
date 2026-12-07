@@ -8,6 +8,7 @@ router.
 
 from __future__ import annotations
 
+import sys
 import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from typing_extensions import Doc
 
 from grelmicro._app import AmbientBindingError
 from grelmicro._asgi import GrelmicroMiddleware
-from grelmicro._component import authenticates, observes
+from grelmicro._component import authenticates, innermost, observes
 from grelmicro._paths import RouteReading
 from grelmicro.health._served import HealthEndpoint, health_endpoints_in
 from grelmicro.integrations._floor import STARLETTE_FLOOR, require
@@ -49,6 +50,9 @@ if TYPE_CHECKING:
         current_token,
     )
     from grelmicro.integrations._starlette_errors import error_response
+    from grelmicro.integrations._starlette_transaction import (
+        transaction_connection,
+    )
 
     Scope = MutableMapping[str, Any]
     Message = MutableMapping[str, Any]
@@ -66,12 +70,14 @@ __all__ = [
     "install_route_gate",
     "is_bound",
     "route_declarations",
+    "transaction_connection",
 ]
 
 _LAZY: dict[str, str] = {
     "Authenticated": "grelmicro.integrations._starlette_auth",
     "current_token": "grelmicro.integrations._starlette_auth",
     "error_response": "grelmicro.integrations._starlette_errors",
+    "transaction_connection": "grelmicro.integrations._starlette_transaction",
 }
 """The submodule each public name loads from."""
 
@@ -164,6 +170,7 @@ def _wire(app: Starlette, micro: Grelmicro, *, ambient: bool) -> None:
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncGenerator[Any]:
         _check_binding_outermost(app)
+        _check_request_transactions(app, micro.components)
         async with previous(app) as state, micro:
             yield state
 
@@ -497,7 +504,10 @@ def install_middleware(
             authenticates(component),
         )
         for component, (middleware, options) in (
-            (component, component.asgi_middleware()) for component in components
+            (component, component.asgi_middleware())
+            # One that runs innermost goes last, whatever order it was
+            # registered in, so every other layer answers before it.
+            for component in sorted(components, key=innermost)
         )
         # One is enough. An app that added it by hand placed it where it
         # wanted, and a second would store, tag and answer twice.
@@ -540,6 +550,34 @@ def install_middleware(
             )
 
             answer_for(app, handled())
+
+
+_ACCESSOR_MODULE: Final = "grelmicro.integrations._fastapi_transaction"
+"""The module of `TransactionConnection`, loaded once an endpoint can use it."""
+
+
+def _check_request_transactions(
+    app: Starlette, components: Sequence[Any]
+) -> None:
+    """Refuse the routes a request transaction cannot hold.
+
+    `micro.install(app)` calls it, and so does the lifespan when the app
+    starts, for a route added after `install`. It reads the routes only
+    when a component runs requests in a transaction, or an endpoint can
+    take `TransactionConnection`.
+
+    Raises:
+        RuntimeError: Naming the route and the fix.
+    """
+    if not any(innermost(component) for component in components) and (
+        _ACCESSOR_MODULE not in sys.modules
+    ):
+        return
+    from grelmicro.integrations._route_gate import (  # noqa: PLC0415
+        check_request_transactions,
+    )
+
+    check_request_transactions(app, components)
 
 
 def install_route_gate(

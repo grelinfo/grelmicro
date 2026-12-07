@@ -230,6 +230,7 @@ class PostgresIdempotencyAdapter:
         self._sweep_sql = self._SQL_SWEEP.format(table_name=table_name)
         self._janitor_task: asyncio.Task[None] | None = None
         self._open = False
+        self._opens = 0
 
     @property
     def provider(self) -> PostgresProvider:
@@ -282,7 +283,13 @@ class PostgresIdempotencyAdapter:
         """Open the provider when owned, create the tables, start the cleanup.
 
         A failing schema setup closes the provider again when owned.
+        Opening a store that is already open counts one more owner and
+        changes nothing else, so one cleanup runs however many components
+        share the store. It closes when the last owner closes it.
         """
+        if self._opens:
+            self._opens += 1
+            return self
         if self._owns_provider:
             await self._provider.__aenter__()
         if self._auto_migrate:
@@ -296,6 +303,7 @@ class PostgresIdempotencyAdapter:
                 raise
         self._janitor_task = asyncio.create_task(self._janitor_loop())
         self._open = True
+        self._opens = 1
         return self
 
     async def __aexit__(
@@ -304,7 +312,15 @@ class PostgresIdempotencyAdapter:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Stop the cleanup and close the provider when owned."""
+        """Stop the cleanup and close the provider when owned.
+
+        Closing one of several owners only counts it off. The last one to
+        close stops the cleanup.
+        """
+        if self._opens > 1:
+            self._opens -= 1
+            return
+        self._opens = 0
         self._open = False
         if self._janitor_task is not None:  # pragma: no branch
             self._janitor_task.cancel()
@@ -352,6 +368,13 @@ class PostgresIdempotencyAdapter:
             )
             raise IdempotencyHandleError(msg)
         conn = cast("asyncpg.Connection", handle)
+        if id(conn) in _CLAIMED:
+            msg = (
+                "within cannot claim a key on the connection of a request "
+                "IdempotentRequests already claimed a key for. One request "
+                "claims one key, so two never wait on each other's lock."
+            )
+            raise IdempotencyStateError(msg)
         self._check_transaction(conn)
         return conn
 
@@ -519,6 +542,19 @@ class PostgresIdempotencyAdapter:
             )
             raise IdempotencyStateError(msg)
 
+    async def _peek(
+        self, conn: asyncpg.Connection, name: str, key: str
+    ) -> tuple[str | None, bytes] | None:
+        """Return the fingerprint and response of a live record, or None.
+
+        A plain read that takes no lock. A missing, pending or expired
+        record returns None.
+        """
+        row = await conn.fetchrow(self._read_sql, name, key)
+        if row is None or row["pending"] is not None or row["expired"]:
+            return None
+        return row["fingerprint"], row["response"]
+
     async def _sweep(self) -> int:
         """Delete expired stored records in batches. Returns the count deleted.
 
@@ -551,6 +587,24 @@ class PostgresIdempotencyAdapter:
                 logger.warning(
                     "Idempotency cleanup sweep failed", exc_info=True
                 )
+
+
+_CLAIMED: set[int] = set()
+"""Connections a request claimed a key on, by identity, until released.
+
+`within` and `run_within` refuse such a connection, so a request never
+holds two advisory locks.
+"""
+
+
+def mark_claimed(conn: object) -> None:
+    """Mark `conn` as holding the claim of its request."""
+    _CLAIMED.add(id(conn))
+
+
+def unmark_claimed(conn: object) -> None:
+    """Forget the mark on `conn`, once its transaction ended."""
+    _CLAIMED.discard(id(conn))
 
 
 def _check_fingerprint(

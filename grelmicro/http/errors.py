@@ -1,6 +1,6 @@
 """HTTP Errors."""
 
-from grelmicro.errors import GrelmicroError
+from grelmicro.errors import AdmissionError, GrelmicroError
 
 
 class OpsServerError(GrelmicroError):
@@ -76,3 +76,24 @@ class PreconditionRequiredError(PreconditionError):
             "This request must be conditional. Send an If-Match header "
             "carrying the entity tag of the version you are updating."
         )
+
+
+class TransactionUnavailableError(AdmissionError):
+    """Raised when a request's transaction cannot take a connection in time.
+
+    `IdempotentRequests` with a Postgres source runs each covered request in
+    a transaction on a pooled connection. When no connection comes free
+    within `pool_timeout` seconds, the request is answered `503` with a
+    `Retry-After` header, and nothing it did is kept.
+
+    `retry_after` is the delay the response tells the client to wait.
+    """
+
+    def __init__(self, timeout: float, retry_after: float = 1.0) -> None:
+        """Initialize the error with the wait that ran out."""
+        super().__init__(
+            f"No database connection came free within {timeout}s for this "
+            f"request's transaction. Retry after {retry_after}s."
+        )
+        self.timeout = timeout
+        self.retry_after = retry_after

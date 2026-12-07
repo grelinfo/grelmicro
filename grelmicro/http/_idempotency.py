@@ -12,6 +12,7 @@ import base64
 import hashlib
 import logging
 import re
+import sys
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from typing import (
@@ -24,9 +25,17 @@ from typing import (
     cast,
 )
 
-from pydantic import BaseModel, NonNegativeFloat, PositiveInt, StrictStr
+from pydantic import (
+    BaseModel,
+    NonNegativeFloat,
+    PositiveFloat,
+    PositiveInt,
+    StrictStr,
+)
 from typing_extensions import Doc
 
+from grelmicro._caller import is_authenticated, subject_of
+from grelmicro._component import instantiate_if_class
 from grelmicro._config import (
     Live,
     Reconfigurable,
@@ -35,7 +44,7 @@ from grelmicro._config import (
     resolve_config,
 )
 from grelmicro._deprecation import default_fingerprint_body
-from grelmicro._environment import Binding, label, unrecorded
+from grelmicro._environment import Binding, label, required_scope, unrecorded
 from grelmicro._guards import is_instance, type_name
 from grelmicro._key_checks import check_key_function
 from grelmicro._paths import (
@@ -56,7 +65,7 @@ from grelmicro.errors import (
     SettingsValidationError,
     _AmbientMissError,
 )
-from grelmicro.http._component import ErrorResponses, send_error
+from grelmicro.http._component import ErrorResponses
 from grelmicro.http._gate import (
     DECLARATION_KEY,
     AnswersAtRoute,
@@ -72,7 +81,6 @@ from grelmicro.http._kinds import (
     IDEMPOTENCY_KEY_REUSED,
     REQUEST_BODY_TOO_LARGE,
     Kind,
-    Occurrence,
 )
 from grelmicro.http._openapi import (
     add_error_schema,
@@ -82,7 +90,10 @@ from grelmicro.http._openapi import (
     operations_of,
 )
 from grelmicro.http._routes import RouteDeclaration, runs_checks
+from grelmicro.http._transaction import answer
+from grelmicro.http._transaction_checks import Reach
 from grelmicro.http._unhandled import UNHANDLED_KEY, Unhandled
+from grelmicro.http.errors import TransactionUnavailableError
 from grelmicro.idempotency import Idempotency, Operation
 from grelmicro.idempotency.errors import (
     IdempotencyConflictError,
@@ -104,6 +115,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from grelmicro.cache import TTLCache
+    from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
+    from grelmicro.providers.postgres import PostgresProvider
     from grelmicro.types import BackendScope
 
     Message = MutableMapping[str, Any]
@@ -459,6 +472,20 @@ class IdempotentRequestsConfig(BaseModel, frozen=True, extra="forbid"):
         PositiveInt,
         Doc("Largest body held in memory, in bytes."),
     ] = 1024 * 1024
+    max_response_size: Annotated[
+        PositiveInt | None,
+        Doc(
+            "Largest response held in memory, in bytes. `None` is the same "
+            "as `max_body_size`."
+        ),
+    ] = None
+    pool_timeout: Annotated[
+        PositiveFloat,
+        Doc(
+            "Seconds a request waits for a pool connection before `503`. "
+            "Read only with a Postgres source."
+        ),
+    ] = 5.0
     max_wait: Annotated[
         NonNegativeFloat,
         Doc(
@@ -700,6 +727,14 @@ class IdempotencyMiddleware:
                 "with `413`."
             ),
         ] = 1024 * 1024,
+        max_response_size: Annotated[
+            int | None,
+            Doc(
+                "Largest response held in memory, in bytes. A larger "
+                "response is sent to the client and not stored. `None` is "
+                "the same as `max_body_size`."
+            ),
+        ] = None,
         max_wait: Annotated[
             float,
             Doc(
@@ -784,6 +819,7 @@ class IdempotencyMiddleware:
             methods=tuple(methods),
             require_key=require_key,
             max_body_size=max_body_size,
+            max_response_size=max_response_size,
             max_wait=max_wait,
             include=as_patterns(include, name="include"),
             exclude=as_patterns(exclude, name="exclude"),
@@ -975,7 +1011,7 @@ class IdempotencyMiddleware:
             else:
                 capture = _ResponseCapture(
                     send,
-                    config.max_body_size,
+                    config.max_response_size or config.max_body_size,
                     self._skip,
                     state.replay_header,
                     scope,
@@ -1092,6 +1128,67 @@ def _default_storage_key(
     )
     material = "|".join(fields).encode("ascii")
     return f"{_DEFAULT_KEY_VERSION}:{hashlib.sha256(material).hexdigest()}"
+
+
+def route_scoped(scope: Scope, key: str) -> str:
+    """Key a request by its route and the client's key.
+
+    Pass it as `key=` to `IdempotentRequests` with a Postgres source. The
+    stored key folds in the authority, the scheme, the root path, the
+    method, the route, the query string and the client's key, so two
+    routes never share a record. Two callers who send the same key to one
+    route share it, so use it on routes that take no credential, and
+    `caller_scoped` on the others.
+    """
+    return _default_storage_key(scope, key)
+
+
+def caller_scoped(scope: Scope, key: str) -> str:
+    """Key a request by its route, its caller and the client's key.
+
+    `route_scoped` plus the caller `AuthenticatedRequests` verified, read
+    as its issuer and subject together. Two callers who send the same key
+    never share a record. A request with no verified caller, on a route
+    that takes no credential, is keyed as `route_scoped` keys it.
+
+    Raises:
+        IdempotencyKeyFunctionError: If the caller is authenticated and
+            names no subject, so it cannot be told from another caller.
+    """
+    route = _default_storage_key(scope, key)
+    caller = scope.get("user")
+    if not is_authenticated(caller):
+        return route
+    subject = subject_of(caller)
+    if subject is None:
+        msg = (
+            "caller_scoped found an authenticated caller with no subject, so "
+            "it cannot keep this caller apart from another. Authenticate "
+            "callers with a subject, or pass a key= function of your own."
+        )
+        raise IdempotencyKeyFunctionError(msg)
+    issuer = getattr(caller, "issuer", None)
+    material = "|".join(
+        (
+            route,
+            _encoded_key_field(
+                "issuer", issuer if isinstance(issuer, str) else None
+            ),
+            _encoded_key_field("subject", subject),
+        )
+    ).encode("ascii")
+    return (
+        f"{_DEFAULT_KEY_VERSION}:caller:{hashlib.sha256(material).hexdigest()}"
+    )
+
+
+_READY_KEYS: frozenset[object] = frozenset({route_scoped, caller_scoped})
+"""The key functions grelmicro ships, whose keys need no check."""
+
+
+def _trusted_key(built: object, client_key: str) -> str:  # noqa: ARG001
+    """Return the key one of grelmicro's key functions built, as it is."""
+    return cast("str", built)
 
 
 _UNRESOLVED_TOKEN = re.compile(r"(?:^|[^0-9A-Za-z_])None(?:$|[^0-9A-Za-z_])")
@@ -1447,27 +1544,7 @@ async def _refuse(
     schema publishes for these responses is what the wire returns. An app
     that registered none gets RFC 9457, which an error body always needs.
     """
-    errors = _registered_errors(scope)
-    rendered = errors._render_occurrence(  # noqa: SLF001
-        Occurrence(
-            kind,
-            detail=detail,
-            extensions=(
-                {} if retry_after is None else {"retry_after": retry_after}
-            ),
-        ),
-        instance=scope["path"],
-    )
-    await send_error(send, rendered)
-
-
-def _registered_errors(scope: Scope) -> ErrorResponses:
-    """Return the app's `ErrorResponses`, or the default when none is set."""
-    app = scope.get("app")
-    registered = getattr(
-        getattr(app, "state", None), "grelmicro_error_responses", None
-    )
-    return registered if registered is not None else ErrorResponses()
+    await answer(send, scope, kind, detail, retry_after=retry_after)
 
 
 class IdempotentRequests(
@@ -1502,6 +1579,16 @@ class IdempotentRequests(
 
     A framework that serves no HTTP, such as FastStream, ignores it.
 
+    Pass a Postgres source first, such as a `PostgresProvider`, and every
+    covered request runs in one transaction that holds the endpoint's writes
+    and the stored response, committed before the first byte is sent. The
+    endpoint takes the transaction's connection with `TransactionConnection`
+    on FastAPI, or `transaction_connection(request)` on Litestar and
+    Starlette. A returned response below `500` commits and replays. A raise,
+    or a returned `5xx`, rolls back and is forgotten. `key=` is required
+    with a source: pass `route_scoped`, `caller_scoped`, or a function of
+    your own.
+
     Read more in the [Idempotency Middleware](../http/idempotency.md)
     docs.
     """
@@ -1535,6 +1622,23 @@ class IdempotentRequests(
 
     def __init__(  # noqa: PLR0913
         self,
+        source: Annotated[
+            PostgresProvider
+            | type[PostgresProvider]
+            | PostgresIdempotencyAdapter
+            | None,
+            Doc(
+                """
+                Where the records live. `None` stores responses in the
+                registered `Cache`. A `PostgresProvider`, its class, or a
+                `PostgresIdempotencyAdapter` runs each covered request in
+                a transaction on that database, and stores the response in
+                the same transaction. A provider builds its own store with
+                `idempotency_backend()`. An adapter shares a store already
+                built.
+                """
+            ),
+        ] = None,
         *,
         ttl: Annotated[
             int | timedelta | None,
@@ -1558,13 +1662,13 @@ class IdempotentRequests(
             TTLCache[Any] | None,
             Doc(
                 "The `TTLCache` responses are stored in. Defaults to the "
-                "registered `Cache` component."
+                "registered `Cache` component. Refused with a source."
             ),
         ] = None,
         requires: Annotated[
             BackendScope | None,
             Doc(
-                "The smallest scope the cache backend must reach: "
+                "The smallest scope the cache backend, or the source, must reach: "
                 '`"process"`, `"host"` or `"cluster"`. Defaults to '
                 '`"cluster"`, so a retry finds the stored response on '
                 "whichever replica it lands. Checked when the app opens, "
@@ -1594,14 +1698,15 @@ class IdempotentRequests(
             Doc(
                 "Build the stored key from the ASGI scope and the client "
                 "key. **Set this in any multi-tenant app**, folding in the "
-                "caller identity."
+                "caller identity. Required with a source: pass "
+                "`route_scoped`, `caller_scoped`, or a function of your own."
             ),
         ] = None,
         skip: Annotated[
             Callable[[StoredResponse], bool] | None,
             Doc(
                 "Predicate receiving the response. Return `True` to not "
-                "store it."
+                "store it. Refused with a source."
             ),
         ] = None,
         require_key: Annotated[
@@ -1618,18 +1723,36 @@ class IdempotentRequests(
                 "response, so a key reused with a different body gets "
                 "`422` instead of a wrong replay. Defaults to `False`, and "
                 "to `True` from 0.46.0. Left out and unset in the "
-                "environment, it warns with `Grelmicro046Warning`."
+                "environment, it warns with `Grelmicro046Warning`. Always "
+                "on with a source, where `False` is refused."
             ),
         ] = None,
         max_body_size: Annotated[
             int | None,
             Doc("Largest body held in memory, in bytes."),
         ] = None,
+        max_response_size: Annotated[
+            int | None,
+            Doc(
+                "Largest response held in memory, in bytes. `None` is the "
+                "same as `max_body_size`. With a source, a larger response "
+                "rolls back."
+            ),
+        ] = None,
+        pool_timeout: Annotated[
+            float | None,
+            Doc(
+                "Seconds a request waits for a pool connection before it is "
+                "answered `503`. Defaults to `5.0`. Only with a source."
+            ),
+        ] = None,
         max_wait: Annotated[
             float | None,
             Doc(
                 "Seconds a duplicate waits for an execution already in "
-                "flight, before it is answered with `409`."
+                "flight, before it is answered with `409`. Not read with a "
+                "source, where a duplicate gets `409` at once, so a value "
+                "is refused."
             ),
         ] = None,
         include: Annotated[
@@ -1696,6 +1819,8 @@ class IdempotentRequests(
                 "require_key": require_key,
                 "fingerprint_body": fingerprint_body,
                 "max_body_size": max_body_size,
+                "max_response_size": max_response_size,
+                "pool_timeout": pool_timeout,
                 "max_wait": max_wait,
                 "include": include,
                 "exclude": exclude,
@@ -1705,15 +1830,22 @@ class IdempotentRequests(
             kind_env_prefix=kind_prefix,
             env_load=env_load,
         )
+        store = _source_store(source, key=key, cache=cache, skip=skip)
         # Registered, this component answers for the store at open, under
         # its own name.
         with unrecorded():
-            idempotency = Idempotency(
-                namespace,
-                ttl=ttl,
-                cache=cache,
-                requires=requires,
-                env_load=env_load,
+            idempotency = (
+                Idempotency(
+                    namespace,
+                    ttl=ttl,
+                    cache=cache,
+                    requires=requires,
+                    env_load=env_load,
+                )
+                if store is None
+                else Idempotency(
+                    namespace, ttl=ttl, backend=store, env_load=env_load
+                )
             )
         self._setup(
             config,
@@ -1722,6 +1854,8 @@ class IdempotentRequests(
             idempotency=idempotency,
             key_function=key,
             skip=skip,
+            store=store,
+            requires=requires,
         )
         self._track_reconfigure(resolved_env_prefix)
 
@@ -1733,6 +1867,17 @@ class IdempotentRequests(
             Doc("The pre-built idempotent requests configuration."),
         ],
         *,
+        source: Annotated[
+            PostgresProvider
+            | type[PostgresProvider]
+            | PostgresIdempotencyAdapter
+            | None,
+            Doc(
+                "Where the records live. `None` stores responses in the "
+                "registered `Cache`. A Postgres provider or store runs each "
+                "covered request in a transaction."
+            ),
+        ] = None,
         name: Annotated[
             str,
             Doc("Registration name, for a second set of rules on one app."),
@@ -1777,13 +1922,20 @@ class IdempotentRequests(
         are passed here, next to the config.
         """
         instance = cls.__new__(cls)
+        store = _source_store(source, key=key, cache=cache, skip=skip)
         with unrecorded():
-            idempotency = Idempotency(
-                namespace,
-                ttl=ttl,
-                cache=cache,
-                requires=requires,
-                env_load=False,
+            idempotency = (
+                Idempotency(
+                    namespace,
+                    ttl=ttl,
+                    cache=cache,
+                    requires=requires,
+                    env_load=False,
+                )
+                if store is None
+                else Idempotency(
+                    namespace, ttl=ttl, backend=store, env_load=False
+                )
             )
         instance._setup(  # noqa: SLF001
             config,
@@ -1792,6 +1944,8 @@ class IdempotentRequests(
             idempotency=idempotency,
             key_function=key,
             skip=skip,
+            store=store,
+            requires=requires,
         )
         return instance
 
@@ -1804,9 +1958,26 @@ class IdempotentRequests(
         idempotency: Idempotency[Any],
         key_function: RequestKeyFunction | None,
         skip: Callable[[StoredResponse], bool] | None,
+        store: PostgresIdempotencyAdapter | None = None,
+        requires: BackendScope | None = None,
     ) -> None:
-        """Hold the configuration and the cell the middleware reads."""
-        warn_default_fingerprint_body(config, owner="IdempotentRequests")
+        """Hold the configuration and the cell the middleware reads.
+
+        Raises:
+            SettingsValidationError: If a source is given with an explicit
+                `fingerprint_body=False` or `max_wait`, or `pool_timeout`
+                is set without one.
+        """
+        _refuse_settings(config, source=store is not None)
+        if store is None:
+            warn_default_fingerprint_body(config, owner="IdempotentRequests")
+        self._store = store
+        # The cache form's `Idempotency` reads `requires=` itself.
+        self._requires: BackendScope = (
+            idempotency.requires
+            if store is None
+            else required_scope(requires, self.default_requires)
+        )
         self._name = name
         self._openapi = openapi
         self._idempotency = idempotency
@@ -1831,11 +2002,43 @@ class IdempotentRequests(
 
     @property
     def requires(self) -> BackendScope:
-        """The smallest scope the cache and lock backends must reach."""
+        """The smallest scope the cache and lock backends, or the source, must reach."""
+        if self._store is not None:
+            return self._requires
         return self._idempotency.requires
 
-    def _scope_bindings(self) -> tuple[Binding, Binding]:
+    @property
+    def backend(self) -> PostgresIdempotencyAdapter | None:
+        """The Postgres store records live in, or `None` on the cache."""
+        return self._store
+
+    @property
+    def asgi_innermost(self) -> bool:
+        """Whether its middleware runs innermost at the route.
+
+        With a source it does, so every other grelmicro layer answers
+        before a connection is taken, and a `429` or a `401` is never
+        stored.
+        """
+        return self._store is not None
+
+    def _reach(self) -> Reach:
+        """Return the routes it covers, for the setup checks."""
+        config = self._live.state.config
+        return Reach(
+            label=label(self),
+            include=config.include,
+            exclude=config.exclude,
+            methods=frozenset(method.upper() for method in config.methods),
+            owns=self._store is not None,
+            key=self._key_function,
+            kind=self.kind,
+        )
+
+    def _scope_bindings(self) -> tuple[Binding, ...]:
         """Describe the store and the lock responses go through, for the check."""
+        if self._store is not None:
+            return (Binding(label(self), self._requires, backend=self._store),)
         store, lock = self._idempotency._scope_bindings()  # noqa: SLF001
         return replace(store, label=label(self)), replace(
             lock, label=label(self)
@@ -1859,6 +2062,19 @@ class IdempotentRequests(
         the middleware the way its framework takes one. A component
         without it wires no middleware.
         """
+        if self._store is not None:
+            from grelmicro.http._idempotency_transaction import (  # noqa: PLC0415
+                TransactionIdempotencyMiddleware,
+            )
+
+            key = cast("RequestKeyFunction", self._key_function)
+            return TransactionIdempotencyMiddleware, {
+                "idempotency": self._idempotency,
+                "store": self._store,
+                "key": key,
+                "live": self._live,
+                "checked": _trusted_key if key in _READY_KEYS else _checked_key,
+            }
         return IdempotencyMiddleware, {
             "idempotency": self._idempotency,
             "key": self._key_function,
@@ -1873,6 +2089,12 @@ class IdempotentRequests(
         block form raises inside a handler, and registering the component
         is the opt-in for answering those the same way.
         """
+        if self._store is not None:
+            return (
+                IdempotencyConflictError,
+                IdempotencyWaitTimeoutError,
+                TransactionUnavailableError,
+            )
         return (IdempotencyConflictError, IdempotencyWaitTimeoutError)
 
     def _document_openapi(
@@ -1909,21 +2131,30 @@ class IdempotentRequests(
         schema.
         """
         if self._openapi:
-            describe_idempotency(schema, self._live.state.config, errors)
+            describe_idempotency(
+                schema,
+                self._live.state.config,
+                errors,
+                transaction=self._store is not None,
+            )
         return schema
 
     async def __aenter__(self) -> Self:
         """Open the component.
 
-        Nothing to open. The wiring happens in `micro.install(app)`, which
-        reads the registration and adds the middleware to the framework
-        before it serves. This is the declaration that it should.
+        On the cache, there is nothing to open. The wiring happens in
+        `micro.install(app)`, which reads the registration and adds the
+        middleware to the framework before it serves. This is the
+        declaration that it should. With a source, it opens the store,
+        which creates its tables and starts its cleanup.
 
         Raises:
             RuntimeError: If an app without authentication lists a route
                 that carries no gate, so the middleware never runs there.
         """
         self._routed.refuse_ungated()
+        if self._store is not None:
+            await self._store.__aenter__()
         return self
 
     async def __aexit__(
@@ -1932,16 +2163,140 @@ class IdempotentRequests(
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> bool | None:
-        """Close the component. Nothing to close."""
+        """Close the component, and the store of a source."""
+        if self._store is not None:
+            await self._store.__aexit__(exc_type, exc, tb)
         return None
+
+
+_SOURCES = (
+    "IdempotentRequests takes a PostgresProvider, the PostgresProvider "
+    "class, or a PostgresIdempotencyAdapter as its source"
+)
+"""The sources the component takes, as an error names them."""
+
+
+def _loaded(module: str, name: str) -> Any | None:  # noqa: ANN401
+    """Return `name` from `module`, or `None` while `module` is not loaded.
+
+    An object can be an instance of a class only once its module is
+    loaded, so a source of another kind never imports the Postgres driver.
+    """
+    loaded = sys.modules.get(module)
+    return None if loaded is None else getattr(loaded, name, None)
+
+
+def _source_store(
+    source: object,
+    *,
+    key: RequestKeyFunction | None,
+    cache: object,
+    skip: object,
+) -> PostgresIdempotencyAdapter | None:
+    """Return the Postgres store a source names, or `None` without one.
+
+    Raises:
+        TypeError: If the source is not a Postgres provider or store, its
+            provider borrows a SQLAlchemy engine, or it comes without
+            `key=`, or with `cache=` or `skip=`.
+    """
+    if source is None:
+        return None
+    resolved = instantiate_if_class(source)
+    adapter = _loaded(
+        "grelmicro.idempotency.postgres", "PostgresIdempotencyAdapter"
+    )
+    provider_class = _loaded("grelmicro.providers.postgres", "PostgresProvider")
+    if adapter is not None and isinstance(resolved, adapter):
+        store = cast("PostgresIdempotencyAdapter", resolved)
+        provider = store.provider
+    elif provider_class is not None and isinstance(resolved, provider_class):
+        provider = cast("PostgresProvider", resolved)
+        store = None
+    else:
+        msg = f"{_SOURCES}, got {type_name(resolved)}."
+        raise TypeError(msg)
+    if getattr(provider, "_engine", None) is not None:
+        msg = (
+            "IdempotentRequests cannot run requests in a transaction on a "
+            "PostgresProvider built with from_engine: the connection it hands "
+            "the endpoint is an asyncpg one, and SQLAlchemy sessions are not "
+            "supported yet. Pass a PostgresProvider built from a URL."
+        )
+        raise TypeError(msg)
+    if key is None:
+        msg = (
+            "IdempotentRequests with a source needs key=, which decides who "
+            "shares a stored response. Pass route_scoped for routes that take "
+            "no credential, caller_scoped for routes behind "
+            "AuthenticatedRequests, or a function of your own."
+        )
+        raise TypeError(msg)
+    if cache is not None:
+        msg = (
+            "IdempotentRequests with a source stores in its table, so it takes "
+            "no cache=. Drop cache=."
+        )
+        raise TypeError(msg)
+    if skip is not None:
+        msg = (
+            "IdempotentRequests with a source takes no skip=: skipping the "
+            "record would roll back the work. Return the response to keep, "
+            "or raise to roll back, and leave a route out with exclude=."
+        )
+        raise TypeError(msg)
+    return store if store is not None else provider.idempotency_backend()
+
+
+def _refuse_settings(config: IdempotentRequestsConfig, *, source: bool) -> None:
+    """Refuse a setting the form of the component does not read.
+
+    A setting counts when it was passed in code or read from the
+    environment. A default left alone does not.
+
+    Raises:
+        SettingsValidationError: If a source comes with
+            `fingerprint_body=False` or a `max_wait`, or `pool_timeout` is
+            set without a source.
+    """
+    chosen = config.model_fields_set
+    if not source:
+        if "pool_timeout" in chosen:
+            msg = (
+                "pool_timeout is read only by IdempotentRequests with a "
+                "Postgres source. Drop it, or pass the source."
+            )
+            raise SettingsValidationError(msg)
+        return
+    if "fingerprint_body" in chosen and not config.fingerprint_body:
+        msg = (
+            "fingerprint_body is always on with a source, so a key reused "
+            "with another body is refused. Drop fingerprint_body=False."
+        )
+        raise SettingsValidationError(msg)
+    if "max_wait" in chosen:
+        msg = (
+            "max_wait is not read with a source: a duplicate in flight gets "
+            "409 at once, because a wait would hold a pool connection. Drop "
+            "max_wait."
+        )
+        raise SettingsValidationError(msg)
 
 
 def describe_idempotency(
     schema: dict[str, Any],
     config: IdempotentRequestsConfig,
     errors: ErrorResponses | None,
+    *,
+    transaction: bool = False,
 ) -> None:
-    """Add the key header and the middleware's responses to covered operations."""
+    """Add the key header and the middleware's responses to covered operations.
+
+    With `transaction`, the body is always fingerprinted, and a `503` says
+    no connection came free in time.
+    """
+    if transaction:
+        config = config.model_copy(update={"fingerprint_body": True})
     media_type, model = error_format(errors)
     methods = {method.lower() for method in config.methods}
     header = config.key_header
@@ -1970,6 +2325,11 @@ def describe_idempotency(
             f"the delay in `Retry-After`."
         ),
     }
+    if transaction:
+        responses["503"] = (
+            "No database connection came free in time to run the request. "
+            "Retry after the delay in `Retry-After`."
+        )
     if config.fingerprint_body:
         responses["413"] = "Request body too large to fingerprint."
         reused = str(config.reused_status)

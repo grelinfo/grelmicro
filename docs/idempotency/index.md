@@ -237,6 +237,8 @@ async def place_order(key: str, amount: int) -> Order:
         )
 ```
 
+For an HTTP route, `IdempotentRequests(postgres, key=...)` does all of this for you: it opens the transaction, claims the key, stores the response and commits before the first byte. See [In the request's transaction](../http/idempotency.md#in-the-requests-transaction).
+
 You open the transaction and you commit it. `run_within` takes your connection first, like [`outbox.publish`](../outbox/producer.md). The first call for a key runs the factory and stores its return value. A later call replays that value without running the factory.
 
 Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates two tables, `grelmicro_idempotency` for the records and `grelmicro_idempotency_guard`, which stays empty and refuses a commit that claimed a key without storing its response. It also starts a cleanup of expired records every minute. Pass `table_name=` to `idempotency_backend()` for other names. The guard table takes that name with `_guard` added. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
@@ -287,6 +289,8 @@ Under `REPEATABLE READ` or `SERIALIZABLE`, a duplicate cannot see a record commi
 Claim one key per transaction, and make the claim the first write. A waiting duplicate holds its connection while it waits.
 
 Two transactions that claim keys in another order, or that hold rows the other needs, can deadlock. With the default unbounded wait, Postgres detects it and cancels one of the two transactions with a deadlock error (`40P01`), which asyncpg raises as `DeadlockDetectedError`. Retry that transaction. With a `max_wait=`, the wait ends with `IdempotencyWaitTimeoutError` instead, and the transaction stays usable.
+
+A request `IdempotentRequests` with a Postgres source already claimed a key for holds that one key. `within` and `run_within` on its connection raise `IdempotencyStateError`.
 
 ### What it does not support
 

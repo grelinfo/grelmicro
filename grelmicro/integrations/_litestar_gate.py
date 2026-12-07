@@ -7,6 +7,7 @@ handlers or lists what they declare.
 from __future__ import annotations
 
 import functools
+import re
 from typing import TYPE_CHECKING, Any, Final
 
 from litestar import Litestar
@@ -19,7 +20,8 @@ from grelmicro.http._authentication import (
     template_under_root,
 )
 from grelmicro.http._requirement import declared_scopes
-from grelmicro.http._routes import RouteDeclaration
+from grelmicro.http._routes import RouteDeclaration, route_name
+from grelmicro.http._transaction import is_accessor
 from grelmicro.integrations.litestar import (
     _require_router_internals,
     _trie_nodes,
@@ -43,7 +45,11 @@ if TYPE_CHECKING:
     Send = Callable[[Message], Awaitable[None]]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-__all__ = ["declarations_of", "gate_handlers"]
+__all__ = [
+    "check_request_transactions",
+    "declarations_of",
+    "gate_handlers",
+]
 
 
 def gate_handlers(app: Litestar, gate: Gate) -> None:
@@ -235,7 +241,8 @@ def _runs_own_checks(handler: Any, guards: Sequence[Any]) -> bool:  # noqa: ANN4
     """Return whether a handler runs checks of its own before it.
 
     A guard other than `Authenticated` is one, and so are a dependency the
-    handler asks for, a `before_request` hook, middleware on the handler,
+    handler asks for other than `transaction_connection`, a
+    `before_request` hook, middleware on the handler,
     its controller or a router it sits under, and a mounted ASGI app.
     """
     if getattr(handler, "is_mount", False) or any(
@@ -243,7 +250,11 @@ def _runs_own_checks(handler: Any, guards: Sequence[Any]) -> bool:  # noqa: ANN4
     ):
         return True
     provided = handler.resolve_dependencies()
-    if any(name in provided for name in handler.parsed_fn_signature.parameters):
+    if any(
+        name in provided
+        and not is_accessor(getattr(provided[name], "dependency", None))
+        for name in handler.parsed_fn_signature.parameters
+    ):
         return True
     before = getattr(handler, "resolve_before_request", None)
     if before is not None and before() is not None:
@@ -253,3 +264,87 @@ def _runs_own_checks(handler: Any, guards: Sequence[Any]) -> bool:  # noqa: ANN4
         for layer in handler.ownership_layers
         if not isinstance(layer, Litestar)
     )
+
+
+def check_request_transactions(app: Litestar, components: Any) -> None:  # noqa: ANN401
+    """Refuse handlers a request transaction cannot hold.
+
+    Beside what `refuse_transaction_routes` refuses, a covered handler
+    that Litestar's compression reaches is refused, since it compresses
+    inside the route, behind the transaction layer, and no compressed
+    response can be stored.
+
+    Raises:
+        RuntimeError: Naming the route and the fix.
+    """
+    from grelmicro._component import authenticates  # noqa: PLC0415
+    from grelmicro.http._transaction_checks import (  # noqa: PLC0415
+        covering,
+        owning_reaches,
+        refuse_transaction_routes,
+    )
+    from grelmicro.integrations.litestar import (  # noqa: PLC0415
+        _declared_by_app,
+    )
+
+    owning = owning_reaches(components)
+    found = _handler_declarations(app)
+    routes = [
+        (handler, declaration)
+        for handler, _, declaration in found
+        if not getattr(handler, "is_mount", False)
+    ]
+    refuse_transaction_routes(
+        [declaration for _, declaration in routes],
+        components,
+        mounts=[
+            path
+            for handler, path, _ in found
+            if getattr(handler, "is_mount", False)
+        ],
+        streaming=[
+            declaration
+            for handler, declaration in routes
+            if _declares_stream(handler)
+        ],
+        authentication_behind=any(
+            authenticates(component) and _declared_by_app(app, component)
+            for component in components
+        ),
+        framework="Litestar",
+    )
+    compression = app.compression_config
+    if compression is None:
+        return
+    exclude = compression.exclude
+    pattern = (
+        None
+        if not exclude
+        else re.compile(
+            exclude if isinstance(exclude, str) else "|".join(exclude)
+        )
+    )
+    opt_key = compression.exclude_opt_key
+    for handler, declaration in routes:
+        if not covering(declaration, owning):
+            continue
+        if (opt_key and handler.opt.get(opt_key)) or (
+            pattern is not None and pattern.findall(declaration.path)
+        ):
+            continue
+        msg = (
+            f"{route_name(declaration)} is covered by a component that runs "
+            f"it in a transaction, and the app's compression_config "
+            f"compresses it inside the route, so its response could never "
+            f"be stored. Leave it out of compression with "
+            f"CompressionConfig(exclude=...)."
+        )
+        raise RuntimeError(msg)
+
+
+def _declares_stream(handler: Any) -> bool:  # noqa: ANN401
+    """Return whether a handler declares a streaming response."""
+    from litestar.response import Stream  # noqa: PLC0415
+
+    annotation = handler.parsed_fn_signature.return_type.annotation
+    return isinstance(annotation, type) and issubclass(annotation, Stream)

@@ -18,6 +18,7 @@ WAITS = frozenset(
         ("DiscoveryConfig", "timeout"),
         ("HealthChecksConfig", "timeout"),
         ("IdempotentRequestsConfig", "max_wait"),
+        ("IdempotentRequestsConfig", "pool_timeout"),
         ("JWKSConfig", "retry_interval"),
         ("JWKSConfig", "timeout"),
         ("LeaderElectionConfig", "backend_timeout"),

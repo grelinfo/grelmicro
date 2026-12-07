@@ -161,6 +161,11 @@ A class built only through factories, such as `JWTVerifier`, mirrors them:
 constructor's `*args` follows `config`, as in
 `RateLimitedRequests.from_config(config, *limiters)`.
 
+An optional positional added to a constructor later is a keyword on
+`from_config`, so every existing `from_config(config)` call keeps its meaning:
+`IdempotentRequests(postgres, ...)` becomes
+`IdempotentRequests.from_config(config, source=postgres)`.
+
 ## The OpenAPI schema has two words, for two things
 
 `include_in_schema=` says whether a router grelmicro builds puts *its own*

@@ -447,6 +447,14 @@ _KEYWORD_EXCEPTIONS: dict[str, frozenset[str]] = {
 }
 """Keywords that one side takes and the other does not, by design."""
 
+_LATE_POSITIONALS: dict[str, frozenset[str]] = {
+    # An optional positional added to a constructor later is a keyword on
+    # `from_config`, so every existing `from_config(config)` call keeps
+    # its meaning.
+    "IdempotentRequests": frozenset({"source"}),
+}
+"""Optional positionals a constructor gained, taken as keywords by `from_config`."""
+
 
 def _builders(cls: Any) -> list[inspect.Signature]:  # noqa: ANN401
     """Return the signatures a caller builds the class with.
@@ -512,6 +520,11 @@ def _mirror_mismatches(cls: Any, fields: set[str]) -> list[str]:  # noqa: ANN401
     actual, door_variadic, door_keywords = _shape(
         inspect.signature(cls.from_config), ignored
     )
+    late = _LATE_POSITIONALS.get(cls.__name__, frozenset())
+    positional = [
+        [name for name in names if name not in late] for names in positional
+    ]
+    keywords |= late
     mismatches: list[str] = []
     if any(names != positional[0] for names in positional):
         mismatches.append(f"its builders disagree on positionals {positional}")

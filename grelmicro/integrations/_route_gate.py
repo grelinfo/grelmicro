@@ -50,9 +50,13 @@ from grelmicro.http._authentication import (
 )
 from grelmicro.http._conditional import declares_precondition_required
 from grelmicro.http._gate import OpenGate
+from grelmicro.http._idempotency_transaction import (
+    TransactionIdempotencyMiddleware,
+)
 from grelmicro.http._requirement import declared_scopes, declares_optional
 from grelmicro.http._response_cache import declared_cache, declares_shared
 from grelmicro.http._routes import RouteDeclaration, route_name
+from grelmicro.http._transaction import is_accessor
 from grelmicro.integrations import _fastapi_internals as fastapi
 from grelmicro.integrations._floor import STARLETTE_FLOOR, require
 from grelmicro.integrations._starlette_routes import starlette_route
@@ -82,7 +86,13 @@ from starlette.routing import (  # noqa: E402
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Iterable,
+        Iterator,
+        MutableMapping,
+    )
     from datetime import timedelta
 
     from grelmicro.http import Gate
@@ -93,7 +103,13 @@ if TYPE_CHECKING:
     Send = Callable[[Message], Awaitable[None]]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-__all__ = ["declarations_of", "gate_routes", "shadowed_routes"]
+__all__ = [
+    "check_request_transactions",
+    "declarations_of",
+    "gate_routes",
+    "shadowed_routes",
+    "transaction_routes",
+]
 
 _ENDPOINT_METHODS: Final = (
     "GET",
@@ -131,6 +147,7 @@ _PASSIVE: Final[tuple[type[Any], ...]] = (
     ConditionalRequestsMiddleware,
     IdempotencyMiddleware,
     RateLimitMiddleware,
+    TransactionIdempotencyMiddleware,
 )
 """Middleware that checks no caller: the body limit, and grelmicro's own."""
 
@@ -533,6 +550,7 @@ def _read_dependant(
     no check of its own. `CachedResponse(shared=True)` written on a route
     declares `shared` on a route that requires a caller. A
     `ConditionalRequired` it runs declares `precondition_required`.
+    `TransactionConnection` is a plain value, never a check of its own.
 
     Raises:
         TypeError: If the route declares `Anonymous()` and a dependency
@@ -574,6 +592,7 @@ def _read_dependant(
             is_anonymous_declaration(call)
             or declares_optional(call)
             or declared_cache(call) is not False
+            or is_accessor(call)
         ):
             own_checks = True
             pending.extend(dependency.dependencies)
@@ -788,6 +807,66 @@ class _Beneath(_Listing):
         held = owner.__dict__.get(_HELD)
         if held is not None and held.refresh is not None:
             self.refreshes[id(owner)] = held.refresh
+
+
+class _Transactions(_Listing):
+    """Collects each route beside what declares its dependencies, and the mounts no walk enters.
+
+    Each entry is the route's declaration, the route or the include context
+    FastAPI dispatches it through, and the route itself.
+    """
+
+    def __init__(self, *, checks: bool = False) -> None:
+        """Start with none."""
+        super().__init__(checks=checks)
+        self.routes: list[tuple[RouteDeclaration, Any, Any]] = []
+        self.mounts: list[str] = []
+
+    def mount(self, mount: Mount | Host, prefix: str) -> Self:
+        """Keep the path of a mount whose app no walk enters."""
+        if _inner_router(mount.app)[0] is None:
+            self.mounts.append(
+                f"{prefix}{mount.path}" if isinstance(mount, Mount) else prefix
+            )
+        return super().mount(mount, prefix)
+
+    def route(
+        self,
+        owner: Any,  # noqa: ANN401
+        attribute: str,
+        path: str,
+        declarations: list[RouteDeclaration],
+    ) -> None:
+        """Keep each declaration of a route beside the route."""
+        before = len(self.found)
+        super().route(owner, attribute, path, declarations)
+        self.routes.extend(
+            (declaration, owner, owner) for declaration in self.found[before:]
+        )
+
+    def contextual(
+        self,
+        route: Any,  # noqa: ANN401
+        context: Any,  # noqa: ANN401
+        declaration: RouteDeclaration,
+        router: Any,  # noqa: ANN401
+    ) -> None:
+        """Keep a FastAPI route beside the context it is dispatched through."""
+        before = len(self.found)
+        super().contextual(route, context, declaration, router)
+        self.routes.extend(
+            (found, context if context is not None else route, route)
+            for found in self.found[before:]
+        )
+
+
+def transaction_routes(
+    app: Starlette,
+) -> tuple[list[tuple[RouteDeclaration, Any, Any]], list[str]]:
+    """Return each route of `app` beside what dispatches it, and the mounts no walk enters."""
+    listing = _Transactions(checks=_app_runs_checks(app))
+    _walk_router(app.router, "", listing, frozenset())
+    return listing.routes, listing.mounts
 
 
 def declarations_of(app: Starlette) -> list[RouteDeclaration]:
@@ -1451,3 +1530,133 @@ class _GatedRoutes(list[Any]):
         added = list(value) if isinstance(index, slice) else [value]
         super().__setitem__(index, added if isinstance(index, slice) else value)
         self.landed(added)
+
+
+def check_request_transactions(app: Starlette, components: Any) -> None:  # noqa: ANN401
+    """Refuse routes a request transaction cannot hold, as `refuse_transaction_routes` says.
+
+    Beside those, a FastAPI route that takes `TransactionConnection` is
+    refused when no component runs it in a transaction, by path and
+    method, when the endpoint or a dependency taking it is sync, and when
+    a yield dependency taking it has the default scope.
+
+    Raises:
+        RuntimeError: Naming the route and the fix.
+    """
+    from grelmicro.http._transaction_checks import (  # noqa: PLC0415
+        refuse_transaction_routes,
+    )
+
+    routes, mounts = transaction_routes(app)
+    refuse_transaction_routes(
+        [declaration for declaration, _, _ in routes],
+        components,
+        mounts=mounts,
+        streaming=[
+            declaration
+            for declaration, _, route in routes
+            if _declares_stream(route)
+        ],
+        framework=type(app).__name__,
+    )
+    for declaration, owner, _ in routes:
+        _refuse_accessor_misuse(declaration, owner, components)
+
+
+def _declares_stream(route: Any) -> bool:  # noqa: ANN401
+    """Return whether a route declares a streaming response.
+
+    An endpoint that yields streams, and so does one whose response class
+    is a `StreamingResponse`.
+    """
+    from starlette.responses import StreamingResponse  # noqa: PLC0415
+
+    endpoint = inspect.unwrap(
+        getattr(route, "endpoint", None) or (lambda: None)
+    )
+    if inspect.isasyncgenfunction(endpoint) or inspect.isgeneratorfunction(
+        endpoint
+    ):
+        return True
+    response_class = getattr(route, "response_class", None)
+    response_class = getattr(response_class, "value", response_class)
+    return isinstance(response_class, type) and issubclass(
+        response_class, StreamingResponse
+    )
+
+
+def _refuse_accessor_misuse(
+    declaration: RouteDeclaration,
+    owner: Any,  # noqa: ANN401
+    components: Any,  # noqa: ANN401
+) -> None:
+    """Refuse a FastAPI route that takes the transaction connection where it cannot hold.
+
+    Raises:
+        RuntimeError: Naming the route and the fix.
+    """
+    from grelmicro.http._transaction_checks import (  # noqa: PLC0415
+        uncovered,
+    )
+
+    root = getattr(owner, "dependant", None)
+    if root is None:
+        return
+    users = list(_accessor_users(root))
+    if not users:
+        return
+    route = route_name(declaration)
+    left = uncovered(declaration, components)
+    if declaration.methods is None or left:
+        methods = " ".join(sorted(left)) if left else "its requests"
+        msg = (
+            f"{route} takes TransactionConnection, and no IdempotentRequests "
+            f"with a Postgres source covers {methods} there, so it would "
+            f"have no transaction. Cover the route and its methods with "
+            f"include= and methods=."
+        )
+        raise RuntimeError(msg)
+    for user in users:
+        call = inspect.unwrap(user.call)
+        name = getattr(call, "__name__", repr(call))
+        if not _runs_async(call):
+            msg = (
+                f"{route} takes TransactionConnection in {name}, which is "
+                f"sync. The connection is asyncpg, so only an async function "
+                f"can use it. Make {name} async."
+            )
+            raise RuntimeError(msg)
+        if (
+            user is not root
+            and inspect.isasyncgenfunction(call)
+            and getattr(user, "scope", None) != "function"
+        ):
+            msg = (
+                f"{route} takes TransactionConnection in the yield "
+                f"dependency {name}, whose code after yield runs after the "
+                f"commit, on a connection already back in the pool. Declare "
+                f'it with Depends({name}, scope="function").'
+            )
+            raise RuntimeError(msg)
+
+
+def _accessor_users(dependant: Any) -> Iterator[Any]:  # noqa: ANN401
+    """Yield each dependant in a tree that takes the transaction connection itself."""
+    pending = [dependant]
+    while pending:
+        current = pending.pop()
+        if any(is_accessor(sub.call) for sub in current.dependencies):
+            yield current
+        pending.extend(
+            sub for sub in current.dependencies if not is_accessor(sub.call)
+        )
+
+
+def _runs_async(call: Any) -> bool:  # noqa: ANN401
+    """Return whether calling `call` runs on the event loop."""
+    if inspect.iscoroutinefunction(call) or inspect.isasyncgenfunction(call):
+        return True
+    dunder = getattr(call, "__call__", None)  # noqa: B004
+    return inspect.iscoroutinefunction(dunder) or inspect.isasyncgenfunction(
+        dunder
+    )
