@@ -305,6 +305,34 @@ async def test_route_template_nested_litestar_mounts_returns_every_mount() -> (
     assert seen == ["/api/v1/items/{item_id}", "/api/{path}"]
 
 
+async def test_route_template_starlette_over_nested_litestar_mounts_returns_every_mount() -> (
+    None
+):
+    """A route of a Litestar app mounted in a Litestar app Starlette mounts joins every mount."""
+    # Arrange
+    seen: Seen = []
+
+    @litestar_get("/items/{item_id:int}")
+    async def item(item_id: Annotated[int, Parameter()]) -> int:
+        return item_id
+
+    inner = Litestar([item], logging_config=None)
+
+    @litestar_asgi("/v1", is_mount=True, copy_scope=False)
+    async def v1(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        await inner(scope, receive, send)
+
+    middle = Litestar([v1, item], logging_config=None)
+    app = Starlette(routes=[Mount("/api", app=cast("Any", middle))])
+    app.add_middleware(Recorder, seen=seen)
+    micro = Grelmicro()
+    micro.install(app)
+    # Act
+    await drive(micro, app, "/api/v1/items/3", "/api/items/3")
+    # Assert
+    assert seen == ["/api/v1/items/{item_id}", "/api/items/{item_id}"]
+
+
 @pytest.mark.parametrize(
     "mounted",
     [
