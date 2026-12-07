@@ -10,6 +10,7 @@ from loguru import logger as loguru_logger
 from grelmicro import _config, _environment
 from grelmicro.clock import VirtualClock
 from grelmicro.log import _queue as log_queue
+from tests import _open_stores
 
 pytest_plugins = ["tests._redis_cluster", "tests._redis_sentinel"]
 """The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures."""
@@ -40,8 +41,8 @@ def _opt_in_env_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GREL_ENV_LOAD", "true")
 
 
-@pytest.fixture(autouse=True)
-def _declare_test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(scope="session", autouse=True)
+def _declare_test_environment() -> Generator[None]:
     """Declare the tier so the backend scope check stays quiet by default.
 
     The suite wires memory backends everywhere, which an undeclared
@@ -49,8 +50,43 @@ def _declare_test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     every report into a failure. Declaring `test` is what the docs ask of a
     test suite, so the suite does it. Tests that exercise the check set
     `GREL_ENVIRONMENT` themselves or pass `environment=`.
+
+    It is declared for the whole session, so a module-scoped fixture, set
+    up before any function-scoped one, opens its app in the `test` tier
+    too. Undeclared, that app would report every pattern recorded before
+    it, such as one a test module built at import.
     """
-    monkeypatch.setenv("GREL_ENVIRONMENT", "test")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("GREL_ENVIRONMENT", "test")
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _track_idempotency_stores() -> Generator[None]:
+    """Record every Postgres idempotency store a test opens."""
+    with _open_stores.track_opens():
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_idempotency_store_left_open(
+    request: pytest.FixtureRequest,
+) -> Generator[None]:
+    """Fail a test that leaves a Postgres idempotency store open.
+
+    The store's cleanup task would stay on the shared event loop and stall
+    a later test that advances a `VirtualClock`. A store a wider fixture
+    opened is set up before this one, so it is not counted.
+    """
+    with _open_stores.watching():
+        yield
+    left = _open_stores.left_open()
+    if left:
+        _open_stores.stop_cleanup(left)
+        pytest.fail(
+            f"{request.node.nodeid} left {len(left)} Postgres idempotency "
+            "store(s) open. Close every store a test opens."
+        )
 
 
 @pytest.fixture(autouse=True)

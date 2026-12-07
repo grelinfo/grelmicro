@@ -24,6 +24,7 @@ from grelmicro.http.errors import (
     PreconditionError,
     PreconditionFailedError,
     PreconditionRequiredError,
+    TransactionUnavailableError,
 )
 from grelmicro.idempotency.errors import (
     IdempotencyConflictError,
@@ -275,6 +276,38 @@ REQUEST_BODY_TOO_LARGE = Kind(
     detail="The request body is larger than the service reads.",
 )
 
+TRANSACTION_UNAVAILABLE = Kind(
+    slug="transaction-unavailable",
+    status=503,
+    title="Transaction unavailable",
+    detail=(
+        "No database connection came free in time to run this request. "
+        "Nothing it sent was run. Retry after the delay in the Retry-After "
+        "header."
+    ),
+)
+
+TRANSACTION_CONFLICT = Kind(
+    slug="transaction-conflict",
+    status=503,
+    title="Transaction conflict",
+    detail=(
+        "The commit of this request met a concurrent transaction, so its "
+        "work was rolled back and nothing it did was kept. Retry after the "
+        "delay in the Retry-After header."
+    ),
+)
+
+TRANSACTION_FAILED = Kind(
+    slug="transaction-failed",
+    status=500,
+    title="Transaction failed",
+    detail=(
+        "The work of this request was rolled back, so nothing it did was "
+        "kept. Retry it."
+    ),
+)
+
 
 def _wait(seconds: float) -> dict[str, float]:
     """Return the `retry_after` member, or nothing when the wait is unknown.
@@ -428,6 +461,15 @@ def _from_precondition_required(exc: PreconditionRequiredError) -> Occurrence:  
     return Occurrence(PRECONDITION_REQUIRED)
 
 
+def _from_transaction_unavailable(
+    exc: TransactionUnavailableError,
+) -> Occurrence:
+    return Occurrence(
+        TRANSACTION_UNAVAILABLE,
+        extensions={"retry_after": exc.retry_after},
+    )
+
+
 def _from_in_flight(exc: IdempotencyWaitTimeoutError) -> Occurrence:  # noqa: ARG001
     return Occurrence(
         IDEMPOTENCY_IN_FLIGHT,
@@ -447,6 +489,7 @@ _RULES: dict[type[BaseException], Callable[[Any], Occurrence]] = {
     BulkheadFullError: _from_bulkhead,
     LockTimeoutError: _from_lock_timeout,
     WouldBlockError: _from_would_block,
+    TransactionUnavailableError: _from_transaction_unavailable,
     AdmissionError: _from_admission,
     DeadlineExceededError: _from_deadline,
     IdempotencyConflictError: _from_conflict,

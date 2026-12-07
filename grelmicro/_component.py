@@ -182,6 +182,11 @@ def authenticates(component: object) -> bool:
     return bool(getattr(component, "asgi_authenticates", False))
 
 
+def innermost(component: object) -> bool:
+    """Return whether a component's middleware runs innermost at the route."""
+    return bool(getattr(component, "asgi_innermost", False))
+
+
 def answering_middleware(
     components: Iterable[object],
 ) -> Answering:
@@ -189,11 +194,12 @@ def answering_middleware(
 
     Each is the class and the arguments to build it with, of a component
     carrying `asgi_middleware()` that neither only watches a request nor
-    authenticates it.
+    authenticates it. One that runs innermost goes last, whatever order it
+    was registered in.
     """
     return tuple(
         cast("Any", component).asgi_middleware()
-        for component in components
+        for component in sorted(components, key=innermost)
         if hasattr(component, "asgi_middleware")
         and not observes(component)
         and not authenticates(component)

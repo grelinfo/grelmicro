@@ -186,6 +186,8 @@ IdempotentRequests(
 
 A handler that raises an unhandled exception is different. It stores nothing, so a retry runs fresh rather than replaying a `500` for the whole window. A raised `HTTPException` is not an unhandled exception, and neither is one the app maps to a response with an exception handler of its own. The framework turns it into a response the handler chose, so it is stored and replayed like any other, on every framework.
 
+With a Postgres source it is the other way: a raise and a returned `5xx` roll back and are forgotten. See [The rule](#the-rule).
+
 ## What is never stored
 
 Five kinds of response, and each one lets a retry run the handler again:
@@ -195,7 +197,7 @@ Five kinds of response, and each one lets a retry run the handler again:
 | Carries `Set-Cookie` | Replaying it hands one caller another caller's session. |
 | Carries `Content-Encoding` | The stored bytes would reach a client that never negotiated that encoding. Add the middleware before any compression middleware. |
 | Declares trailers | Trailers cannot be replayed faithfully. |
-| Body over `max_body_size` (1 MiB) | A large response passes through instead of being held in memory. |
+| Body over `max_response_size` (`max_body_size` by default, 1 MiB) | A large response passes through instead of being held in memory. |
 | Answered once authentication behind the middleware set its caller | The default key is shared, so replaying it hands one caller another caller's response. |
 
 All five are logged at warning level. Watch for those warnings: a response that was not stored means the next retry runs the handler again.
@@ -404,12 +406,276 @@ A background task runs after the response is sent. The response is stored only o
 
 A FastAPI dependency that commits a transaction needs `Depends(get_session, scope="function")`. With the default scope it commits after the response is sent, so the client can read a success for a write that then fails to commit.
 
+## In the request's transaction { #in-the-requests-transaction }
+
+The cache stores the response beside your database, so a crash between the
+two can keep the work and lose the record. Pass a Postgres source instead, and
+every covered request runs in one transaction that holds the endpoint's writes
+and the stored response. It commits before the first byte of the response is
+sent.
+
+The endpoint takes the connection and writes. It reads no key, opens no
+transaction and stores nothing:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "idempotency/transaction_fastapi.py"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "idempotency/transaction_litestar.py"
+    ```
+
+    `dependencies={"conn": Provide(transaction_connection)}` can sit on a
+    router or the app instead, once for every handler.
+
+=== "Starlette"
+
+    ```python
+    --8<-- "idempotency/transaction_starlette.py"
+    ```
+
+    Read the body before you take the connection. FastAPI and Litestar do
+    that on their own for a declared body.
+
+The source is a `PostgresProvider`, its class, or a
+`PostgresIdempotencyAdapter` you already built, for example one an
+`Idempotency("orders", backend=store)` shares. The app opens it. The table
+name is set on the store, `postgres.idempotency_backend(table_name="...")`.
+
+### The rule
+
+**Return means commit and remember. Raise means roll back and forget.**
+
+- A response the route returns with a status below `500` commits with the
+  work, and a retry replays it byte for byte.
+- A raise rolls back and is forgotten, whatever the exception handler
+  answers, a `2xx` included. The handler's response is sent as it is. A raise
+  in the endpoint, a dependency, a guard, a hook or the body validation all
+  count.
+- A returned `5xx` rolls back and is forgotten too, so a transient `503` is
+  never replayed for a day.
+
+An endpoint that must remember a refusal returns it, such as
+`JSONResponse({"detail": "out of stock"}, status_code=409)`.
+
+A database error the endpoint catches aborts the transaction, and Postgres
+refuses every later statement on it. The request is then rolled back and not
+stored: a status of `400` or more is sent as is, and a lower one becomes
+`500`, since the work it reports was undone. To catch an error and go on,
+run the statement in a savepoint:
+
+```python title="fragment"
+try:
+    async with conn.transaction():
+        await conn.execute("INSERT INTO reservations (seat) VALUES ($1)", seat)
+except asyncpg.UniqueViolationError:
+    return JSONResponse({"detail": "seat taken"}, status_code=409)
+```
+
+The savepoint undoes the failed statement alone, so the rest of the work
+commits, and the `409` is stored and replayed.
+
+### Who shares a record
+
+`key=` is required with a source. It decides who shares a stored response:
+
+| Key | Stored under | Use it on |
+|---|---|---|
+| `route_scoped` | The authority, scheme, root path, method, route, query and client key. | Routes that take no credential. |
+| `caller_scoped` | `route_scoped` plus the issuer and subject `AuthenticatedRequests` verified. A request with no caller, on a route that takes no credential, is keyed as `route_scoped`. | Routes behind `AuthenticatedRequests`. |
+| A function of your own | Whatever it returns, holding the client key. | A tenant, or a caller your own code verifies. |
+
+```python title="fragment"
+micro = Grelmicro(
+    uses=[
+        AuthenticatedRequests(...),
+        IdempotentRequests(postgres, include=("/orders",), key=caller_scoped),
+    ]
+)
+```
+
+Two callers who send the same key never see each other's response. A replay
+is answered before the route's own dependencies, so the key function is what
+keeps callers apart.
+
+`route_scoped` and `caller_scoped` take a source. Without one they are
+refused, since the cache form's default key already folds in the route and
+lets a request carrying `Authorization` or `Cookie` pass through.
+
+### What the client gets
+
+| Case | The client gets | What commits |
+|---|---|---|
+| First request with a key | The endpoint's response. | The work and the stored response, together. |
+| Same key and body, a stored record | The stored response, plus `Idempotent-Replayed: true`. The endpoint does not run. | Nothing. |
+| Same key, another body | `422` (or `reused_status`). | Nothing. |
+| Duplicate while the first is in flight, on any replica | `409` with `Retry-After: 1`, at once. | Nothing. |
+| A raise, handled or not | The handler's response, or the framework's `500`. | Nothing. A retry runs again. |
+| A returned `5xx` | That response. | Nothing. A retry runs again. |
+| A database error caught without a savepoint | A status of `400` or more as it is. A lower one becomes `500`, problem type [`transaction-failed`](errors.md#transaction-failed). | Nothing. A retry runs again. |
+| A response that cannot be stored: `Set-Cookie`, `Content-Encoding`, trailers, or over `max_response_size` | A status of `400` or more as it is. A lower one becomes `500`, problem type [`transaction-failed`](errors.md#transaction-failed), logged at error level. | Nothing. |
+| No pool connection within `pool_timeout` | `503` with `Retry-After: 1`, problem type [`transaction-unavailable`](errors.md#transaction-unavailable). | Nothing. |
+| The commit fails | `500`, problem type [`transaction-failed`](errors.md#transaction-failed). For a serialization failure or a deadlock, `503` with `Retry-After: 1`, problem type [`transaction-conflict`](errors.md#transaction-conflict). | Nothing. |
+| No key, `require_key=False` | The endpoint's response, in a transaction that stores nothing. A retry runs again. | The work only. |
+| No key, `require_key=True` | `400`. | Nothing. |
+
+A request without a key takes its connection on the first accessor call. A
+route that never asks for the connection takes none.
+
+### When the commit happens
+
+The response is held whole, and the transaction commits on its last body
+chunk, before anything is sent. The connection goes back to the pool right
+there. Then:
+
+- Background tasks, and Litestar's `after_response`, run after the commit,
+  outside the transaction. They see the committed rows. They cannot use the
+  request's connection, which raises `InterfaceError` once it is back in the
+  pool.
+- A FastAPI yield dependency that uses the connection, itself or through a
+  dependency of its own, declares `Depends(..., scope="function")`, so its
+  code after `yield` runs before the commit. One with the default scope is
+  refused when the app starts.
+- A streaming response is held whole too, up to `max_response_size`. A client
+  that leaves stops it, and its work rolls back. A route that declares a
+  stream is refused when the app starts.
+
+### Guaranteed
+
+- **Atomic.** The endpoint's writes on the provided connection and the stored
+  response commit together, or not at all.
+- **Commit before the first byte.** The client never receives a returned
+  response for work that can still roll back.
+- **One execution per key.** A duplicate in flight gets `409` and never runs,
+  on any replica. A crash before the commit runs the work once more on retry,
+  and a crash after it replays.
+- **Raise means roll back**, on all three frameworks, whatever the dependency
+  order.
+- **Bounded resources.** A request with a key holds no connection while its
+  body arrives. A request waits at most `pool_timeout` for a connection, and a
+  response is held up to `max_response_size`.
+- **No leaked connection.** Commit, rollback and release run to their end
+  whatever cancels the request, a server's shutdown timeout included.
+
+### Not guaranteed
+
+- **Work on another connection.** Only the provided connection joins the
+  transaction.
+- **External side effects.** A rollback cannot undo an HTTP call or an email.
+  Publish to the [outbox](../outbox/index.md) on the same connection, so the
+  message commits with the work:
+
+    ```python title="fragment"
+    await outbox.publish(conn, OrderPlaced(order_id=order_id))
+    ```
+
+- **Code after the commit.** Background tasks, Litestar `after_response` and a
+  FastAPI default-scope dependency teardown run after it. An error there does
+  not undo it.
+- **The outcome of a disconnect.** A client that leaves mid-request gets a
+  commit or a rollback, depending on the server. Both are safe.
+- **Switching stores keeps stored keys.** See [Switching from the
+  cache](#switching-from-the-cache).
+- **Waiting duplicates.** A wait would hold a pooled connection per duplicate,
+  so a duplicate gets `409`.
+- **Checks on replay.** A replay is answered before the route's own
+  dependencies. The key function decides who shares a record.
+- **Callers your own code verifies.** `caller_scoped` reads only the caller
+  `AuthenticatedRequests` verified, so on a route that checks a credential
+  itself, such as a FastAPI dependency or a Litestar guard, callers share a
+  record. Pass a `key=` function that folds in that caller.
+- **Another isolation level.** `BEGIN` runs at the server's default, and
+  `READ COMMITTED` is the one to use. Under `REPEATABLE READ` or
+  `SERIALIZABLE`, some duplicates get a retryable `409` instead of a replay.
+- **Response bodies at rest.** Stored responses sit in the application
+  database and its backups for `ttl`. Leave a route that returns a one-time
+  secret out with `exclude=`, and run its own transaction with
+  [`within`](../idempotency/index.md#in-your-transaction).
+- **Not supported:** a commit or a rollback inside the endpoint, more than one
+  key per request (`within` refuses the request's connection), WebSockets,
+  SQLAlchemy sessions, and a hand-added `IdempotencyMiddleware`, which stays
+  on the cache.
+
+### How it differs from the cache
+
+| | Cache | Postgres source |
+|---|---|---|
+| Where the record lives | The registered `Cache`. | The `grelmicro_idempotency` table, in the request's transaction. |
+| A raise a handler answers | Stored and replayed. | Rolled back and forgotten. |
+| A returned `5xx` | Stored and replayed, unless `skip=` leaves it out. | Rolled back and forgotten. |
+| A response that cannot be stored | Sent, and the work is kept. | Rolled back. |
+| A duplicate in flight | Waits up to `max_wait`, then `409`. | `409` at once. |
+| `key=` | Optional. | Required. |
+| `fingerprint_body` | Optional. | Always on. |
+| `cache=`, `skip=`, `max_wait=` | Taken. | Refused. |
+| When the response is sent | As the handler produces it. | Whole, after the commit. |
+
+### Switching from the cache { #switching-from-the-cache }
+
+The table does not read keys stored in the cache. Switching a route forgets
+them, as if they expired.
+
+- **The default:** switch every replica at once, with Kubernetes
+  `strategy: Recreate` or a blue-green cut-over, so two replicas with
+  different stores never serve one key. A retry of a request finished before
+  the switch runs again, so switch at a quiet time.
+- **For a route that must never run twice:** add the table form on a new
+  route, such as `/v2/orders`, and keep the cache form on the old one until
+  clients moved and `ttl` passed. A request and its retries stay on one store.
+
+### Size the pool
+
+Each covered request holds one pooled connection from the claim to the
+commit, external calls included.
+
+- Size the pool for the concurrent covered requests. A provider built from a
+  URL opens asyncpg's default pool of 10 connections. For another size, build
+  the pool with `asyncpg.create_pool(url, max_size=...)` and pass it to
+  `PostgresProvider.from_client(pool)`.
+- Never take a second connection from the same pool inside a covered request.
+  Under load, every request waits for a connection none of them gives back,
+  and `pool_timeout` turns that into `503` answers.
+- Set `idle_in_transaction_session_timeout` above the slowest handler.
+  Managed databases often set it low, and it ends a transaction that waits on
+  an external call.
+
+### Refused at setup
+
+Construction refuses a source that is not Postgres, a provider built with
+`from_engine`, a missing `key=`, `cache=` or `skip=`, and an explicit
+`fingerprint_body=False` or `max_wait`, in code or in the environment.
+`pool_timeout`, `route_scoped` and `caller_scoped` without a source are
+refused too.
+
+`micro.install(app)`, and the app's startup for a route added later, refuse
+with a message naming the fix:
+
+- A covered path that reaches a mount grelmicro cannot walk into.
+- Two `IdempotentRequests` covering one route, one of them with a source.
+- `caller_scoped` without `AuthenticatedRequests`, and `route_scoped` on a
+  route that requires a credential.
+- `AuthenticatedRequests` passed to `Litestar(middleware=[...])`, where it
+  runs after the transaction.
+- Litestar's `compression_config` reaching a covered route.
+- A covered route that declares a streaming response, on FastAPI and Litestar.
+- On FastAPI, `TransactionConnection` on a route no source covers, by path or
+  method, in a sync endpoint or dependency, or in or under a yield dependency
+  with the default scope.
+
+On Litestar and Starlette, `transaction_connection(request)` on a route no
+source covers answers `500`, logged at error level naming the route.
+
 ## Parameters
 
 `IdempotentRequests` and `IdempotencyMiddleware` take the same options. Only the registered one reads the routes.
 
 | Parameter | Default | Behaviour |
 |---|---|---|
+| `source` | `None` | A Postgres provider or store, which runs each covered request in a transaction. See [In the request's transaction](#in-the-requests-transaction). Component only. |
 | `ttl` | one day | How long a stored response replays for, in whole seconds or as a `timedelta`. Component only. |
 | `namespace` | `"http"` | Namespace the stored keys sit under. Component only. |
 | `cache` | the registered `Cache` | The `TTLCache` responses are stored in. Component only. |
@@ -421,7 +687,9 @@ A FastAPI dependency that commits a transaction needs `Depends(get_session, scop
 | `skip` | `None` | Predicate over the finished response. Return `True` to not store it. |
 | `require_key` | `False` | Answer `400` when a matched method arrives without the header. |
 | `fingerprint_body` | `False`, `True` from 0.46.0 | Hash the request body and answer `422` on a reused key with a different body. Left out, it warns until 0.46.0. |
-| `max_body_size` | `1048576` | Largest body held in memory, in bytes. Caps the stored response, and the fingerprinted request. |
+| `max_body_size` | `1048576` | Largest request body held in memory, in bytes. Caps the fingerprinted request. |
+| `max_response_size` | `None` | Largest response held in memory, in bytes. `None` is the same as `max_body_size`. |
+| `pool_timeout` | `5.0` | Seconds a request waits for a pool connection before `503`. Only with a source. Component only. |
 | `max_wait` | `10.0` | Seconds a duplicate waits for an execution in flight before `409`. |
 | `include` | `()` | Paths the middleware acts on. Empty means every path. Exact match unless the pattern ends with `*`. |
 | `exclude` | `()` | Paths the middleware leaves alone, whatever `include` says. |

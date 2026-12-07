@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import zlib
 from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, cast
 
@@ -39,8 +38,9 @@ logger = getLogger("grelmicro")
 _ADVISORY_NAMESPACE = 0x67726C69_646D7000
 """Advisory-lock seed for idempotency keys.
 
-Each table mixes its name into it, so two stores never wait on each other's
-keys, and no idempotency key shares a lock id with another advisory lock.
+Each lock hashes the table, the name and the key together under this seed,
+so two stores never wait on each other's keys, and no idempotency key
+shares a lock id with another advisory lock.
 """
 
 _POLL_FIRST = 0.01
@@ -217,12 +217,8 @@ class PostgresIdempotencyAdapter:
         else:
             self._provider = provider
             self._owns_provider = False
-        self._env_prefix = env_prefix
         self._table_name = table_name
         self._auto_migrate = auto_migrate
-        self._lock_namespace = _ADVISORY_NAMESPACE ^ zlib.crc32(
-            table_name.encode()
-        )
         self._claim_sql = self._SQL_CLAIM.format(table_name=table_name)
         self._read_sql = self._SQL_READ.format(table_name=table_name)
         self._takeover_sql = self._SQL_TAKEOVER.format(table_name=table_name)
@@ -230,6 +226,7 @@ class PostgresIdempotencyAdapter:
         self._sweep_sql = self._SQL_SWEEP.format(table_name=table_name)
         self._janitor_task: asyncio.Task[None] | None = None
         self._open = False
+        self._opens = 0
 
     @property
     def provider(self) -> PostgresProvider:
@@ -282,7 +279,13 @@ class PostgresIdempotencyAdapter:
         """Open the provider when owned, create the tables, start the cleanup.
 
         A failing schema setup closes the provider again when owned.
+        Opening a store that is already open counts one more owner and
+        changes nothing else, so one cleanup runs however many components
+        share the store. It closes when the last owner closes it.
         """
+        if self._opens:
+            self._opens += 1
+            return self
         if self._owns_provider:
             await self._provider.__aenter__()
         if self._auto_migrate:
@@ -296,6 +299,7 @@ class PostgresIdempotencyAdapter:
                 raise
         self._janitor_task = asyncio.create_task(self._janitor_loop())
         self._open = True
+        self._opens = 1
         return self
 
     async def __aexit__(
@@ -304,7 +308,15 @@ class PostgresIdempotencyAdapter:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Stop the cleanup and close the provider when owned."""
+        """Stop the cleanup and close the provider when owned.
+
+        Closing one of several owners only counts it off. The last one to
+        close stops the cleanup.
+        """
+        if self._opens > 1:
+            self._opens -= 1
+            return
+        self._opens = 0
         self._open = False
         if self._janitor_task is not None:  # pragma: no branch
             self._janitor_task.cancel()
@@ -352,6 +364,13 @@ class PostgresIdempotencyAdapter:
             )
             raise IdempotencyHandleError(msg)
         conn = cast("asyncpg.Connection", handle)
+        if id(conn) in _CLAIMED:
+            msg = (
+                "within cannot claim a key on the connection of a request "
+                "IdempotentRequests already claimed a key for. One request "
+                "claims one key, so two never wait on each other's lock."
+            )
+            raise IdempotencyStateError(msg)
         self._check_transaction(conn)
         return conn
 
@@ -367,13 +386,13 @@ class PostgresIdempotencyAdapter:
             raise IdempotencyTransactionError(msg)
 
     @staticmethod
-    def _lock_key(name: str, key: str) -> str:
+    def _lock_key(table: str, name: str, key: str) -> str:
         """Return the text the advisory lock of `key` in `name` hashes.
 
-        The length of the name comes first, so no other pair of a name and
-        a key gives the same text.
+        The table and the name each come after their length, so no other
+        table, name and key give the same text.
         """
-        return f"{len(name)}:{name}:{key}"
+        return f"{len(table)}:{table}:{len(name)}:{name}:{key}"
 
     async def _claim(
         self,
@@ -401,8 +420,8 @@ class PostgresIdempotencyAdapter:
         stored = await self._replay(conn, name, key, fingerprint)
         if stored is not None:
             return stored
-        lock_key = self._lock_key(name, key)
-        namespace = self._lock_namespace
+        lock_key = self._lock_key(self._table_name, name, key)
+        namespace = _ADVISORY_NAMESPACE
         deadline = None if max_wait is None else monotonic() + max_wait
         pause = _POLL_FIRST
         while not await conn.fetchval(self._SQL_TRY_LOCK, lock_key, namespace):
@@ -519,6 +538,19 @@ class PostgresIdempotencyAdapter:
             )
             raise IdempotencyStateError(msg)
 
+    async def _peek(
+        self, conn: asyncpg.Connection, name: str, key: str
+    ) -> tuple[str | None, bytes] | None:
+        """Return the fingerprint and response of a live record, or None.
+
+        A plain read that takes no lock. A missing, pending or expired
+        record returns None.
+        """
+        row = await conn.fetchrow(self._read_sql, name, key)
+        if row is None or row["pending"] is not None or row["expired"]:
+            return None
+        return row["fingerprint"], row["response"]
+
     async def _sweep(self) -> int:
         """Delete expired stored records in batches. Returns the count deleted.
 
@@ -553,6 +585,24 @@ class PostgresIdempotencyAdapter:
                 )
 
 
+_CLAIMED: set[int] = set()
+"""Connections a request claimed a key on, by identity, until released.
+
+`within` and `run_within` refuse such a connection, so a request never
+holds two advisory locks.
+"""
+
+
+def mark_claimed(conn: object) -> None:
+    """Mark `conn` as holding the claim of its request."""
+    _CLAIMED.add(id(conn))
+
+
+def unmark_claimed(conn: object) -> None:
+    """Forget the mark on `conn`, once its transaction ended."""
+    _CLAIMED.discard(id(conn))
+
+
 def _check_fingerprint(
     stored: str | None, given: str | None, name: str, key: str
 ) -> None:
@@ -570,7 +620,7 @@ def _validate_table(table_name: str) -> str:
 
     The name is written unquoted in every statement, so Postgres folds it
     to lower case. Folding it here too gives `Orders` and `orders` the same
-    advisory lock space, as they share the same table.
+    advisory locks, as they share the same table.
 
     Raises:
         SettingsValidationError: If the name is not a SQL identifier, or

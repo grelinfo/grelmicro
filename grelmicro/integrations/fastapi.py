@@ -70,6 +70,9 @@ from grelmicro.integrations.starlette import (
     _keep_watching_outside,
 )
 from grelmicro.integrations.starlette import (
+    _check_request_transactions as _starlette_check_request_transactions,
+)
+from grelmicro.integrations.starlette import (
     _front_middleware as _starlette_front_middleware,
 )
 from grelmicro.integrations.starlette import _wire as _wire_starlette
@@ -101,6 +104,9 @@ if TYPE_CHECKING:
     )
     from grelmicro.integrations._fastapi_metrics import metrics_router
     from grelmicro.integrations._fastapi_ratelimit import RateLimited
+    from grelmicro.integrations._fastapi_transaction import (
+        TransactionConnection,
+    )
     from grelmicro.integrations._starlette_errors import error_response
     from grelmicro.integrations.starlette import is_bound
 
@@ -118,6 +124,7 @@ __all__ = [
     "HealthzResponse",
     "OptionalPrincipal",
     "RateLimited",
+    "TransactionConnection",
     "error_response",
     "health_router",
     "install",
@@ -141,6 +148,7 @@ _LAZY: dict[str, str] = {
     "CurrentToken": "grelmicro.integrations._fastapi_auth",
     "OptionalPrincipal": "grelmicro.integrations._fastapi_auth",
     "RateLimited": "grelmicro.integrations._fastapi_ratelimit",
+    "TransactionConnection": "grelmicro.integrations._fastapi_transaction",
     "error_response": "grelmicro.integrations._starlette_errors",
     "is_bound": "grelmicro.integrations.starlette",
     "metrics_router": "grelmicro.integrations._fastapi_metrics",
@@ -380,6 +388,9 @@ def route_declarations(
 
 _front_middleware = _starlette_front_middleware
 """The middleware the app runs in front of its router, as Starlette lists it."""
+
+_check_request_transactions = _starlette_check_request_transactions
+"""Refuse the routes a request transaction cannot hold, as Starlette checks them."""
 
 
 def _shadowed_routes(app: FastAPI) -> frozenset[tuple[str, str]]:

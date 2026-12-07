@@ -98,6 +98,9 @@ _NEEDS_SERVICE = {
     "coordination/leaderelection_asyncio.py": "Redis, and it runs forever",
     "coordination/quickstart_lock.py": "Redis",
     "idempotency/run.py": "Redis",
+    "idempotency/transaction_fastapi.py": "Postgres",
+    "idempotency/transaction_litestar.py": "Postgres",
+    "idempotency/transaction_starlette.py": "Postgres",
     "log/dict_config.py": "a server it would keep running",
     "outbox/quickstart.py": "Postgres",
     "wiring/simple_fastapi_app.py": "Redis",
@@ -210,6 +213,9 @@ def _import_snippet(rel: str) -> ModuleType:
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # Registered the way a real import registers it, since Litestar reads a
+    # handler's annotations through the module its handler names.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 

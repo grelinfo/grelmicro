@@ -344,14 +344,14 @@
       "()": "(*args, **kwargs)"
     },
     "IdempotencyMiddleware": {
-      "()": "(app, *, idempotency, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), key=None, skip=None, require_key=False, fingerprint_body=None, max_body_size=1048576, max_wait=10.0, include=(), exclude=(), reused_status=422, live=None) -> 'None'"
+      "()": "(app, *, idempotency, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), key=None, skip=None, require_key=False, fingerprint_body=None, max_body_size=1048576, max_response_size=None, max_wait=10.0, include=(), exclude=(), reused_status=422, live=None) -> 'None'"
     },
     "IdempotentRequests": {
-      "()": "(*, ttl=None, namespace='http', cache=None, requires=None, key_header=None, replay_header=None, methods=None, key=None, skip=None, require_key=None, fingerprint_body=None, max_body_size=None, max_wait=None, include=None, exclude=None, reused_status=None, openapi=True, name='default', env_prefix=None, env_load=None) -> 'None'",
-      ".from_config": "(config, *, name='default', namespace='http', ttl=None, cache=None, requires=None, key=None, skip=None, openapi=True) -> 'IdempotentRequests'"
+      "()": "(source=None, *, ttl=None, namespace='http', cache=None, requires=None, key_header=None, replay_header=None, methods=None, key=None, skip=None, require_key=None, fingerprint_body=None, max_body_size=None, max_response_size=None, pool_timeout=None, max_wait=None, include=None, exclude=None, reused_status=None, openapi=True, name='default', env_prefix=None, env_load=None) -> 'None'",
+      ".from_config": "(config, *, source=None, name='default', namespace='http', ttl=None, cache=None, requires=None, key=None, skip=None, openapi=True) -> 'IdempotentRequests'"
     },
     "IdempotentRequestsConfig": {
-      "()": "(*, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), require_key=False, fingerprint_body=False, max_body_size=1048576, max_wait=10.0, include=(), exclude=(), reused_status=422) -> None"
+      "()": "(*, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), require_key=False, fingerprint_body=False, max_body_size=1048576, max_response_size=None, pool_timeout=5.0, max_wait=10.0, include=(), exclude=(), reused_status=422) -> None"
     },
     "OpsServer": {
       "()": "(*, enabled=None, port=None, host=None, show_details=None, request_timeout=None, shutdown_timeout=None, max_connections=None, name='default', env_prefix=None, env_load=None) -> 'None'",
@@ -392,6 +392,12 @@
     "TMFError": {
       "()": "(*, code, reason, message=None, referenceError=None, type_='Error', **extra_data) -> None"
     },
+    "TransactionUnavailableError": {
+      "()": "(timeout, retry_after=1.0) -> None"
+    },
+    "caller_scoped": {
+      "()": "(scope, key) -> 'str'"
+    },
     "check_freshness": {
       "()": "(version=<object object at 0x...>, *, etag=None) -> 'bool'"
     },
@@ -403,6 +409,9 @@
     },
     "merge_headers": {
       "()": "(rendered, theirs) -> 'dict[str, str]'"
+    },
+    "route_scoped": {
+      "()": "(scope, key) -> 'str'"
     },
     "route_template": {
       "()": "(scope) -> str | None"
@@ -485,6 +494,9 @@
     "RateLimited": {
       "()": "(*limiters, cost=1, max_wait=0.0, key=None, trusted=None, legacy_headers=False) -> Any"
     },
+    "TransactionConnection": {
+      "()": "(*args, **kwargs)"
+    },
     "error_response": {
       "()": "(request, *, status, detail=None, extensions=None) -> 'Response'"
     },
@@ -551,6 +563,9 @@
     },
     "route_declarations": {
       "()": "(app) -> 'list[RouteDeclaration]'"
+    },
+    "transaction_connection": {
+      "()": "(request) -> Connection"
     }
   },
   "grelmicro.integrations.starlette": {
@@ -580,6 +595,9 @@
     },
     "route_declarations": {
       "()": "(app) -> 'list[RouteDeclaration]'"
+    },
+    "transaction_connection": {
+      "()": "(request) -> 'Connection'"
     }
   },
   "grelmicro.log": {
