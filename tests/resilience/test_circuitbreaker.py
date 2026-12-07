@@ -1683,6 +1683,29 @@ async def test_a_breaker_used_by_one_app_serves_the_next_app_from_its_backend() 
     assert snapshot.state is CircuitBreakerState.FORCED_OPEN
 
 
+async def test_a_breaker_used_before_an_override_serves_the_override_backend() -> (
+    None
+):
+    """A breaker follows the backend an override block puts in place."""
+    first, second = MemoryCircuitBreakerAdapter(), MemoryCircuitBreakerAdapter()
+    cb = CircuitBreaker("follows-the-override")
+    micro = Grelmicro(uses=[CircuitBreakerComponent(first)])
+    async with micro:
+        async with cb:
+            pass
+        async with micro.override(CircuitBreakerComponent(second)):
+            await cb.isolate()
+            overridden = await second.bind(
+                name="follows-the-override", config=cb.config
+            ).get_snapshot()
+        untouched = await first.bind(
+            name="follows-the-override", config=cb.config
+        ).get_snapshot()
+
+    assert overridden.state is CircuitBreakerState.FORCED_OPEN
+    assert untouched.state is CircuitBreakerState.CLOSED
+
+
 async def test_a_timeout_ends_the_call_while_the_backend_hangs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

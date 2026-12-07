@@ -277,6 +277,37 @@ async def test_circuit_breaker_from_thread_emits_calls(
     ]
 
 
+async def test_circuit_breaker_sync_decorator_emits_calls(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A call through the decorator on a sync function counts like an async one."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count(
+            "sync-decorated", error_threshold=1, backend=backend
+        )
+
+        @cb
+        def ok() -> None:
+            pass
+
+        @cb
+        def fail() -> None:
+            raise RuntimeError
+
+        await asyncio.to_thread(ok)
+        with pytest.raises(RuntimeError):
+            await asyncio.to_thread(fail)
+        with pytest.raises(CircuitBreakerError):
+            await asyncio.to_thread(ok)
+
+    calls = metrics_reader.points("grelmicro.circuit_breaker.calls")
+    assert [attrs["grelmicro.outcome"] for _, attrs in calls] == [
+        "success",
+        "error",
+        "rejected",
+    ]
+
+
 async def test_rate_limiter_emits_calls(
     metrics_reader: MetricsHarness,
 ) -> None:

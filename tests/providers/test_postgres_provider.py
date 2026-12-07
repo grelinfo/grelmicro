@@ -226,6 +226,20 @@ class TestConstruction:
 
         assert provider.url == "postgresql://me@db:2222/tenant"
 
+    def test_a_password_beside_an_env_host_wins_over_the_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `password=` passed without `host` replaces `POSTGRES_PASSWORD`."""
+        for name in ("URL", "DB", "DATABASE", "PORT"):
+            monkeypatch.delenv(f"POSTGRES_{name}", raising=False)
+        monkeypatch.setenv("POSTGRES_HOST", "db")
+        monkeypatch.setenv("POSTGRES_USER", "env_user")
+        monkeypatch.setenv("POSTGRES_PASSWORD", "env_password")
+
+        provider = PostgresProvider(password="my_password")
+
+        assert provider.url == "postgresql://env_user:my_password@db:5432"
+
     @pytest.mark.parametrize(
         ("environs", "expected_db"),
         [
@@ -351,6 +365,30 @@ class TestFromClient:
 
         with pytest.raises(OutOfContextError, match="from_client"):
             await provider.__aenter__()
+
+    async def test_a_cancelled_exit_still_lets_go_of_an_owned_pool(
+        self,
+    ) -> None:
+        """A cancel while the owned pool closes leaves the provider closed."""
+        closing = asyncio.Event()
+
+        async def slow_close() -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+        pool = MagicMock()
+        pool.close = slow_close
+        provider = PostgresProvider.from_client(pool, own=True)
+        await provider.__aenter__()
+        exiting = asyncio.create_task(provider.__aexit__(None, None, None))
+        await closing.wait()
+
+        exiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await exiting
+
+        with pytest.raises(OutOfContextError):
+            _ = provider.client
 
 
 @requires_sqlalchemy

@@ -645,6 +645,43 @@ async def test_shutdown_is_bounded_when_a_claim_hangs() -> None:
             await backend.entered.wait()
 
 
+async def test_shutdown_is_bounded_when_a_purge_hangs() -> None:
+    """A retention purge that never answers does not hold shutdown past its bound."""
+
+    class _HungPurge(MemoryOutboxAdapter):
+        entered = asyncio.Event()
+
+        async def purge(
+            self,
+            *,
+            older_than: timedelta | None = None,
+            states: tuple[Literal["delivered", "dead"], ...] = (
+                "delivered",
+                "dead",
+            ),
+        ) -> int:
+            _ = older_than, states
+            self.entered.set()
+            await asyncio.Event().wait()
+            return 0  # pragma: no cover
+
+    backend = _HungPurge()
+    outbox = Outbox(
+        backend,
+        poll_interval=0.05,
+        shutdown_timeout=0.1,
+        keep_delivered=timedelta(hours=1),
+    )
+
+    @outbox.handler("job")
+    async def handle(message: Message[object]) -> None:
+        """Never called."""
+
+    async with asyncio.timeout(2):
+        async with outbox:
+            await backend.entered.wait()
+
+
 async def test_a_cancelled_shutdown_cancels_the_running_handlers() -> None:
     """Cancelling the shutdown cancels the handlers before the backend closes."""
 
