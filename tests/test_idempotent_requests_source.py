@@ -12,6 +12,7 @@ import logging
 import sys
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from unittest.mock import MagicMock
 
@@ -30,9 +31,11 @@ from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from grelmicro import Grelmicro
 from grelmicro._component import answering_middleware
+from grelmicro.cache import TTLCache
 from grelmicro.errors import SettingsValidationError
 from grelmicro.http import (
     AuthenticatedRequests,
@@ -56,7 +59,7 @@ from grelmicro.http._idempotency_transaction import (
 from grelmicro.http._routes import RouteDeclaration
 from grelmicro.http._transaction import HeldResponse
 from grelmicro.http._transaction_checks import Reach, refuse_transaction_routes
-from grelmicro.idempotency import IdempotencyStateError
+from grelmicro.idempotency import Idempotency, IdempotencyStateError
 from grelmicro.idempotency.errors import (
     IdempotencyConflictError,
     IdempotencyKeyFunctionError,
@@ -81,7 +84,7 @@ from tests._postgres import mock_pool
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -145,7 +148,7 @@ class TestConstruction:
         component = _component(PostgresProvider)
 
         # Assert
-        assert component.backend is not None
+        assert isinstance(component.backend, PostgresIdempotencyAdapter)
         assert isinstance(component.backend.provider, PostgresProvider)
 
     @pytest.mark.parametrize(
@@ -239,9 +242,32 @@ class TestConstruction:
         component = IdempotentRequests.from_config(
             IdempotentRequestsConfig(fingerprint_body=True)
         )
-        assert component.backend is None
+        assert component.backend is component.idempotency._get_cache()
         assert not component.asgi_innermost
         assert component.asgi_middleware()[0] is IdempotencyMiddleware
+
+    @pytest.mark.parametrize("key", [route_scoped, caller_scoped])
+    def test_ready_keys_need_a_source(self, key: Any) -> None:  # noqa: ANN401
+        """The cache form refuses `route_scoped` and `caller_scoped`, on both doors."""
+        with pytest.raises(TypeError, match=r"with a source.*key="):
+            IdempotentRequests(key=key, fingerprint_body=True)
+        with pytest.raises(TypeError, match=r"with a source.*key="):
+            IdempotentRequests.from_config(
+                IdempotentRequestsConfig(fingerprint_body=True), key=key
+            )
+        with pytest.raises(TypeError, match=r"with a source.*key="):
+            IdempotencyMiddleware(
+                MagicMock(),
+                idempotency=Idempotency("http"),
+                key=key,
+                fingerprint_body=True,
+            )
+
+    def test_cache_form_backend_is_its_cache(self) -> None:
+        """Like `Outbox.backend`, the cache form names the store its records live in."""
+        component = IdempotentRequests(fingerprint_body=True)
+        assert isinstance(component.backend, TTLCache)
+        assert component.backend is component.idempotency._get_cache()
 
     def test_pool_timeout_needs_a_source(
         self, monkeypatch: pytest.MonkeyPatch
@@ -457,9 +483,6 @@ class _Transaction:
     async def start(self) -> None:
         self._log.append("begin")
 
-    async def commit(self) -> None:
-        self._log.append("commit")
-
     async def rollback(self) -> None:
         self._log.append("rollback")
 
@@ -470,6 +493,10 @@ class _Conn:
 
     def transaction(self) -> _Transaction:
         return _Transaction(self.log)
+
+    async def execute(self, query: str) -> str:
+        self.log.append(query.lower())
+        return query
 
 
 class _Pool:
@@ -981,6 +1008,34 @@ class TestSetupChecks:
         with pytest.raises(RuntimeError, match=r"mount at /legacy.*exclude"):
             micro.install(app)
 
+    @pytest.mark.parametrize("framework", ["fastapi", "starlette"])
+    def test_lets_a_static_files_mount_through(
+        self, framework: str, tmp_path: Path
+    ) -> None:
+        """Static files answer only `GET` and `HEAD`, which no source covers here."""
+        # Arrange
+        static = StaticFiles(directory=tmp_path)
+        app: Any
+        if framework == "fastapi":
+            app = FastAPI()
+            app.mount("/static", static)
+        else:
+            app = Starlette(routes=[Mount("/static", app=static)])
+
+        # Act / Assert
+        Grelmicro(uses=[_component()]).install(app)
+
+    def test_refuses_a_static_files_mount_a_covered_method_reaches(
+        self, tmp_path: Path
+    ) -> None:
+        """Covering `GET` on static files is refused, as for any mount."""
+        app = Starlette(
+            routes=[Mount("/static", app=StaticFiles(directory=tmp_path))]
+        )
+        micro = Grelmicro(uses=[_component(methods=("POST", "GET"))])
+        with pytest.raises(RuntimeError, match="mount at /static"):
+            micro.install(app)
+
     def test_lets_an_excluded_mount_through(self) -> None:
         """`exclude=` is the fix the message names."""
 
@@ -1082,6 +1137,42 @@ class TestSetupChecks:
         with pytest.raises(RuntimeError, match='scope="function"'):
             Grelmicro(uses=[_component()]).install(app)
 
+    def test_refuses_a_yield_dependency_one_step_removed(self) -> None:
+        """A unit of work whose repository takes the connection is refused too."""
+        app = FastAPI()
+
+        @app.post("/orders")
+        async def create(_: Annotated[None, Depends(unit_of_work)]) -> None: ...
+
+        with pytest.raises(
+            RuntimeError, match=r"unit_of_work.*scope=\"function\""
+        ):
+            Grelmicro(uses=[_component()]).install(app)
+
+    def test_refuses_a_sync_yield_dependency_one_step_removed(self) -> None:
+        """A sync generator above the connection runs its teardown late as well."""
+        app = FastAPI()
+
+        @app.post("/orders")
+        async def create(_: Annotated[None, Depends(sync_unit)]) -> None: ...
+
+        with pytest.raises(
+            RuntimeError, match=r"sync_unit.*scope=\"function\""
+        ):
+            Grelmicro(uses=[_component()]).install(app)
+
+    def test_lets_a_function_scope_unit_of_work_through(self) -> None:
+        """The fix the message names installs, and a yield dependency without the connection too."""
+        app = FastAPI()
+
+        @app.post("/orders")
+        async def create(
+            _: Annotated[None, Depends(unit_of_work, scope="function")],
+            __: Annotated[None, Depends(plain_session)],
+        ) -> None: ...
+
+        Grelmicro(uses=[_component()]).install(app)
+
     def test_lets_a_function_scope_yield_dependency_through(self) -> None:
         """The fix the message names installs, as does an async callable."""
         app = FastAPI()
@@ -1150,6 +1241,32 @@ def repository(conn: TransactionConnection) -> object:
 async def audit(conn: TransactionConnection) -> AsyncIterator[None]:
     """A yield dependency taking the connection."""  # noqa: D401
     del conn
+    yield
+
+
+async def get_repository(conn: TransactionConnection) -> object:
+    """An async dependency taking the connection."""  # noqa: D401
+    return conn
+
+
+async def unit_of_work(
+    repo: Annotated[object, Depends(get_repository)],
+) -> AsyncIterator[None]:
+    """A yield dependency one step removed from the connection."""  # noqa: D401
+    del repo
+    yield
+
+
+def sync_unit(
+    repo: Annotated[object, Depends(get_repository)],
+) -> Iterator[None]:
+    """A sync yield dependency one step removed from the connection."""  # noqa: D401
+    del repo
+    yield
+
+
+async def plain_session() -> AsyncIterator[None]:
+    """A yield dependency that never takes the connection."""  # noqa: D401
     yield
 
 
@@ -1321,7 +1438,7 @@ class TestChecks:
         refuse_transaction_routes(
             [RouteDeclaration("/orders", methods=frozenset({"POST"}))],
             [IdempotentRequests(fingerprint_body=True), object()],
-            mounts=["/legacy"],
+            mounts=[("/legacy", None)],
         )
 
     def test_names_a_reach(self) -> None:

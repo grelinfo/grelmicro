@@ -3,7 +3,8 @@
 Each app serves `POST /orders`, which writes an order for the `ref` in its
 body on the transaction connection, then does what the `mode` query
 parameter asks: raise one way or another, answer a status, hold a cookie,
-sleep, fail its commit, or start a background task. The same module is
+sleep, fail its commit, catch a database error with or without a savepoint,
+or start a background task. The same module is
 served by uvicorn in a subprocess, which reads `FRAMEWORK` and `DSN` from
 the environment and builds `app`.
 
@@ -82,6 +83,15 @@ async def work(
     )
     if mode == "commitfail":
         await conn.execute("INSERT INTO children (parent) VALUES (999)")
+    if mode.startswith(("caught", "savepoint")):
+        try:
+            if mode.startswith("savepoint"):
+                async with conn.transaction():
+                    await conn.execute("SELECT 1 / 0")
+            else:
+                await conn.execute("SELECT 1 / 0")
+        except asyncpg.DataError:
+            pass
     if mode.startswith("sleep"):
         await asyncio.sleep(float(mode.removeprefix("sleep")))
     return order
@@ -448,7 +458,7 @@ def _answer(  # noqa: C901, PLR0911, PLR0912
         raise teapot()
     if mode == "return503":
         return json({"down": True}, status_code=503)
-    if mode == "return409":
+    if mode in {"return409", "caught409", "savepoint409"}:
         return json({"taken": True}, status_code=409)
     if mode == "cookie":
         return json(body, headers={"set-cookie": "session=1"})

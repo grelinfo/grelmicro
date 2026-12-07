@@ -2,20 +2,28 @@
 
 `grelmicro.integrations.litestar` loads this module on first access to
 `transaction_connection`, so importing the integration never imports
-`asyncpg`.
+`asyncpg`. Without `asyncpg`, the module still loads, so a star import of
+the integration works without the postgres extra.
 
 Its annotations are read at runtime, where Litestar resolves what to
 inject, so they are not postponed.
 """
 
 from collections.abc import MutableMapping
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import asyncpg
 from litestar import Request
 from typing_extensions import Doc
 
 from grelmicro.http._transaction import connection_of, declare_accessor
+
+if TYPE_CHECKING:
+    from asyncpg import Connection
+else:
+    try:
+        from asyncpg import Connection
+    except ImportError:
+        Connection = Any
 
 __all__ = ["transaction_connection"]
 
@@ -26,7 +34,7 @@ async def transaction_connection(
         Request[Any, Any, Any],
         Doc("The request the handler was handed."),
     ],
-) -> asyncpg.Connection:
+) -> Connection:
     """Return the connection of the request's transaction.
 
     Call it in a handler, or provide it as a dependency:

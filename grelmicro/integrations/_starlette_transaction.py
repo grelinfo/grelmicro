@@ -2,18 +2,21 @@
 
 `grelmicro.integrations.starlette` loads this module on first access to
 `transaction_connection`, so importing the integration never imports
-`asyncpg`.
+`asyncpg`. Without `asyncpg`, the module still loads, so a star import of
+the integration works without the postgres extra.
 """
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
-import asyncpg
 from starlette.requests import HTTPConnection
 from typing_extensions import Doc
 
 from grelmicro.http._transaction import connection_of, declare_accessor
+
+if TYPE_CHECKING:
+    from asyncpg import Connection
 
 __all__ = ["transaction_connection"]
 
@@ -24,7 +27,7 @@ async def transaction_connection(
         HTTPConnection,
         Doc("The request the endpoint was handed."),
     ],
-) -> asyncpg.Connection:
+) -> Connection:
     """Return the connection of the request's transaction.
 
     ```python

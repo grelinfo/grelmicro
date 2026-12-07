@@ -462,6 +462,23 @@ name is set on the store, `postgres.idempotency_backend(table_name="...")`.
 An endpoint that must remember a refusal returns it, such as
 `JSONResponse({"detail": "out of stock"}, status_code=409)`.
 
+A database error the endpoint catches aborts the transaction, and Postgres
+refuses every later statement on it. The request is then rolled back and not
+stored: a status of `400` or more is sent as is, and a lower one becomes
+`500`, since the work it reports was undone. To catch an error and go on,
+run the statement in a savepoint:
+
+```python title="fragment"
+try:
+    async with conn.transaction():
+        await conn.execute("INSERT INTO reservations (seat) VALUES ($1)", seat)
+except asyncpg.UniqueViolationError:
+    return JSONResponse({"detail": "seat taken"}, status_code=409)
+```
+
+The savepoint undoes the failed statement alone, so the rest of the work
+commits, and the `409` is stored and replayed.
+
 ### Who shares a record
 
 `key=` is required with a source. It decides who shares a stored response:
@@ -485,6 +502,10 @@ Two callers who send the same key never see each other's response. A replay
 is answered before the route's own dependencies, so the key function is what
 keeps callers apart.
 
+`route_scoped` and `caller_scoped` take a source. Without one they are
+refused, since the cache form's default key already folds in the route and
+lets a request carrying `Authorization` or `Cookie` pass through.
+
 ### What the client gets
 
 | Case | The client gets | What commits |
@@ -495,9 +516,10 @@ keeps callers apart.
 | Duplicate while the first is in flight, on any replica | `409` with `Retry-After: 1`, at once. | Nothing. |
 | A raise, handled or not | The handler's response, or the framework's `500`. | Nothing. A retry runs again. |
 | A returned `5xx` | That response. | Nothing. A retry runs again. |
+| A database error caught without a savepoint | A status of `400` or more as it is. A lower one becomes `500`, problem type [`transaction-failed`](errors.md#transaction-failed). | Nothing. A retry runs again. |
 | A response that cannot be stored: `Set-Cookie`, `Content-Encoding`, trailers, or over `max_response_size` | A status of `400` or more as it is. A lower one becomes `500`, problem type [`transaction-failed`](errors.md#transaction-failed), logged at error level. | Nothing. |
 | No pool connection within `pool_timeout` | `503` with `Retry-After: 1`, problem type [`transaction-unavailable`](errors.md#transaction-unavailable). | Nothing. |
-| The commit fails | `500`, or `503` with `Retry-After: 1` for a serialization failure or a deadlock. | Nothing. |
+| The commit fails | `500`, problem type [`transaction-failed`](errors.md#transaction-failed). For a serialization failure or a deadlock, `503` with `Retry-After: 1`, problem type [`transaction-conflict`](errors.md#transaction-conflict). | Nothing. |
 | No key, `require_key=False` | The endpoint's response, in a transaction that stores nothing. A retry runs again. | The work only. |
 | No key, `require_key=True` | `400`. | Nothing. |
 
@@ -514,11 +536,13 @@ there. Then:
   outside the transaction. They see the committed rows. They cannot use the
   request's connection, which raises `InterfaceError` once it is back in the
   pool.
-- A FastAPI yield dependency that uses the connection declares
-  `Depends(..., scope="function")`, so its code after `yield` runs before the
-  commit. One with the default scope is refused when the app starts.
-- A streaming response is held whole too, up to `max_response_size`. A route
-  that declares a stream is refused when the app starts.
+- A FastAPI yield dependency that uses the connection, itself or through a
+  dependency of its own, declares `Depends(..., scope="function")`, so its
+  code after `yield` runs before the commit. One with the default scope is
+  refused when the app starts.
+- A streaming response is held whole too, up to `max_response_size`. A client
+  that leaves stops it, and its work rolls back. A route that declares a
+  stream is refused when the app starts.
 
 ### Guaranteed
 
@@ -534,8 +558,8 @@ there. Then:
 - **Bounded resources.** A request with a key holds no connection while its
   body arrives. A request waits at most `pool_timeout` for a connection, and a
   response is held up to `max_response_size`.
-- **No leaked connection.** Commit, rollback and release are shielded from
-  cancellation.
+- **No leaked connection.** Commit, rollback and release run to their end
+  whatever cancels the request, a server's shutdown timeout included.
 
 ### Not guaranteed
 
@@ -560,6 +584,10 @@ there. Then:
   so a duplicate gets `409`.
 - **Checks on replay.** A replay is answered before the route's own
   dependencies. The key function decides who shares a record.
+- **Callers your own code verifies.** `caller_scoped` reads only the caller
+  `AuthenticatedRequests` verified, so on a route that checks a credential
+  itself, such as a FastAPI dependency or a Litestar guard, callers share a
+  record. Pass a `key=` function that folds in that caller.
 - **Another isolation level.** `BEGIN` runs at the server's default, and
   `READ COMMITTED` is the one to use. Under `REPEATABLE READ` or
   `SERIALIZABLE`, some duplicates get a retryable `409` instead of a replay.
@@ -620,7 +648,8 @@ commit, external calls included.
 Construction refuses a source that is not Postgres, a provider built with
 `from_engine`, a missing `key=`, `cache=` or `skip=`, and an explicit
 `fingerprint_body=False` or `max_wait`, in code or in the environment.
-`pool_timeout` without a source is refused too.
+`pool_timeout`, `route_scoped` and `caller_scoped` without a source are
+refused too.
 
 `micro.install(app)`, and the app's startup for a route added later, refuse
 with a message naming the fix:
@@ -634,8 +663,8 @@ with a message naming the fix:
 - Litestar's `compression_config` reaching a covered route.
 - A covered route that declares a streaming response, on FastAPI and Litestar.
 - On FastAPI, `TransactionConnection` on a route no source covers, by path or
-  method, in a sync endpoint or dependency, or in a yield dependency with the
-  default scope.
+  method, in a sync endpoint or dependency, or in or under a yield dependency
+  with the default scope.
 
 On Litestar and Starlette, `transaction_connection(request)` on a route no
 source covers answers `500`, logged at error level naming the route.

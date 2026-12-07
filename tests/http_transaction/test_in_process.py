@@ -454,6 +454,66 @@ class TestRollback:
         )
         await _runs_once_more(served, ref)
 
+    @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+    async def test_a_caught_database_error_sends_the_refusal(
+        self, served: Served, *, keyed: bool
+    ) -> None:
+        """An error caught without a savepoint keeps nothing, and the `409` is sent as is."""
+        # Arrange
+        ref = _ref()
+        key = ref if keyed else None
+
+        # Act
+        first = await served.post(key, {"ref": ref}, mode="caught409")
+        again = await served.post(key, {"ref": ref}, mode="caught409")
+
+        # Assert
+        assert first.status_code == again.status_code == 409, first.text  # noqa: PLR2004
+        assert first.json() == again.json() == {"taken": True}
+        assert REPLAYED not in again.headers
+        assert await served.orders(ref) == 0
+
+    @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+    async def test_a_caught_database_error_never_reads_as_success(
+        self, served: Served, *, keyed: bool
+    ) -> None:
+        """A success returned after the error becomes `500`, since nothing was kept."""
+        # Arrange
+        ref = _ref()
+
+        # Act
+        response = await served.post(
+            ref if keyed else None, {"ref": ref}, mode="caught201"
+        )
+
+        # Assert
+        assert response.status_code == 500  # noqa: PLR2004
+        assert "transaction-failed" in response.text
+        assert await served.orders(ref) == 0
+        if keyed:
+            await _runs_once_more(served, ref)
+
+    @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+    async def test_a_savepoint_lets_the_route_go_on(
+        self, served: Served, *, keyed: bool
+    ) -> None:
+        """An error caught inside `conn.transaction()` keeps the rest of the work."""
+        # Arrange
+        ref = _ref()
+        key = ref if keyed else None
+
+        # Act
+        first = await served.post(key, {"ref": ref}, mode="savepoint409")
+        again = await served.post(key, {"ref": ref}, mode="savepoint409")
+
+        # Assert
+        assert first.status_code == again.status_code == 409, first.text  # noqa: PLR2004
+        if keyed:
+            assert again.headers[REPLAYED] == "true"
+            assert await served.orders(ref) == 1
+        else:
+            assert await served.orders(ref) == 2  # noqa: PLR2004
+
     async def test_a_failed_commit_answers_500_and_runs_no_task(
         self, served: Served
     ) -> None:
@@ -550,4 +610,53 @@ async def test_a_full_pool_answers_503(dsn: str) -> None:
         assert "transaction-unavailable" in keyless.text
         assert done.status_code == 201  # noqa: PLR2004
     finally:
+        await pool.close()
+
+
+@pytest.mark.parametrize("aborted", [False, True], ids=["live", "aborted"])
+async def test_the_commit_reads_its_own_tag(dsn: str, *, aborted: bool) -> None:
+    """`COMMIT` answers `ROLLBACK` on an aborted transaction, and the connection goes back clean."""
+    from grelmicro.http._transaction import (  # noqa: PLC0415
+        RequestTransaction,
+        TransactionAbortedError,
+    )
+
+    # Arrange
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1)
+    loop = asyncio.get_running_loop()
+    complaints: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: complaints.append(context))
+    ref = _ref()
+    try:
+        transaction = RequestTransaction(pool, timeout=1.0)
+        conn = await transaction.connection()
+        pid = conn.get_server_pid()
+        await conn.execute("INSERT INTO orders (ref) VALUES ($1)", ref)
+        async with conn.transaction():
+            await conn.execute("INSERT INTO orders (ref) VALUES ($1)", ref)
+        if aborted:
+            with contextlib.suppress(asyncpg.DataError):
+                await conn.execute("SELECT 1 / 0")
+
+        # Act
+        if aborted:
+            with pytest.raises(TransactionAbortedError):
+                await transaction.end(commit=True)
+        else:
+            await transaction.end(commit=True)
+
+        # Assert
+        async with pool.acquire() as again:
+            assert again.get_server_pid() == pid
+            assert not again.is_in_transaction()
+            count = await again.fetchval(
+                "SELECT count(*) FROM orders WHERE ref = $1", ref
+            )
+            async with again.transaction():
+                assert await again.fetchval("SELECT 1") == 1
+        assert count == (0 if aborted else 2)
+        assert complaints == []
+    finally:
+        loop.set_exception_handler(previous)
         await pool.close()

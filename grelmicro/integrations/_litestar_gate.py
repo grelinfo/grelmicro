@@ -298,7 +298,7 @@ def check_request_transactions(app: Litestar, components: Any) -> None:  # noqa:
         [declaration for _, declaration in routes],
         components,
         mounts=[
-            path
+            (path, None)
             for handler, path, _ in found
             if getattr(handler, "is_mount", False)
         ],

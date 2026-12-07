@@ -287,6 +287,17 @@ TRANSACTION_UNAVAILABLE = Kind(
     ),
 )
 
+TRANSACTION_CONFLICT = Kind(
+    slug="transaction-conflict",
+    status=503,
+    title="Transaction conflict",
+    detail=(
+        "The commit of this request met a concurrent transaction, so its "
+        "work was rolled back and nothing it did was kept. Retry after the "
+        "delay in the Retry-After header."
+    ),
+)
+
 TRANSACTION_FAILED = Kind(
     slug="transaction-failed",
     status=500,

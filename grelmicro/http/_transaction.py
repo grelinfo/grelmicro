@@ -24,8 +24,9 @@ commit.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 import anyio
@@ -34,6 +35,7 @@ from grelmicro._paths import read_route
 from grelmicro.errors import OutOfContextError
 from grelmicro.http._component import ErrorResponses, send_error
 from grelmicro.http._kinds import (
+    TRANSACTION_CONFLICT,
     TRANSACTION_FAILED,
     TRANSACTION_UNAVAILABLE,
     Kind,
@@ -45,11 +47,13 @@ if TYPE_CHECKING:
     from collections.abc import (
         Awaitable,
         Callable,
+        Coroutine,
         MutableMapping,
         Sequence,
     )
 
     import asyncpg
+    from asyncpg.transaction import Transaction
 
     Scope = MutableMapping[str, Any]
     Message = MutableMapping[str, Any]
@@ -61,13 +65,16 @@ __all__ = [
     "HANDLERS_KEY",
     "RETRY_AFTER",
     "TRANSACTION_KEY",
+    "ClientDisconnectedError",
     "HeldResponse",
     "RequestTransaction",
+    "TransactionAbortedError",
     "answer",
     "connection_of",
     "declare_accessor",
     "is_accessor",
     "mark_raised",
+    "name_owner",
     "registered_errors",
     "serve",
     "watch_raises",
@@ -95,8 +102,18 @@ _RETRYABLE: Final = frozenset({"40001", "40P01"})
 _MIN_ERROR_STATUS: Final = 400
 """Lowest status that reads as a failure to the client."""
 
+_ABORTED: Final = "25P02"
+"""SQLSTATE of a statement sent after an error aborted the transaction."""
+
+_READ_AHEAD: Final = 64 * 1024
+"""Bytes of request body, left unread by the route, kept while listening for a disconnect."""
+
 _MIN_SERVER_ERROR: Final = 500
 """Lowest status that rolls the transaction back when the route returns it."""
+
+
+class ClientDisconnectedError(OSError):
+    """Raised into a route whose client left while its response was held."""
 
 
 class RequestTransaction:
@@ -105,7 +122,7 @@ class RequestTransaction:
     It takes its connection on `open()`, or on the first `connection()`
     call, waiting at most `timeout` seconds for the pool. Two calls at once
     share one connection. `end()` commits or rolls back and gives the
-    connection back to the pool, shielded from cancellation, once.
+    connection back to the pool once, and no cancellation cuts it.
     """
 
     __slots__ = (
@@ -135,7 +152,7 @@ class RequestTransaction:
         self._timeout = timeout
         self._on_end = on_end
         self._conn: asyncpg.Connection | None = None
-        self._transaction: Any = None
+        self._transaction: Transaction | None = None
         self._lock = asyncio.Lock()
         self._ended = False
         self.raised: str | None = None
@@ -162,20 +179,17 @@ class RequestTransaction:
         Raises:
             TransactionUnavailableError: If no connection came free within
                 the timeout.
-            OutOfContextError: If the transaction already ended.
+            OutOfContextError: If the transaction already ended, also while
+                it waited for the pool.
         """
+        if self._ended:
+            raise OutOfContextError(_ENDED)
         conn = self._conn
         if conn is not None:
             return conn
-        if self._ended:
-            msg = (
-                "The transaction of this request already ended, so its "
-                "connection is back in the pool. Code that runs after the "
-                "response, such as a background task, opens a transaction "
-                "of its own."
-            )
-            raise OutOfContextError(msg)
         async with self._lock:
+            if self._ended:
+                raise OutOfContextError(_ENDED)
             if self._conn is None:
                 await self._begin()
         return self._connection()
@@ -189,9 +203,13 @@ class RequestTransaction:
     async def _begin(self) -> None:
         """Take a connection from the pool and run `BEGIN` on it.
 
+        A transaction that ended while it waited gives the connection back
+        at once, rolled back.
+
         Raises:
             TransactionUnavailableError: If no connection came free within
                 the timeout.
+            OutOfContextError: If the transaction ended while it waited.
         """
         try:
             conn = await self._pool.acquire(timeout=self._timeout)
@@ -203,21 +221,27 @@ class RequestTransaction:
             transaction = conn.transaction()
             await transaction.start()
         except BaseException:
-            with anyio.CancelScope(shield=True):
-                await self._pool.release(conn)
+            await _settle(self._release(conn))
             raise
+        if self._ended:
+            await _settle(self._finish(conn, transaction, commit=False))
+            raise OutOfContextError(_ENDED)
         self._conn = conn
         self._transaction = transaction
 
     async def end(self, *, commit: bool) -> None:
         """Commit or roll back, then give the connection back to the pool.
 
-        Shielded from cancellation, so a client that leaves never strands
-        a connection. Only the first call acts.
+        The commit or rollback and the release run in a task of their own,
+        so no cancellation cuts them, whether it comes from anyio or from
+        asyncio, such as `task.cancel()` or `asyncio.timeout`. A cancelled
+        caller waits for them to finish, then is cancelled. Only the first
+        call acts.
 
         Raises:
             Exception: What the commit raised. The connection still goes
-                back to the pool.
+                back to the pool. Logged instead when the caller was
+                cancelled.
         """
         if self._ended:
             return
@@ -225,16 +249,27 @@ class RequestTransaction:
         conn = self._conn
         if conn is None:
             return
-        with anyio.CancelScope(shield=True):
-            try:
-                if commit:
-                    await self._transaction.commit()
-                else:
-                    await self._transaction.rollback()
-            finally:
-                if self._on_end is not None:
-                    self._on_end(conn)
-                await self._release(conn)
+        transaction = self._transaction
+        assert transaction is not None  # noqa: S101
+        await _settle(self._finish(conn, transaction, commit=commit))
+
+    async def _finish(
+        self,
+        conn: asyncpg.Connection,
+        transaction: Transaction,
+        *,
+        commit: bool,
+    ) -> None:
+        """Commit or roll back `transaction`, then give `conn` back to the pool."""
+        try:
+            if commit:
+                await _commit(conn, transaction)
+            else:
+                await transaction.rollback()
+        finally:
+            if self._on_end is not None:
+                self._on_end(conn)
+            await self._release(conn)
 
     async def _release(self, conn: asyncpg.Connection) -> None:
         """Give `conn` back to the pool, logging a release that fails."""
@@ -245,6 +280,89 @@ class RequestTransaction:
                 "A request transaction could not give its connection back "
                 "to the pool."
             )
+
+
+class TransactionAbortedError(Exception):
+    """Raised when a commit found its transaction aborted, so Postgres rolled it back.
+
+    A statement failed in the transaction, and the code that ran it caught
+    the error without a savepoint.
+    """
+
+    sqlstate = "25P02"
+    """The SQLSTATE Postgres gives every statement after the failed one."""
+
+
+async def _commit(conn: asyncpg.Connection, transaction: Transaction) -> None:
+    """Commit, reading the command tag asyncpg's own commit discards.
+
+    Postgres answers the `COMMIT` of an aborted transaction with the tag
+    `ROLLBACK`, and raises nothing.
+
+    Raises:
+        TransactionAbortedError: If Postgres rolled the transaction back.
+    """
+    # The transaction leaves asyncpg's book, as its own commit does, so
+    # the pool takes the connection back without rolling back again.
+    owner: Any = getattr(transaction, "_connection", None)
+    if getattr(owner, "_top_xact", None) is transaction:
+        owner._top_xact = None  # noqa: SLF001
+    tag = await conn.execute("COMMIT")
+    if tag == "ROLLBACK":
+        raise TransactionAbortedError
+
+
+_ENDED: Final = (
+    "The transaction of this request already ended, so its connection is "
+    "back in the pool. Code that runs after the response, such as a "
+    "background task, opens a transaction of its own."
+)
+"""Why a connection is refused once its transaction ended."""
+
+
+async def _settle(work: Coroutine[Any, Any, None]) -> None:
+    """Run `work` to its end in a task of its own, whatever cancels the caller.
+
+    A cancelled caller waits for `work`, then is cancelled. What `work`
+    raised is then logged, since the caller can no longer answer it.
+
+    Raises:
+        Exception: What `work` raised, when the caller was not cancelled.
+    """
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError:
+                cancelled = True
+    if not cancelled:
+        task.result()
+        return
+    error = None if task.cancelled() else task.exception()
+    if error is not None:
+        _logger.error(
+            "A request transaction failed to end after its request was "
+            "cancelled, so nothing it did was kept: %s: %s",
+            type(error).__name__,
+            error,
+        )
+    raise asyncio.CancelledError
+
+
+_OWNERS: list[str] = []
+"""How to cover a route with each component that runs requests in a transaction."""
+
+
+def name_owner(fix: str) -> None:
+    """Name how a component covers a route with a transaction.
+
+    A request that asks for the connection on a route no component covers
+    is refused with each fix named here.
+    """
+    if fix not in _OWNERS:
+        _OWNERS.append(fix)
 
 
 async def connection_of(scope: Scope) -> asyncpg.Connection:
@@ -262,10 +380,11 @@ async def connection_of(scope: Scope) -> asyncpg.Connection:
     transaction: RequestTransaction | None = scope.get(TRANSACTION_KEY)
     if transaction is None:
         route = read_route(scope) or scope.get("path", "")
+        owners = " or ".join(_OWNERS) or "a component that runs it in one"
         msg = (
             f"The route {route} asked for the transaction connection, and no "
             f"component runs it in a transaction. Cover the route and its "
-            f"method with IdempotentRequests(postgres, include=...)."
+            f"method with {owners}."
         )
         _logger.error(msg)
         raise OutOfContextError(msg)
@@ -429,10 +548,6 @@ async def answer(
     await send_error(send, rendered)
 
 
-_COMMIT_RETRYABLE: Final = replace(TRANSACTION_FAILED, status=503)
-"""A commit Postgres refused for a conflict a retry clears."""
-
-
 async def serve(
     app: ASGIApp,
     scope: Scope,
@@ -472,6 +587,10 @@ async def serve(
 
     A request whose scope carries no exception handler maps the
     transaction can read is rolled back and answered `500`.
+
+    A client that leaves while a streamed response is held rolls it back:
+    the route's next `send` raises `ClientDisconnectedError`, as a server
+    on ASGI 2.4 does.
     """
     if not watch_raises(scope, transaction):
         await transaction.end(commit=False)
@@ -485,21 +604,112 @@ async def serve(
             if name not in _BUFFERED_EXTENSIONS
         }
     scope[TRANSACTION_KEY] = transaction
+    client = _Client(receive)
     holder = _Holder(
         send,
         scope,
         transaction,
+        client,
         max_response_size=max_response_size,
         refuse=refuse,
         store=store,
     )
     try:
-        await app(scope, receive, holder)
-    except BaseException as exc:
-        if await holder.raised(exc):
+        try:
+            await app(scope, client, holder)
+        except BaseException as exc:
+            if await holder.raised(exc):
+                return
+            raise
+        await holder.returned()
+    finally:
+        client.close()
+
+
+class _Client:
+    """The `receive` a route reads, which also tells when the client left.
+
+    While a response is held, nothing reaches the client, so a server on
+    ASGI 2.4 or later never fails a `send`, and a held stream would run on
+    until `max_response_size`. So the holder listens for the disconnect
+    itself while it holds a stream. One `receive` runs at a time, shared
+    by the route and the holder. A request body message the holder reads
+    first is kept for the route, up to `_READ_AHEAD` bytes.
+    """
+
+    __slots__ = (
+        "_ahead",
+        "_ahead_size",
+        "_direct",
+        "_pending",
+        "_receive",
+        "left",
+    )
+
+    def __init__(self, receive: Receive) -> None:
+        """Read messages from `receive`."""
+        self._receive = receive
+        self._pending: asyncio.Future[Message] | None = None
+        self._ahead: collections.deque[Message] = collections.deque()
+        self._ahead_size = 0
+        self._direct = 0
+        self.left = False
+        """Whether the client disconnected."""
+
+    async def __call__(self) -> Message:
+        """Return the next message, in the order the server sent them."""
+        if self._ahead:
+            return self._ahead.popleft()
+        if self.left:
+            return {"type": "http.disconnect"}
+        pending = self._pending
+        self._direct += 1
+        try:
+            if pending is None:
+                message = await self._receive()
+            else:
+                message = await asyncio.shield(pending)
+                self._pending = None
+        finally:
+            self._direct -= 1
+        if message["type"] == "http.disconnect":
+            self.left = True
+        return message
+
+    def gone(self) -> bool:
+        """Return whether the client left, listening for it from now on.
+
+        Never while the route waits on a message of its own, and no longer
+        once the request body it left unread is over `_READ_AHEAD` bytes.
+        """
+        if self.left or self._direct:
+            return self.left
+        pending = self._pending
+        if pending is not None:
+            if not pending.done():
+                return False
+            if pending.cancelled() or pending.exception() is not None:
+                return False
+            self._pending = None
+            message = pending.result()
+            if message["type"] == "http.disconnect":
+                self.left = True
+                return True
+            self._ahead.append(message)
+            self._ahead_size += len(message.get("body", b""))
+        if self._ahead_size <= _READ_AHEAD:
+            self._pending = asyncio.ensure_future(self._receive())
+        return False
+
+    def close(self) -> None:
+        """Stop listening once the request is settled."""
+        pending = self._pending
+        if pending is None:
             return
-        raise
-    await holder.returned()
+        if not pending.done():
+            pending.cancel()
+        elif not pending.cancelled():
+            pending.exception()
 
 
 class _Holder:
@@ -507,6 +717,7 @@ class _Holder:
 
     __slots__ = (
         "_chunks",
+        "_client",
         "_max",
         "_refuse",
         "_scope",
@@ -525,6 +736,7 @@ class _Holder:
         send: Send,
         scope: Scope,
         transaction: RequestTransaction,
+        client: _Client,
         *,
         max_response_size: int,
         refuse: Callable[[HeldResponse], str | None] | None,
@@ -535,6 +747,7 @@ class _Holder:
         self._send = send
         self._scope = scope
         self._transaction = transaction
+        self._client = client
         self._max = max_response_size
         self._refuse = refuse
         self._store = store
@@ -567,8 +780,23 @@ class _Holder:
             return
         self._chunks.append(chunk)
         if message.get("more_body", False):
+            if self._client.gone():
+                await self._left()
             return
         await self._decide()
+
+    async def _left(self) -> None:
+        """Roll back a response the client left before it was sent.
+
+        Raised into the route, as a server on ASGI 2.4 raises from a `send`
+        to a closed connection, so a stream stops.
+
+        Raises:
+            ClientDisconnectedError: Always.
+        """
+        self.state = "dropping"
+        await self._transaction.end(commit=False)
+        raise ClientDisconnectedError
 
     def _held(self) -> HeldResponse:
         """Return the response held so far."""
@@ -635,6 +863,9 @@ class _Holder:
                 await self._store(held, await transaction.connection())
             await transaction.end(commit=True)
         except Exception as error:
+            if getattr(error, "sqlstate", None) == _ABORTED:
+                await self._aborted(held)
+                return
             self.commit_error = error
             self.state = "dropping"
             await transaction.end(commit=False)
@@ -643,6 +874,30 @@ class _Holder:
             await transaction.end(commit=False)
             raise
         await self._forward(None)
+
+    async def _aborted(self, held: HeldResponse) -> None:
+        """Roll back a transaction a caught database error aborted.
+
+        The route caught the error without a savepoint, so Postgres refuses
+        every later statement and nothing can commit. A status of 400 or
+        more is sent as is, and a lower one is answered `500`, so the client
+        never reads a success for work that was undone.
+        """
+        await self._transaction.end(commit=False)
+        _logger.log(
+            logging.WARNING
+            if held.status >= _MIN_ERROR_STATUS
+            else logging.ERROR,
+            "The route %s caught a database error, so its transaction was "
+            "aborted and rolled back, and nothing was kept. Catch a database "
+            "error inside a savepoint, async with conn.transaction(), to "
+            "go on after it.",
+            self._route(),
+        )
+        if held.status >= _MIN_ERROR_STATUS:
+            await self._forward(None)
+            return
+        await self._fail()
 
     async def _forward(self, last: Message | None) -> None:
         """Send the held response, then pass the rest of the route's messages on.
@@ -711,12 +966,20 @@ class _Holder:
         """Settle a route that raised, and return whether it was answered.
 
         A failed commit is answered now that the route unwound, and so is
-        a transaction that could not take a connection. Anything else
-        rolls back and is raised again.
+        a transaction that could not take a connection. The error a route
+        raises once its client left is dropped, since nobody is there to
+        read an answer. Anything else rolls back and is raised again.
         """
         transaction = self._transaction
         if self.commit_error is not None:
             await self._commit_failed(self.commit_error)
+            return True
+        if (
+            isinstance(exc, Exception)
+            and self._client.left
+            and self.state == "dropping"
+            and not self.sent
+        ):
             return True
         if not transaction.ended:
             transaction.mark(exc)
@@ -743,7 +1006,7 @@ class _Holder:
             error,
         )
         if retryable:
-            await self._fail(_COMMIT_RETRYABLE, RETRY_AFTER)
+            await self._fail(TRANSACTION_CONFLICT, RETRY_AFTER)
             return
         await self._fail()
 

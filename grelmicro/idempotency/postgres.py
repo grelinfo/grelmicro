@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import zlib
 from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, cast
 
@@ -39,8 +38,9 @@ logger = getLogger("grelmicro")
 _ADVISORY_NAMESPACE = 0x67726C69_646D7000
 """Advisory-lock seed for idempotency keys.
 
-Each table mixes its name into it, so two stores never wait on each other's
-keys, and no idempotency key shares a lock id with another advisory lock.
+Each lock hashes the table, the name and the key together under this seed,
+so two stores never wait on each other's keys, and no idempotency key
+shares a lock id with another advisory lock.
 """
 
 _POLL_FIRST = 0.01
@@ -220,9 +220,6 @@ class PostgresIdempotencyAdapter:
         self._env_prefix = env_prefix
         self._table_name = table_name
         self._auto_migrate = auto_migrate
-        self._lock_namespace = _ADVISORY_NAMESPACE ^ zlib.crc32(
-            table_name.encode()
-        )
         self._claim_sql = self._SQL_CLAIM.format(table_name=table_name)
         self._read_sql = self._SQL_READ.format(table_name=table_name)
         self._takeover_sql = self._SQL_TAKEOVER.format(table_name=table_name)
@@ -390,13 +387,13 @@ class PostgresIdempotencyAdapter:
             raise IdempotencyTransactionError(msg)
 
     @staticmethod
-    def _lock_key(name: str, key: str) -> str:
+    def _lock_key(table: str, name: str, key: str) -> str:
         """Return the text the advisory lock of `key` in `name` hashes.
 
-        The length of the name comes first, so no other pair of a name and
-        a key gives the same text.
+        The table and the name each come after their length, so no other
+        table, name and key give the same text.
         """
-        return f"{len(name)}:{name}:{key}"
+        return f"{len(table)}:{table}:{len(name)}:{name}:{key}"
 
     async def _claim(
         self,
@@ -424,8 +421,8 @@ class PostgresIdempotencyAdapter:
         stored = await self._replay(conn, name, key, fingerprint)
         if stored is not None:
             return stored
-        lock_key = self._lock_key(name, key)
-        namespace = self._lock_namespace
+        lock_key = self._lock_key(self._table_name, name, key)
+        namespace = _ADVISORY_NAMESPACE
         deadline = None if max_wait is None else monotonic() + max_wait
         pause = _POLL_FIRST
         while not await conn.fetchval(self._SQL_TRY_LOCK, lock_key, namespace):
@@ -624,7 +621,7 @@ def _validate_table(table_name: str) -> str:
 
     The name is written unquoted in every statement, so Postgres folds it
     to lower case. Folding it here too gives `Orders` and `orders` the same
-    advisory lock space, as they share the same table.
+    advisory locks, as they share the same table.
 
     Raises:
         SettingsValidationError: If the name is not a SQL identifier, or

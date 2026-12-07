@@ -90,7 +90,7 @@ from grelmicro.http._openapi import (
     operations_of,
 )
 from grelmicro.http._routes import RouteDeclaration, runs_checks
-from grelmicro.http._transaction import answer
+from grelmicro.http._transaction import answer, name_owner
 from grelmicro.http._transaction_checks import Reach
 from grelmicro.http._unhandled import UNHANDLED_KEY, Unhandled
 from grelmicro.http.errors import TransactionUnavailableError
@@ -787,14 +787,16 @@ class IdempotencyMiddleware:
         """Initialize the middleware with the idempotency store and policy.
 
         Raises:
-            TypeError: If `methods` is a string, or `key` is not a
-                function.
+            TypeError: If `methods` is a string, `key` is not a
+                function, or `key` is `route_scoped` or `caller_scoped`,
+                which take a source.
             IdempotencyStateError: If `idempotency` has a `backend=`, which
                 writes in a transaction this middleware does not own.
         """
         if isinstance(methods, str):
             raise TypeError(BARE_METHOD_MESSAGE)
         check_key_function(key)
+        _refuse_ready_key(key, "IdempotencyMiddleware")
         idempotency._refuse_backend("IdempotencyMiddleware")  # noqa: SLF001
         self.app = app
         self._idempotency = idempotency
@@ -1151,6 +1153,11 @@ def caller_scoped(scope: Scope, key: str) -> str:
     never share a record. A request with no verified caller, on a route
     that takes no credential, is keyed as `route_scoped` keys it.
 
+    A request with no verified caller is keyed as `route_scoped` keys it,
+    also on a route that checks a credential itself, such as a FastAPI
+    dependency or a Litestar guard, so its callers share a record. Pass a
+    function of your own that folds in that caller there.
+
     Raises:
         IdempotencyKeyFunctionError: If the caller is authenticated and
             names no subject, so it cannot be told from another caller.
@@ -1181,6 +1188,8 @@ def caller_scoped(scope: Scope, key: str) -> str:
         f"{_DEFAULT_KEY_VERSION}:caller:{hashlib.sha256(material).hexdigest()}"
     )
 
+
+name_owner("IdempotentRequests(postgres, include=...)")
 
 _READY_KEYS: frozenset[object] = frozenset({route_scoped, caller_scoped})
 """The key functions grelmicro ships, whose keys need no check."""
@@ -1699,7 +1708,8 @@ class IdempotentRequests(
                 "Build the stored key from the ASGI scope and the client "
                 "key. **Set this in any multi-tenant app**, folding in the "
                 "caller identity. Required with a source: pass "
-                "`route_scoped`, `caller_scoped`, or a function of your own."
+                "`route_scoped`, `caller_scoped`, or a function of your own. "
+                "Without a source, both are refused."
             ),
         ] = None,
         skip: Annotated[
@@ -2008,9 +2018,11 @@ class IdempotentRequests(
         return self._idempotency.requires
 
     @property
-    def backend(self) -> PostgresIdempotencyAdapter | None:
-        """The Postgres store records live in, or `None` on the cache."""
-        return self._store
+    def backend(self) -> PostgresIdempotencyAdapter | TTLCache[Any]:
+        """The store records live in: the Postgres store with a source, else the cache."""
+        if self._store is not None:
+            return self._store
+        return self._idempotency._get_cache()  # noqa: SLF001
 
     @property
     def asgi_innermost(self) -> bool:
@@ -2198,9 +2210,11 @@ def _source_store(
     Raises:
         TypeError: If the source is not a Postgres provider or store, its
             provider borrows a SQLAlchemy engine, or it comes without
-            `key=`, or with `cache=` or `skip=`.
+            `key=`, or with `cache=` or `skip=`. Also without a source,
+            when `key=` is `route_scoped` or `caller_scoped`.
     """
     if source is None:
+        _refuse_ready_key(key, "IdempotentRequests")
         return None
     resolved = instantiate_if_class(source)
     adapter = _loaded(
@@ -2248,6 +2262,30 @@ def _source_store(
     return store if store is not None else provider.idempotency_backend()
 
 
+def _refuse_ready_key(key: object, owner: str) -> None:
+    """Refuse `route_scoped` and `caller_scoped` on the cache form.
+
+    They key the form with a source, whose setup checks keep callers
+    apart. The cache form's own default key already folds in the route,
+    and passes a request carrying credentials through.
+
+    Raises:
+        TypeError: If `key` is `route_scoped` or `caller_scoped`.
+    """
+    if key not in _READY_KEYS:
+        return
+    name = getattr(key, "__name__", "key")
+    msg = (
+        f"{owner} takes {name} only with a source, such as "
+        f"IdempotentRequests(postgres, key={name}). Without a source, leave "
+        f"key= out: the default key folds in the route, and a request "
+        f"carrying Authorization or Cookie passes through. Pass a key= "
+        f"function of your own that folds in the caller to replay "
+        f"authenticated requests."
+    )
+    raise TypeError(msg)
+
+
 def _refuse_settings(config: IdempotentRequestsConfig, *, source: bool) -> None:
     """Refuse a setting the form of the component does not read.
 
@@ -2293,7 +2331,8 @@ def describe_idempotency(
     """Add the key header and the middleware's responses to covered operations.
 
     With `transaction`, the body is always fingerprinted, and a `503` says
-    no connection came free in time.
+    no connection came free in time, or the commit met a concurrent
+    transaction.
     """
     if transaction:
         config = config.model_copy(update={"fingerprint_body": True})
@@ -2327,8 +2366,9 @@ def describe_idempotency(
     }
     if transaction:
         responses["503"] = (
-            "No database connection came free in time to run the request. "
-            "Retry after the delay in `Retry-After`."
+            "No database connection came free in time to run the request, "
+            "or its commit met a concurrent transaction. Retry after the "
+            "delay in `Retry-After`."
         )
     if config.fingerprint_body:
         responses["413"] = "Request body too large to fingerprint."

@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from grelmicro.errors import SettingsValidationError
 from grelmicro.idempotency import Idempotency
 from grelmicro.idempotency.postgres import (
+    _ADVISORY_NAMESPACE,
     _TABLE_NAME_MAX,
     PostgresIdempotencyAdapter,
 )
@@ -111,33 +112,45 @@ def test_names_that_fold_alike_share_one_lock_space(
     two = PostgresIdempotencyAdapter(provider=_provider(), table_name=other)
 
     assert one._table_name == two._table_name
-    assert one._lock_namespace == two._lock_namespace
+
+
+_LOCK_PART = st.text(max_size=12)
+"""One table, name or key a lock text holds."""
 
 
 @settings(max_examples=1000, deadline=None)
 @given(
-    first=st.tuples(st.text(max_size=12), st.text(max_size=12)),
-    second=st.tuples(st.text(max_size=12), st.text(max_size=12)),
+    first=st.tuples(_LOCK_PART, _LOCK_PART, _LOCK_PART),
+    second=st.tuples(_LOCK_PART, _LOCK_PART, _LOCK_PART),
 )
-def test_distinct_pairs_never_share_lock_text(
-    first: tuple[str, str], second: tuple[str, str]
+def test_distinct_triples_never_share_lock_text(
+    first: tuple[str, str, str], second: tuple[str, str, str]
 ) -> None:
-    """The text a lock hashes tells every pair of a name and a key apart."""
+    """The text a lock hashes tells every table, name and key apart."""
     assume(first != second)
     lock_key = PostgresIdempotencyAdapter._lock_key
 
     assert lock_key(*first) != lock_key(*second)
 
 
-@settings(max_examples=500, deadline=None)
-@given(name=st.text(max_size=12), key=st.text(max_size=12))
-def test_lock_text_reads_back_as_its_pair(name: str, key: str) -> None:
-    """The name's length prefix splits the lock text back into its pair."""
-    text = PostgresIdempotencyAdapter._lock_key(name, key)
+def _split(text: str) -> tuple[str, str]:
+    """Split a length-prefixed part off the front of `text`."""
     length, rest = text.split(":", 1)
-
-    assert (rest[: int(length)], rest[int(length) + 1 :]) == (name, key)
     assert rest[int(length)] == ":"
+    return rest[: int(length)], rest[int(length) + 1 :]
+
+
+@settings(max_examples=500, deadline=None)
+@given(table=_LOCK_PART, name=_LOCK_PART, key=_LOCK_PART)
+def test_lock_text_reads_back_as_its_triple(
+    table: str, name: str, key: str
+) -> None:
+    """The length prefixes split the lock text back into its table, name and key."""
+    text = PostgresIdempotencyAdapter._lock_key(table, name, key)
+    read_table, rest = _split(text)
+    read_name, read_key = _split(rest)
+
+    assert (read_table, read_name, read_key) == (table, name, key)
 
 
 class Answer(BaseModel):
@@ -317,11 +330,14 @@ def test_distinct_pairs_get_distinct_lock_ids(
     database: Database, pairs: list[tuple[str, str]]
 ) -> None:
     """The lock ids Postgres derives for distinct pairs, in both stores, never collide."""
-    texts = [PostgresIdempotencyAdapter._lock_key(*pair) for pair in pairs]
     ids: list[int] = []
     for store in database.stores:
+        texts = [
+            PostgresIdempotencyAdapter._lock_key(store._table_name, *pair)
+            for pair in pairs
+        ]
         ids += database.runner.run(
-            _lock_ids(database, texts, store._lock_namespace)
+            _lock_ids(database, texts, _ADVISORY_NAMESPACE)
         )
 
     assert len(set(ids)) == len(ids)
@@ -382,9 +398,9 @@ def test_a_key_postgres_cannot_hold_is_refused_alike(
 def test_two_stores_never_wait_on_each_others_keys(database: Database) -> None:
     """One name and key, claimed at once in two tables, never wait on each other.
 
-    The adapter promises it: each table mixes its name into the lock
-    space. The two tables here have names whose CRC-32 is equal, so both
-    stores derive the same lock space, and the second claim waits.
+    The adapter promises it: each lock hashes its table's name. The two
+    tables here have names whose CRC-32 is equal, so a lock space seeded
+    by that checksum would make the second claim wait.
     """
     db = database.colliding
     db.runner.run(db.empty())

@@ -820,13 +820,18 @@ class _Transactions(_Listing):
         """Start with none."""
         super().__init__(checks=checks)
         self.routes: list[tuple[RouteDeclaration, Any, Any]] = []
-        self.mounts: list[str] = []
+        self.mounts: list[tuple[str, frozenset[str] | None]] = []
 
     def mount(self, mount: Mount | Host, prefix: str) -> Self:
-        """Keep the path of a mount whose app no walk enters."""
+        """Keep the path of a mount whose app no walk enters, and the methods it answers."""
         if _inner_router(mount.app)[0] is None:
             self.mounts.append(
-                f"{prefix}{mount.path}" if isinstance(mount, Mount) else prefix
+                (
+                    f"{prefix}{mount.path}"
+                    if isinstance(mount, Mount)
+                    else prefix,
+                    _mount_methods(mount.app),
+                )
             )
         return super().mount(mount, prefix)
 
@@ -860,9 +865,23 @@ class _Transactions(_Listing):
         )
 
 
+_STATIC_METHODS: Final = frozenset({"GET", "HEAD"})
+"""The methods Starlette's static files answer. Every other one gets `405`."""
+
+
+def _mount_methods(app: Any) -> frozenset[str] | None:  # noqa: ANN401
+    """Return the methods a mounted app answers, or None for any."""
+    from starlette.staticfiles import StaticFiles  # noqa: PLC0415
+
+    return _STATIC_METHODS if isinstance(app, StaticFiles) else None
+
+
 def transaction_routes(
     app: Starlette,
-) -> tuple[list[tuple[RouteDeclaration, Any, Any]], list[str]]:
+) -> tuple[
+    list[tuple[RouteDeclaration, Any, Any]],
+    list[tuple[str, frozenset[str] | None]],
+]:
     """Return each route of `app` beside what dispatches it, and the mounts no walk enters."""
     listing = _Transactions(checks=_app_runs_checks(app))
     _walk_router(app.router, "", listing, frozenset())
@@ -1538,7 +1557,8 @@ def check_request_transactions(app: Starlette, components: Any) -> None:  # noqa
     Beside those, a FastAPI route that takes `TransactionConnection` is
     refused when no component runs it in a transaction, by path and
     method, when the endpoint or a dependency taking it is sync, and when
-    a yield dependency taking it has the default scope.
+    a yield dependency with the default scope takes it, itself or through
+    a dependency of its own.
 
     Raises:
         RuntimeError: Naming the route and the fix.
@@ -1626,18 +1646,16 @@ def _refuse_accessor_misuse(
                 f"can use it. Make {name} async."
             )
             raise RuntimeError(msg)
-        if (
-            user is not root
-            and inspect.isasyncgenfunction(call)
-            and getattr(user, "scope", None) != "function"
-        ):
-            msg = (
-                f"{route} takes TransactionConnection in the yield "
-                f"dependency {name}, whose code after yield runs after the "
-                f"commit, on a connection already back in the pool. Declare "
-                f'it with Depends({name}, scope="function").'
-            )
-            raise RuntimeError(msg)
+    for holder in _late_holders(root):
+        call = inspect.unwrap(holder.call)
+        name = getattr(call, "__name__", repr(call))
+        msg = (
+            f"{route} takes TransactionConnection in the yield dependency "
+            f"{name}, or in a dependency below it, and its code after yield "
+            f"runs after the commit, on a connection already back in the "
+            f'pool. Declare it with Depends({name}, scope="function").'
+        )
+        raise RuntimeError(msg)
 
 
 def _accessor_users(dependant: Any) -> Iterator[Any]:  # noqa: ANN401
@@ -1650,6 +1668,42 @@ def _accessor_users(dependant: Any) -> Iterator[Any]:  # noqa: ANN401
         pending.extend(
             sub for sub in current.dependencies if not is_accessor(sub.call)
         )
+
+
+def _late_holders(root: Any) -> Iterator[Any]:  # noqa: ANN401
+    """Yield each default-scope yield dependency the transaction connection sits under.
+
+    Its code after `yield` runs after the response, so after the commit,
+    whether it takes the connection itself or through a dependency of its
+    own.
+    """
+    pending = list(root.dependencies)
+    while pending:
+        current = pending.pop()
+        if is_accessor(current.call):
+            continue
+        if (
+            _yields(inspect.unwrap(current.call))
+            and getattr(current, "scope", None) != "function"
+            and _takes_accessor(current)
+        ):
+            yield current
+        pending.extend(current.dependencies)
+
+
+def _yields(call: Any) -> bool:  # noqa: ANN401
+    """Return whether calling `call` gives a generator, as a yield dependency does."""
+    dunder = getattr(call, "__call__", None)  # noqa: B004
+    return any(
+        inspect.isasyncgenfunction(target)
+        or inspect.isgeneratorfunction(target)
+        for target in (call, dunder)
+    )
+
+
+def _takes_accessor(dependant: Any) -> bool:  # noqa: ANN401
+    """Return whether the transaction connection sits anywhere under `dependant`."""
+    return any(True for _ in _accessor_users(dependant))
 
 
 def _runs_async(call: Any) -> bool:  # noqa: ANN401

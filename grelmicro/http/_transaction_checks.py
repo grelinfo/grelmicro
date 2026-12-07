@@ -85,7 +85,7 @@ def refuse_transaction_routes(
     declarations: Sequence[RouteDeclaration],
     components: Sequence[object],
     *,
-    mounts: Iterable[str] = (),
+    mounts: Iterable[tuple[str, frozenset[str] | None]] = (),
     streaming: Iterable[RouteDeclaration] = (),
     authentication_behind: bool = False,
     framework: str = "the framework",
@@ -95,8 +95,9 @@ def refuse_transaction_routes(
     `declarations` are the app's routes. One with no methods, a websocket
     route or a mount, carries no HTTP request of its own and is not
     covered. `mounts` are the path templates of the mounts the
-    integration cannot walk into, and `streaming` the routes that declare
-    a streaming response. `authentication_behind` says authentication runs
+    integration cannot walk into, each with the methods it answers, None
+    for any, and `streaming` the routes that declare a streaming
+    response. `authentication_behind` says authentication runs
     behind the router, after the transaction layer.
 
     Raises:
@@ -115,8 +116,8 @@ def refuse_transaction_routes(
             f"AuthenticatedRequests in Grelmicro(uses=[...]) instead."
         )
         raise RuntimeError(msg)
-    for mount in mounts:
-        _refuse_mount(mount, owning)
+    for mount, answers in mounts:
+        _refuse_mount(mount, answers, owning)
     authentication = [
         component for component in components if authenticates(component)
     ]
@@ -153,14 +154,21 @@ def refuse_transaction_routes(
             )
 
 
-def _refuse_mount(mount: str, owning: Iterable[Reach]) -> None:
+def _refuse_mount(
+    mount: str, answers: frozenset[str] | None, owning: Iterable[Reach]
+) -> None:
     """Refuse a mount a transaction covers, which grelmicro cannot walk into.
+
+    A mount whose app answers only methods the transaction does not cover,
+    such as static files, never runs in it, so it is let through.
 
     Raises:
         RuntimeError: Naming the mount and `exclude=`.
     """
     under = f"{mount.rstrip('/')}/{{path}}"
     for reach in owning:
+        if answers is not None and not answers & reach.methods:
+            continue
         if selects_route(under, reach) or selects_route(mount or "/", reach):
             msg = (
                 f"{reach.label} covers the mount at {mount or '/'}, which "

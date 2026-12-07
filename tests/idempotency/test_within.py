@@ -323,20 +323,21 @@ def test_long_table_name_is_refused() -> None:
         PostgresIdempotencyAdapter.create_table_sql("t" * 44)
 
 
-def test_namespace_follows_the_table() -> None:
-    """Two tables hold their keys in separate advisory lock spaces."""
-    one = provider().idempotency_backend(table_name="one")
-    two = provider().idempotency_backend(table_name="two")
-    assert one._lock_namespace != two._lock_namespace
-    assert 0 <= one._lock_namespace < 2**63
+def test_lock_text_follows_the_table() -> None:
+    """One name and key in two tables hash two different lock texts."""
+    lock_key = PostgresIdempotencyAdapter._lock_key
+    assert lock_key("one", "orders", "k") != lock_key("two", "orders", "k")
+    # Two names whose CRC-32 is equal still lock apart.
+    assert lock_key("t_vvekwlpxlsfh", "orders", "k") != lock_key(
+        "t_duxbdagnvvkn", "orders", "k"
+    )
 
 
 def test_table_name_folds_to_lower_case() -> None:
     """`Orders` and `orders` are one Postgres table, so they share one lock space."""
     upper = provider().idempotency_backend(table_name="Orders")
     lower = provider().idempotency_backend(table_name="orders")
-    assert upper._lock_namespace == lower._lock_namespace
-    assert upper._table_name == "orders"
+    assert upper._table_name == lower._table_name == "orders"
     assert "Orders" not in upper._claim_sql
     create = PostgresIdempotencyAdapter.create_table_sql("Orders")
     assert create == PostgresIdempotencyAdapter.create_table_sql("orders")
@@ -347,7 +348,8 @@ def test_table_name_folds_to_lower_case() -> None:
 def test_lock_key_keeps_name_and_key_apart() -> None:
     """Namespace `a:b` with key `c` never meets namespace `a` with key `b:c`."""
     lock_key = PostgresIdempotencyAdapter._lock_key
-    assert lock_key("a:b", "c") != lock_key("a", "b:c")
+    assert lock_key("t", "a:b", "c") != lock_key("t", "a", "b:c")
+    assert lock_key("t:1", "a", "c") != lock_key("t", "1:a", "c")
 
 
 async def test_unopened_store_raises() -> None:

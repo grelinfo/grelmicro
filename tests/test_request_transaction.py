@@ -5,21 +5,28 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 from starlette.routing import Route
 
 from grelmicro.errors import OutOfContextError
 from grelmicro.http._transaction import (
+    _READ_AHEAD,
     HANDLERS_KEY,
     TRANSACTION_KEY,
     HeldResponse,
     RequestTransaction,
+    _Client,
     connection_of,
     declare_accessor,
     is_accessor,
@@ -31,7 +38,12 @@ from grelmicro.http.errors import TransactionUnavailableError
 from tests._logs import records_of
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, MutableMapping
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        MutableMapping,
+    )
 
     Scope = MutableMapping[str, Any]
     Message = MutableMapping[str, Any]
@@ -46,25 +58,26 @@ class _SerializationError(Exception):
     sqlstate = "40001"
 
 
+class _AbortedError(Exception):
+    """A statement Postgres refused, since an earlier one aborted the transaction."""
+
+    sqlstate = "25P02"
+
+
 class FakeTransaction:
     """Stands in for an asyncpg transaction, writing what it does to a log."""
 
     def __init__(self, conn: FakeConnection) -> None:
         """Belong to `conn`."""
         self._conn = conn
+        self._connection = conn
 
     async def start(self) -> None:
         """Begin."""
         if self._conn.fail_begin is not None:
             raise self._conn.fail_begin
+        self._conn._top_xact = self
         self._conn.log.append("begin")
-
-    async def commit(self) -> None:
-        """Commit, or raise what the connection fails commits with."""
-        if self._conn.fail_commit is not None:
-            self._conn.log.append("commit-failed")
-            raise self._conn.fail_commit
-        self._conn.log.append("commit")
 
     async def rollback(self) -> None:
         """Roll back."""
@@ -79,6 +92,38 @@ class FakeConnection:
         self.log: list[str] = []
         self.fail_commit: Exception | None = None
         self.fail_begin: BaseException | None = None
+        self.commit_gate: asyncio.Event | None = None
+        self.committing = asyncio.Event()
+        self._top_xact: FakeTransaction | None = None
+        self.aborted = False
+
+    async def execute(self, query: str) -> str:
+        """Run one statement, refused once the transaction is aborted.
+
+        `COMMIT` answers with its command tag, `ROLLBACK` on an aborted
+        transaction, as Postgres does.
+        """
+        if query == "COMMIT":
+            return await self._commit()
+        self.log.append(query)
+        if self.aborted:
+            raise _AbortedError
+        return "INSERT 0 1"
+
+    async def _commit(self) -> str:
+        """Commit, or raise what the connection fails commits with."""
+        if self.commit_gate is not None:
+            self.log.append("committing")
+            self.committing.set()
+            await self.commit_gate.wait()
+        if self.fail_commit is not None:
+            self.log.append("commit-failed")
+            raise self.fail_commit
+        if self.aborted:
+            self.log.append("commit-as-rollback")
+            return "ROLLBACK"
+        self.log.append("commit")
+        return "COMMIT"
 
     def transaction(self) -> FakeTransaction:
         """Return a new transaction."""
@@ -96,12 +141,15 @@ class FakePool:
         self.acquired = 0
         self.released = 0
         self.timeouts: list[float] = []
+        self.gate: asyncio.Event | None = None
 
     async def acquire(self, *, timeout: float) -> FakeConnection:  # noqa: ASYNC109
         """Hand out the connection, or time out when exhausted."""
         self.timeouts.append(timeout)
         if self.exhausted:
             raise TimeoutError
+        if self.gate is not None:
+            await self.gate.wait()
         await asyncio.sleep(0)
         self.acquired += 1
         return self.conn
@@ -237,6 +285,7 @@ class TestRequestTransaction:
 
         # Assert
         assert first is second is pool.conn
+        assert pool.conn._top_xact is not None
         assert pool.acquired == 1
         assert pool.conn.log == ["begin"]
         assert pool.timeouts == [2.0]
@@ -340,6 +389,138 @@ class TestRequestTransaction:
         with pytest.raises(OutOfContextError, match="already ended"):
             await transaction.connection()
 
+    async def test_refuses_the_taken_connection_once_ended(self) -> None:
+        """A connection taken before the end is refused after it, not handed back released."""
+        # Arrange
+        transaction = _transaction(FakePool())
+        await transaction.connection()
+        await transaction.end(commit=True)
+
+        # Act / Assert
+        with pytest.raises(OutOfContextError, match="already ended"):
+            await transaction.connection()
+
+    async def test_an_end_while_waiting_for_the_pool_gives_it_back(
+        self,
+    ) -> None:
+        """A connection acquired after the end is rolled back and released."""
+        # Arrange
+        pool = FakePool()
+        pool.gate = asyncio.Event()
+        transaction = _transaction(pool)
+        waiting = asyncio.create_task(transaction.connection())
+        queued = asyncio.create_task(transaction.connection())
+        await asyncio.sleep(0)
+
+        # Act
+        await transaction.end(commit=True)
+        pool.gate.set()
+
+        # Assert
+        for task in (waiting, queued):
+            with pytest.raises(OutOfContextError, match="already ended"):
+                await task
+        assert pool.acquired == pool.released == 1
+        assert "commit" not in pool.conn.log
+        assert not transaction.opened
+
+    @pytest.mark.parametrize("cancel", ["task", "timeout"])
+    async def test_a_native_cancel_never_cuts_the_commit(
+        self, cancel: str
+    ) -> None:
+        """`task.cancel()` and `asyncio.timeout` during the commit let it finish, then cancel."""
+        # Arrange
+        pool = FakePool()
+        pool.conn.commit_gate = asyncio.Event()
+        transaction = _transaction(pool)
+        await transaction.connection()
+
+        async def end() -> None:
+            if cancel == "timeout":
+                async with asyncio.timeout(0.01):
+                    await transaction.end(commit=True)
+            else:
+                await transaction.end(commit=True)
+
+        ending = asyncio.create_task(end())
+        await pool.conn.committing.wait()
+
+        # Act
+        if cancel == "task":
+            ending.cancel()
+        await asyncio.sleep(0.05)
+        assert not ending.done()
+        pool.conn.commit_gate.set()
+
+        # Assert
+        with pytest.raises(
+            asyncio.CancelledError if cancel == "task" else TimeoutError
+        ):
+            await ending
+        assert pool.conn.log[-1] == "commit"
+        assert pool.released == 1
+
+    async def test_a_commit_failing_after_a_cancel_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The caller is cancelled, so the commit error goes to the log."""
+        # Arrange
+        pool = FakePool()
+        pool.conn.commit_gate = asyncio.Event()
+        pool.conn.fail_commit = RuntimeError("deferred")
+        transaction = _transaction(pool)
+        await transaction.connection()
+        ending = asyncio.create_task(transaction.end(commit=True))
+        await pool.conn.committing.wait()
+
+        # Act
+        ending.cancel()
+        await asyncio.sleep(0)
+        pool.conn.commit_gate.set()
+        with (
+            caplog.at_level(logging.ERROR),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await ending
+
+        # Assert
+        assert pool.released == 1
+        assert any(
+            "deferred" in record.getMessage()
+            for record in records_of(caplog, "grelmicro")
+        )
+
+    async def test_a_commit_leaves_no_transaction_on_the_connection(
+        self,
+    ) -> None:
+        """The pool takes the connection back with no transaction left to roll back."""
+        # Arrange
+        pool = FakePool()
+        transaction = _transaction(pool)
+        await transaction.connection()
+
+        # Act
+        await transaction.end(commit=True)
+
+        # Assert
+        assert pool.conn._top_xact is None
+        assert pool.conn.log == ["begin", "commit"]
+
+    def test_names_each_owner_once(self) -> None:
+        """A component that names its fix twice is named once."""
+        # Arrange
+        from grelmicro.http import _transaction as core  # noqa: PLC0415
+
+        before = list(core._OWNERS)
+
+        # Act
+        core.name_owner("Probe(include=...)")
+        core.name_owner("Probe(include=...)")
+
+        # Assert
+        assert core._OWNERS.count("Probe(include=...)") == 1
+        core._OWNERS[:] = before
+
     async def test_mark_keeps_the_first_raise(self) -> None:
         """The first exception a request saw is the one named."""
         # Arrange
@@ -370,6 +551,26 @@ class TestAccessor:
             "/orders" in record.getMessage()
             for record in records_of(caplog, "grelmicro")
         )
+
+    async def test_names_the_component_that_owns_transactions(self) -> None:
+        """The refusal names the fix the owning component registered."""
+        # Arrange
+        import grelmicro.http._idempotency  # noqa: F401, PLC0415
+
+        # Act / Assert
+        with pytest.raises(OutOfContextError, match=r"IdempotentRequests\("):
+            await connection_of(_scope())
+
+    def test_core_carries_no_idempotency_names(self) -> None:
+        """The transaction core names no component that opens a transaction."""
+        # Arrange
+        import grelmicro.http._transaction as core  # noqa: PLC0415
+
+        # Act
+        source = Path(core.__file__).read_text(encoding="utf-8")
+
+        # Assert
+        assert "idempot" not in source.lower()
 
     async def test_reads_the_transaction_left_on_the_scope(self) -> None:
         """The connection is the one of the transaction on the scope."""
@@ -644,6 +845,421 @@ class TestCommitPoint:
         assert len(extensions) == 3  # noqa: PLR2004
 
 
+class TestAbortedTransaction:
+    """A database error the route caught without a savepoint aborts the transaction."""
+
+    @staticmethod
+    def _caught(status: int) -> App:
+        """Return an app whose statement fails, and which answers `status` anyway."""
+
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:  # noqa: ARG001
+            conn = cast("FakeConnection", await connection_of(scope))
+            conn.aborted = True
+            await send(
+                {"type": "http.response.start", "status": status, "headers": []}
+            )
+            await send({"type": "http.response.body", "body": b"caught"})
+
+        return app
+
+    @staticmethod
+    async def _store(held: HeldResponse, conn: Any) -> None:  # noqa: ANN401, ARG004
+        """Store as the record does: one statement on the connection."""
+        await conn.execute("INSERT")
+
+    @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+    async def test_an_error_status_is_sent_as_is(
+        self, caplog: pytest.LogCaptureFixture, *, keyed: bool
+    ) -> None:
+        """A `409` the route answered after the error reaches the client as is."""
+        # Arrange
+        pool = FakePool()
+        store = self._store if keyed else None
+
+        # Act
+        with caplog.at_level(logging.WARNING):
+            wire, _ = await _serve(self._caught(409), pool, store=store)
+
+        # Assert
+        assert wire.status == 409  # noqa: PLR2004
+        assert wire.body == b"caught"
+        assert pool.released == 1
+        assert "commit" not in pool.conn.log
+        if keyed:
+            assert pool.conn.log[-1] == "rollback"
+            assert any(
+                "savepoint" in record.getMessage()
+                for record in records_of(caplog, "grelmicro")
+            )
+
+    @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+    async def test_a_success_becomes_500(
+        self, caplog: pytest.LogCaptureFixture, *, keyed: bool
+    ) -> None:
+        """The client never reads a success for work that was rolled back."""
+        # Arrange
+        pool = FakePool()
+        store = self._store if keyed else None
+
+        # Act
+        with caplog.at_level(logging.ERROR):
+            wire, _ = await _serve(self._caught(201), pool, store=store)
+
+        # Assert
+        assert wire.status == 500  # noqa: PLR2004
+        assert b"transaction-failed" in wire.body
+        assert pool.conn.log[-1] in {"rollback", "commit-as-rollback"}
+        assert "commit" not in pool.conn.log
+        assert pool.released == 1
+        assert any(
+            "savepoint" in record.getMessage()
+            for record in records_of(caplog, "grelmicro")
+        )
+
+    async def test_a_live_keyless_success_commits(self) -> None:
+        """A keyless success commits with no statement of grelmicro's before it."""
+        # Arrange
+        pool = FakePool()
+
+        # Act
+        wire, _ = await _serve(_respond(), pool)
+
+        # Assert
+        assert wire.status == 201  # noqa: PLR2004
+        assert pool.conn.log == ["begin", "commit"]
+
+
+_GONE_AT = 3
+"""The chunk a streaming route sends when its client leaves."""
+
+
+class TestDisconnect:
+    """A client that leaves while a held response streams."""
+
+    @staticmethod
+    def _client(gone: asyncio.Event) -> Receive:
+        """Return a receive that sends the body, then the disconnect once `gone` is set."""
+        sent = False
+
+        async def receive() -> Message:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        return receive
+
+    async def test_a_held_stream_stops_once_the_client_left(self) -> None:
+        """Under ASGI 2.4 nothing listens for the disconnect, so the holder does."""
+        # Arrange
+        pool = FakePool()
+        gone = asyncio.Event()
+        chunks = 0
+
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            nonlocal chunks
+            await receive()
+            await connection_of(scope)
+            await send(
+                {"type": "http.response.start", "status": 200, "headers": []}
+            )
+            while True:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"x",
+                        "more_body": True,
+                    }
+                )
+                chunks += 1
+                if chunks == _GONE_AT:
+                    gone.set()
+                await asyncio.sleep(0)
+
+        wire = Wire()
+        transaction = _transaction(pool)
+        scope = _scope(asgi={"version": "3.0", "spec_version": "2.4"})
+
+        # Act
+        await serve(
+            app,
+            scope,
+            self._client(gone),
+            wire,
+            transaction,
+            max_response_size=1 << 20,
+        )
+
+        # Assert
+        assert wire.messages == []
+        assert chunks < 10  # noqa: PLR2004
+        assert pool.conn.log[-1] == "rollback"
+        assert pool.released == 1
+
+    async def test_a_starlette_stream_stops_once_the_client_left(self) -> None:
+        """A real `StreamingResponse` on ASGI 2.4 stops, rolls back, and raises nothing."""
+        # Arrange
+        pool = FakePool()
+        gone = asyncio.Event()
+        chunks = 0
+
+        async def forever() -> AsyncIterator[bytes]:
+            nonlocal chunks
+            while True:
+                chunks += 1
+                if chunks == _GONE_AT:
+                    gone.set()
+                yield b"x"
+                await asyncio.sleep(0)
+
+        async def endpoint(request: Request) -> StreamingResponse:
+            await connection_of(request.scope)
+            return StreamingResponse(forever())
+
+        app = Starlette(routes=[Route("/orders", endpoint, methods=["POST"])])
+        route = app.router.routes[0]
+        original = route.app  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+        async def in_transaction(
+            scope: Scope, receive: Receive, send: Send
+        ) -> None:
+            await serve(
+                original,
+                scope,
+                receive,
+                send,
+                _transaction(pool),
+                max_response_size=1 << 20,
+            )
+
+        route.app = in_transaction  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        wire = Wire()
+
+        # Act
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "POST",
+                "path": "/orders",
+                "root_path": "",
+                "headers": [],
+                "query_string": b"",
+            },
+            self._client(gone),
+            wire,
+        )
+
+        # Assert
+        assert wire.messages == []
+        assert chunks < 10  # noqa: PLR2004
+        assert pool.conn.log[-1] == "rollback"
+        assert pool.released == 1
+
+    async def test_a_route_listening_itself_shares_the_disconnect(self) -> None:
+        """A route that waits on receive while it streams reads the disconnect too."""
+        # Arrange
+        pool = FakePool()
+        gone = asyncio.Event()
+        heard: list[str] = []
+
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            await receive()
+            await connection_of(scope)
+            await send(
+                {"type": "http.response.start", "status": 200, "headers": []}
+            )
+            await send(
+                {"type": "http.response.body", "body": b"x", "more_body": True}
+            )
+            gone.set()
+            heard.append((await receive())["type"])
+            heard.append((await receive())["type"])
+
+        wire = Wire()
+        transaction = _transaction(pool)
+
+        # Act
+        await serve(
+            app,
+            _scope(),
+            self._client(gone),
+            wire,
+            transaction,
+            max_response_size=1024,
+        )
+
+        # Assert
+        assert heard == ["http.disconnect", "http.disconnect"]
+        assert pool.conn.log[-1] == "rollback"
+        assert wire.status == 500  # noqa: PLR2004
+
+
+class TestClient:
+    """The shared `receive` that listens for a disconnect."""
+
+    @staticmethod
+    def _server(*messages: Message) -> tuple[Receive, list[int]]:
+        """Return a receive that sends `messages`, then blocks forever."""
+        queue = list(messages)
+        calls = [0]
+
+        async def receive() -> Message:
+            calls[0] += 1
+            if queue:
+                return queue.pop(0)
+            await asyncio.Event().wait()
+            raise AssertionError  # pragma: no cover
+
+        return receive, calls
+
+    async def test_keeps_the_body_it_read_first_for_the_route(self) -> None:
+        """A body the route left unread reaches it whole, in order, then the disconnect."""
+        # Arrange
+        one = {"type": "http.request", "body": b"a", "more_body": True}
+        two = {"type": "http.request", "body": b"b", "more_body": False}
+        receive, _ = self._server(one, two, {"type": "http.disconnect"})
+        client = _Client(receive)
+
+        # Act
+        seen = [client.gone()]
+        while not client.left:
+            await asyncio.sleep(0)
+            seen.append(client.gone())
+
+        # Assert
+        assert seen[-1] is True
+        assert [await client(), await client(), await client()] == [
+            one,
+            two,
+            {"type": "http.disconnect"},
+        ]
+        client.close()
+
+    async def test_stops_reading_ahead_past_its_cap(self) -> None:
+        """A large body the route never reads is not buffered without bound."""
+        # Arrange
+        big = {
+            "type": "http.request",
+            "body": b"x" * (_READ_AHEAD + 1),
+            "more_body": True,
+        }
+        receive, calls = self._server(big)
+        client = _Client(receive)
+        client.gone()
+        await asyncio.sleep(0)
+
+        # Act
+        for _ in range(3):
+            assert not client.gone()
+            await asyncio.sleep(0)
+
+        # Assert
+        assert calls[0] == 1
+        assert await client() == big
+        client.close()
+
+    async def test_never_listens_while_the_route_waits(self) -> None:
+        """The route's own wait is the one `receive` in flight."""
+        # Arrange
+        receive, calls = self._server()
+        client = _Client(receive)
+        waiting = asyncio.create_task(client())
+        await asyncio.sleep(0)
+
+        # Act
+        assert not client.gone()
+
+        # Assert
+        assert calls[0] == 1
+        waiting.cancel()
+        client.close()
+
+    async def test_leaves_a_failed_receive_to_the_route(self) -> None:
+        """A receive that raised stops the listening, and the route reads the error."""
+
+        # Arrange
+        async def receive() -> Message:
+            msg = "closed"
+            raise RuntimeError(msg)
+
+        client = _Client(receive)
+        client.gone()
+        await asyncio.sleep(0)
+
+        # Act / Assert
+        assert not client.gone()
+        with pytest.raises(RuntimeError, match="closed"):
+            await client()
+        client.close()
+
+    async def test_the_route_takes_the_message_the_holder_waits_on(
+        self,
+    ) -> None:
+        """A route reading while the holder listens gets the message once."""
+        # Arrange
+        gate = asyncio.Event()
+
+        async def receive() -> Message:
+            await gate.wait()
+            return {"type": "http.request", "body": b"late", "more_body": False}
+
+        client = _Client(receive)
+        client.gone()
+        reading = asyncio.create_task(client())
+        await asyncio.sleep(0)
+
+        # Act
+        gate.set()
+        await asyncio.sleep(0)
+        listening = client.gone()
+        message = await reading
+
+        # Assert
+        assert not listening
+        assert message["body"] == b"late"
+        assert not client._ahead
+        client.close()
+
+    async def test_close_cancels_a_listen_in_flight(self) -> None:
+        """A listen still waiting is cancelled once, and a second close is a no-op."""
+        # Arrange
+        receive, _ = self._server()
+        client = _Client(receive)
+        client.gone()
+        pending = client._pending
+        assert pending is not None
+
+        # Act
+        client.close()
+        await asyncio.sleep(0)
+        client.close()
+
+        # Assert
+        assert pending.cancelled()
+
+    async def test_close_reads_a_failure_nobody_read(self) -> None:
+        """A receive that failed after the request settled leaves no warning behind."""
+
+        # Arrange
+        async def receive() -> Message:
+            msg = "closed"
+            raise RuntimeError(msg)
+
+        client = _Client(receive)
+        client.gone()
+        await asyncio.sleep(0)
+
+        # Act
+        client.close()
+
+        # Assert
+        assert client._pending is not None
+        assert client._pending.done()
+
+
 class TestCommitFailure:
     """A commit that fails inside the route's `send`."""
 
@@ -686,6 +1302,8 @@ class TestCommitFailure:
         # Assert
         assert wire.status == 503  # noqa: PLR2004
         assert wire.header(b"retry-after") == b"1"
+        assert b"transaction-conflict" in wire.body
+        assert b"transaction-failed" not in wire.body
 
     async def test_a_failed_store_rolls_back(self) -> None:
         """A store that raises is a failed commit."""
