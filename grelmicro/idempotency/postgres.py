@@ -193,6 +193,8 @@ class PostgresIdempotencyAdapter:
                 `{table_name}_guard` stays empty and refuses a commit that
                 claimed a key without storing its response. Both are
                 created on open (set `auto_migrate=False` to opt out).
+                The name is read in lower case, as Postgres reads any
+                unquoted name.
                 """,
             ),
         ] = "grelmicro_idempotency",
@@ -208,7 +210,7 @@ class PostgresIdempotencyAdapter:
         ] = True,
     ) -> None:
         """Initialize the Postgres idempotency store."""
-        _validate_table(table_name)
+        table_name = _validate_table(table_name)
         if provider is None:
             self._provider = PostgresProvider(env_prefix=env_prefix)
             self._owns_provider = True
@@ -564,7 +566,11 @@ def _check_fingerprint(
 
 
 def _validate_table(table_name: str) -> str:
-    """Return the table name, refusing one Postgres would not keep whole.
+    """Return the table name as Postgres reads it, in lower case.
+
+    The name is written unquoted in every statement, so Postgres folds it
+    to lower case. Folding it here too gives `Orders` and `orders` the same
+    advisory lock space, as they share the same table.
 
     Raises:
         SettingsValidationError: If the name is not a SQL identifier, or
@@ -579,4 +585,4 @@ def _validate_table(table_name: str) -> str:
             "characters, so Postgres would cut its constraint names"
         )
         raise SettingsValidationError(msg)
-    return table_name
+    return table_name.lower()

@@ -314,6 +314,19 @@ def test_namespace_follows_the_table() -> None:
     assert 0 <= one._lock_namespace < 2**63
 
 
+def test_table_name_folds_to_lower_case() -> None:
+    """`Orders` and `orders` are one Postgres table, so they share one lock space."""
+    upper = provider().idempotency_backend(table_name="Orders")
+    lower = provider().idempotency_backend(table_name="orders")
+    assert upper._lock_namespace == lower._lock_namespace
+    assert upper._table_name == "orders"
+    assert "Orders" not in upper._claim_sql
+    create = PostgresIdempotencyAdapter.create_table_sql("Orders")
+    assert create == PostgresIdempotencyAdapter.create_table_sql("orders")
+    drop = PostgresIdempotencyAdapter.drop_table_sql("Orders")
+    assert drop == "DROP TABLE IF EXISTS orders, orders_guard;"
+
+
 def test_lock_key_keeps_name_and_key_apart() -> None:
     """Namespace `a:b` with key `c` never meets namespace `a` with key `b:c`."""
     lock_key = PostgresIdempotencyAdapter._lock_key

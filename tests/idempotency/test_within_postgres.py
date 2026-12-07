@@ -666,3 +666,53 @@ async def test_expiry_reads_the_clock_not_the_transaction_start(
             )
         assert result == Order(amount=2)
         assert await db.work() == [1, 2]
+
+
+async def _kill(db: Database, conn: Connection) -> None:
+    """Terminate the backend of `conn` from another connection.
+
+    Returns once the client has seen its connection close.
+    """
+    await db.provider.client.execute(
+        "SELECT pg_terminate_backend($1)", conn.get_server_pid()
+    )
+    for _ in range(100):
+        if conn.is_closed():
+            return
+        await asyncio.sleep(0.01)
+
+
+async def test_crash_before_commit_lets_the_retry_run(url: str) -> None:
+    """A backend killed after the store and before COMMIT keeps nothing."""
+    async with database(url) as db:
+        orders = db.orders()
+        conn = await asyncpg.connect(url)
+        try:
+            transaction = conn.transaction()
+            await transaction.start()
+            async with orders.within(conn, "key") as op:
+                op.store(await insert(conn, 1))
+            await _kill(db, conn)
+            assert conn.is_closed()
+            with pytest.raises(asyncpg.InterfaceError):
+                await transaction.commit()
+        finally:
+            conn.terminate()
+        assert await db.work() == []
+        assert await db.once(orders, 2) == Order(amount=2)
+        assert await db.work() == [2]
+
+
+async def test_crash_after_commit_lets_the_retry_replay(url: str) -> None:
+    """A backend killed right after COMMIT keeps both, and the retry replays."""
+    async with database(url) as db:
+        orders = db.orders()
+        conn = await asyncpg.connect(url)
+        try:
+            async with conn.transaction():
+                await orders.run_within(conn, "key", lambda: insert(conn, 1))
+            await _kill(db, conn)
+        finally:
+            conn.terminate()
+        assert await db.once(orders, 2) == Order(amount=1)
+        assert await db.work() == [1]

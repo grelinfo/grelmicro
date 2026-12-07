@@ -264,7 +264,7 @@ On a first execution, call `op.store(...)` before the block ends. A block that e
 
 At most one execution per key commits within `ttl`.
 
-- An exception in the block goes through. Your rollback undoes the work and the claim on the key together. The retry runs the work.
+- An exception in the block goes through, and it must roll back your transaction. The rollback undoes the work and the claim on the key together. The retry runs the work. If your code catches the exception and commits anyway, Postgres refuses the commit, because the claim on the key is still pending.
 - A crash before the commit loses both. The retry runs the work. A crash after it keeps both. The retry replays.
 - A duplicate of a stored key replays at once, without waiting on other duplicates.
 - A duplicate that arrives while the first transaction is open waits for it, on any replica. It needs no lock backend. If the first transaction commits, the duplicate replays. If it rolls back, the duplicate runs the work.
