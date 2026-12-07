@@ -78,6 +78,7 @@ PUBLIC_MODULES = [
     "grelmicro.health",
     "grelmicro.http",
     "grelmicro.idempotency",
+    "grelmicro.idempotency.postgres",
     "grelmicro.integrations",
     "grelmicro.integrations.fastapi",
     "grelmicro.integrations.faststream",

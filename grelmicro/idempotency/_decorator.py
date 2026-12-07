@@ -78,7 +78,12 @@ def idempotent(
 
     Returns:
         A decorator that makes the function idempotent.
+
+    Raises:
+        IdempotencyStateError: If `idempotency` has a `backend=`. Use
+            `run_within` inside your transaction instead.
     """
+    idempotency._refuse_backend("@idempotent")  # noqa: SLF001
 
     def decorator(
         func: Callable[P, Coroutine[Any, Any, R]],

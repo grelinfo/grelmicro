@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+* ✨ On Postgres, an idempotency record can join your own transaction. `Idempotency("orders", backend=postgres.idempotency_backend())` takes your connection in `within(conn, key)` and `run_within(conn, key, factory)`, so the work and its record commit together or not at all. A duplicate waits for the first transaction on any replica, then replays or runs. ([#1344](https://github.com/grelinfo/grelmicro/issues/1344))
+
 ## 0.45.3 - 2026-12-07
 
 ### Added

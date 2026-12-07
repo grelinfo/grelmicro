@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         PostgresReadWriteLockAdapter,
         PostgresScheduleAdapter,
     )
+    from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
     from grelmicro.outbox.postgres import PostgresOutboxAdapter
     from grelmicro.resilience.circuitbreaker.postgres import (
         PostgresCircuitBreakerAdapter,
@@ -544,6 +545,17 @@ class PostgresProvider(Provider):
         )
 
         return PostgresOutboxAdapter(provider=self, **kwargs)
+
+    def idempotency_backend(
+        self,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> PostgresIdempotencyAdapter:
+        """Build a `PostgresIdempotencyAdapter` bound to this provider."""
+        from grelmicro.idempotency.postgres import (  # noqa: PLC0415
+            PostgresIdempotencyAdapter,
+        )
+
+        return PostgresIdempotencyAdapter(provider=self, **kwargs)
 
     def ratelimiter_backend(self, **kwargs: Any) -> PostgresRateLimiterAdapter:  # noqa: ANN401
         """Build a `PostgresRateLimiterAdapter` bound to this provider."""

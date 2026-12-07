@@ -754,10 +754,13 @@ class IdempotencyMiddleware:
         Raises:
             TypeError: If `methods` is a string, or `key` is not a
                 function.
+            IdempotencyStateError: If `idempotency` has a `backend=`, which
+                writes in a transaction this middleware does not own.
         """
         if isinstance(methods, str):
             raise TypeError(BARE_METHOD_MESSAGE)
         check_key_function(key)
+        idempotency._refuse_backend("IdempotencyMiddleware")  # noqa: SLF001
         self.app = app
         self._idempotency = idempotency
         self._key_function = key
