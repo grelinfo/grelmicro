@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import threading
 import time
 from asyncio import sleep
 from datetime import UTC, datetime
@@ -552,6 +553,36 @@ async def test_cron_task_runs_body_under_sync_lock(mocker: MockFixture) -> None:
             await samples.condition.wait()
         cancel_group(tg)
     assert lock.entered >= 1
+
+
+_BLOCKING_STARTED = threading.Event()
+_BLOCKING_RELEASE = threading.Event()
+
+
+def _blocking_body() -> None:
+    """Block the worker thread until the test releases it."""
+    _BLOCKING_STARTED.set()
+    _BLOCKING_RELEASE.wait(5)
+
+
+async def test_cron_task_keeps_sync_lock_until_cancelled_thread_ends(
+    mocker: MockFixture,
+) -> None:
+    """A cancelled sync body keeps its `sync` lock until its thread returns."""
+    lock = asyncio.Lock()
+    _BLOCKING_STARTED.clear()
+    _BLOCKING_RELEASE.clear()
+    task = CronTask(expr=EVERY_MINUTE, function=_blocking_body, sync=lock)  # ty: ignore[invalid-argument-type]
+    _run_fast(mocker)
+    async with asyncio.TaskGroup() as tg:
+        handle = await start_task(tg, task)
+        await asyncio.to_thread(_BLOCKING_STARTED.wait, 5)
+        handle.cancel()
+        await asyncio.sleep(0.05)
+        assert lock.locked()
+        _BLOCKING_RELEASE.set()
+    assert handle.cancelled()
+    assert not lock.locked()
 
 
 async def test_cron_task_lock_lost_is_logged(

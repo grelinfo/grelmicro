@@ -157,6 +157,33 @@ async def test_re_entering_one_clock_restores_the_previous_clock(
         assert _active_clock.get() is outer
 
 
+@pytest.mark.parametrize("clock_type", [RealClock, VirtualClock])
+async def test_one_clock_entered_from_two_tasks_exits_in_each(
+    clock_type: type[RealClock | VirtualClock],
+) -> None:
+    """Two tasks that overlap in one clock instance each exit to their own clock."""
+    clock = clock_type()
+    first_in, second_in, first_out = (asyncio.Event() for _ in range(3))
+
+    async def first() -> object:
+        async with clock:
+            first_in.set()
+            await second_in.wait()
+        first_out.set()
+        return _active_clock.get()
+
+    async def second() -> object:
+        await first_in.wait()
+        async with clock:
+            second_in.set()
+            await first_out.wait()
+        return _active_clock.get()
+
+    after = await asyncio.gather(first(), second())
+
+    assert after == [None, None]
+
+
 @pytest.mark.parametrize(
     "call",
     [

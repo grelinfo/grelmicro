@@ -928,6 +928,21 @@ async def test_release_returns_quietly_when_app_context_gone() -> None:
     await leader_election._release()
 
 
+async def test_release_out_of_context_still_gives_up_local_leadership() -> None:
+    """`is_leader()` reads False after a release that finds no backend."""
+    # Arrange: a local leader with no explicit backend and no active app.
+    leader_election = LeaderElection(LEADER_NAME, worker="worker_gone")
+    await leader_election._update_state(
+        is_leader=True, reason_if_no_more_leader=""
+    )
+
+    # Act
+    await leader_election._release()
+
+    # Assert
+    assert leader_election.is_leader() is False
+
+
 async def test_graceful_stop_awaits_release_before_returning(
     backend: LeaderElectionBackend,
     mocker: MockerFixture,

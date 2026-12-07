@@ -772,6 +772,23 @@ class TestSentinelFactory:
         # Newer redis-py adds its own defaults, such as `retry`, beside these.
         assert provider._sentinel.sentinel_kwargs["password"] == "sentinel_pw"
 
+    def test_factory_password_reaches_the_data_connections_only(self) -> None:
+        """`password=` authenticates the data connections and not the Sentinels."""
+        provider = RedisProvider.sentinel(
+            sentinels=[("a", 26379), ("b", 26379)],
+            service_name="svc",
+            password="data_pw",
+        )
+
+        assert isinstance(provider._sentinel, Sentinel)
+        data_kwargs = provider.client.connection_pool.connection_kwargs
+        sentinel_passwords = [
+            s.connection_pool.connection_kwargs.get("password")
+            for s in provider._sentinel.sentinels
+        ]
+        assert data_kwargs["password"] == "data_pw"
+        assert sentinel_passwords == [None, None]
+
 
 class TestClusterFactory:
     """`RedisProvider.cluster(...)` composes the URL and client."""

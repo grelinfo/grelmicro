@@ -304,6 +304,17 @@ async def test_downgrade_raises_after_repeated_conflicts() -> None:
         )
 
 
+async def test_cancel_intent_raises_after_repeated_conflicts() -> None:
+    """An intent cancel that loses every write race raises, since the intent may still be live."""
+    adapter = _adapter(
+        get=AsyncMock(return_value=_lease(intents={TOKEN: _live()})),
+        replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
+    )
+
+    with pytest.raises(RuntimeError, match="409 Conflict"):
+        await adapter.cancel_intent(name="catalog", token=TOKEN)
+
+
 async def test_write_mode_downgrade_after_repeated_conflicts_raises_acquire_error() -> (
     None
 ):
