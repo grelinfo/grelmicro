@@ -389,6 +389,9 @@ class Metrics:
     async def __aenter__(self) -> Self:
         """Build the `MeterProvider` and install it as the global provider.
 
+        Instruments a library created through the OpenTelemetry API before
+        any provider was installed start recording on this provider.
+
         When the exporter auto-disables (default `auto` exporter, no endpoint),
         this is a true no-op: no provider is built, the process-global meter
         provider is left untouched, and no instruments are emitted.
@@ -418,6 +421,7 @@ class Metrics:
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
+        _bind_early_instruments(otel_internal, self._provider)
         _hub.activate(self)
         return self
 
@@ -433,6 +437,9 @@ class Metrics:
         A slow or broken exporter must not hang application shutdown, so the
         call runs in a daemon thread bounded by `shutdown_timeout`. On timeout
         a warning is logged and the global provider is restored regardless.
+
+        Instruments created before the provider was installed record nothing
+        again until the next `Metrics` starts.
         """
         if self._provider is None:
             # Auto-disabled on enter: nothing was installed, nothing to undo.
@@ -458,6 +465,7 @@ class Metrics:
                         timeout,
                     )
         finally:
+            _unbind_early_instruments(otel_internal, self._provider)
             _hub.deactivate(self)
             otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
             self._entered = False
@@ -467,6 +475,74 @@ class Metrics:
             self._prometheus_registry = None
             self._meters = {}
         return None
+
+
+class _Dropped:
+    """Instrument that drops every measurement."""
+
+    def _drop(self, *_args: object, **_kwargs: object) -> None:
+        """Drop the measurement."""
+
+    add = record = set = _drop
+
+
+_DROPPED = _Dropped()
+"""Stands in for the real instrument of an early instrument after stop."""
+
+
+def _bind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noqa: ANN401
+    """Make the instruments created before any provider record on `provider`.
+
+    OpenTelemetry hands out proxy meters and instruments until a provider is
+    set. Proxies already bound to another provider are left as they are.
+    The OpenTelemetry locks are held only to read and assign attributes,
+    never while the SDK creates a meter or an instrument.
+    """
+    proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+    if proxy is None:
+        return
+    with proxy._lock:  # noqa: SLF001
+        if proxy._real_meter_provider is not None:  # noqa: SLF001
+            return
+        proxy._real_meter_provider = provider  # noqa: SLF001
+        meters = list(proxy._meters)  # noqa: SLF001
+    for meter in meters:
+        real = provider.get_meter(
+            meter._name,  # noqa: SLF001
+            meter._version,  # noqa: SLF001
+            meter._schema_url,  # noqa: SLF001
+        )
+        bound = 0
+        while True:
+            with meter._lock:  # noqa: SLF001
+                pending = meter._instruments[bound:]  # noqa: SLF001
+                if not pending:
+                    meter._real_meter = real  # noqa: SLF001
+                    break
+            for instrument in pending:
+                instrument.on_meter_set(real)
+            bound += len(pending)
+
+
+def _unbind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noqa: ANN401
+    """Detach the early instruments from `provider` if it still holds them.
+
+    The proxies hand out proxy instruments again, so the next `Metrics`
+    binds them, and the existing ones drop what they record.
+    """
+    proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+    if proxy is None:
+        return
+    with proxy._lock:  # noqa: SLF001
+        if proxy._real_meter_provider is not provider:  # noqa: SLF001
+            return
+        proxy._real_meter_provider = None  # noqa: SLF001
+        meters = list(proxy._meters)  # noqa: SLF001
+    for meter in meters:
+        with meter._lock:  # noqa: SLF001
+            meter._real_meter = None  # noqa: SLF001
+            for instrument in meter._instruments:  # noqa: SLF001
+                instrument._real_instrument = _DROPPED  # noqa: SLF001
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109
