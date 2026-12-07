@@ -490,13 +490,117 @@ _DROPPED = _Dropped()
 """Stands in for the real instrument of an early instrument after stop."""
 
 
+_PROXY_CLASSES = {
+    "create_counter": "_ProxyCounter",
+    "create_up_down_counter": "_ProxyUpDownCounter",
+    "create_histogram": "_ProxyHistogram",
+    "create_gauge": "_ProxyGauge",
+    "create_observable_counter": "_ProxyObservableCounter",
+    "create_observable_up_down_counter": "_ProxyObservableUpDownCounter",
+    "create_observable_gauge": "_ProxyObservableGauge",
+}
+"""OpenTelemetry proxy instrument class made by each `Meter` method."""
+
+
+def _create_real(instrument: Any, sdk_meter: Any) -> Any:  # noqa: ANN401
+    """Return the SDK instrument behind `instrument`, or `None` if refused.
+
+    An instrument the SDK refuses, such as one with an invalid name, stays
+    silent as it was before any provider was set.
+    """
+    try:
+        return instrument._create_real_instrument(sdk_meter)  # noqa: SLF001
+    except Exception:
+        _logger.debug(
+            "OpenTelemetry refused the early instrument %r",
+            instrument._name,  # noqa: SLF001
+            exc_info=True,
+        )
+        return None
+
+
+def _bind_later(
+    meter: Any,  # noqa: ANN401
+    early: object,
+    instrument: Any,  # noqa: ANN401
+    sdk_meter: Any,  # noqa: ANN401
+) -> None:
+    """Bind an observable `instrument` if `early` still backs its `meter`."""
+    real = _create_real(instrument, sdk_meter)
+    if real is None:
+        return
+    with meter._lock:  # noqa: SLF001
+        if meter._real_meter is early:  # noqa: SLF001
+            instrument._real_instrument = real  # noqa: SLF001
+
+
+class _EarlyMeter:
+    """Backs an early proxy meter while `Metrics` runs.
+
+    The proxy meter calls it with its lock held. Each call adds a proxy
+    instrument to the proxy meter, so a later `Metrics` binds it too. A
+    synchronous instrument is bound at once. An observable instrument is
+    registered with the SDK from another thread, after the lock is released.
+    """
+
+    def __init__(self, meter: Any, sdk_meter: Any) -> None:  # noqa: ANN401
+        """Back the proxy `meter` with `sdk_meter`."""
+        self._meter = meter
+        self._sdk_meter = sdk_meter
+
+    def _add(self, method: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        import opentelemetry.metrics._internal.instrument as otel_instrument  # noqa: PLC0415
+
+        instrument = getattr(otel_instrument, _PROXY_CLASSES[method])(
+            *args, **kwargs
+        )
+        self._meter._instruments.append(instrument)  # noqa: SLF001
+        if method.startswith("create_observable"):
+            threading.Thread(
+                target=_bind_later,
+                args=(self._meter, self, instrument, self._sdk_meter),
+                daemon=True,
+            ).start()
+        else:
+            real = _create_real(instrument, self._sdk_meter)
+            if real is not None:
+                instrument._real_instrument = real  # noqa: SLF001
+        return instrument
+
+    def create_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_counter", *args, **kwargs)
+
+    def create_up_down_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_up_down_counter", *args, **kwargs)
+
+    def create_histogram(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_histogram", *args, **kwargs)
+
+    def create_gauge(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_gauge", *args, **kwargs)
+
+    def create_observable_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_observable_counter", *args, **kwargs)
+
+    def create_observable_up_down_counter(
+        self,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        return self._add("create_observable_up_down_counter", *args, **kwargs)
+
+    def create_observable_gauge(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return self._add("create_observable_gauge", *args, **kwargs)
+
+
 def _bind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noqa: ANN401
     """Make the instruments created before any provider record on `provider`.
 
     OpenTelemetry hands out proxy meters and instruments until a provider is
-    set. Proxies already bound to another provider are left as they are.
-    The OpenTelemetry locks are held only to read and assign attributes,
-    never while the SDK creates a meter or an instrument.
+    set. Proxies already bound to another provider are left as they are, and
+    so are the ones another provider takes over while this runs. The SDK
+    objects are made with no OpenTelemetry lock held. The bindings are then
+    published under the proxy locks, only while `provider` still owns them.
     """
     proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
     if proxy is None:
@@ -507,28 +611,39 @@ def _bind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noqa:
         proxy._real_meter_provider = provider  # noqa: SLF001
         meters = list(proxy._meters)  # noqa: SLF001
     for meter in meters:
-        real = provider.get_meter(
+        if not meter._name:  # noqa: SLF001
+            continue
+        sdk_meter = provider.get_meter(
             meter._name,  # noqa: SLF001
             meter._version,  # noqa: SLF001
             meter._schema_url,  # noqa: SLF001
         )
+        early = _EarlyMeter(meter, sdk_meter)
         bound = 0
         while True:
             with meter._lock:  # noqa: SLF001
                 pending = meter._instruments[bound:]  # noqa: SLF001
-                if not pending:
-                    meter._real_meter = real  # noqa: SLF001
+            created = [
+                (item, _create_real(item, sdk_meter)) for item in pending
+            ]
+            with proxy._lock, meter._lock:  # noqa: SLF001
+                if proxy._real_meter_provider is not provider:  # noqa: SLF001
+                    return
+                for instrument, real in created:
+                    if real is not None:
+                        instrument._real_instrument = real  # noqa: SLF001
+                bound += len(pending)
+                if len(meter._instruments) == bound:  # noqa: SLF001
+                    meter._real_meter = early  # noqa: SLF001
                     break
-            for instrument in pending:
-                instrument.on_meter_set(real)
-            bound += len(pending)
 
 
 def _unbind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noqa: ANN401
     """Detach the early instruments from `provider` if it still holds them.
 
     The proxies hand out proxy instruments again, so the next `Metrics`
-    binds them, and the existing ones drop what they record.
+    binds them, and the existing ones drop what they record. Every write
+    happens under the proxy lock.
     """
     proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
     if proxy is None:
@@ -537,12 +652,11 @@ def _unbind_early_instruments(otel_internal: Any, provider: Any) -> None:  # noq
         if proxy._real_meter_provider is not provider:  # noqa: SLF001
             return
         proxy._real_meter_provider = None  # noqa: SLF001
-        meters = list(proxy._meters)  # noqa: SLF001
-    for meter in meters:
-        with meter._lock:  # noqa: SLF001
-            meter._real_meter = None  # noqa: SLF001
-            for instrument in meter._instruments:  # noqa: SLF001
-                instrument._real_instrument = _DROPPED  # noqa: SLF001
+        for meter in proxy._meters:  # noqa: SLF001
+            with meter._lock:  # noqa: SLF001
+                meter._real_meter = None  # noqa: SLF001
+                for instrument in meter._instruments:  # noqa: SLF001
+                    instrument._real_instrument = _DROPPED  # noqa: SLF001
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109
