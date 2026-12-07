@@ -21,7 +21,7 @@ micro = Grelmicro(
 )
 
 
-class OrderIn(BaseModel):
+class NewOrder(BaseModel):
     amount: int
 
 
@@ -32,7 +32,7 @@ class Order(BaseModel):
 
 @post("/orders", dependencies={"conn": Provide(transaction_connection)})
 async def create_order(
-    data: Annotated[OrderIn, Body()], conn: NamedDependency[asyncpg.Connection]
+    data: Annotated[NewOrder, Body()], conn: NamedDependency[asyncpg.Connection]
 ) -> Order:
     order_id = await conn.fetchval(
         "INSERT INTO orders (amount) VALUES ($1) RETURNING id", data.amount

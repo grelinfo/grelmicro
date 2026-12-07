@@ -49,7 +49,7 @@ async def transaction_connection(
 
     @post("/orders", dependencies={"conn": Provide(transaction_connection)})
     async def create_order(
-        data: Annotated[OrderIn, Body()],
+        data: Annotated[NewOrder, Body()],
         conn: NamedDependency[asyncpg.Connection],
     ) -> Order:
         order_id = await conn.fetchval(

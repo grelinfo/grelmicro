@@ -1619,7 +1619,7 @@ def _refuse_accessor_misuse(
         uncovered,
     )
 
-    root = getattr(owner, "dependant", None)
+    root = getattr(owner, "dependant", None)  # codespell:ignore
     if root is None:
         return
     users = list(_accessor_users(root))
@@ -1658,9 +1658,9 @@ def _refuse_accessor_misuse(
         raise RuntimeError(msg)
 
 
-def _accessor_users(dependant: Any) -> Iterator[Any]:  # noqa: ANN401
-    """Yield each dependant in a tree that takes the transaction connection itself."""
-    pending = [dependant]
+def _accessor_users(root: Any) -> Iterator[Any]:  # noqa: ANN401
+    """Yield each dependency in a tree that takes the transaction connection itself."""
+    pending = [root]
     while pending:
         current = pending.pop()
         if any(is_accessor(sub.call) for sub in current.dependencies):
@@ -1701,9 +1701,9 @@ def _yields(call: Any) -> bool:  # noqa: ANN401
     )
 
 
-def _takes_accessor(dependant: Any) -> bool:  # noqa: ANN401
-    """Return whether the transaction connection sits anywhere under `dependant`."""
-    return any(True for _ in _accessor_users(dependant))
+def _takes_accessor(root: Any) -> bool:  # noqa: ANN401
+    """Return whether the transaction connection sits anywhere under `root`."""
+    return any(True for _ in _accessor_users(root))
 
 
 def _runs_async(call: Any) -> bool:  # noqa: ANN401

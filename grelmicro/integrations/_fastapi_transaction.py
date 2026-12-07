@@ -56,7 +56,7 @@ from grelmicro.integrations.fastapi import TransactionConnection
 
 
 @app.post("/orders", status_code=201)
-async def create_order(order: OrderIn, conn: TransactionConnection) -> Order:
+async def create_order(order: NewOrder, conn: TransactionConnection) -> Order:
     order_id = await conn.fetchval(
         "INSERT INTO orders (amount) VALUES ($1) RETURNING id", order.amount
     )
