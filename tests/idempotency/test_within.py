@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +15,7 @@ import pytest
 from pydantic import BaseModel
 
 from grelmicro import Grelmicro, idempotency
+from grelmicro.clock import VirtualClock
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.http import IdempotencyMiddleware
 from grelmicro.idempotency import (
@@ -27,7 +29,10 @@ from grelmicro.idempotency import (
     idempotent,
 )
 from grelmicro.idempotency import postgres as idempotency_postgres
-from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
+from grelmicro.idempotency.postgres import (
+    _ADVISORY_NAMESPACE,
+    PostgresIdempotencyAdapter,
+)
 from grelmicro.providers._sqlalchemy import EnginePool
 from grelmicro.providers.postgres import PostgresProvider
 from tests._postgres import executed_statements, mock_pool
@@ -228,6 +233,7 @@ def test_store_owns_a_provider_of_its_own() -> None:
         env_prefix="IDEM_TEST_POSTGRES_", auto_migrate=False
     )
     assert store._owns_provider
+    assert isinstance(store.provider, PostgresProvider)
     shared = provider()
     store._rebind_provider(shared)
     assert store.provider is shared
@@ -246,7 +252,43 @@ async def test_owned_provider_opens_and_closes_with_the_store() -> None:
     store._provider = owned
     async with store:
         owned.__aenter__.assert_awaited_once()
-    owned.__aexit__.assert_awaited_once()
+    owned.__aexit__.assert_awaited_once_with(None, None, None)
+    await store.__aenter__()
+    try:
+        raise ValueError("boom")  # noqa: EM101, TRY301
+    except ValueError as error:
+        await store.__aexit__(ValueError, error, error.__traceback__)
+        owned.__aexit__.assert_awaited_with(
+            ValueError, error, error.__traceback__
+        )
+
+
+async def test_borrowed_provider_is_never_opened_or_closed() -> None:
+    """A store given `provider=` leaves its lifecycle to the caller."""
+    borrowed = MagicMock()
+    borrowed.__aenter__ = AsyncMock()
+    borrowed.__aexit__ = AsyncMock()
+    store = PostgresIdempotencyAdapter(provider=borrowed, auto_migrate=False)
+    async with store:
+        pass
+    borrowed.__aenter__.assert_not_awaited()
+    borrowed.__aexit__.assert_not_awaited()
+
+
+async def test_store_counts_its_owners_and_opens_again() -> None:
+    """Each close counts one owner off, and a closed store opens afresh."""
+    store = provider(mock_pool()).idempotency_backend(auto_migrate=False)
+    for _ in range(3):
+        await store.__aenter__()
+    for _ in range(2):
+        await store.__aexit__(None, None, None)
+        assert store._open
+    await store.__aexit__(None, None, None)
+    assert not store._open
+    assert store._janitor_task is None
+    _OPENED.append(await store.__aenter__())
+    assert store._open
+    assert store._janitor_task is not None
 
 
 @pytest.mark.usefixtures("env_url")
@@ -258,9 +300,18 @@ async def test_failed_migration_closes_an_owned_provider() -> None:
     owned.__aexit__ = AsyncMock()
     owned.client.acquire.side_effect = OSError("down")
     store._provider = owned
-    with pytest.raises(OSError, match="down"):
+    with pytest.raises(OSError, match="down") as caught:
         await store.__aenter__()
     owned.__aexit__.assert_awaited_once()
+    call = owned.__aexit__.await_args
+    assert call is not None
+    exc_type, exc_value, traceback = call.args
+    assert exc_type is OSError
+    assert exc_value is caught.value
+    chain = caught.value.__traceback__
+    while chain is not None and chain is not traceback:
+        chain = chain.tb_next
+    assert chain is not None
 
 
 async def test_failed_migration_leaves_a_borrowed_provider_open() -> None:
@@ -279,6 +330,8 @@ async def test_auto_migrate_creates_both_tables() -> None:
     async with provider(pool).idempotency_backend():
         pass
     statements = "\n".join(executed_statements(pool))
+    lock = pool.connection.execute.await_args_list[0].args
+    assert lock == ("SELECT pg_advisory_xact_lock(hashtext($1))", TABLE)
     assert f"CREATE TABLE IF NOT EXISTS {TABLE}_guard" in statements
     assert f"CREATE TABLE IF NOT EXISTS {TABLE} (" in statements
 
@@ -339,6 +392,14 @@ def test_table_name_folds_to_lower_case() -> None:
     lower = provider().idempotency_backend(table_name="orders")
     assert upper._table_name == lower._table_name == "orders"
     assert "Orders" not in upper._claim_sql
+    for sql in (
+        upper._claim_sql,
+        upper._read_sql,
+        upper._takeover_sql,
+        upper._store_sql,
+        upper._sweep_sql,
+    ):
+        assert " orders " in sql
     create = PostgresIdempotencyAdapter.create_table_sql("Orders")
     assert create == PostgresIdempotencyAdapter.create_table_sql("orders")
     drop = PostgresIdempotencyAdapter.drop_table_sql("Orders")
@@ -465,13 +526,16 @@ class TestHandles:
             )
         factory.assert_not_called()
 
-    @pytest.mark.parametrize("handle", ["pool", "engine_pool", "object"])
+    @pytest.mark.parametrize(
+        "handle", ["pool", "engine_pool", "object", "no_transaction_check"]
+    )
     async def test_other_handles_are_refused(self, handle: str) -> None:
         """A pool, an engine pool or anything else raises the handle error."""
         handles: dict[str, Any] = {
             "pool": MagicMock(spec=asyncpg.Pool),
             "engine_pool": MagicMock(spec=EnginePool),
             "object": object(),
+            "no_transaction_check": SimpleNamespace(fetchval=AsyncMock()),
         }
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
@@ -595,28 +659,86 @@ class TestClaim:
             (None, "b", False),
         ],
     )
-    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize(
+        "stage", ["first read", "after the wait", "after a poll", "claim"]
+    )
     async def test_fingerprint_compares_only_when_both_are_given(
         self,
         stored: str | None,
         given: str | None,
         *,
         conflict: bool,
-        locked: bool,
+        stage: str,
     ) -> None:
-        """A stored fingerprint and a given one must match, on either read."""
+        """A stored fingerprint and a given one must match, on every read."""
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        rows: list[dict[str, Any] | None] = [row(fingerprint=stored)]
-        conn = FakeConnection(
-            inserts=[None], rows=[None, *rows] if locked else rows
+        found = row(fingerprint=stored)
+        conn = {
+            "first read": FakeConnection(rows=[found]),
+            "after the wait": FakeConnection(locks=[False], rows=[None, found]),
+            "after a poll": FakeConnection(locks=[False], rows=[None, found]),
+            "claim": FakeConnection(inserts=[None], rows=[None, found]),
+        }[stage]
+        max_wait = 5 if stage == "after a poll" else None
+        call = instance.run_within(
+            conn, "key", MagicMock(), fingerprint=given, max_wait=max_wait
         )
-        call = instance.run_within(conn, "key", MagicMock(), fingerprint=given)
         if conflict:
-            with pytest.raises(idempotency.IdempotencyConflictError):
+            with pytest.raises(idempotency.IdempotencyConflictError) as caught:
                 await call
+            assert (caught.value.name, caught.value.key) == ("orders", "key")
         else:
             assert await call == Order(id=1)
+
+    async def test_unbounded_claim_sends_each_statement_its_arguments(
+        self,
+    ) -> None:
+        """The wait, the reads, the claim, the takeover and the store name the key."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store, ttl=60)
+        conn = FakeConnection(
+            locks=[False, True],
+            inserts=[None],
+            rows=[None, None, row(expired=True)],
+            takeovers=[1],
+        )
+        await instance.run_within(
+            conn, "key", lambda: Order(id=2), fingerprint="fp"
+        )
+        lock = (store._lock_key(TABLE, "orders", "key"), _ADVISORY_NAMESPACE)
+        whole = 60_000_000
+        assert conn.statements == [
+            (store._read_sql, ("orders", "key")),
+            (store._SQL_TRY_LOCK, lock),
+            (store._SQL_LOCK, lock),
+            (store._read_sql, ("orders", "key")),
+            (store._claim_sql, ("orders", "key", "fp", whole)),
+            (store._read_sql, ("orders", "key")),
+            (store._takeover_sql, ("orders", "key", "fp", whole)),
+            (store._store_sql, ("orders", "key", b'{"id":2}', whole)),
+        ]
+
+    async def test_bounded_claim_sends_each_statement_its_arguments(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each poll reads the key and tries its lock again."""
+        store = await open_store()
+        await asyncio.sleep(0)  # The cleanup task enters its own sleep first.
+        monkeypatch.setattr(idempotency_postgres, "sleep", AsyncMock())
+        instance = Idempotency[Order]("orders", backend=store, ttl=60)
+        conn = FakeConnection(locks=[False, True])
+        await instance.run_within(
+            conn, "key", lambda: Order(id=2), fingerprint="fp", max_wait=5
+        )
+        lock = (store._lock_key(TABLE, "orders", "key"), _ADVISORY_NAMESPACE)
+        assert conn.statements[:5] == [
+            (store._read_sql, ("orders", "key")),
+            (store._SQL_TRY_LOCK, lock),
+            (store._read_sql, ("orders", "key")),
+            (store._SQL_TRY_LOCK, lock),
+            (store._claim_sql, ("orders", "key", "fp", 60_000_000)),
+        ]
 
     async def test_instance_fingerprint_applies(self) -> None:
         """The instance default fingerprint is the claim's fingerprint."""
@@ -668,6 +790,7 @@ class TestClaim:
         )
         result = await instance.run_within(conn, "key", lambda: Order(id=9))
         assert result == Order(id=9)
+        assert [s for s, _ in conn.statements].count(store._claim_sql) == 2  # noqa: PLR2004
 
     async def test_vanished_record_claims_again(self) -> None:
         """A record deleted between the insert and the read is claimed afresh."""
@@ -676,16 +799,44 @@ class TestClaim:
         conn = FakeConnection(inserts=[None, 1])
         result = await instance.run_within(conn, "key", lambda: Order(id=3))
         assert result == Order(id=3)
+        assert [s for s, _ in conn.statements].count(store._claim_sql) == 2  # noqa: PLR2004
+
+
+class TestPeek:
+    """The read that replays a live record before any transaction."""
+
+    @pytest.mark.parametrize(
+        ("found", "expected"),
+        [
+            (None, None),
+            (row(pending=1, response=None), None),
+            (row(expired=True), None),
+            (row(pending=1, response=None, expired=True), None),
+            (row(fingerprint="fp"), ("fp", b'{"id": 1}')),
+        ],
+    )
+    async def test_returns_only_a_live_stored_record(
+        self,
+        found: dict[str, Any] | None,
+        expected: tuple[str | None, bytes] | None,
+    ) -> None:
+        """A missing, pending or expired record reads as nothing."""
+        store = provider().idempotency_backend()
+        conn = FakeConnection(rows=[found])
+        found_now = await store._peek(conn, "orders", "key")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        assert found_now == expected
+        assert conn.statements == [(store._read_sql, ("orders", "key"))]
 
 
 class TestWait:
     """How a claim waits for a key another transaction holds."""
 
-    async def test_zero_answers_at_once(self) -> None:
-        """`max_wait=0` reads and tries the lock once."""
+    async def test_zero_answers_at_once(self, clock: VirtualClock) -> None:
+        """`max_wait=0` reads and tries the lock once, even if no time passed."""
+        assert clock.monotonic() == clock.monotonic()
         store = await open_store()
         instance = Idempotency[Order]("orders", backend=store)
-        conn = FakeConnection(locks=[False])
+        conn = FakeConnection(locks=[False, False, True])
         factory = MagicMock()
         with pytest.raises(IdempotencyWaitTimeoutError) as caught:
             await instance.run_within(conn, "key", factory, max_wait=0)
@@ -725,9 +876,35 @@ class TestWait:
         conn = FakeConnection(locks=[False])
         loop = asyncio.get_running_loop()
         started = loop.time()
-        with pytest.raises(IdempotencyWaitTimeoutError):
+        with pytest.raises(IdempotencyWaitTimeoutError) as caught:
             await instance.run_within(conn, "key", MagicMock(), max_wait=0.05)
         assert loop.time() - started < 0.5  # noqa: PLR2004
+        error = caught.value
+        assert (error.name, error.key, error.timeout) == ("orders", "key", 0.05)
+
+    async def test_short_bounded_wait_still_polls(self) -> None:
+        """A wait under a second polls until the holder is gone."""
+        store = await open_store()
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False, False, True])
+        result = await instance.run_within(
+            conn, "key", lambda: Order(id=1), max_wait=0.5
+        )
+        assert result == Order(id=1)
+
+    async def test_polls_back_off_up_to_the_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each pause doubles from the first, up to the longest."""
+        store = await open_store()
+        await asyncio.sleep(0)  # The cleanup task enters its own sleep first.
+        pauses = AsyncMock()
+        monkeypatch.setattr(idempotency_postgres, "sleep", pauses)
+        instance = Idempotency[Order]("orders", backend=store)
+        conn = FakeConnection(locks=[False] * 6 + [True])
+        await instance.run_within(conn, "key", lambda: Order(id=1), max_wait=60)
+        slept = [call.args[0] for call in pauses.await_args_list]
+        assert slept == pytest.approx([0.01, 0.02, 0.04, 0.08, 0.1, 0.1])
 
     async def test_unbounded_wait_blocks_on_the_holder(self) -> None:
         """An unbounded wait blocks in Postgres, then reads and tries again."""
@@ -766,9 +943,24 @@ class TestJanitor:
         store = provider(pool).idempotency_backend(auto_migrate=False)
         assert await store._sweep() == 5  # noqa: PLR2004
         assert pool.execute.await_count == 3  # noqa: PLR2004
+        assert pool.execute.await_args_list[-1].args[1] == 2  # noqa: PLR2004
         sql = pool.execute.await_args_list[-1].args[0]
         assert "pending IS NULL" in sql
         assert "SKIP LOCKED" in sql
+
+    async def test_janitor_interval_is_jittered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Replicas sharing a database do not sweep at the same instant."""
+        monkeypatch.setattr("grelmicro.coordination._base._random", lambda: 1.0)
+        pauses = AsyncMock(side_effect=[None, asyncio.CancelledError])
+        monkeypatch.setattr(idempotency_postgres, "sleep", pauses)
+        pool = mock_pool()
+        pool.execute = AsyncMock(return_value="DELETE 0")
+        store = provider(pool).idempotency_backend(auto_migrate=False)
+        with pytest.raises(asyncio.CancelledError):
+            await store._janitor_loop()
+        assert pauses.await_args_list[0].args == (pytest.approx(72.0),)
 
     async def test_janitor_runs_every_interval(
         self, monkeypatch: pytest.MonkeyPatch

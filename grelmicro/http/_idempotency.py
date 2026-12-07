@@ -2044,7 +2044,6 @@ class IdempotentRequests(
             methods=frozenset(method.upper() for method in config.methods),
             owns=self._store is not None,
             key=self._key_function,
-            kind=self.kind,
         )
 
     def _scope_bindings(self) -> tuple[Binding, ...]:

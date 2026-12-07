@@ -8,13 +8,15 @@ transaction exists.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sys
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import httpx
@@ -58,8 +60,13 @@ from grelmicro.http._idempotency_transaction import (
 )
 from grelmicro.http._routes import RouteDeclaration
 from grelmicro.http._transaction import HeldResponse
-from grelmicro.http._transaction_checks import Reach, refuse_transaction_routes
+from grelmicro.http._transaction_checks import (
+    Reach,
+    covering,
+    refuse_transaction_routes,
+)
 from grelmicro.idempotency import Idempotency, IdempotencyStateError
+from grelmicro.idempotency import postgres as idempotency_postgres
 from grelmicro.idempotency.errors import (
     IdempotencyConflictError,
     IdempotencyKeyFunctionError,
@@ -190,9 +197,91 @@ class TestConstruction:
         ],
     )
     def test_refuses_cache_and_skip(self, kwargs: dict[str, Any]) -> None:
-        """Neither has a meaning on the table."""
+        """Neither has a meaning on the table, through either door."""
         with pytest.raises(TypeError, match=next(iter(kwargs))):
             _component(**kwargs)
+        with pytest.raises(TypeError, match=next(iter(kwargs))):
+            IdempotentRequests.from_config(
+                IdempotentRequestsConfig(),
+                source=_provider(),
+                key=route_scoped,
+                **kwargs,
+            )
+
+    def test_refuses_a_store_on_a_sqlalchemy_engine(self) -> None:
+        """A store whose provider borrows an engine is refused like the provider."""
+        from sqlalchemy.ext.asyncio import create_async_engine  # noqa: PLC0415
+
+        engine = create_async_engine("postgresql+asyncpg://u:p@localhost/db")
+        store = PostgresProvider.from_engine(engine).idempotency_backend()
+        with pytest.raises(TypeError, match="from_engine"):
+            _component(store)
+
+    @pytest.mark.parametrize("door", ["init", "from_config"])
+    def test_stores_with_its_ttl_in_its_store(self, door: str) -> None:
+        """The `Idempotency` it claims through has its ttl and its store."""
+        # Arrange
+        source = _provider()
+
+        # Act
+        if door == "init":
+            component = _component(source, ttl=30, requires="process")
+        else:
+            component = IdempotentRequests.from_config(
+                IdempotentRequestsConfig(),
+                source=source,
+                name="second",
+                ttl=30,
+                key=route_scoped,
+                requires="process",
+            )
+
+        # Assert
+        assert component.idempotency._config.ttl == timedelta(seconds=30)
+        assert component.idempotency._backend is component.backend
+        assert component.requires == "process"
+        assert component._scope_bindings()[0].requires == "process"
+        if door == "from_config":
+            assert component.name == "second"
+
+    @pytest.mark.parametrize("door", ["init", "from_config"])
+    def test_reads_no_ttl_from_the_environment_when_told(
+        self, door: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`env_load=False`, and `from_config` always, leave the ttl alone."""
+        # Arrange
+        monkeypatch.setenv("GREL_IDEMPOTENCY_HTTP_TTL", "7")
+
+        # Act
+        if door == "init":
+            component = _component(env_load=False)
+        else:
+            component = IdempotentRequests.from_config(
+                IdempotentRequestsConfig(), source=_provider(), key=route_scoped
+            )
+
+        # Assert
+        assert component.idempotency._config.ttl == timedelta(days=1)
+
+    async def test_closes_its_store_with_the_error_it_closed_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Closing the component hands the store what ended it."""
+        # Arrange
+        component = _component(_provider(mock_pool()).idempotency_backend())
+        closing = AsyncMock()
+        monkeypatch.setattr(component.backend, "__aexit__", closing)
+        try:
+            raise ValueError("down")  # noqa: EM101, TRY301
+        except ValueError as raised:
+            error = raised
+
+        # Act
+        await component.__aenter__()
+        await component.__aexit__(ValueError, error, error.__traceback__)
+
+        # Assert
+        closing.assert_awaited_once_with(ValueError, error, error.__traceback__)
 
     def test_refuses_an_explicit_unfingerprinted_body(self) -> None:
         """`fingerprint_body=False` is refused, `True` is accepted."""
@@ -290,6 +379,7 @@ class TestConstruction:
 
         # Assert
         assert component.requires == "cluster"
+        assert _component().requires == "cluster"
         assert len(bindings) == 1
         assert bindings[0].backend is component.backend
 
@@ -363,6 +453,12 @@ def _scope(**extra: Any) -> dict[str, Any]:  # noqa: ANN401
     return scope
 
 
+CALLER_KEY = (
+    "v4:caller:2bc36ba1d2729a56ecad0335cd93b68da4f800e88e65ff41dafaa9a46bf34bf2"
+)
+"""The key `caller_scoped` gives alice of `https://a` on `POST /orders`."""
+
+
 class TestKeys:
     """`route_scoped` and `caller_scoped`."""
 
@@ -405,6 +501,29 @@ class TestKeys:
         assert caller_scoped(_scope(user=_Caller("a", None)), "k") != (
             caller_scoped(_scope(user=_Caller("b", None)), "k")
         )
+
+    def test_caller_scoped_reads_an_issuer_that_is_no_string_as_none(
+        self,
+    ) -> None:
+        """An issuer that is not a string, or no issuer at all, keys as none."""
+        # Arrange
+        no_issuer = MagicMock(spec=["is_authenticated", "subject"])
+        no_issuer.is_authenticated = True
+        no_issuer.subject = "a"
+
+        # Act
+        keys = {
+            caller_scoped(_scope(user=caller), "k")
+            for caller in (_Caller("a", None), _Caller("a", 7), no_issuer)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        }
+
+        # Assert
+        assert len(keys) == 1
+
+    def test_caller_scoped_keys_stay_the_same_across_releases(self) -> None:
+        """A stored record is found again after an upgrade."""
+        scope = _scope(user=_Caller("alice", "https://a"))
+        assert caller_scoped(scope, "k") == CALLER_KEY
 
     def test_caller_scoped_refuses_a_caller_with_no_subject(self) -> None:
         """A caller that names nobody cannot be kept apart."""
@@ -521,16 +640,21 @@ class _Store:
         self.found: tuple[str | None, bytes] | None = None
         self.claim: BaseException | bytes | None = None
         self.stored: list[bytes] = []
+        self.calls: list[tuple[str, Any, dict[str, Any]]] = []
+        """Each call as its name, its connection and its other arguments."""
 
-    async def peek(self, conn: Any, name: str, key: str) -> Any:  # noqa: ANN401, ARG002
+    async def peek(self, conn: Any, name: str, key: str) -> Any:  # noqa: ANN401
+        self.calls.append(("peek", conn, {"name": name, "key": key}))
         return self.found
 
-    async def claim_key(self, conn: Any, **kwargs: Any) -> bytes | None:  # noqa: ANN401, ARG002
+    async def claim_key(self, conn: Any, **kwargs: Any) -> bytes | None:  # noqa: ANN401
+        self.calls.append(("claim", conn, kwargs))
         if isinstance(self.claim, BaseException):
             raise self.claim
         return self.claim
 
-    async def store(self, conn: Any, **kwargs: Any) -> None:  # noqa: ANN401, ARG002
+    async def store(self, conn: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        self.calls.append(("store", conn, kwargs))
         self.stored.append(kwargs["response"])
 
 
@@ -565,22 +689,31 @@ class Harness:
         monkeypatch.setattr(store, "_claim", self.fake.claim_key)
         monkeypatch.setattr(store, "_store", self.fake.store)
         self.ran = 0
+        self.claimed: list[bool] = []
+        """Whether the connection was marked claimed, at each run."""
 
         async def endpoint(request: Any) -> JSONResponse:  # noqa: ANN401
             await request.body()
-            await starlette_connection(request)
+            conn = await starlette_connection(request)
+            self.claimed.append(id(conn) in idempotency_postgres._CLAIMED)
             self.ran += 1
-            return JSONResponse({"ran": self.ran}, status_code=201)
+            headers = {}
+            if "x-respond" in request.headers:
+                name, value = request.headers["x-respond"].split(":", 1)
+                headers[name] = value
+            return JSONResponse(
+                {"ran": self.ran}, status_code=201, headers=headers
+            )
 
-        async def other(request: Any) -> PlainTextResponse:  # noqa: ANN401, ARG001
+        async def other(request: Any) -> PlainTextResponse:  # noqa: ANN401
             self.passed += 1
-            return PlainTextResponse("other")
+            return PlainTextResponse("other" + (await request.body()).decode())
 
         self.micro = Grelmicro(uses=[component])
         self.app = Starlette(
             routes=[
                 Route("/orders", endpoint, methods=["POST", "PUT", "HEAD"]),
-                Route("/other", other, methods=["POST"]),
+                Route("/other", other, methods=["POST", "PUT"]),
             ]
         )
         self.micro.install(self.app)
@@ -591,9 +724,12 @@ class Harness:
         body: bytes = b"",
         method: str = "POST",
         path: str = "/orders",
+        respond: str | None = None,
     ) -> httpx.Response:
-        """Send one request."""
+        """Send one request, asking the route for the `respond` header."""
         headers = {} if key is None else {"Idempotency-Key": key}
+        if respond is not None:
+            headers["X-Respond"] = respond
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
             base_url="http://test",
@@ -625,6 +761,118 @@ class TestMiddleware:
         status, headers, body = decode_record(harness.fake.stored[0])
         assert (status, body) == (201, b'{"ran":1}')
         assert all(name != b"content-length" for name, _ in headers)
+
+    async def test_reads_claims_and_stores_one_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The read, the claim and the store name one key, on the request's connection."""
+        # Arrange
+        harness = Harness(monkeypatch, pool_timeout=3.5)
+        conn = harness.pool.conn
+        component = cast("IdempotentRequests", harness.micro.components[0])
+        ttl_value = component._idempotency._config.ttl
+
+        # Act
+        response = await harness.post(body=b"order")
+        await harness.post(key="j", body=b"order")
+
+        # Assert
+        assert response.status_code == 201  # noqa: PLR2004
+        peek, claim, store, other = harness.fake.calls[:4]
+        key = peek[2]["key"]
+        assert peek == ("peek", conn, {"name": "http", "key": key})
+        assert claim == (
+            "claim",
+            conn,
+            {
+                "name": "http",
+                "key": key,
+                "fingerprint": hashlib.sha256(b"order").hexdigest(),
+                "ttl": ttl_value,
+                "max_wait": 0,
+            },
+        )
+        assert store[:2] == ("store", conn)
+        assert store[2] == {
+            "name": "http",
+            "key": key,
+            "response": harness.fake.stored[0],
+            "ttl": ttl_value,
+        }
+        assert other[2]["key"] != key
+        assert harness.pool.timeouts[:2] == [3.5, 3.5]
+
+    async def test_checks_the_key_a_function_of_its_own_builds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `key=` function's key is used as built, once it keeps the client's key."""
+        # Arrange
+        harness = Harness(monkeypatch, key=lambda scope, key: f"orders:{key}")  # noqa: ARG005
+
+        # Act
+        response = await harness.post()
+
+        # Assert
+        assert response.status_code == 201  # noqa: PLR2004
+        assert harness.fake.calls[0][2]["key"] == "orders:k"
+
+    async def test_refuses_a_key_that_drops_the_client_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `key=` function that would merge every client's key claims nothing."""
+        harness = Harness(monkeypatch, key=lambda scope, key: "orders")  # noqa: ARG005
+        with pytest.raises(IdempotencyKeyFunctionError):
+            await harness.post()
+        assert harness.fake.calls == []
+
+    async def test_marks_the_connection_claimed_while_the_route_runs(
+        self, harness: Harness
+    ) -> None:
+        """A claimed connection refuses `within` until its transaction ends."""
+        await harness.post()
+        assert harness.claimed == [True]
+        assert id(harness.pool.conn) not in idempotency_postgres._CLAIMED
+
+    @pytest.mark.parametrize(
+        "header", ["set-cookie: s=1", "content-encoding: br"]
+    )
+    async def test_rolls_back_a_response_it_cannot_store(
+        self, harness: Harness, header: str
+    ) -> None:
+        """A success that cannot be replayed is undone and answered `500`."""
+        response = await harness.post(respond=header)
+        assert response.status_code == 500  # noqa: PLR2004
+        assert harness.fake.stored == []
+        assert harness.pool.conn.log == ["begin", "rollback", "release"]
+
+    async def test_stores_no_replay_marker(self, harness: Harness) -> None:
+        """A replay marker the route sent is not stored, nor its length."""
+        await harness.post(respond="idempotent-replayed: no")
+        _, headers, _ = decode_record(harness.fake.stored[0])
+        names = {name for name, _ in headers}
+        assert b"content-type" in names
+        assert not names & {b"idempotent-replayed", b"content-length"}
+
+    async def test_marks_a_replay_for_the_layers_above(
+        self, harness: Harness
+    ) -> None:
+        """A cache form stacked above reads that the response is a replay."""
+        # Arrange
+        harness.fake.found = (FINGERPRINT_OF_EMPTY, encode_record(201, [], b""))
+        scopes: list[Any] = []
+        app = harness.app
+
+        async def outer(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+            scopes.append(scope)
+            await app(scope, receive, send)
+
+        harness.app = outer  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        # Act
+        await harness.post()
+
+        # Assert
+        assert scopes[0]["grelmicro.idempotency.replayed"] is True
 
     async def test_replays_a_live_record(self, harness: Harness) -> None:
         """A stored record replays without a transaction or a run."""
@@ -679,6 +927,7 @@ class TestMiddleware:
         response = await harness.post()
         assert response.status_code == 503  # noqa: PLR2004
         assert "transaction-unavailable" in response.text
+        assert response.headers["retry-after"] == "1"
 
     async def test_answers_503_when_the_claim_waits_too_long(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch
@@ -738,6 +987,7 @@ class TestMiddleware:
         "raised",
         [
             pytest.param(_Unknown(), id="error"),
+            pytest.param(ValueError(), id="error without a sqlstate"),
             pytest.param(asyncio.CancelledError(), id="cancel"),
         ],
     )
@@ -778,6 +1028,13 @@ class TestMiddleware:
         assert response.status_code == 400  # noqa: PLR2004
         assert detail in response.text
 
+    async def test_takes_a_key_of_the_longest_length(
+        self, harness: Harness
+    ) -> None:
+        """A key of exactly 255 characters is claimed."""
+        response = await harness.post(key="x" * 255)
+        assert response.status_code == 201  # noqa: PLR2004
+
     async def test_refuses_a_body_over_the_cap(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -804,6 +1061,14 @@ class TestMiddleware:
         assert response.status_code == 201  # noqa: PLR2004
         assert harness.fake.stored == []
         assert harness.pool.conn.log == ["begin", "commit", "release"]
+
+    async def test_waits_the_pool_timeout_for_a_keyless_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A keyless request waits `pool_timeout` for its connection."""
+        harness = Harness(monkeypatch, pool_timeout=3.5)
+        await harness.post(key=None)
+        assert harness.pool.timeouts == [3.5]
 
     async def test_passes_a_method_it_does_not_cover(
         self, harness: Harness, caplog: pytest.LogCaptureFixture
@@ -867,6 +1132,14 @@ class TestMiddleware:
         response = await harness.post(path="/other")
         assert response.text == "other"
         assert harness.passed == 1
+        assert harness.pool.timeouts == []
+
+    async def test_passes_a_method_it_does_not_cover_with_its_body(
+        self, harness: Harness
+    ) -> None:
+        """A method outside `methods` reaches the route as it was sent."""
+        response = await harness.post(method="PUT", path="/other", body=b"!")
+        assert response.text == "other!"
         assert harness.pool.timeouts == []
 
     async def test_a_head_replay_carries_no_body(
@@ -1429,9 +1702,74 @@ class TestChecks:
         assert _unstorable(held) == "it declares trailers"
         assert _unstorable(replace(held, trailers=False)) is None
 
+    @pytest.mark.parametrize(
+        ("headers", "reason"),
+        [
+            ([(b"Set-Cookie", b"s=1")], "it carries Set-Cookie"),
+            ([(b"x-a", b""), (b"set-cookie", b"s=1")], "it carries Set-Cookie"),
+            ([(b"Content-Encoding", b"br")], "it carries Content-Encoding"),
+            ([(b"content-type", b"text/plain")], None),
+        ],
+    )
+    def test_refuses_cookies_and_encodings(
+        self, headers: list[tuple[bytes, bytes]], reason: str | None
+    ) -> None:
+        """A cookie or an encoded body is never stored, in any case."""
+        held = HeldResponse(
+            status=200, headers=headers, body=b"", trailers=False
+        )
+        assert _unstorable(held) == reason
+
     def test_skips_routes_without_methods(self) -> None:
         """A websocket route or a mount declaration carries no HTTP request."""
         refuse_transaction_routes([RouteDeclaration("/live")], [_component()])
+
+    def test_checks_the_routes_after_one_without_methods(self) -> None:
+        """A route without methods is skipped, and the next one still checked."""
+        orders = RouteDeclaration("/orders", methods=frozenset({"POST"}))
+        with pytest.raises(RuntimeError, match="streaming"):
+            refuse_transaction_routes(
+                [RouteDeclaration("/live"), orders],
+                [_component()],
+                streaming=[orders],
+            )
+
+    def test_covering_reads_every_reach(self) -> None:
+        """A reach that does not select the route leaves the next one in."""
+        orders = RouteDeclaration("/orders", methods=frozenset({"POST"}))
+        reaches = [
+            Reach("other", ("/other",), (), frozenset({"POST"}), owns=True),
+            Reach("orders", ("/orders",), (), frozenset({"POST"}), owns=True),
+        ]
+        assert covering(orders, reaches) == {"POST": [reaches[1]]}
+
+    def test_refuses_a_mount_only_the_second_owner_reaches(self) -> None:
+        """A first owner the mount's methods miss leaves the second one checked."""
+        with pytest.raises(RuntimeError, match="mount"):
+            refuse_transaction_routes(
+                [],
+                [_component(methods=("PUT",)), _component(methods=("POST",))],
+                mounts=[("/legacy", frozenset({"POST"}))],
+            )
+
+    @pytest.mark.parametrize("include", ["/legacy", "/legacy/{path}"])
+    def test_refuses_a_mount_covered_at_or_below_its_path(
+        self, include: str
+    ) -> None:
+        """`include=` naming the mount, or the paths under it, covers the mount."""
+        with pytest.raises(RuntimeError, match="mount"):
+            refuse_transaction_routes(
+                [],
+                [_component(include=(include,))],
+                mounts=[("/legacy", None)],
+            )
+
+    def test_reads_an_authenticating_component_with_no_settings(self) -> None:
+        """A third-party authentication with no `exclude` still counts."""
+        orders = RouteDeclaration("/orders", methods=frozenset({"POST"}))
+        authentication = SimpleNamespace(asgi_authenticates=True)
+        with pytest.raises(RuntimeError, match="caller_scoped"):
+            refuse_transaction_routes([orders], [_component(), authentication])
 
     def test_does_nothing_without_an_owner(self) -> None:
         """Components that run no transaction are not checked."""

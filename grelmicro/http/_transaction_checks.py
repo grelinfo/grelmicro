@@ -47,9 +47,6 @@ class Reach:
     key: Callable[..., str] | None = None
     """The key function it stores under, for one that stores."""
 
-    kind: str = ""
-    """The component's kind, so two of one kind on one route are found."""
-
 
 def reaches_of(components: Iterable[object]) -> list[Reach]:
     """Return the reach of each component that has one."""

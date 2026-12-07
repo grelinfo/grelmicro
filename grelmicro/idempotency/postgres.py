@@ -217,7 +217,6 @@ class PostgresIdempotencyAdapter:
         else:
             self._provider = provider
             self._owns_provider = False
-        self._env_prefix = env_prefix
         self._table_name = table_name
         self._auto_migrate = auto_migrate
         self._claim_sql = self._SQL_CLAIM.format(table_name=table_name)
