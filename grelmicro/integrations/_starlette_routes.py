@@ -24,8 +24,15 @@ def starlette_route(  # noqa: C901
     status: Annotated[int | None, Doc("The status it was answered with.")],
     *,
     mounted: Annotated[
-        Callable[[MutableMapping[str, Any]], str | None],
-        Doc("Reads the route a mounted app of another framework matched."),
+        Callable[
+            [MutableMapping[str, Any], Any, MutableMapping[str, Any] | None],
+            str | None,
+        ],
+        Doc(
+            "Reads the route a mounted app of another framework matched, "
+            "given the scope after routing, then the mounted app and the "
+            "scope under its mount when the request went through one."
+        ),
     ],
     reaching: Annotated[
         Callable[[Any, MutableMapping[str, Any]], str | None] | None,
@@ -134,13 +141,17 @@ def starlette_route(  # noqa: C901
     route = matched is not None and not isinstance(matched, (Mount, Host))
     if route and scope.get("root_path", "") == root_path:
         return template(scope, matched)
-    mounts, walked = through_mounts(router.routes, start(path))
+    mounts, walked = through_mounts(
+        router.routes,
+        start(path),
+        lambda app, entered: mounted(scope, app, entered),
+    )
     if mounts is None:
         return redirected() if matched is None else template(scope, matched)
     if route:
         walked = template(scope, matched)
     elif walked is None:
-        walked = mounted(scope)
+        walked = mounted(scope, None, None)
     if walked is not None:
         return mounts + walked
     return redirected() or mounts + "/{path}"

@@ -769,7 +769,25 @@ class TestSentinelFactory:
         )
 
         assert isinstance(provider._sentinel, Sentinel)
-        assert provider._sentinel.sentinel_kwargs == {"password": "sentinel_pw"}
+        # Newer redis-py adds its own defaults, such as `retry`, beside these.
+        assert provider._sentinel.sentinel_kwargs["password"] == "sentinel_pw"
+
+    def test_factory_password_reaches_the_data_connections_only(self) -> None:
+        """`password=` authenticates the data connections and not the Sentinels."""
+        provider = RedisProvider.sentinel(
+            sentinels=[("a", 26379), ("b", 26379)],
+            service_name="svc",
+            password="data_pw",
+        )
+
+        assert isinstance(provider._sentinel, Sentinel)
+        data_kwargs = provider.client.connection_pool.connection_kwargs
+        sentinel_passwords = [
+            s.connection_pool.connection_kwargs.get("password")
+            for s in provider._sentinel.sentinels
+        ]
+        assert data_kwargs["password"] == "data_pw"
+        assert sentinel_passwords == [None, None]
 
 
 class TestClusterFactory:
@@ -1017,7 +1035,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_kwarg_sentinel_password_reaches_the_sentinel(self) -> None:
         """The `sentinel_password=` kwarg does the same without the environment."""
@@ -1029,7 +1047,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_data_password_is_never_reused_for_the_sentinel(self) -> None:
         """`AUTH` against a Sentinel without `requirepass` fails, so never infer."""
@@ -1051,7 +1069,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
     def test_non_sentinel_scheme_reports_rather_than_dropping(self) -> None:
         """A password that cannot apply is said out loud, not discarded."""

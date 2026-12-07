@@ -25,7 +25,11 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.trace import SpanKind
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from starlette.routing import Host, Mount, Route, WebSocketRoute
 from starlette.routing import Router as StarletteRouter
 from starlette.testclient import TestClient
@@ -179,6 +183,10 @@ async def _file(scope: Scope, receive: Receive, send: Send) -> None:
     await PlainTextResponse("file")(scope, receive, send)
 
 
+async def _moved(scope: Scope, receive: Receive, send: Send) -> None:
+    await RedirectResponse("/elsewhere")(scope, receive, send)
+
+
 def _items() -> list[Route]:
     return [Route("/items/{n:int}", _item)]
 
@@ -283,6 +291,9 @@ STARLETTE_SHAPES: dict[str, Callable[[], Starlette]] = {
     ),
     "asgi-mount": lambda: Starlette(
         routes=[Mount("/files/{bucket}", app=_file)]
+    ),
+    "redirecting-asgi-mount": lambda: Starlette(
+        routes=[Mount("/moved", app=_moved)]
     ),
     "wrapped-app": lambda: Starlette(
         routes=[Mount("/t/{tenant}", app=_wrapped_docs())]
@@ -436,6 +447,13 @@ STARLETTE_SHAPES: dict[str, Callable[[], Starlette]] = {
             "/files/b1/a/b.txt",
             HTTP_200,
             "/files/{bucket}/{path}",
+        ),
+        (
+            "redirecting-asgi-mount",
+            "GET",
+            "/moved/a",
+            HTTP_307,
+            "/moved/{path}",
         ),
         ("wrapped-app", "GET", "/t/acme/docs", HTTP_307, "/t/{tenant}/docs/"),
         (

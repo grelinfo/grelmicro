@@ -103,6 +103,8 @@ async def charge(*, amount: int, idempotency_key: str) -> ChargeResponse:
 
 The first call for a key runs the function and stores its return value. A later call with the same key replays the stored value without running the function.
 
+The instance itself is not a decorator. Writing `@idem` on a function raises `TypeError` and points at `@idempotent(idem, key=...)`.
+
 ## Storage
 
 Responses ride the cache layer. Pass an explicit `cache=` to bind a `TTLCache`, or leave it unset to resolve the active app's `Cache` component backend. Without either, the first call raises an out-of-context error.

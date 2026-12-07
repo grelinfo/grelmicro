@@ -620,6 +620,28 @@ async def test_redis_write_forgets_the_0_45_1_tags(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("image", ["redis:8", "valkey/valkey:8.1"])
+async def test_redis_tag_records_expire_with_their_entry(image: str) -> None:
+    """A tagged entry leaves no tag set or reverse record behind once it expires."""
+    with RedisContainer(image=image) as container:
+        port = container.get_exposed_port(6379)
+        async with RedisProvider(f"redis://localhost:{port}/0") as provider:
+            backend = RedisCacheAdapter(provider=provider, prefix="exp:")
+            await backend.set(
+                key="k",
+                value=b"v",
+                ttl=timedelta(milliseconds=200),
+                tags=["t"],
+            )
+            stored = await provider.client.keys("exp:*")
+
+            await sleep(0.5)
+
+            assert len(stored) > 1
+            assert await provider.client.keys("exp:*") == []
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("prefix", ["", "s:"])
 async def test_redis_key_spelling_a_0_45_1_tag_set_is_a_plain_key(
     prefix: str,

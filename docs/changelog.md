@@ -5,6 +5,29 @@
 ### Fixed
 * 🐛 `tests/task/test_job_postgres.py::test_job_postgres_list_reads_only_the_jobs_it_scanned` is marked `integration`, so the unit tier runs again without Docker. It was left unmarked in [#1389](https://github.com/grelinfo/grelmicro/pull/1389), and `uv run pytest -m "not integration"` errored on its fixture setup.
 
+## 0.45.3 - 2026-12-07
+
+### Added
+* ✨ `grelmicro.shield.cache_reads` counts the cache reads a `Shield` makes on give-up, with the same attributes as `grelmicro.shield.cache_writes`, so a store that stopped answering shows up even when a fallback hides the error. ([#1472](https://github.com/grelinfo/grelmicro/pull/1472))
+
+### Changed
+* ♻️ `@cached` refuses a `key_template` or tag template that cannot render, such as a positional field or a name the function does not take, when it decorates. Before, every call failed. ([#1475](https://github.com/grelinfo/grelmicro/pull/1475))
+* ♻️ `CircuitBreaker` refuses an async generator function when it wraps it, as `Bulkhead`, `Timeout`, `RateLimiter`, `Shield` and `Stack` already do. Before, every call failed. ([#1475](https://github.com/grelinfo/grelmicro/pull/1475))
+* ♻️ An `Idempotency` used as `@idem` on a function raises a `TypeError` that points at `@idempotent(idem, key=...)`. Before, the first call failed. ([#1475](https://github.com/grelinfo/grelmicro/pull/1475))
+* ♻️ Under a Starlette app over nested Litestar apps, the route template keeps every mount, an ASGI mount included. Span names, the `http.route` label and `route_template(scope)` change for that nesting. Cache, idempotency and rate limit keys do not. ([#1474](https://github.com/grelinfo/grelmicro/pull/1474))
+
+### Fixed
+* 🐛 A Postgres job list never shows a job as `running` past its lease or `max_run`. It lists it as `failed`, as SQLite and memory do. ([#1473](https://github.com/grelinfo/grelmicro/pull/1473))
+* 🐛 A rate limit reconfigured below the cost a request spends says so once for each cost and quota, without a traceback, instead of on every request. ([#1472](https://github.com/grelinfo/grelmicro/pull/1472))
+
+### Security
+* 🔒 A configuration model that refuses a value keeps that value out of every part of its `ValidationError`, `errors()` and `json()` included, not only its text. This covers `JWTKey`, `JWTPolicy`, `MetricsConfig`, `TraceConfig`, `OAuthClientConfig`, `PostgresConfig`, `RedisConfig` and `ValkeyConfig`. ([#1482](https://github.com/grelinfo/grelmicro/pull/1482))
+
+### Internal
+* ✅ Fourteen fixes from the 0.45.2 audit get a test that fails on 0.45.1. ([#1479](https://github.com/grelinfo/grelmicro/pull/1479))
+* 👷 The release audit fails entries left under Unreleased, a 💥 entry outside Breaking, a dirty tree, a commit that is not main and a version already tagged on GitHub. It keeps the date of a cut merged the next day, reports every check when one input is malformed, passes a new optional keyword argument, and matches a switched deprecation by its full name. ([#1477](https://github.com/grelinfo/grelmicro/pull/1477))
+* ✅ The Sentinel test checks the password without pinning the other redis-py options. ([#1478](https://github.com/grelinfo/grelmicro/pull/1478))
+
 ## 0.45.2 - 2026-12-06
 
 ### Changed

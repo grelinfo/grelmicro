@@ -59,6 +59,51 @@ def cache(backend: MemoryCacheAdapter) -> TTLCache:
 
 
 # ---------------------------------------------------------------------------
+# Decorating a function with the instance
+# ---------------------------------------------------------------------------
+
+
+class TestDecoratingWithTheInstance:
+    """`@idem` on a function is refused and points at `@idempotent`."""
+
+    def test_a_function_is_refused_when_decorating(
+        self, cache: TTLCache
+    ) -> None:
+        """The first call would fail, so decorating it raises instead."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError) as caught:
+
+            @idem  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            async def charge(amount: int) -> int:
+                return amount
+
+        message = str(caught.value)
+        assert "Idempotency('charge') takes a key" in message
+        assert "charge" in message
+        assert "@idempotent(idem, key=" in message
+
+    def test_a_callable_object_is_refused(self, cache: TTLCache) -> None:
+        """Any callable in place of the key reads as a decorated function."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError, match="takes a key"):
+            idem(len)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    async def test_the_block_form_with_a_key_is_unchanged(
+        self, cache: TTLCache
+    ) -> None:
+        """A key string still opens a block."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        async with idem("key-1", fingerprint="f", max_wait=1.0) as op:
+            op.store(1)
+
+        async with idem("key-1", fingerprint="f") as op:
+            assert op.replayed is True
+
+
+# ---------------------------------------------------------------------------
 # First execution and replay
 # ---------------------------------------------------------------------------
 

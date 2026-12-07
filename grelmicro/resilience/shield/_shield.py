@@ -424,7 +424,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         self._name = name
         # One mapping per outcome, bound once, so the cache write that
         # rides along with every call emits without building a dict.
-        self._write_attrs: dict[str, dict[str, Any]] = {
+        self._cache_attrs: dict[str, dict[str, Any]] = {
             outcome: {
                 "grelmicro.shield.name": name,
                 "grelmicro.outcome": outcome,
@@ -751,8 +751,22 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 # Same broken-cache condition the write path reports, and it
                 # matters more here: this is the give-up path, so a silent
                 # read failure means no fallback at the moment it is needed.
+                _emit.incr(
+                    "grelmicro.shield.cache_reads",
+                    {
+                        **self._cache_attrs["error"],
+                        "error.type": type(error).__name__,
+                    },
+                    unit="{read}",
+                )
                 self._report_cache_error(key, type(error).__name__, read=True)
                 value = None
+            else:
+                _emit.incr(
+                    "grelmicro.shield.cache_reads",
+                    self._cache_attrs["success"],
+                    unit="{read}",
+                )
             if value is not None:
                 return value
         # 2. Fallback callable.
@@ -802,7 +816,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 key,
                 value,
                 self._report_cache_error,
-                self._write_attrs,
+                self._cache_attrs,
             )
         )
         self._pending_tasks.add(task)
@@ -813,8 +827,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
     ) -> None:
         """Warn about a failing cache, at most once per interval.
 
-        The counter records every failed write. This log exists to name the
-        error once, not once per request. It never names the key, which a
+        The counters record every failed read and write. This log exists to
+        name the error once, not once per request. It never names the key, which a
         custom `cache_key` can build from a secret. `read` reports a
         failed lookup on give-up instead of a failed write.
         """
@@ -826,8 +840,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         if read:
             logger.warning(
                 "Shield %r cache read failed with %s, so the give-up served "
-                "no cached copy. Further cache failures are logged at most "
-                "every %.0fs.",
+                "no cached copy. Further failures are counted on "
+                "grelmicro.shield.cache_reads and logged at most every %.0fs.",
                 self.name,
                 error_type,
                 _CACHE_ERROR_LOG_INTERVAL,

@@ -316,16 +316,19 @@ class PostgresJobAdapter(JobBackend):
             ) AS scanned;
         """,
         "list": """
-            SELECT seq, {record} FROM {table_name}
+            SELECT seq, {record}, {overdue} FROM {table_name}
             WHERE name = $1::text
               AND owner = $2::text
               AND seq < $3::bigint
               AND seq >= $7::bigint
               AND (expires_at IS NULL OR expires_at > $4::timestamptz)
-              AND ($5::text IS NULL OR status = $5::text)
+              AND ($5::text IS NULL OR status = $5::text OR {overdue})
             ORDER BY seq DESC
             LIMIT $6::bigint;
-        """,
+        """.replace(
+            "{overdue}",
+            "(status IN ('queued', 'running') AND due_at <= clock_timestamp())",
+        ),
         "reap": _CATCH_UP.replace("{returning}", f"RETURNING {_ENDED}").replace(
             "{where}",
             """id = ANY(ARRAY(
@@ -826,34 +829,37 @@ class PostgresJobAdapter(JobBackend):
         """Return the jobs of `name` that `owner` owns, newest submitted first.
 
         The jobs among the entries the page reads that are past a lease,
-        `max_wait` or `max_run` end first, in the same transaction. The
-        sweep ends the owner's other overdue jobs.
+        `max_wait` or `max_run` end first. When another move holds one of
+        them, or leaves one past a deadline after that, the list commits
+        what it ended and starts over in a new transaction, so it holds no
+        lock while it waits for that move. The sweep ends the owner's other
+        overdue jobs.
         """
         below = FIRST if after is None else read_cursor(after)
         bound = scan_limit(limit)
-        async with self._transaction() as (conn, began):
-            scanned, floor, top = await conn.fetchrow(
-                self._sql["scan"], name, owner, below, bound
-            )
-            if not scanned:
-                return Listed([], None)
-            window = (name, owner, floor, top + 1)
-            ended, now = await self._catch_up_owner(conn, began, window)
-            await self._trim(conn, now, ended)
-            rows = await conn.fetch(
-                self._sql["list"],
-                name,
-                owner,
-                top + 1,
-                now,
-                None if status is None else status.value,
-                limit + 1,
-                floor,
-            )
+        page: tuple[str, str, int, int] | None = None
+        rows: builtins.list[Any] | None = None
+        while rows is None:
+            async with self._transaction() as (conn, began):
+                if page is None:
+                    scanned, floor, top = await conn.fetchrow(
+                        self._sql["scan"], name, owner, below, bound
+                    )
+                    if not scanned:
+                        return Listed([], None)
+                    page = (name, owner, floor, top + 1)
+                    stopped = floor if scanned == bound else None
+                rows = await self._list_round(
+                    conn,
+                    began,
+                    page,
+                    None if status is None else status.value,
+                    limit + 1,
+                )
         return page_of(
             [(row[0], _record(tuple(row)[1:])) for row in rows],
             limit,
-            floor if scanned == bound else None,
+            stopped,
         )
 
     async def reap(self, *, limit: int) -> int:
@@ -941,45 +947,64 @@ class PostgresJobAdapter(JobBackend):
         conn: Connection,
         began: datetime,
         window: tuple[str, str, int, int],
-    ) -> tuple[builtins.list[tuple[Any, ...]], datetime]:
+    ) -> tuple[builtins.list[tuple[Any, ...]], datetime, bool]:
         """End the overdue jobs of one owner's page, and return them.
 
         `window` is the job name, the owner, the lowest order of the entries
         the page reads, and one past the highest. A job submitted since is
-        outside it. It locks the jobs of `window`
-        past a deadline at `began` in id order, as `beat` does, then reads
-        the clock again, so each end follows the move it waited for. When a
-        job came due since and another move holds it, it undoes its ends and
-        starts over at the new time, so it waits for that move too.
+        outside it. It locks the jobs of `window` past a deadline at
+        `began` in id order, as `beat` does, then reads the clock again, so
+        each end follows the move it waited for. It passes over a job that
+        came due since and that another move holds.
 
-        Returns the jobs it ended, for `_trim`, and the time it ended them.
+        Returns the jobs it ended, for `_trim`, the time it ended them, and
+        whether no job of `window` is still past a deadline at that time.
         """
         name, owner, floor, below = window
-        while True:
-            attempt = conn.transaction()
-            await attempt.start()
-            await conn.execute(
-                self._sql["lock_owner"], name, owner, floor, below, began
-            )
-            now = await conn.fetchval(self._sql["now"])
-            ended = await conn.fetch(
-                self._sql["catch_up_owner"],
-                now,
-                JOB_LOST,
-                JOB_NOT_STARTED,
-                name,
-                JOB_TIMED_OUT,
-                owner,
-                floor,
-                below,
-            )
-            if not await conn.fetchval(
-                self._sql["overdue_owner"], name, owner, floor, below, now
-            ):
-                await attempt.commit()
-                return [tuple(row) for row in ended], now
-            await attempt.rollback()
-            began = now
+        await conn.execute(
+            self._sql["lock_owner"], name, owner, floor, below, began
+        )
+        now = await conn.fetchval(self._sql["now"])
+        ended = await conn.fetch(
+            self._sql["catch_up_owner"],
+            now,
+            JOB_LOST,
+            JOB_NOT_STARTED,
+            name,
+            JOB_TIMED_OUT,
+            owner,
+            floor,
+            below,
+        )
+        settled = not await conn.fetchval(
+            self._sql["overdue_owner"], name, owner, floor, below, now
+        )
+        return [tuple(row) for row in ended], now, settled
+
+    async def _list_round(
+        self,
+        conn: Connection,
+        began: datetime,
+        window: tuple[str, str, int, int],
+        status: str | None,
+        limit: int,
+    ) -> builtins.list[Any] | None:
+        """End the overdue jobs of one owner's page, then read the page.
+
+        `window` is as `_catch_up_owner` reads it. `status` keeps only the
+        jobs in that state, `None` keeps all, and `limit` bounds the rows.
+        Returns `None`, for a new round, when a job of the page is still
+        past a deadline after the catch-up or at the time of the read.
+        """
+        name, owner, floor, below = window
+        ended, now, settled = await self._catch_up_owner(conn, began, window)
+        await self._trim(conn, now, ended)
+        if not settled:
+            return None
+        rows = await conn.fetch(
+            self._sql["list"], name, owner, below, now, status, limit, floor
+        )
+        return None if any(row[-1] for row in rows) else rows
 
     async def _trim(
         self,

@@ -1,25 +1,35 @@
 """Print the Markdown report the maintainer reads before approving a release.
 
-The report has five checks and a summary. Each check opens with a PASS,
-WARN or FAIL line:
+The report has six checks and a summary. Each check opens with a PASS,
+WARN or FAIL line. A check whose input cannot be read or parsed fails with
+the error, and the other checks still run:
 
 1. Version and changelog. Runs `tools/changelog.py check`, counts the
    entries per section, and holds a patch to changes that never break. A
-   patch with any Breaking or Deprecated entry fails.
+   patch with any Breaking or Deprecated entry fails. An entry left under
+   `## Unreleased` after the cut fails, and so does a `💥` entry outside
+   `### Breaking`.
 2. Public API diff. Builds the public surface the way
    `tests/test_public_api.py` does and compares it with the snapshot at the
-   last released tag. A patch that removes or changes a name fails.
+   last released tag. A patch that removes or changes a name fails. A new
+   keyword-only parameter with a default is an addition, and a change to
+   an annotation alone warns.
 3. Deprecations. Lists every `PENDING` entry in `grelmicro/_deprecation.py`.
-   An entry due at this version fails. An entry gone since the last tag
-   needs a `### Breaking` changelog line. A changed default that switches
+   An entry due at this version fails. An entry is known by the constant
+   that declares it, and one gone since the last tag fails unless a
+   `### Breaking` line names its full retired name, module or setting. A
+   changed default that switches
    less than `WARNING_WINDOW` after the release that first warned fails.
-4. Python versions. Compares the `requires-python` floor with the last
-   tag. A floor raised in a patch, or above the newest supported Python
-   minus two, fails.
+4. Python versions. Compares the `requires-python` floor, the lowest
+   Python minor the specifier allows, with the last tag. A floor raised
+   in a patch, or above the newest supported Python minus two, fails.
 5. CI health. Reads the latest nightly `ci.yml` run on `main` and the
    `release.yml` dry runs for `HEAD` from the public GitHub REST API. It
    sends no token, makes one call per check and reports a rate limit as
    such rather than retrying.
+6. Commit and tag. Fails a working tree with uncommitted changes, a
+   `HEAD` that is not `main` on GitHub, and a version already tagged or
+   not above the newest release tag.
 
 The summary says READY or NOT READY and names every failure. The exit code
 is 0 when READY and 1 otherwise.
@@ -30,6 +40,7 @@ Run via `just release-audit <version>`.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime as dt
 import http.client
 import io
@@ -41,9 +52,12 @@ import tomllib
 import types
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -52,7 +66,7 @@ if str(ROOT) not in sys.path:
 from tools import changelog  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Iterator
 
     from grelmicro._deprecation import FutureChange, Moved, Removal, Rename
 
@@ -68,11 +82,13 @@ DEPRECATION = "grelmicro/_deprecation.py"
 PYPROJECT = "pyproject.toml"
 
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-FLOOR = re.compile(r">=\s*3\.(\d+)")
 CLASSIFIER = re.compile(r"^Programming Language :: Python :: 3\.(\d+)$")
 
 WARNING_WINDOW = dt.timedelta(weeks=4)
 """How long a changed default warns before the release that switches it."""
+
+PYTHON_MINORS = 100
+"""How many Python 3 minors, and patches of each, the floor search tries."""
 
 SUPPORTED_PYTHONS = 3
 """How many Python versions are kept, counted back from the newest."""
@@ -259,7 +275,12 @@ def changelog_check(
         check.warn("no earlier release tag found to compare against")
     else:
         check.lines.append(f"- Last released tag: {last}.")
+    found = changelog.sections(text)
     heading, body = release_body(version, text)
+    if version in found:
+        check.lines.append(
+            f"- Section dated {found[version][0]}, today is {today}."
+        )
     counts = count_entries(body)
     check.lines += ["", f"Entries under `## {heading}`:", ""]
     check.lines += [
@@ -270,6 +291,15 @@ def changelog_check(
     extra = [name for name in counts if name not in SECTIONS]
     if extra:
         check.warn(f"unexpected changelog headings: {', '.join(extra)}")
+    leftover = found.get("Unreleased", (None, ""))[1]
+    if version in found and changelog.has_entries(leftover):
+        check.fail(
+            "entries sit under `## Unreleased` after the cut. They ship in "
+            "this tag and are held to no rule. Move them into the version "
+            "section."
+        )
+    for _, line in changelog.misfiled_entries(body):
+        check.fail(f"a `💥` entry sits outside `### Breaking`: `{line}`")
     for name in patch_violations(kind, counts):
         check.fail(
             f"a patch carries {counts[name]} {name} entries. "
@@ -291,6 +321,151 @@ class ApiDiff:
 
     changed: list[str] = field(default_factory=list)
     """Signatures that differ, as `old -> new`."""
+
+    annotated: list[str] = field(default_factory=list)
+    """Signatures whose parameters are kept and whose annotations differ."""
+
+
+ParameterKind = Literal["positional", "either", "args", "keyword", "kwargs"]
+SignatureChange = Literal["added", "annotated", "changed"]
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """One parameter of a signature string."""
+
+    name: str
+    kind: ParameterKind
+    default: str | None
+    annotation: str | None
+
+
+@dataclass(frozen=True)
+class Signature:
+    """A signature string, parsed."""
+
+    parameters: tuple[Parameter, ...]
+    returns: str | None
+
+
+def _scan(text: str) -> Iterator[tuple[int, str, int]]:
+    """Yield `(index, char, depth)` for each char of `text` outside a string.
+
+    `depth` counts the brackets open after the char.
+    """
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        yield index, char, depth
+
+
+def _cut(text: str, separator: str) -> tuple[str, str | None]:
+    """Split `text` at its first `separator` outside brackets and strings."""
+    for index, char, depth in _scan(text):
+        if char == separator and depth == 0:
+            return text[:index].strip(), text[index + 1 :].strip()
+    return text.strip(), None
+
+
+def _split(text: str) -> list[str]:
+    """Split `text` at each comma outside brackets and strings."""
+    parts: list[str] = []
+    start = 0
+    for index, char, depth in _scan(text):
+        if char == "," and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    parts.append(text[start:].strip())
+    return [part for part in parts if part]
+
+
+def parse_signature(signature: str) -> Signature | None:
+    """Parse a snapshot signature such as `(a, *, b=1) -> None`.
+
+    None when `signature` is not shaped like one.
+    """
+    if not signature.startswith("("):
+        return None
+    end = next(
+        (i for i, char, depth in _scan(signature) if char == ")" and not depth),
+        None,
+    )
+    if end is None:
+        return None
+    rest = signature[end + 1 :].strip()
+    if rest and not rest.startswith("->"):
+        return None
+    parameters: list[Parameter] = []
+    kind: ParameterKind = "either"
+    for text in _split(signature[1:end]):
+        if text == "/":
+            parameters = [
+                Parameter(
+                    item.name, "positional", item.default, item.annotation
+                )
+                for item in parameters
+            ]
+            continue
+        if text == "*":
+            kind = "keyword"
+            continue
+        stars = len(text) - len(text.lstrip("*"))
+        head, default = _cut(text.lstrip("*"), "=")
+        name, annotation = _cut(head, ":")
+        own: ParameterKind = kind
+        if stars == 1:
+            own, kind = "args", "keyword"
+        elif stars:
+            own = "kwargs"
+        parameters.append(Parameter(name, own, default, annotation))
+    return Signature(tuple(parameters), rest[2:].strip() or None)
+
+
+def signature_change(old: str, new: str) -> SignatureChange:
+    """Return how the signature string `old` became `new`.
+
+    `added` when the only new parameters are keyword-only with a default.
+    `annotated` when every parameter keeps its name, kind, position and
+    default, but an annotation differs. `changed` otherwise, and whenever a
+    string does not parse.
+    """
+    before, after = parse_signature(old), parse_signature(new)
+    if before is None or after is None:
+        return "changed"
+    names = {parameter.name for parameter in before.parameters}
+    added = [p for p in after.parameters if p.name not in names]
+    if any(p.kind != "keyword" or p.default is None for p in added):
+        return "changed"
+    kept = [p for p in after.parameters if p.name in names]
+
+    def shape(parameters: Iterable[Parameter]) -> list[tuple[str, str, Any]]:
+        return [(p.name, p.kind, p.default) for p in parameters]
+
+    if shape(kept) != shape(before.parameters):
+        return "changed"
+    if (
+        added
+        and kept == list(before.parameters)
+        and after.returns == before.returns
+    ):
+        return "added"
+    return "annotated"
 
 
 def _symbols(surface: Mapping[str, Any]) -> dict[str, Any]:
@@ -327,10 +502,14 @@ def api_diff(old: Mapping[str, Any], new: Mapping[str, Any]) -> ApiDiff:
         for key in sorted(was.keys() - now.keys()):
             diff.removed.append(f"`{name}` `{key}`: `{was[key]}`")
         for key in sorted(was.keys() & now.keys()):
-            if was[key] != now[key]:
-                diff.changed.append(
-                    f"`{name}` `{key}`: `{was[key]}` -> `{now[key]}`"
-                )
+            if was[key] == now[key]:
+                continue
+            change = signature_change(str(was[key]), str(now[key]))
+            {
+                "added": diff.added,
+                "annotated": diff.annotated,
+                "changed": diff.changed,
+            }[change].append(f"`{name}` `{key}`: `{was[key]}` -> `{now[key]}`")
     return diff
 
 
@@ -355,16 +534,23 @@ def api_check(
     diff = api_diff(old, new)
     check.lines.append(
         f"Since {last}: {len(diff.added)} added, {len(diff.removed)} "
-        f"removed, {len(diff.changed)} changed."
+        f"removed, {len(diff.changed)} changed, {len(diff.annotated)} "
+        f"annotation only."
     )
     for label, items in (
         ("Added", diff.added),
         ("Removed", diff.removed),
         ("Changed", diff.changed),
+        ("Annotation only", diff.annotated),
     ):
         if items:
             check.lines += ["", f"{label}:", ""]
             check.lines += [f"- {item}" for item in items]
+    if diff.annotated:
+        check.warn(
+            f"{len(diff.annotated)} signatures change only an annotation. "
+            f"Check each one by hand."
+        )
     kind = release_kind(version)
     if kind == "patch":
         if diff.removed or diff.changed:
@@ -416,37 +602,99 @@ def due(entries: Iterable[Entry], version: str) -> list[Entry]:
     return found
 
 
-def switched(old: Iterable[Entry], new: Iterable[Entry]) -> list[Entry]:
-    """Return the `old` entries that no longer appear in `new`."""
-    current = {(type(entry).__name__, entry_label(entry)) for entry in new}
-    return [
-        entry
-        for entry in old
-        if (type(entry).__name__, entry_label(entry)) not in current
+def keyed(
+    entries: Iterable[Entry], namespace: Mapping[str, object] | None = None
+) -> dict[str, Entry]:
+    """Return each entry by the module constant in `namespace` that declares it.
+
+    An entry no upper-case constant declares is keyed by its type and label.
+    """
+    names = {
+        id(value): name
+        for name, value in (namespace or {}).items()
+        if name.isupper() and name != "PENDING"
+    }
+    return {
+        names.get(id(entry), f"{type(entry).__name__} {entry_label(entry)}"): (
+            entry
+        )
+        for entry in entries
+    }
+
+
+def switched(old: Mapping[str, Entry], new: Mapping[str, Entry]) -> list[Entry]:
+    """Return the `old` entries whose key no longer appears in `new`."""
+    return [entry for key, entry in old.items() if key not in new]
+
+
+def _described(entry: Entry) -> tuple[object, ...]:
+    """Return the type name and the descriptive fields of `entry`.
+
+    A warning class is left out, and so is the class identity, since an
+    entry loaded from a tag's file belongs to classes of its own.
+    """
+    values = [
+        (item.name, getattr(entry, item.name))
+        for item in dataclasses.fields(entry)
     ]
+    return (
+        type(entry).__name__,
+        *(
+            (name, dict(value) if isinstance(value, Mapping) else value)
+            for name, value in values
+            if not isinstance(value, type)
+        ),
+    )
+
+
+def revised(old: Mapping[str, Entry], new: Mapping[str, Entry]) -> list[str]:
+    """Return a line for each entry kept in `new` with new text or release."""
+    lines: list[str] = []
+    for key in old.keys() & new.keys():
+        was, now = old[key], new[key]
+        if entry_release(was) != entry_release(now):
+            lines.append(
+                f"- `{key}`: moved from {entry_release(was)} to "
+                f"{entry_release(now)}."
+            )
+        elif _described(was) != _described(now):
+            lines.append(f"- `{key}`: reworded.")
+    return sorted(lines)
 
 
 def _needles(entry: Entry) -> set[str]:
-    """Return the strings a Breaking line about `entry` would contain."""
-    names = [getattr(entry, attribute, None) for attribute in ("old", "keep")]
-    if getattr(entry, "old", None) is None:
-        names.append(getattr(entry, "adopt", None))
+    """Return the strings a Breaking line about `entry` would contain.
+
+    The full retired name, the full module a move leaves, and the full
+    `keep` or `adopt` setting. A setting naming two code spans, such as
+    ``a=1` or `b=2``, gives each span.
+    """
     found: set[str] = set()
-    for name in names:
-        if name:
-            found.add(name)
-            found.add(re.split(r"[=.]", name, maxsplit=1)[0])
-    # A `Moved` entry retires a whole module path, matched as written.
-    module = getattr(entry, "module", None)
-    if module:
-        found.add(module)
+    for attribute in ("old", "module", "keep", "adopt"):
+        value = getattr(entry, attribute, None)
+        if isinstance(value, str):
+            found.update(part.strip() for part in value.split("`")[::2])
     return {needle for needle in found if needle}
+
+
+def _whole(needle: str) -> re.Pattern[str]:
+    """Return a pattern that finds `needle` as a whole name or setting.
+
+    An edge that is a name character may not continue into a longer name,
+    such as `gate=None` inside `aggregate=None` or `Worker.start` inside
+    `Worker.start_all` or `Pool.Worker.start`.
+    """
+    before = r"(?<![\w.])" if re.match(r"\w", needle) else ""
+    after = r"(?!\w|\.\w)" if re.search(r"\w$", needle) else ""
+    return re.compile(before + re.escape(needle) + after)
 
 
 def has_breaking_line(entry: Entry, breaking: Iterable[str]) -> bool:
     """Return whether any Breaking line names what `entry` retires."""
-    needles = _needles(entry)
-    return any(needle in line for line in breaking for needle in needles)
+    patterns = [_whole(needle) for needle in _needles(entry)]
+    return any(
+        pattern.search(line) for line in breaking for pattern in patterns
+    )
 
 
 def window_failures(
@@ -481,8 +729,8 @@ def window_failures(
 def deprecation_check(
     version: str,
     last: str | None,
-    pending: Iterable[Entry],
-    previous: Iterable[Entry] | None,
+    pending: Mapping[str, Entry],
+    previous: Mapping[str, Entry] | None,
     breaking: list[str],
     *,
     warned_on: Callable[[Entry], dt.date | None] | None = None,
@@ -494,11 +742,10 @@ def deprecation_check(
     last tag is also held to `WARNING_WINDOW`.
     """
     check = Check("3. Deprecations")
-    pending = list(pending)
-    overdue = due(pending, version)
+    overdue = due(pending.values(), version)
     check.lines.append(f"`PENDING` holds {len(pending)} entries:")
     check.lines.append("")
-    for entry in pending:
+    for entry in pending.values():
         check.lines.append(
             f"- {type(entry).__name__} {_code(entry_label(entry))}, "
             f"in {entry_release(entry)}"
@@ -514,6 +761,9 @@ def deprecation_check(
         return check
     gone = switched(previous, pending)
     check.lines += ["", f"Switched since {last}: {len(gone)}."]
+    changes = revised(previous, pending)
+    if changes:
+        check.lines += ["", f"Revised since {last}:", "", *changes]
     if gone:
         check.lines.append("")
     for entry in gone:
@@ -522,15 +772,10 @@ def deprecation_check(
             f"- {type(entry).__name__} {_code(entry_label(entry))}: "
             f"{'named' if found else 'not named'} in a Breaking line"
         )
-        if not breaking:
+        if not found:
             check.fail(
-                f"{_code(entry_label(entry))} switched, and the changelog has "
-                f"no Breaking entry"
-            )
-        elif not found:
-            check.warn(
-                f"no Breaking line names {_code(entry_label(entry))}. "
-                f"Check by hand."
+                f"{_code(entry_label(entry))} switched, and no Breaking line "
+                f"names it"
             )
     if warned_on is not None and today is not None:
         for failure in window_failures(
@@ -541,9 +786,22 @@ def deprecation_check(
 
 
 def python_floor(requires: str) -> tuple[int, int] | None:
-    """Return the lowest `>=3.N` bound of `requires`, or None without one."""
-    minors = [int(minor) for minor in FLOOR.findall(requires)]
-    return (3, min(minors)) if minors else None
+    """Return the lowest Python minor the `requires` specifier allows.
+
+    None when `requires` is not a specifier, allows no Python 3, or allows
+    3.0, which is no floor at all.
+    """
+    try:
+        specifier = SpecifierSet(requires)
+    except InvalidSpecifier:
+        return None
+    for minor in range(PYTHON_MINORS):
+        if any(
+            specifier.contains(f"3.{minor}.{patch}")
+            for patch in range(PYTHON_MINORS)
+        ):
+            return (3, minor) if minor else None
+    return None
 
 
 def pyproject_python(
@@ -739,6 +997,96 @@ def ci_check(fetch: Callable[[str], Any], sha: str) -> Check:
     return check
 
 
+def _main_sha(fetch: Callable[[str], Any]) -> str:
+    """Return the commit `main` points at on GitHub."""
+    answer = fetch("/git/ref/heads/main")
+    sha = (
+        answer.get("object", {}).get("sha")
+        if isinstance(answer, dict)
+        else None
+    )
+    if not isinstance(sha, str):
+        msg = "the answer holds no commit"
+        raise GitHubError(msg)
+    return sha
+
+
+TAG_PAGES = 20
+"""How many pages of 100 tags the audit reads from GitHub at most."""
+
+
+def _remote_tags(fetch: Callable[[str], Any]) -> list[str]:
+    """Return every tag name on GitHub, page by page."""
+    names: list[str] = []
+    for page in range(1, TAG_PAGES + 1):
+        answer = fetch(f"/tags?per_page=100&page={page}")
+        if not isinstance(answer, list) or not all(
+            isinstance(tag, dict) and isinstance(tag.get("name"), str)
+            for tag in answer
+        ):
+            msg = "the answer holds no tag list"
+            raise GitHubError(msg)
+        names += [tag["name"] for tag in answer]
+        if len(answer) < 100:  # noqa: PLR2004
+            return names
+    msg = f"more than {TAG_PAGES * 100} tags"
+    raise GitHubError(msg)
+
+
+def commit_check(
+    version: str,
+    sha: str,
+    status: str,
+    fetch: Callable[[str], Any],
+    local: Iterable[str],
+) -> Check:
+    """Check that `HEAD` is what the tag would hold.
+
+    `status` is the output of `git status --porcelain`, and `local` the
+    local tags. The tree must be clean, `HEAD` must be `main` on GitHub,
+    `version` must be untagged and above every release tag on GitHub, and
+    the local tags must reach the last release on GitHub.
+    """
+    check = Check("6. Commit and tag")
+    check.lines.append(f"- `HEAD` is `{sha}`.")
+    changed = [line[3:] for line in status.splitlines() if line.strip()]
+    if changed:
+        check.fail(
+            "the working tree has uncommitted changes: "
+            + ", ".join(f"`{path}`" for path in changed)
+        )
+    try:
+        main = _main_sha(fetch)
+    except GitHubError as error:
+        check.fail(f"could not read `main` on GitHub: {error}")
+    else:
+        check.lines.append(f"- `main` on GitHub is `{main}`.")
+        if main != sha:
+            check.fail(
+                f"`HEAD` is `{sha[:8]}`, but `main` is `{main[:8]}` on GitHub"
+            )
+    try:
+        tags = _remote_tags(fetch)
+    except GitHubError as error:
+        check.fail(f"could not read the tags on GitHub: {error}")
+        return check
+    remote, here = last_release(version, tags), last_release(version, local)
+    if remote != here:
+        check.fail(
+            f"the local tags end at {here}, but the last release on GitHub "
+            f"is {remote}. Run `git fetch --tags`."
+        )
+    released = [(parsed, tag) for tag in tags if (parsed := parse_version(tag))]
+    target = parse_version(version)
+    if version in {tag for _, tag in released}:
+        check.fail(f"{version} is already tagged")
+    elif released and target is not None and target <= max(released)[0]:
+        check.fail(
+            f"{version} is not above the newest release, {max(released)[1]}"
+        )
+    return check
+
+
 def summary(checks: Iterable[Check]) -> tuple[bool, str]:
     """Return whether the release is ready, and the summary as Markdown."""
     failures = [
@@ -770,14 +1118,14 @@ def _at_tag(tag: str | None, path: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def _load_pending(source: str | None) -> tuple[Entry, ...] | None:
-    """Execute a `_deprecation.py` source and return its `PENDING`.
+def _load_pending(source: str | None) -> dict[str, Entry] | None:
+    """Execute a `_deprecation.py` source and return its `PENDING`, keyed.
 
-    Returns an empty tuple when the file did not exist, and None when it
+    Returns an empty mapping when the file did not exist, and None when it
     cannot be executed against the current package.
     """
     if source is None:
-        return ()
+        return {}
     name = "_release_audit_previous_deprecation"
     module = types.ModuleType(name)
     module.__file__ = str(ROOT / DEPRECATION)
@@ -788,7 +1136,7 @@ def _load_pending(source: str | None) -> tuple[Entry, ...] | None:
         return None
     finally:
         del sys.modules[name]
-    return tuple(module.__dict__.get("PENDING", ()))
+    return keyed(module.__dict__.get("PENDING", ()), module.__dict__)
 
 
 def _first_warned(entry: Entry, text: str) -> dt.date | None:
@@ -812,50 +1160,97 @@ def _first_warned(entry: Entry, text: str) -> dt.date | None:
     )
     if not released:
         return None
-    date = changelog.sections(text).get(released[0][1], (None, ""))[0]
-    return dt.date.fromisoformat(date) if date else None
+    tag = released[0][1]
+    date = changelog.sections(text).get(tag, (None, ""))[0]
+    if not date:
+        return None
+    try:
+        return dt.date.fromisoformat(date)
+    except ValueError as error:
+        msg = f"the `## {tag}` heading date {date} is not a valid date"
+        raise ValueError(msg) from error
+
+
+READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError)
+"""What reading or parsing a malformed input raises: a bad date, JSON or TOML."""
+
+
+def guarded(title: str, build: Callable[[], Check]) -> Check:
+    """Return `build()`, or a failed `title` check when its input is malformed."""
+    try:
+        return build()
+    except READ_ERRORS as error:
+        check = Check(title)
+        check.fail(f"could not run: {type(error).__name__}: {error}")
+        return check
 
 
 def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
     """Print the report for `version`. Returns an exit code."""
-    from grelmicro._deprecation import PENDING  # noqa: PLC0415
+    from grelmicro import _deprecation  # noqa: PLC0415
     from tests.test_public_api import build_public_api  # noqa: PLC0415
 
     today = dt.datetime.now(tz=dt.UTC).date().isoformat()
-    text = changelog.CHANGELOG.read_text(encoding="utf-8")
-    last = last_release(version, _git("tag", "--list").stdout.split())
+    try:
+        text, unread = changelog.CHANGELOG.read_text(encoding="utf-8"), None
+    except (OSError, ValueError) as error:
+        text, unread = "", f"could not read `docs/changelog.md`: {error}"
+    tags = _git("tag", "--list").stdout.split()
+    last = last_release(version, tags)
     sha = _git("rev-parse", "HEAD").stdout.strip()
     _, body = release_body(version, text)
     breaking = entries_under(body, "Breaking")
 
-    old_snapshot = _at_tag(last, SNAPSHOT)
-    committed = (ROOT / SNAPSHOT).read_text(encoding="utf-8")
-    checks = [
-        changelog_check(version, last, text, today),
-        api_check(
+    def api() -> Check:
+        old = _at_tag(last, SNAPSHOT)
+        committed = (ROOT / SNAPSHOT).read_text(encoding="utf-8")
+        return api_check(
             version,
             last,
-            json.loads(old_snapshot) if old_snapshot else None,
+            json.loads(old) if old else None,
             build_public_api(),
             json.loads(committed),
             len(breaking),
+        )
+
+    def changes() -> Check:
+        if unread is None:
+            return changelog_check(version, last, text, today)
+        check = Check("1. Version and changelog")
+        check.fail(unread)
+        return check
+
+    checks = [
+        guarded("1. Version and changelog", changes),
+        guarded("2. Public API diff", api),
+        guarded(
+            "3. Deprecations",
+            lambda: deprecation_check(
+                version,
+                last,
+                keyed(_deprecation.PENDING, vars(_deprecation)),
+                _load_pending(_at_tag(last, DEPRECATION)),
+                breaking,
+                warned_on=lambda entry: _first_warned(entry, text),
+                today=dt.date.fromisoformat(today),
+            ),
         ),
-        deprecation_check(
-            version,
-            last,
-            PENDING,
-            _load_pending(_at_tag(last, DEPRECATION)),
-            breaking,
-            warned_on=lambda entry: _first_warned(entry, text),
-            today=dt.date.fromisoformat(today),
+        guarded(
+            "4. Python versions",
+            lambda: python_check(
+                release_kind(version),
+                last,
+                _at_tag(last, PYPROJECT),
+                (ROOT / PYPROJECT).read_text(encoding="utf-8"),
+            ),
         ),
-        python_check(
-            release_kind(version),
-            last,
-            _at_tag(last, PYPROJECT),
-            (ROOT / PYPROJECT).read_text(encoding="utf-8"),
+        guarded("5. CI health", lambda: ci_check(fetch, sha)),
+        guarded(
+            "6. Commit and tag",
+            lambda: commit_check(
+                version, sha, _git("status", "--porcelain").stdout, fetch, tags
+            ),
         ),
-        ci_check(fetch, sha),
     ]
     ready, closing = summary(checks)
     print(f"# Release audit: {version}\n")

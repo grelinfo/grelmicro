@@ -165,6 +165,7 @@ release version:
         exit 1
     fi
     just release-check "{{version}}"
+    sha="$(git rev-parse HEAD)"
     echo
     echo "Preflight passed. Dry run the release workflow on main, then audit"
     echo "and paste the report into the release discussion:"
@@ -175,7 +176,7 @@ release version:
     echo "The tag is immutable, so cutting it is yours:"
     echo
     echo "  just release-notes {{version}} > /tmp/notes-{{version}}.md"
-    echo "  gh release create {{version}} --target main \\"
+    echo "  gh release create {{version}} --target $sha \\"
     echo "      --title {{version}} --notes-file /tmp/notes-{{version}}.md --latest=false"
     echo
     echo "Then, once the workflow finishes:"

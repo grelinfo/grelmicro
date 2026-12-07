@@ -367,37 +367,48 @@ def _mounted_template(
 
     A mounted Litestar app adds the route it matched under the mount, after
     the mounts of the Litestar apps the request went through in between.
-    Any other reads as `{path}` under it.
+    A mount of an ASGI app inside it reads as `{path}` under that mount.
+    Any other mounted app reads as `{path}` under the mount of `app`.
     """
     template = _reached_template(app, root_path, path, scope.get("method"))
     inner = scope.get("litestar_app")
     inner_handler = litestar_owned_handler(inner, scope.get("route_handler"))
     inner_template = scope.get("path_template")
+    is_mount = getattr(inner_handler, "is_mount", False)
     if (
-        template is not None
-        and inner is not app
-        and inner_handler is not None
-        and isinstance(inner_template, str)
-        and not getattr(inner_handler, "is_mount", False)
+        template is None
+        or inner is app
+        or inner_handler is None
+        or not (is_mount or isinstance(inner_template, str))
     ):
-        mount = template.removesuffix("/{path}")
-        return _mounts_crossed(scope, root_path, path, mount) + inner_template
-    return template
+        return template
+    if is_mount:
+        inner_mount = litestar_mount(inner, inner_handler)
+        routed = inner_mount.rstrip("/") + "/{path}"
+        inner_path = inner_mount + scope["path"]
+    else:
+        routed = cast("str", inner_template)
+        inner_path = scope["path"]
+    mount = template.removesuffix("/{path}")
+    crossed = _mounts_crossed(scope, root_path, path, mount, inner_path)
+    return crossed + routed
 
 
-def _mounts_crossed(scope: Scope, root_path: str, path: str, mount: str) -> str:
+def _mounts_crossed(
+    scope: Scope, root_path: str, path: str, mount: str, inner: str
+) -> str:
     """Return the path of the mounts a request went through to reach the app that routed it.
 
     Each Litestar mount takes its own path off the path, so this is the
-    path the request arrived with, before the path the last app routed.
-    `mount` is the first of them. Read as `mount` alone when an app in
-    between changed the root path.
+    path the request arrived with, before `inner`, the path the last app
+    routed. `mount` is the first of them. Read as `mount` alone when an
+    app in between changed the root path.
     """
     if scope.get("root_path", "") != root_path:
         return mount
     routed = path.split(root_path, maxsplit=1)[-1] if root_path else path
     routed = normalize_path(routed)
-    inner = normalize_path(scope["path"])
+    inner = normalize_path(inner)
     if inner == "/":
         crossed = routed
     elif routed.endswith(inner):

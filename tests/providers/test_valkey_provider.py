@@ -146,6 +146,20 @@ class TestConstruction:
 
         assert ":1234" in ValkeyProvider().url
 
+    def test_kwargs_beside_an_env_host_win_over_the_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A db, port or password passed without `host` is still applied."""
+        monkeypatch.delenv("VALKEY_URL", raising=False)
+        monkeypatch.setenv("VALKEY_HOST", "cache")
+        monkeypatch.setenv("VALKEY_PORT", "1111")
+        monkeypatch.setenv("VALKEY_DB", "1")
+        monkeypatch.setenv("VALKEY_PASSWORD", "env_password")
+
+        provider = ValkeyProvider(db=3, port=2222, password="my_password")
+
+        assert provider.url == "redis://:my_password@cache:2222/3"
+
     @pytest.mark.parametrize(
         "environs",
         [
@@ -272,7 +286,7 @@ class TestFromConfig:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": "sentinel_password"}
+        assert sentinel.sentinel_kwargs["password"] == "sentinel_password"
 
 
 class TestFromClient:

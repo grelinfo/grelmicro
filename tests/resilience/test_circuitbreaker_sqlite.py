@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 from time import time, time_ns
 
+import anyio
 import pytest
 
 from grelmicro import _duration as duration_module
@@ -868,6 +869,41 @@ async def test_abandon_rolls_back_when_the_write_fails(
 
     monkeypatch.undo()
     assert await strategy.try_acquire() is False
+
+
+@pytest.mark.parametrize("cancelled_in", ["enter", "body"])
+async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
+    backend: SQLiteCircuitBreakerAdapter, cancelled_in: str
+) -> None:
+    """A probe cancelled by a scope that cancels every await gives its slot back."""
+    # Arrange
+    cb = CircuitBreaker.consecutive_count(
+        "probe-scope",
+        error_threshold=1,
+        half_open_capacity=1,
+        backend=backend,
+        reset_timeout=timedelta(milliseconds=10),
+    )
+    with pytest.raises(RuntimeError):
+        async with cb:
+            raise RuntimeError
+    await asyncio.sleep(0.05)
+
+    # Act
+    with anyio.CancelScope() as scope:
+        if cancelled_in == "enter":
+            scope.cancel()
+        async with cb:
+            scope.cancel()
+            await asyncio.sleep(0)
+    # The slot is given back in the background, after the scope ends.
+    await asyncio.sleep(0.5)
+
+    # Assert: every later probe is admitted, none refused.
+    for _ in range(5):
+        async with cb:
+            pass
+    assert cb.state is CircuitBreakerState.CLOSED
 
 
 UNDER_A_SECOND = timedelta(milliseconds=300)

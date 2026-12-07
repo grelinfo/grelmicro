@@ -10,6 +10,9 @@ from __future__ import annotations
 import pytest
 
 from grelmicro.cache.cached import cached
+from grelmicro.cache.memory import MemoryCacheAdapter
+from grelmicro.cache.serializers import JsonSerializer
+from grelmicro.cache.ttl import TTLCache
 
 _TTL = 60
 
@@ -106,3 +109,92 @@ def test_a_function_nested_in_a_function_is_not_a_method() -> None:
         return inner
 
     assert outer() is not None
+
+
+@pytest.mark.parametrize(
+    "template", ["user:{}", "user:{0}"], ids=["auto", "index"]
+)
+@pytest.mark.parametrize("where", ["key_template", "tags"])
+def test_a_positional_template_field_is_refused(
+    template: str, where: str
+) -> None:
+    """A positional field names no parameter, so every call would fail."""
+    key_template = template if where == "key_template" else None
+    tags = [template] if where == "tags" else ()
+
+    with pytest.raises(ValueError, match="positional field"):
+
+        @cached(ttl=_TTL, key_template=key_template, tags=tags)
+        async def fn(user_id: int) -> int:
+            return user_id
+
+
+@pytest.mark.parametrize("where", ["key_template", "tags"])
+def test_a_template_naming_an_unknown_parameter_is_refused(where: str) -> None:
+    """The template is checked against the function it decorates."""
+    template = "user:{nope}"
+    key_template = template if where == "key_template" else None
+    tags = [template] if where == "tags" else ()
+
+    with pytest.raises(
+        ValueError, match=r"names nope, which .*fn does not take"
+    ):
+
+        @cached(ttl=_TTL, key_template=key_template, tags=tags)
+        async def fn(user_id: int) -> int:
+            return user_id
+
+
+def test_a_template_that_cannot_be_read_is_refused() -> None:
+    """An unclosed brace fails every render, so it is refused early."""
+    with pytest.raises(ValueError, match="cannot be read"):
+
+        @cached(ttl=_TTL, key_template="user:{user_id")
+        async def fn(user_id: int) -> int:
+            return user_id
+
+
+def test_a_tag_with_a_lone_closing_brace_is_refused() -> None:
+    """Every tag is rendered, so one that cannot be read is refused early."""
+    with pytest.raises(ValueError, match="cannot be read"):
+
+        @cached(ttl=_TTL, tags=["users}"])
+        async def fn(user_id: int) -> int:
+            return user_id
+
+
+async def test_templates_that_render_are_unchanged() -> None:
+    """Named, nested, escaped and literal templates still decorate and run."""
+    cache = TTLCache(
+        ttl=_TTL, backend=MemoryCacheAdapter(), serializer=JsonSerializer()
+    )
+
+    @cached(
+        cache,
+        key_template="user:{user.id}:{kwargs[x]:>{width}}:{{raw}}",
+        tags=["users", "user:{user.id}", "w:{width}"],
+    )
+    async def fn(user: _User, width: int = 3, **kwargs: int) -> str:
+        return f"{user.id}:{width}:{kwargs}"
+
+    await fn(_User(7), x=1)
+
+    assert await cache.get("user:7:  1:{raw}") == "7:3:{'x': 1}"
+
+
+def test_a_literal_key_template_is_not_parsed() -> None:
+    """A key template with no opening brace is the key as written."""
+
+    @cached(ttl=_TTL, key_template="all}")
+    async def fn() -> int:
+        return 1
+
+    assert fn is not None
+
+
+class _User:
+    """A value whose attribute a template reads."""
+
+    def __init__(self, id_: int) -> None:
+        """Hold the id."""
+        self.id = id_

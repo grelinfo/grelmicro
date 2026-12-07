@@ -3,9 +3,11 @@
 Three release steps need the same parsing. `release` renames the
 `Unreleased` heading to the version being cut, which was the one manual
 step in the procedure and the easiest to get wrong. `check` then gates the
-release on that section existing and carrying today's date, so a tag is
-never cut against a changelog that still says `Unreleased` or carries
-yesterday's date. `notes` prints the section body, which is what the GitHub
+release on that section existing and carrying a date from the newest
+released section up to today, so a tag is never cut against a changelog
+that still says `Unreleased`. A date before today passes only while the
+version is untagged, since the changelog pull request may merge days after
+the cut. `notes` prints the section body, which is what the GitHub
 Release description should hold. `misfiled_breaking` lists every `💥` entry
 outside a breaking heading, which a test holds at none.
 
@@ -57,17 +59,68 @@ BREAKING_HEADINGS = frozenset({"### Breaking", "### Breaking Changes"})
 """The headings a `💥` entry may sit under. `Breaking Changes` is the older spelling."""
 
 
+def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
+    """Return `(heading, line)` for each `💥` entry of `body` outside a breaking heading."""
+    found: list[tuple[str | None, str]] = []
+    heading: str | None = None
+    for line in body.splitlines():
+        if line.startswith("### "):
+            heading = line.strip()
+        elif line.startswith("* 💥") and heading not in BREAKING_HEADINGS:
+            found.append((heading, line))
+    return found
+
+
 def misfiled_breaking(text: str) -> list[str]:
     """Return every `💥` entry that sits outside a breaking heading."""
-    found: list[str] = []
-    for version, (_, body) in sections(text).items():
-        heading: str | None = None
-        for line in body.splitlines():
-            if line.startswith("### "):
-                heading = line.strip()
-            elif line.startswith("* 💥") and heading not in BREAKING_HEADINGS:
-                found.append(f"{version}, {heading}: {line}")
-    return found
+    return [
+        f"{version}, {heading}: {line}"
+        for version, (_, body) in sections(text).items()
+        for heading, line in misfiled_entries(body)
+    ]
+
+
+def _parse_date(date: str | None) -> dt.date | None:
+    """Return `date` as a date, or None when it is missing or not a real day."""
+    try:
+        return dt.date.fromisoformat(date) if date else None
+    except ValueError:
+        return None
+
+
+def _date_problem(
+    found: dict[str, tuple[str | None, str]],
+    version: str,
+    date: str,
+    today: str,
+) -> str | None:
+    """Return why `version`'s section date cannot be tagged today, or None.
+
+    A section dated today passes. An earlier date passes while the version
+    is untagged, since the changelog pull request may merge days after the
+    cut. The date is never after today and never before the newest other
+    dated section.
+    """
+    if date == today:
+        return None
+    day = _parse_date(date)
+    if day is None:
+        return "which is not a valid date"
+    if day > dt.date.fromisoformat(today):
+        return f"after today ({today})"
+    released = [
+        (parsed, other)
+        for other, (other_date, _) in found.items()
+        if other != version and (parsed := _parse_date(other_date))
+    ]
+    if released and day < max(released)[0]:
+        return (
+            f"before the newest released section, {max(released)[1]} "
+            f"({max(released)[0].isoformat()})"
+        )
+    if is_tagged(version):
+        return f"not today ({today}), and {version} is already tagged"
+    return None
 
 
 def check(version: str, today: str) -> int:
@@ -88,10 +141,10 @@ def check(version: str, today: str) -> int:
     if date is None:
         print(f"section for {version} carries no date", file=sys.stderr)
         return 1
-    if date != today:
+    problem = _date_problem(found, version, date, today)
+    if problem:
         print(
-            f"section for {version} is dated {date}, not today ({today})",
-            file=sys.stderr,
+            f"section for {version} is dated {date}, {problem}", file=sys.stderr
         )
         return 1
     if not body:
@@ -146,7 +199,7 @@ def is_tagged(version: str) -> bool:
     return not _git_tags()
 
 
-def _has_entries(body: str) -> bool:
+def has_entries(body: str) -> bool:
     """Return whether a section holds an entry, not just sub-headings."""
     return any(line.lstrip().startswith("* ") for line in body.splitlines())
 
@@ -160,7 +213,7 @@ def _warn_if_entries_accumulated(
     cut section, say nothing about them.
     """
     leftover = found.get("Unreleased")
-    if leftover and _has_entries(leftover[1]):
+    if leftover and has_entries(leftover[1]):
         print(
             "warning: entries were added under 'Unreleased' after the cut. "
             "They will ship in this tag but not appear in its notes.",
@@ -176,37 +229,34 @@ def _recut(
 ) -> int:
     """Handle a version whose section already exists. Returns an exit code."""
     date = found[version][0]
-    if date == today:
-        print(f"changelog already cut: {version} dated {today}")
-        _warn_if_entries_accumulated(found)
-        return 0
-    if is_tagged(version):
+    if date != today and is_tagged(version):
         print(
             f"{version} is already tagged, and a tagged section describes "
             f"what shipped. Pick the next version.",
             file=sys.stderr,
         )
         return 1
-    # Cut but not tagged, so this is the same release catching up with the
-    # clock. The changelog pull request routinely merges the day after the
-    # cut, and `check` demands today's date, so refusing here would deadlock
-    # the two-run procedure with no way forward.
-    # Through the parser's pattern again, so an undated heading added by
-    # hand is re-dated rather than silently skipped. A literal replace built
-    # from `date` would look for `- None` and match nothing while reporting
-    # success, which is the failure this whole function exists to avoid.
+    if date is not None:
+        # Cut but not tagged, so this is the same release. The changelog
+        # pull request routinely merges the day after the cut, and `check`
+        # accepts an earlier date until the tag exists, so the date stays.
+        print(f"changelog already cut: {version} dated {date}")
+        _warn_if_entries_accumulated(found)
+        return 0
+    # Through the parser's pattern, so an undated heading added by hand is
+    # dated rather than silently skipped.
     updated, count = re.subn(
-        rf"^## {re.escape(version)}(?: - \d{{4}}-\d{{2}}-\d{{2}})?[ \t]*$",
+        rf"^## {re.escape(version)}[ \t]*$",
         f"## {version} - {today}",
         text,
         count=1,
         flags=re.MULTILINE,
     )
     if not count:  # pragma: no cover  # `sections` already found the heading
-        print(f"could not re-date the {version} heading", file=sys.stderr)
+        print(f"could not date the {version} heading", file=sys.stderr)
         return 1
     CHANGELOG.write_text(updated, encoding="utf-8")
-    print(f"changelog re-dated: {version} now {today}")
+    print(f"changelog dated: {version} now {today}")
     _warn_if_entries_accumulated(found)
     return 0
 
@@ -214,10 +264,10 @@ def _recut(
 def release(version: str, today: str) -> int:
     """Rename the `Unreleased` heading to `version`. Returns an exit code.
 
-    Idempotent when the section already carries today's date, so re-running
-    after a failed step later in the procedure is safe. Refuses when the
-    section is dated for a different day, since that is a section already
-    cut rather than one waiting to be.
+    Idempotent while the version is untagged: a section already cut keeps
+    its date, so re-running after the changelog pull request merges, even
+    on a later day, changes nothing. Refuses a tagged version on a later
+    day, since its section describes what shipped.
     """
     if not VERSION.match(version):
         print(
@@ -237,7 +287,7 @@ def release(version: str, today: str) -> int:
             file=sys.stderr,
         )
         return 1
-    if not _has_entries(found["Unreleased"][1]):
+    if not has_entries(found["Unreleased"][1]):
         print(
             "the 'Unreleased' section holds no entries, only headings",
             file=sys.stderr,

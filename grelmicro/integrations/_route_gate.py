@@ -849,7 +849,7 @@ def shadowed_routes(app: Starlette) -> frozenset[tuple[str, str]]:
     return frozenset(found)
 
 
-def _unread(scope: Scope) -> None:
+def _unread(_scope: Scope, _app: object, _entered: Scope | None, /) -> None:
     """Read no route of a mounted app of another framework."""
 
 
