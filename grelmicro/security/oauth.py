@@ -74,6 +74,7 @@ from grelmicro._duration import (
     nanoseconds,
     nanoseconds_from_seconds,
 )
+from grelmicro._hidden_input import InputHidingModel
 from grelmicro.errors import (
     DependencyNotFoundError,
     GrelmicroError,
@@ -505,7 +506,7 @@ def _thumbprint(certificate: bytes | str) -> str:
 
 
 class OAuthClientConfig(
-    BaseModel, frozen=True, extra="forbid", hide_input_in_errors=True
+    InputHidingModel, frozen=True, extra="forbid", hide_input_in_errors=True
 ):
     """Where the authorization server is, who the service is, and how tokens are kept."""
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, RedisDsn, SecretStr, ValidationError
+from pydantic import ConfigDict, RedisDsn, SecretStr, ValidationError
 from pydantic.networks import UrlConstraints
 from pydantic_core import MultiHostUrl, Url
 from pydantic_settings import (
@@ -20,6 +20,7 @@ from typing_extensions import Doc
 
 from grelmicro._config import refuse_link_shaped_port, settings_sources
 from grelmicro._diagnostics import SENTINEL_PASSWORD, diagnostic
+from grelmicro._hidden_input import InputHidingModel
 from grelmicro._redact import redact_url
 from grelmicro.errors import (
     SentinelPasswordWarning,
@@ -76,7 +77,7 @@ URLs.
 """
 
 
-class RedisConfig(BaseModel):
+class RedisConfig(InputHidingModel):
     """Redis connection settings.
 
     Plain `BaseModel` (env-free). Pass to `RedisProvider.from_config(cfg)`

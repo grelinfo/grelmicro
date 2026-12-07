@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from asyncpg import Pool, create_pool
 from pydantic import (
-    BaseModel,
     ConfigDict,
     PostgresDsn,
     SecretStr,
@@ -25,6 +24,7 @@ from grelmicro._config import (
     refuse_link_shaped_port,
     settings_sources,
 )
+from grelmicro._hidden_input import InputHidingModel
 from grelmicro._redact import redact_url
 from grelmicro._unset import CallSite, DefaultTableName
 from grelmicro.errors import OutOfContextError, SettingsValidationError
@@ -63,7 +63,7 @@ __all__ = [
 ]
 
 
-class PostgresConfig(BaseModel):
+class PostgresConfig(InputHidingModel):
     """Postgres connection settings.
 
     Plain `BaseModel` (env-free). Pass to `PostgresProvider.from_config(cfg)`
