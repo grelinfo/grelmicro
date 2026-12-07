@@ -769,7 +769,8 @@ class TestSentinelFactory:
         )
 
         assert isinstance(provider._sentinel, Sentinel)
-        assert provider._sentinel.sentinel_kwargs == {"password": "sentinel_pw"}
+        # Newer redis-py adds its own defaults, such as `retry`, beside these.
+        assert provider._sentinel.sentinel_kwargs["password"] == "sentinel_pw"
 
 
 class TestClusterFactory:
