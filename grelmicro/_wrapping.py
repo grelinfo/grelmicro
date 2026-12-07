@@ -50,22 +50,24 @@ def named(function: object) -> str:
         return "<unnameable>"
 
 
-def is_generator(function: object) -> bool:
+def is_generator(function: object, *, sync: bool = True) -> bool:
     """Return whether calling `function` builds a generator instead of running.
 
     A plain function answers from its own code flags, which is the check
     `Stack.run` pays on every call. A method, a partial and a callable
-    object whose `__call__` is a generator answer too.
+    object whose `__call__` is a generator answer too. With `sync=False`,
+    only an async generator answers.
     """
     while isinstance(function, partial):
         function = function.func
     if type(function) is FunctionType:
-        return bool(function.__code__.co_flags & _GENERATOR_FLAGS)
-    if isasyncgenfunction(function) or isgeneratorfunction(function):
+        flags = _GENERATOR_FLAGS if sync else CO_ASYNC_GENERATOR
+        return bool(function.__code__.co_flags & flags)
+    if isasyncgenfunction(function) or (sync and isgeneratorfunction(function)):
         return True
     call = getattr(type(function), "__call__", None)  # noqa: B004
     return call is not None and (
-        isasyncgenfunction(call) or isgeneratorfunction(call)
+        isasyncgenfunction(call) or (sync and isgeneratorfunction(call))
     )
 
 
@@ -79,19 +81,21 @@ def generator_message(function: object, by: str) -> str:
     )
 
 
-def refuse_generator(function: object, by: str) -> None:
+def refuse_generator(function: object, by: str, *, sync: bool = True) -> None:
     """Refuse a generator function, whose body no wrapper around the call reaches.
 
     Args:
         function: The function about to be wrapped.
         by: What is wrapping it, as it reads in the message, for
             example `"Retry 'db'"` or `"@shield.api"`.
+        sync: Whether a sync generator function is refused too.
 
     Raises:
         TypeError: If `function` is a generator or async generator
             function, or a callable object whose `__call__` is one.
+            With `sync=False`, only an async generator is refused.
     """
-    if is_generator(function):
+    if is_generator(function, sync=sync):
         raise TypeError(generator_message(function, by))
 
 

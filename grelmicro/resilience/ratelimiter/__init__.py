@@ -8,7 +8,6 @@ import inspect
 import logging
 import math
 from dataclasses import dataclass
-from string import Formatter
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -31,7 +30,12 @@ from grelmicro._config import (
     resolve_config,
 )
 from grelmicro._guards import is_instance
-from grelmicro._key_checks import KeyFunction, check_key_choice
+from grelmicro._key_checks import (
+    KeyFunction,
+    check_key_choice,
+    check_template_fields,
+    template_fields,
+)
 from grelmicro._wrapping import named, refuse_generator, refuse_registered
 from grelmicro.clock import monotonic as clock_monotonic
 from grelmicro.clock import sleep as clock_sleep
@@ -871,33 +875,8 @@ def _validate_cost(cost: int, limit: int) -> None:
 _DEFAULT_KEY = "default"
 """Bucket a call is metered under when no key is given."""
 
-
-def _template_fields(template: str) -> list[str]:
-    """Return the parameter names a key template reads.
-
-    Raises:
-        ValueError: If the template cannot be read, or reads a
-            positional field, which names no parameter.
-    """
-    try:
-        parsed = list(Formatter().parse(template))
-    except ValueError as error:
-        msg = f"Rate limiter key template {template!r} cannot be read: {error}."
-        raise ValueError(msg) from None
-    fields = []
-    for _, field, spec, _ in parsed:
-        if field is not None:
-            fields.append(field.split(".")[0].split("[")[0])
-        if spec:
-            fields.extend(_template_fields(spec))
-    if any(name == "" or name.isdigit() for name in fields):
-        msg = (
-            f"Rate limiter key template {template!r} reads a "
-            "positional field. Name the parameter instead, as in "
-            '"user:{user_id}".'
-        )
-        raise ValueError(msg)
-    return fields
+_TEMPLATE = "Rate limiter key template"
+"""What a key template refusal calls the template."""
 
 
 class RateLimiterBinding:
@@ -986,7 +965,7 @@ class RateLimiterBinding:
         self._limiter = limiter
         self._key_template = key_template
         self._fields = (
-            _template_fields(key_template)
+            template_fields(key_template, _TEMPLATE)
             if key_template is not None and "{" in key_template
             else ()
         )
@@ -1074,14 +1053,9 @@ class RateLimiterBinding:
             constant = template.format_map({}) if "{" in template else template
             return lambda _args, _kwargs: constant
         signature = inspect.signature(fn)
-        unknown = sorted(set(self._fields) - set(signature.parameters))
-        if unknown:
-            names = ", ".join(unknown)
-            msg = (
-                f"Rate limiter key template {template!r} names "
-                f"{names}, which {named(fn)} does not take."
-            )
-            raise ValueError(msg)
+        check_template_fields(
+            template, self._fields, signature.parameters, fn, _TEMPLATE
+        )
 
         name = named(fn)
 

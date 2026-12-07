@@ -12,7 +12,7 @@ A **Circuit Breaker** prevents repeated failures when calling an unreliable down
 
 ## Usage
 
-Wrap the protected call with `async with cb:` or decorate an async function with `@cb`:
+Wrap the protected call with `async with cb:` or decorate an async function with `@cb`. Decorating an async generator function raises `TypeError`, because the breaker would only wrap building the generator:
 
 ```python
 --8<-- "resilience/circuitbreaker.py"
