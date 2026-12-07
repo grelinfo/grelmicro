@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -123,10 +124,26 @@ def row(
     }
 
 
+_OPENED: list[PostgresIdempotencyAdapter] = []
+"""Stores a test opened through `open_store`, closed when it ends."""
+
+
 async def open_store() -> PostgresIdempotencyAdapter:
-    """Return a store that is open on a fake pool."""
+    """Return a store that is open on a fake pool, closed after the test."""
     store = provider(mock_pool()).idempotency_backend(auto_migrate=False)
-    return await store.__aenter__()
+    opened = await store.__aenter__()
+    _OPENED.append(opened)
+    return opened
+
+
+@pytest.fixture(autouse=True)
+async def close_opened_stores() -> AsyncIterator[None]:
+    """Close every store the test opened, so no cleanup task outlives it."""
+    yield
+    while _OPENED:
+        store = _OPENED.pop()
+        if store._open:
+            await store.__aexit__(None, None, None)
 
 
 def test_within_signature() -> None:
