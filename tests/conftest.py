@@ -40,8 +40,8 @@ def _opt_in_env_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GREL_ENV_LOAD", "true")
 
 
-@pytest.fixture(autouse=True)
-def _declare_test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(scope="session", autouse=True)
+def _declare_test_environment() -> Generator[None]:
     """Declare the tier so the backend scope check stays quiet by default.
 
     The suite wires memory backends everywhere, which an undeclared
@@ -49,8 +49,15 @@ def _declare_test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     every report into a failure. Declaring `test` is what the docs ask of a
     test suite, so the suite does it. Tests that exercise the check set
     `GREL_ENVIRONMENT` themselves or pass `environment=`.
+
+    It is declared for the whole session, so a module-scoped fixture, set
+    up before any function-scoped one, opens its app in the `test` tier
+    too. Undeclared, that app would report every pattern recorded before
+    it, such as one a test module built at import.
     """
-    monkeypatch.setenv("GREL_ENVIRONMENT", "test")
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("GREL_ENVIRONMENT", "test")
+        yield
 
 
 @pytest.fixture(autouse=True)
