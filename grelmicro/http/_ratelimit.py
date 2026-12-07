@@ -15,6 +15,7 @@ from typing import (
     NamedTuple,
     Self,
 )
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, NonNegativeFloat, PositiveInt
 from typing_extensions import Doc
@@ -141,6 +142,16 @@ def check_route_limiters(
         _validate_cost(cost, _config_limit(limiter._state.config))  # noqa: SLF001
 
 
+_said_under_cost: WeakKeyDictionary[RateLimiter, set[tuple[int, int]]] = (
+    WeakKeyDictionary()
+)
+"""The costs and quotas each limiter was reported unable to serve.
+
+Every request spending that cost hits the same setting, so the reason is
+said once for each pair rather than on every request it lets through.
+"""
+
+
 async def spend_one(
     limiter: Annotated[RateLimiter, Doc("The limiter to take tokens of.")],
     key: Annotated[str, Doc("The bucket the caller is metered under.")],
@@ -164,22 +175,26 @@ async def spend_one(
             return await limiter.acquire(key=key, cost=cost)
         return await limiter.wait(key=key, cost=cost, max_wait=max_wait)
     except ValueError:
-        if cost <= _config_limit(limiter._state.config):  # noqa: SLF001
+        limit = _config_limit(limiter._state.config)  # noqa: SLF001
+        if cost <= limit:
             raise
         # The quota was reconfigured under the cost this spends. It is
         # a setting to fix, and refusing every caller for it would take
         # the service down for a number that changed.
-        logger.warning(
-            "rate limiter %r cannot serve a cost of %d any more, "
-            "letting requests through: its quota was reconfigured "
-            "below it",
-            limiter.name,
-            cost,
-            exc_info=True,
-        )
+        said = _said_under_cost.setdefault(limiter, set())
+        if (cost, limit) not in said:
+            said.add((cost, limit))
+            logger.warning(
+                "rate limiter %r cannot serve a cost of %d any more, "
+                "letting requests through: its quota was reconfigured "
+                "to %d",
+                limiter.name,
+                cost,
+                limit,
+            )
         return RateLimitResult(
             allowed=True,
-            limit=_config_limit(limiter._state.config),  # noqa: SLF001
+            limit=limit,
             remaining=0,
             retry_after=0.0,
             reset_after=0.0,
