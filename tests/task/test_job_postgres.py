@@ -592,6 +592,50 @@ async def test_job_postgres_list_never_shows_a_held_overdue_job_as_running(
     assert statuses == {"early": JobStatus.FAILED, "late": JobStatus.FAILED}
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [None, JobStatus.FAILED])
+async def test_job_postgres_list_ends_a_job_that_came_due_after_its_catch_up(
+    provider: PostgresProvider,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    status: JobStatus | None,
+) -> None:
+    """A job another move left past its lease after the catch-up lists `failed`.
+
+    The list ends it in a second catch-up, as the other stores do.
+    """
+    async with provider.job_backend(table_name=table_name) as backend:
+        # Arrange
+        await backend.submit(**_submit_args("j", owner="alice"))
+        catch_up_owner = backend._catch_up_owner
+        moved = False
+
+        async def catch_up_then_move(*args: Any) -> Any:  # noqa: ANN401
+            nonlocal moved
+            caught_up = await catch_up_owner(*args)
+            if not moved:
+                moved = True
+                await provider.client.execute(
+                    f"UPDATE {table_name} SET status = 'running', "  # noqa: S608
+                    "runner = 'r', started_at = clock_timestamp(), "
+                    "due_at = clock_timestamp() - interval '1 second', "
+                    "run_by = clock_timestamp() + interval '1 hour' "
+                    "WHERE id = 'j';"
+                )
+            return caught_up
+
+        monkeypatch.setattr(backend, "_catch_up_owner", catch_up_then_move)
+
+        # Act
+        listed = await backend.list(
+            name=NAME, owner="alice", status=status, limit=10, after=None
+        )
+
+    # Assert
+    assert [record.status for record in listed.records] == [JobStatus.FAILED]
+    assert listed.records[0].error == "Job lost"
+
+
 async def test_job_postgres_list_reads_only_the_jobs_it_scanned(
     provider: PostgresProvider, table_name: str
 ) -> None:

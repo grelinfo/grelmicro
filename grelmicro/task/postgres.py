@@ -316,16 +316,19 @@ class PostgresJobAdapter(JobBackend):
             ) AS scanned;
         """,
         "list": """
-            SELECT seq, {record} FROM {table_name}
+            SELECT seq, {record}, {overdue} FROM {table_name}
             WHERE name = $1::text
               AND owner = $2::text
               AND seq < $3::bigint
               AND seq >= $7::bigint
               AND (expires_at IS NULL OR expires_at > $4::timestamptz)
-              AND ($5::text IS NULL OR status = $5::text)
+              AND ($5::text IS NULL OR status = $5::text OR {overdue})
             ORDER BY seq DESC
             LIMIT $6::bigint;
-        """,
+        """.replace(
+            "{overdue}",
+            "(status IN ('queued', 'running') AND due_at <= $4::timestamptz)",
+        ),
         "reap": _CATCH_UP.replace("{returning}", f"RETURNING {_ENDED}").replace(
             "{where}",
             """id = ANY(ARRAY(
@@ -826,8 +829,10 @@ class PostgresJobAdapter(JobBackend):
         """Return the jobs of `name` that `owner` owns, newest submitted first.
 
         The jobs among the entries the page reads that are past a lease,
-        `max_wait` or `max_run` end first, in the same transaction. The
-        sweep ends the owner's other overdue jobs.
+        `max_wait` or `max_run` end first, in the same transaction. When
+        another move leaves a job of the page past a deadline after that,
+        the list ends it too and reads the page again. The sweep ends the
+        owner's other overdue jobs.
         """
         below = FIRST if after is None else read_cursor(after)
         bound = scan_limit(limit)
@@ -837,18 +842,12 @@ class PostgresJobAdapter(JobBackend):
             )
             if not scanned:
                 return Listed([], None)
-            window = (name, owner, floor, top + 1)
-            ended, now = await self._catch_up_owner(conn, began, window)
-            await self._trim(conn, now, ended)
-            rows = await conn.fetch(
-                self._sql["list"],
-                name,
-                owner,
-                top + 1,
-                now,
+            rows = await self._read_owner(
+                conn,
+                began,
+                (name, owner, floor, top + 1),
                 None if status is None else status.value,
                 limit + 1,
-                floor,
             )
         return page_of(
             [(row[0], _record(tuple(row)[1:])) for row in rows],
@@ -980,6 +979,38 @@ class PostgresJobAdapter(JobBackend):
                 return [tuple(row) for row in ended], now
             await attempt.rollback()
             began = now
+
+    async def _read_owner(
+        self,
+        conn: Connection,
+        began: datetime,
+        window: tuple[str, str, int, int],
+        status: str | None,
+        limit: int,
+    ) -> builtins.list[Any]:
+        """End the overdue jobs of one owner's page, then read the page.
+
+        `window` is as `_catch_up_owner` reads it. `status` keeps only the
+        jobs in that state, `None` keeps all, and `limit` bounds the rows.
+        When the read finds a job of the page past a deadline, which another
+        move left so after the catch-up, it ends that job and reads again.
+        """
+        name, owner, floor, below = window
+        while True:
+            ended, began = await self._catch_up_owner(conn, began, window)
+            await self._trim(conn, began, ended)
+            rows = await conn.fetch(
+                self._sql["list"],
+                name,
+                owner,
+                below,
+                began,
+                status,
+                limit,
+                floor,
+            )
+            if not any(row[-1] for row in rows):
+                return rows
 
     async def _trim(
         self,
