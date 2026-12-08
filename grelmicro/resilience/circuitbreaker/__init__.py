@@ -40,6 +40,7 @@ from grelmicro.resilience._outcome import Outcome
 from grelmicro.resilience._protocol import (
     _Admission,
     _round_aware,
+    _Rounds,
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 
@@ -840,9 +841,20 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         """
         strategy = backend.bind(name=self._name, config=state.config)
         self._state = _State(
-            config=state.config, strategy=strategy, backend=backend
+            config=state.config,
+            strategy=strategy,
+            backend=backend,
+            rounds=_round_aware(strategy),
         )
         return strategy
+
+    def _rounds_of(self, strategy: CircuitBreakerStrategy) -> _Rounds:
+        """Return `strategy` as the breaker drives it, bound once with it."""
+        state = self._state
+        rounds = state.rounds
+        if rounds is None or state.strategy is not strategy:
+            return _round_aware(strategy)
+        return rounds
 
     async def __aenter__(self) -> Self:
         """Enter the circuit breaker context.
@@ -856,7 +868,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             backend._loop = asyncio.get_running_loop()  # noqa: SLF001
         state = self._state
         strategy = self._bound_strategy(backend)
-        rounds = _round_aware(strategy)
+        rounds = self._rounds_of(strategy)
         admission = await _to_the_end(rounds._admit(), rounds._give_back)  # noqa: SLF001
         if not admission:
             _emit.incr(
@@ -894,7 +906,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         config, admission = stack[-1]
         self._enter_stack.set(stack[:-1])
         self._release_call()
-        rounds = _round_aware(self._bound_strategy())
+        rounds = self._rounds_of(self._bound_strategy())
         if _counts_as_success(config, exc_type, exc_value):
             snapshot = await _to_the_end(
                 rounds._record(success=True, admission=admission)  # noqa: SLF001
@@ -1098,6 +1110,8 @@ class _State:
     config: _StateConfig
     strategy: CircuitBreakerStrategy | None
     backend: CircuitBreakerBackend | None = None
+    rounds: _Rounds | None = None
+    """`strategy` as the breaker drives it, bound with it."""
 
 
 class _KeyedCircuitBreaker(CircuitBreaker):
@@ -1272,7 +1286,7 @@ async def _async_admit(
     never touch breaker state directly.
     """
     strategy = cb._bound_strategy(backend)  # noqa: SLF001
-    admission = await _round_aware(strategy)._admit()  # noqa: SLF001
+    admission = await cb._rounds_of(strategy)._admit()  # noqa: SLF001
     if admission:
         cb._active_call_count += 1  # noqa: SLF001
         cb._touched = monotonic()  # noqa: SLF001
@@ -1297,7 +1311,7 @@ async def _async_handle_exit(
 ) -> None:
     """Async wrapper around the breaker's exit path. Runs on the backend loop."""
     cb._release_call()  # noqa: SLF001
-    rounds = _round_aware(cb._bound_strategy(backend))  # noqa: SLF001
+    rounds = cb._rounds_of(cb._bound_strategy(backend))  # noqa: SLF001
     if _counts_as_success(config, exc_type, exc_value):
         snapshot = await rounds._record(success=True, admission=admission)  # noqa: SLF001
         cb._total_success_count += 1  # noqa: SLF001

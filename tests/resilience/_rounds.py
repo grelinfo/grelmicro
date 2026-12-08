@@ -11,10 +11,10 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import timedelta
 from itertools import count
-from typing import Self
+from typing import Any, Self
 
 from grelmicro.resilience import CircuitBreaker, CircuitBreakerState
-from grelmicro.resilience._protocol import CircuitBreakerBackend
+from grelmicro.resilience._protocol import CircuitBreakerBackend, _Admission
 
 type WaitOut = Callable[[], Awaitable[None]]
 """Let the reset timeout of a just opened circuit elapse."""
@@ -216,11 +216,56 @@ async def start_call(cb: CircuitBreaker) -> _Call:
     return await _Call.start(cb)
 
 
+async def closed_admission_cancelled_frees_no_probe_slot(
+    backend: CircuitBreakerBackend,
+    reset_timeout: timedelta,
+    wait_out: WaitOut,
+) -> None:
+    """Check a closed admission whose caller left frees no probe slot later.
+
+    The backend admits the call while closed, but the answer arrives once
+    the caller was cancelled and the circuit has turned half-open. The
+    admission is then given back in the background.
+    """
+    cb = _breaker(backend, reset_timeout)
+    strategy: Any = cb._bound_strategy(backend)
+    admit = strategy._admit
+    decided: list[object] = []
+    admitted = asyncio.Event()
+    answer = asyncio.Event()
+
+    async def slow_admit() -> object:
+        admission = await admit()
+        decided.append(admission)
+        admitted.set()
+        await answer.wait()
+        return admission
+
+    strategy._admit = slow_admit
+    leaving = _Call(cb)
+    await admitted.wait()
+    del strategy._admit
+    await leaving.cancel()
+    await _open_then_half_open(cb, wait_out)
+    probe = await _Call.start(cb)
+    assert probe.admitted
+
+    answer.set()
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+
+    assert await (await _Call.start(cb)).refused()
+    await probe.finish()
+    assert cb.state is CircuitBreakerState.CLOSED
+    assert decided == [_Admission.CLOSED]
+
+
 ROUND_SCENARIOS: list[Scenario] = [
     closed_success_frees_no_probe_slot,
     closed_success_never_closes,
     closed_error_never_reopens,
     closed_cancel_frees_no_probe_slot,
+    closed_admission_cancelled_frees_no_probe_slot,
     probe_error_after_close_never_reopens,
 ]
 """Every round sequence, for a backend test to parametrize over."""

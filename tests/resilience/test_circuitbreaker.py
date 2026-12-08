@@ -17,6 +17,7 @@ import pydantic
 import pytest
 from freezegun import freeze_time
 
+import grelmicro.resilience.circuitbreaker as cb_module
 from grelmicro import Grelmicro
 from grelmicro.clock import VirtualClock
 from grelmicro.errors import EventLoopDeadlockError, OutOfContextError
@@ -1943,3 +1944,30 @@ async def test_a_thread_call_counts_only_in_the_round_that_admitted_it(
         assert cb.state is CircuitBreakerState.HALF_OPEN
         await probe.finish()
         assert cb.state is CircuitBreakerState.CLOSED
+
+
+async def test_the_round_aware_strategy_is_bound_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls reuse the strategy bound at the first call, until a reconfigure."""
+    wrapped: list[object] = []
+    round_aware = cb_module._round_aware
+
+    def counting(strategy: CircuitBreakerStrategy) -> object:
+        wrapped.append(strategy)
+        return round_aware(strategy)
+
+    monkeypatch.setattr(cb_module, "_round_aware", counting)
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count("bound-once", backend=backend)
+        for _ in range(3):
+            async with cb:
+                pass
+        assert len(wrapped) == 1
+
+        await cb.reconfigure(
+            cb.config.model_copy(update={"error_threshold": 9})
+        )
+        async with cb:
+            pass
+        assert len(wrapped) == 2  # noqa: PLR2004
