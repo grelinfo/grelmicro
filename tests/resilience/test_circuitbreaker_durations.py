@@ -18,7 +18,7 @@ from grelmicro.resilience import (
     CircuitBreakerState,
     ConsecutiveCountConfig,
 )
-from grelmicro.resilience.circuitbreaker._admission import _Admission
+from grelmicro.resilience._protocol import _Admission
 from grelmicro.resilience.circuitbreaker.postgres import (
     _PostgresConsecutiveCountStrategy,
 )

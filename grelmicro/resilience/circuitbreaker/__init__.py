@@ -37,7 +37,7 @@ from grelmicro.errors import _AmbientMissError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._match import matches_raised_type
 from grelmicro.resilience._outcome import Outcome
-from grelmicro.resilience.circuitbreaker._admission import (
+from grelmicro.resilience._protocol import (
     _Admission,
     _round_aware,
 )

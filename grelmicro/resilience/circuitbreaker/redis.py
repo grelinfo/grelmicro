@@ -13,14 +13,12 @@ from grelmicro.resilience._protocol import (
     CircuitBreakerBackend,
     CircuitBreakerSnapshot,
     CircuitBreakerStrategy,
+    _Admission,
+    _RoundAwareStrategy,
 )
 from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
-)
-from grelmicro.resilience.circuitbreaker._admission import (
-    _Admission,
-    _RoundAwareStrategy,
 )
 
 if TYPE_CHECKING:
