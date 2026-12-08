@@ -7,6 +7,7 @@ already loaded cannot hide one the import pulls in.
 from __future__ import annotations
 
 import importlib
+import importlib.abc
 import json
 import os
 import pkgutil
@@ -301,22 +302,41 @@ def test_star_import_works_without_asyncpg(module: str) -> None:
     ],
 )
 def test_transaction_accessor_loads_without_asyncpg(
-    module: str, name: str
+    module: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each transaction accessor module loads, and hands out its name, without asyncpg."""
+    """Each transaction accessor module loads, and hands out its name, without asyncpg.
+
+    The module is reloaded in this process so coverage sees its fallback,
+    and the loaded module and its package attribute are put back after the
+    test, so no later test sees the copy built without asyncpg.
+    """
     # Arrange
-    code = (
-        f"{_WITHOUT_ASYNCPG}"
-        "import importlib, json\n"
-        f"loaded_module = importlib.import_module('{module}')\n"
-        "print(json.dumps(["
-        f"getattr(loaded_module, '{name}') is not None, "
-        "'asyncpg' in sys.modules]))"
-    )
+    original = importlib.import_module(module)
+    package, _, child = module.rpartition(".")
+    monkeypatch.setattr(sys.modules[package], child, original)
+    monkeypatch.delitem(sys.modules, module)
+    for loaded in [m for m in sys.modules if m.split(".")[0] == "asyncpg"]:
+        monkeypatch.delitem(sys.modules, loaded)
+    monkeypatch.setattr(sys, "meta_path", [_BlockAsyncpg(), *sys.meta_path])
 
     # Act
-    found, loaded = json.loads(_run(code))
+    loaded_module = importlib.import_module(module)
 
     # Assert
-    assert found
-    assert not loaded
+    assert loaded_module is not original
+    assert getattr(loaded_module, name) is not None
+    assert "asyncpg" not in sys.modules
+
+
+class _BlockAsyncpg(importlib.abc.MetaPathFinder):
+    """Refuse every import of asyncpg, as without the postgres extra."""
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: object,  # noqa: ARG002
+        target: object = None,  # noqa: ARG002
+    ) -> None:
+        if fullname.split(".", maxsplit=1)[0] == "asyncpg":
+            msg = "asyncpg is not installed"
+            raise ImportError(msg)
