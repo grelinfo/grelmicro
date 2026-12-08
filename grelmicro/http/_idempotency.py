@@ -1150,13 +1150,12 @@ def caller_scoped(scope: Scope, key: str) -> str:
 
     `route_scoped` plus the caller `AuthenticatedRequests` verified, read
     as its issuer and subject together. Two callers who send the same key
-    never share a record. A request with no verified caller, on a route
-    that takes no credential, is keyed as `route_scoped` keys it.
+    never share a record.
 
-    A request with no verified caller is keyed as `route_scoped` keys it,
-    also on a route that checks a credential itself, such as a FastAPI
-    dependency or a Litestar guard, so its callers share a record. Pass a
-    function of your own that folds in that caller there.
+    A request with no verified caller is keyed as `route_scoped` keys it.
+    This holds on a route that checks a credential itself too, such as a
+    FastAPI dependency or a Litestar guard, so its callers share a record.
+    Pass a function of your own that folds in that caller there.
 
     Raises:
         IdempotencyKeyFunctionError: If the caller is authenticated and

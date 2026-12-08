@@ -284,20 +284,6 @@ def test_star_import_works_without_asyncpg(module: str) -> None:
     assert imported
 
 
-class _BlockAsyncpg(importlib.abc.MetaPathFinder):
-    """Refuse every import of asyncpg, as without the postgres extra."""
-
-    def find_spec(
-        self,
-        fullname: str,
-        path: object,  # noqa: ARG002
-        target: object = None,  # noqa: ARG002
-    ) -> None:
-        if fullname.split(".", maxsplit=1)[0] == "asyncpg":
-            msg = "asyncpg is not installed"
-            raise ImportError(msg)
-
-
 @pytest.mark.parametrize(
     ("module", "name"),
     [
@@ -318,16 +304,39 @@ class _BlockAsyncpg(importlib.abc.MetaPathFinder):
 def test_transaction_accessor_loads_without_asyncpg(
     module: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each transaction accessor module loads, and hands out its name, without asyncpg."""
+    """Each transaction accessor module loads, and hands out its name, without asyncpg.
+
+    The module is reloaded in this process so coverage sees its fallback,
+    and the loaded module and its package attribute are put back after the
+    test, so no later test sees the copy built without asyncpg.
+    """
     # Arrange
+    original = importlib.import_module(module)
+    package, _, child = module.rpartition(".")
+    monkeypatch.setattr(sys.modules[package], child, original)
+    monkeypatch.delitem(sys.modules, module)
     for loaded in [m for m in sys.modules if m.split(".")[0] == "asyncpg"]:
         monkeypatch.delitem(sys.modules, loaded)
-    monkeypatch.delitem(sys.modules, module, raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BlockAsyncpg(), *sys.meta_path])
 
     # Act
     loaded_module = importlib.import_module(module)
 
     # Assert
+    assert loaded_module is not original
     assert getattr(loaded_module, name) is not None
     assert "asyncpg" not in sys.modules
+
+
+class _BlockAsyncpg(importlib.abc.MetaPathFinder):
+    """Refuse every import of asyncpg, as without the postgres extra."""
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: object,  # noqa: ARG002
+        target: object = None,  # noqa: ARG002
+    ) -> None:
+        if fullname.split(".", maxsplit=1)[0] == "asyncpg":
+            msg = "asyncpg is not installed"
+            raise ImportError(msg)

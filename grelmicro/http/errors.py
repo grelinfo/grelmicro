@@ -89,7 +89,7 @@ class TransactionUnavailableError(AdmissionError):
     `retry_after` is the delay the response tells the client to wait.
     """
 
-    def __init__(self, timeout: float, retry_after: float = 1.0) -> None:
+    def __init__(self, *, timeout: float, retry_after: float = 1.0) -> None:
         """Initialize the error with the wait that ran out."""
         super().__init__(
             f"No database connection came free within {timeout}s for this "

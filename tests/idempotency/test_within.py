@@ -962,14 +962,51 @@ class TestJanitor:
             await store._janitor_loop()
         assert pauses.await_args_list[0].args == (pytest.approx(72.0),)
 
-    async def test_janitor_runs_every_interval(
+    async def test_cleanup_interval_sets_the_period(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The open store sweeps on its own and stops when it closes."""
-        monkeypatch.setattr(idempotency_postgres, "_JANITOR_INTERVAL", 0.01)
+        """`cleanup_interval` is the jittered period between two sweeps."""
+        monkeypatch.setattr("grelmicro.coordination._base._random", lambda: 1.0)
+        pauses = AsyncMock(side_effect=[None, asyncio.CancelledError])
+        monkeypatch.setattr(idempotency_postgres, "sleep", pauses)
         pool = mock_pool()
         pool.execute = AsyncMock(return_value="DELETE 0")
-        async with provider(pool).idempotency_backend(auto_migrate=False):
+        store = provider(pool).idempotency_backend(
+            auto_migrate=False, cleanup_interval=10
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await store._janitor_loop()
+        assert [call.args for call in pauses.await_args_list] == [
+            (pytest.approx(12.0),),
+            (pytest.approx(12.0),),
+        ]
+
+    async def test_cleanup_interval_none_starts_no_sweep(self) -> None:
+        """`cleanup_interval=None` opens the store with no sweep running."""
+        pool = mock_pool()
+        store = provider(pool).idempotency_backend(
+            auto_migrate=False, cleanup_interval=None
+        )
+        async with store:
+            assert store._open
+            assert store._janitor_task is None
+        pool.execute.assert_not_awaited()
+
+    @pytest.mark.parametrize("interval", [0, -1.0])
+    def test_cleanup_interval_must_be_positive(self, interval: float) -> None:
+        """A period that is not positive is refused."""
+        with pytest.raises(
+            SettingsValidationError, match="cleanup_interval must be positive"
+        ):
+            provider().idempotency_backend(cleanup_interval=interval)
+
+    async def test_janitor_runs_every_interval(self) -> None:
+        """The open store sweeps on its own and stops when it closes."""
+        pool = mock_pool()
+        pool.execute = AsyncMock(return_value="DELETE 0")
+        async with provider(pool).idempotency_backend(
+            auto_migrate=False, cleanup_interval=0.01
+        ):
             for _ in range(100):
                 if pool.execute.await_count >= 2:  # noqa: PLR2004
                     break
@@ -977,16 +1014,15 @@ class TestJanitor:
         assert pool.execute.await_count >= 2  # noqa: PLR2004
 
     async def test_failed_sweep_logs_and_goes_on(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A sweep that fails is logged, and the next one still runs."""
-        monkeypatch.setattr(idempotency_postgres, "_JANITOR_INTERVAL", 0.01)
         pool = mock_pool()
         pool.execute = AsyncMock(side_effect=[OSError("down"), "DELETE 0"])
         with caplog.at_level(logging.WARNING, logger="grelmicro"):
-            async with provider(pool).idempotency_backend(auto_migrate=False):
+            async with provider(pool).idempotency_backend(
+                auto_migrate=False, cleanup_interval=0.01
+            ):
                 for _ in range(100):
                     if pool.execute.await_count >= 2:  # noqa: PLR2004
                         break

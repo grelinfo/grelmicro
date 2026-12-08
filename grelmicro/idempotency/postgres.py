@@ -38,9 +38,10 @@ logger = getLogger("grelmicro")
 _ADVISORY_NAMESPACE = 0x67726C69_646D7000
 """Advisory-lock seed for idempotency keys.
 
-Each lock hashes the table, the name and the key together under this seed,
-so two stores never wait on each other's keys, and no idempotency key
-shares a lock id with another advisory lock.
+Each lock id is a 64-bit hash of the table, the name and the key under this
+seed. Two keys, or a key and another advisory lock, can still get the same
+id. A request then waits for a lock it did not need, and nothing else
+happens.
 """
 
 _POLL_FIRST = 0.01
@@ -48,9 +49,6 @@ _POLL_FIRST = 0.01
 
 _POLL_MAX = 0.1
 """Longest pause between two tries of a held key."""
-
-_JANITOR_INTERVAL = 60.0
-"""Seconds between two cleanups of expired records."""
 
 _JANITOR_JITTER = 0.2
 """Interval jitter, so replicas do not clean up in lockstep."""
@@ -77,7 +75,8 @@ class PostgresIdempotencyAdapter:
 
     Pass the store in `Grelmicro(uses=[...])` so the app opens it. Opening
     creates the tables when `auto_migrate` is True and starts a cleanup of
-    expired records every minute.
+    expired records every `cleanup_interval` seconds, one minute by
+    default.
 
     Example:
     ```python
@@ -208,8 +207,22 @@ class PostgresIdempotencyAdapter:
                 """,
             ),
         ] = True,
+        cleanup_interval: Annotated[
+            float | None,
+            Doc(
+                """
+                Period in seconds between cleanups that delete expired
+                stored records. Defaults to one minute. Pass `None` to
+                disable the cleanup: expired records are still never
+                replayed, only their rows stay in the table.
+                """,
+            ),
+        ] = 60.0,
     ) -> None:
         """Initialize the Postgres idempotency store."""
+        if cleanup_interval is not None and cleanup_interval <= 0:
+            msg = "cleanup_interval must be positive"
+            raise SettingsValidationError(msg)
         table_name = _validate_table(table_name)
         if provider is None:
             self._provider = PostgresProvider(env_prefix=env_prefix)
@@ -219,6 +232,7 @@ class PostgresIdempotencyAdapter:
             self._owns_provider = False
         self._table_name = table_name
         self._auto_migrate = auto_migrate
+        self._cleanup_interval = cleanup_interval
         self._claim_sql = self._SQL_CLAIM.format(table_name=table_name)
         self._read_sql = self._SQL_READ.format(table_name=table_name)
         self._takeover_sql = self._SQL_TAKEOVER.format(table_name=table_name)
@@ -297,7 +311,8 @@ class PostgresIdempotencyAdapter:
                         type(error), error, error.__traceback__
                     )
                 raise
-        self._janitor_task = asyncio.create_task(self._janitor_loop())
+        if self._cleanup_interval is not None:
+            self._janitor_task = asyncio.create_task(self._janitor_loop())
         self._open = True
         self._opens = 1
         return self
@@ -318,7 +333,7 @@ class PostgresIdempotencyAdapter:
             return
         self._opens = 0
         self._open = False
-        if self._janitor_task is not None:  # pragma: no branch
+        if self._janitor_task is not None:
             self._janitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._janitor_task
@@ -569,14 +584,15 @@ class PostgresIdempotencyAdapter:
                 return deleted
 
     async def _janitor_loop(self) -> None:
-        """Delete expired records every `_JANITOR_INTERVAL` seconds.
+        """Delete expired records every `cleanup_interval` seconds.
 
         The interval is jittered so replicas sharing one database do not
         clean up at the same instant. A failed cleanup is logged and the
         next one runs on time.
         """
+        interval = self._cleanup_interval or 0.0
         while True:
-            await sleep(jittered_interval(_JANITOR_INTERVAL, _JANITOR_JITTER))
+            await sleep(jittered_interval(interval, _JANITOR_JITTER))
             try:
                 await self._sweep()
             except Exception:
