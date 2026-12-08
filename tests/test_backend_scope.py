@@ -919,7 +919,11 @@ def test_a_requirement_naming_no_scope_warns_at_the_line_that_built_it(
         component = build(_UNKNOWN)
 
     # Assert
-    assert [warning.filename for warning in caught] == [__file__]
+    ours = [w for w in caught if issubclass(w.category, Grelmicro046Warning)]
+    others = [
+        (w.category.__name__, w.filename) for w in caught if w not in ours
+    ]
+    assert [warning.filename for warning in ours] == [__file__], others
     assert cast("Any", component).requires == "clustr"
 
 
