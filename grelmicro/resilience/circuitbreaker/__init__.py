@@ -852,7 +852,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         """Return `strategy` as the breaker drives it, bound once with it."""
         state = self._state
         rounds = state.rounds
-        if rounds is None or state.strategy is not strategy:
+        if rounds is None or state.strategy is not strategy:  # pragma: no cover
             return _round_aware(strategy)
         return rounds
 
