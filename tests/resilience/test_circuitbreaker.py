@@ -17,7 +17,9 @@ import pydantic
 import pytest
 from freezegun import freeze_time
 
+import grelmicro.resilience.circuitbreaker as cb_module
 from grelmicro import Grelmicro
+from grelmicro.clock import VirtualClock
 from grelmicro.errors import EventLoopDeadlockError, OutOfContextError
 from grelmicro.resilience import CircuitBreakerComponent, Match
 from grelmicro.resilience._protocol import (
@@ -38,6 +40,7 @@ from grelmicro.resilience.circuitbreaker import memory as cb_memory_module
 from grelmicro.resilience.circuitbreaker.memory import (
     MemoryCircuitBreakerAdapter,
 )
+from tests.resilience._rounds import ROUND_SCENARIOS, Scenario, start_call
 
 
 class SentinelError(Exception):
@@ -1271,6 +1274,7 @@ class _FakeSharedBackend:
         self.bind_calls: list[dict[str, Any]] = []
         self.try_acquire_calls: list[str] = []
         self.record_outcome_calls: list[dict[str, Any]] = []
+        self.abandon_calls: list[str] = []
         self.transition_calls: list[dict[str, Any]] = []
         self.admit_result = True
         self.next_state = CircuitBreakerSnapshot(
@@ -1324,7 +1328,7 @@ class _FakeSharedStrategy(CircuitBreakerStrategy):
         return self._backend.admit_result
 
     async def abandon(self) -> None:
-        pass
+        self._backend.abandon_calls.append(self._name)
 
     async def record_outcome(
         self, *, success: bool, duration: float = 0.0
@@ -1370,6 +1374,17 @@ class TestSharedBackendIntegration:
         assert backend.bind_calls[0]["config"].half_open_capacity == cap
         assert backend.bind_calls[0]["config"].reset_timeout == timeout
         assert backend.try_acquire_calls == ["shared"]
+
+    async def test_aexit_without_outcome_abandons_the_admission(self) -> None:
+        """A call that ends with no outcome gives its admission back."""
+        backend = _FakeSharedBackend()
+        async with backend:
+            cb = CircuitBreaker("shared", backend=backend)
+            with pytest.raises(_NoOutcome):
+                async with cb:
+                    raise _NoOutcome
+        assert backend.abandon_calls == ["shared"]
+        assert backend.record_outcome_calls == []
 
     async def test_aenter_raises_when_backend_denies(self) -> None:
         """`__aenter__` raises CircuitBreakerError when admission is refused."""
@@ -1529,7 +1544,7 @@ def _with_a_round_trip(method: Any) -> Any:  # noqa: ANN401
     return wrapper
 
 
-@pytest.mark.parametrize("method", ["abandon", "try_acquire"])
+@pytest.mark.parametrize("method", ["_give_back", "_admit"])
 async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -1546,26 +1561,26 @@ async def test_a_probe_cancelled_by_a_cancel_scope_gives_its_slot_back(
                 raise RuntimeError
         await asyncio.sleep(0.02)
         strategy = cb_memory_module._MemoryConsecutiveCountStrategy
-        for name in ("abandon", "try_acquire"):
+        for name in ("_give_back", "_admit"):
             monkeypatch.setattr(
                 strategy, name, _with_a_round_trip(getattr(strategy, name))
             )
 
         with anyio.CancelScope() as scope:
-            if method == "abandon":
+            if method == "_give_back":
                 async with cb:
                     scope.cancel()
                     await asyncio.sleep(0)
             else:
-                admit = strategy.try_acquire
+                admit = strategy._admit
 
-                async def admit_then_cancel(self: object) -> bool:
+                async def admit_then_cancel(self: object) -> object:
                     admitted = await admit(self)  # ty: ignore[invalid-argument-type]
                     scope.cancel()
                     await asyncio.sleep(0)
                     return admitted
 
-                monkeypatch.setattr(strategy, "try_acquire", admit_then_cancel)
+                monkeypatch.setattr(strategy, "_admit", admit_then_cancel)
                 async with cb:
                     pytest.fail("Expected not reached")
 
@@ -1722,14 +1737,14 @@ async def test_a_timeout_ends_the_call_while_the_backend_hangs(
                 raise RuntimeError
         await asyncio.sleep(0.02)
         strategy = cb_memory_module._MemoryConsecutiveCountStrategy
-        admit = strategy.try_acquire
+        admit = strategy._admit
         released = asyncio.Event()
 
-        async def slow_admit(self: Any) -> bool:  # noqa: ANN401
+        async def slow_admit(self: Any) -> object:  # noqa: ANN401
             await released.wait()
             return await admit(self)
 
-        monkeypatch.setattr(strategy, "try_acquire", slow_admit)
+        monkeypatch.setattr(strategy, "_admit", slow_admit)
         loop = asyncio.get_running_loop()
         started = loop.time()
 
@@ -1738,7 +1753,7 @@ async def test_a_timeout_ends_the_call_while_the_backend_hangs(
                 pytest.fail("Expected not reached")
 
         assert loop.time() - started < 1
-        monkeypatch.setattr(strategy, "try_acquire", admit)
+        monkeypatch.setattr(strategy, "_admit", admit)
         released.set()
         for _ in range(10):
             await asyncio.sleep(0)
@@ -1764,8 +1779,8 @@ async def test_a_caller_cancelled_as_its_work_ends_still_undoes_it() -> None:
         caller[0].cancel()
         return True
 
-    async def undo() -> None:
-        undone.append(True)
+    async def undo(result: object) -> None:
+        undone.append(result is True)
 
     # Act
     caller.append(asyncio.create_task(_to_the_end(work(), undo)))
@@ -1791,8 +1806,8 @@ async def test_work_that_ends_false_after_its_caller_left_is_not_undone() -> (
         await release.wait()
         return False
 
-    async def undo() -> None:
-        undone.append(True)
+    async def undo(result: object) -> None:
+        undone.append(result is True)
 
     # Act
     caller.append(asyncio.create_task(_to_the_end(work(), undo)))
@@ -1877,3 +1892,82 @@ async def test_a_breaker_bound_before_refuses_an_app_without_a_backend() -> (
     async with Grelmicro():
         with pytest.raises(OutOfContextError):
             await cb.isolate()
+
+
+@pytest.mark.parametrize("scenario", ROUND_SCENARIOS)
+async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
+    clock: VirtualClock,
+    scenario: Scenario,
+) -> None:
+    """A call that ends after its circuit moved on changes no other round."""
+    reset_timeout = timedelta(seconds=30)
+
+    async def wait_out() -> None:
+        await clock.advance(reset_timeout.total_seconds())
+
+    async with MemoryCircuitBreakerAdapter() as backend:
+        await scenario(backend, reset_timeout, wait_out)
+
+
+async def test_a_thread_call_counts_only_in_the_round_that_admitted_it(
+    clock: VirtualClock,
+) -> None:
+    """A worker thread's call admitted while closed does not close the circuit."""
+    entered = threading.Event()
+    release = threading.Event()
+    async with MemoryCircuitBreakerAdapter() as backend:
+        # Arrange
+        cb = CircuitBreaker.consecutive_count(
+            "thread-rounds",
+            error_threshold=1,
+            success_threshold=1,
+            reset_timeout=30,
+            backend=backend,
+        )
+
+        def closed_call() -> None:
+            with cb.from_thread:
+                entered.set()
+                release.wait()
+
+        worker = asyncio.create_task(asyncio.to_thread(closed_call))
+        await asyncio.to_thread(entered.wait)
+        await generate_error(cb)
+        await clock.advance(30)
+        probe = await start_call(cb)
+
+        # Act
+        release.set()
+        await worker
+
+        # Assert
+        assert cb.state is CircuitBreakerState.HALF_OPEN
+        await probe.finish()
+        assert cb.state is CircuitBreakerState.CLOSED
+
+
+async def test_the_round_aware_strategy_is_bound_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls reuse the strategy bound at the first call, until a reconfigure."""
+    wrapped: list[object] = []
+    round_aware = cb_module._round_aware
+
+    def counting(strategy: CircuitBreakerStrategy) -> object:
+        wrapped.append(strategy)
+        return round_aware(strategy)
+
+    monkeypatch.setattr(cb_module, "_round_aware", counting)
+    async with MemoryCircuitBreakerAdapter() as backend:
+        cb = CircuitBreaker.consecutive_count("bound-once", backend=backend)
+        for _ in range(3):
+            async with cb:
+                pass
+        assert len(wrapped) == 1
+
+        await cb.reconfigure(
+            cb.config.model_copy(update={"error_threshold": 9})
+        )
+        async with cb:
+            pass
+        assert len(wrapped) == 2  # noqa: PLR2004

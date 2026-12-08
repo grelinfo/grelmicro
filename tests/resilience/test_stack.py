@@ -1339,11 +1339,11 @@ async def test_a_refusal_survives_a_breaker_that_fails_to_exit() -> None:
 
         strategy = breaker._bound_strategy()
 
-        async def refuse() -> None:
+        async def refuse(_admission: object) -> None:
             msg = "breaker backend down"
             raise ConnectionError(msg)
 
-        strategy.abandon = refuse  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+        strategy._give_back = refuse  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         with pytest.raises(RateLimitExceededError) as caught:
             await work()
@@ -1422,11 +1422,11 @@ async def test_a_cancellation_is_never_turned_into_a_refusal() -> None:
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_abandon() -> None:
+        async def slow_give_back(_admission: object) -> None:
             entered.set()
             await release.wait()
 
-        strategy.abandon = slow_abandon  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+        strategy._give_back = slow_give_back  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         task = asyncio.create_task(work())
         await entered.wait()
@@ -1462,14 +1462,14 @@ async def test_a_carrier_deeper_in_the_chain_is_still_detached() -> None:
         def socket_closed() -> OSError:
             return OSError("socket closed")
 
-        async def refuse() -> None:
+        async def refuse(_admission: object) -> None:
             try:
                 raise socket_closed()
             except OSError as error:
                 msg = "breaker backend down"
                 raise ConnectionError(msg) from error
 
-        strategy.abandon = refuse  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+        strategy._give_back = refuse  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         with pytest.raises(RateLimitExceededError) as caught:
             await work()

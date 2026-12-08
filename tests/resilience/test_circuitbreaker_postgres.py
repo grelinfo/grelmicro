@@ -24,6 +24,7 @@ from grelmicro.resilience.circuitbreaker.postgres import (
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
+from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -860,3 +861,20 @@ async def test_failed_setup_closes_the_owned_provider(
     # Assert
     closed.assert_awaited_once()
     assert adapter._loop is None
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+@pytest.mark.parametrize("scenario", ROUND_SCENARIOS)
+async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
+    backend: PostgresCircuitBreakerAdapter,
+    scenario: Scenario,
+) -> None:
+    """A call that ends after its circuit moved on changes no other round."""
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        # Several times the reset timeout, on the server clock.
+        await asyncio.sleep(0.5)
+
+    await scenario(backend, reset_timeout, wait_out)

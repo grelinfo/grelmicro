@@ -18,6 +18,7 @@ from grelmicro.resilience import (
     CircuitBreakerState,
     ConsecutiveCountConfig,
 )
+from grelmicro.resilience._protocol import _Admission
 from grelmicro.resilience.circuitbreaker.postgres import (
     _PostgresConsecutiveCountStrategy,
 )
@@ -184,7 +185,10 @@ def _redis_strategy(
     scripts: dict[str, AsyncMock] = {}
 
     def register(source: str) -> AsyncMock:
-        script = AsyncMock(return_value=["CLOSED", 0, 0, "0", "0"])
+        admission = source == _RedisConsecutiveCountStrategy._LUA_TRY_ACQUIRE
+        script = AsyncMock(
+            return_value=1 if admission else ["CLOSED", 0, 0, "0", "0"]
+        )
         scripts[source] = script
         return script
 
@@ -220,6 +224,7 @@ async def test_redis_circuit_breaker_passes_reset_timeout_in_whole_microseconds(
         ERROR_THRESHOLD,
         microseconds(NOT_WHOLE_MILLISECONDS),
         DAY_SECONDS,
+        _Admission.UNKNOWN,
     ]
 
 

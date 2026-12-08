@@ -28,6 +28,7 @@ from grelmicro.resilience.circuitbreaker.sqlite import (
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
+from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -1134,3 +1135,22 @@ async def test_failed_setup_leaves_a_borrowed_provider_open(
         # Assert
         async with provider.client.execute("SELECT 1;") as cursor:
             assert await cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("scenario", ROUND_SCENARIOS)
+async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
+    backend: SQLiteCircuitBreakerAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Scenario,
+) -> None:
+    """A call that ends after its circuit moved on changes no other round."""
+    reset_timeout = timedelta(seconds=30)
+    skipped = 0
+    monkeypatch.setattr(duration_module, "time_ns", lambda: time_ns() + skipped)
+
+    async def wait_out() -> None:
+        # The wall clock the stored times are stamped with jumps ahead.
+        nonlocal skipped
+        skipped += microseconds(reset_timeout) * 1_000
+
+    await scenario(backend, reset_timeout, wait_out)

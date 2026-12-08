@@ -66,6 +66,14 @@ Each construction also validates the config, creates a logger, and allocates a `
 
 The breaker watches call outcomes and moves between three normal states. After `reset_timeout`, it lets a few probe calls test whether the dependency is back.
 
+An outcome counts only in the state that admitted the call. A call that started while the circuit was closed and ends during `HALF_OPEN` is ignored:
+
+- It does not change the consecutive error and success counters.
+- It does not close or reopen the circuit, so the state gauge, the transitions metric and the log line for an opening do not move.
+- It does not free a probe slot, so the probes still running keep `half_open_capacity` full and further calls are rejected (`CircuitBreakerError`, counted as `calls` with result `rejected`).
+
+A probe that ends after the circuit has closed is ignored too, so its error no longer reopens the circuit.
+
 ```mermaid
 stateDiagram-v2
     direction LR
