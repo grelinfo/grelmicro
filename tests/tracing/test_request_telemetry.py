@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import AsyncIterator, Callable
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
 
 import anyio
 import pytest
@@ -970,6 +970,63 @@ def test_litestar_instrument_off_records_metrics_only() -> None:
     # Assert
     assert _server_spans(exporter.get_finished_spans()) == []
     assert 'http_route="/v1/items/{item_id}"' in durations
+
+
+def _nested_litestar_mounts(top: str) -> Litestar | Starlette:
+    """Return `top` mounting a Litestar app at `/api` that mounts one at `/v1`."""
+
+    @get("/items/{item_id:int}")
+    async def read_item(item_id: Annotated[int, Parameter()]) -> int:
+        return item_id
+
+    inner = Litestar([read_item])
+
+    @asgi("/v1", is_mount=True, copy_scope=False)
+    async def v1(
+        scope: LitestarScope, receive: LitestarReceive, send: LitestarSend
+    ) -> None:
+        await inner(scope, receive, send)
+
+    middle = Litestar([v1])
+    if top == "starlette":
+        return Starlette(routes=[Mount("/api", app=cast("Any", middle))])
+
+    @asgi("/api", is_mount=True, copy_scope=False)
+    async def api(
+        scope: LitestarScope, receive: LitestarReceive, send: LitestarSend
+    ) -> None:
+        await middle(scope, receive, send)
+
+    return Litestar([api])
+
+
+@pytest.mark.parametrize("top", ["starlette", "litestar"])
+def test_nested_litestar_mounts_keep_every_mount_in_span_and_metric(
+    top: str,
+) -> None:
+    """A route under `/api` then `/v1` names the span and metric with both mounts."""
+    # Arrange
+    micro = Grelmicro(uses=[_trace(), _metrics()])
+    app = _nested_litestar_mounts(top)
+    exporter = InMemorySpanExporter()
+    micro.install(app)
+    client = (
+        LitestarTestClient(app)
+        if isinstance(app, Litestar)
+        else TestClient(app)
+    )
+
+    # Act
+    with client:
+        micro.trace.provider.add_span_processor(SimpleSpanProcessor(exporter))
+        response = client.get("/api/v1/items/7")
+        durations = _request_durations(micro)
+
+    # Assert
+    assert response.status_code == HTTP_200_OK
+    [server] = _server_spans(exporter.get_finished_spans())
+    assert server.name == "GET /api/v1/items/{item_id}"
+    assert 'http_route="/api/v1/items/{item_id}"' in durations
 
 
 def test_litestar_excluded_url_records_nothing(
