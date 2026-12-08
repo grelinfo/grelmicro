@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 Entering `Metrics` binds the meters and instruments taken before it to the component's provider, so a library instrumentor that holds its meters from import time no longer stays no-op for the whole run. The binding is released on exit, so a later `get_meter()` makes a fresh proxy instead of routing to the shut-down provider. ([#1435](https://github.com/grelinfo/grelmicro/issues/1435))
+
 ## 0.45.4 - 2026-12-08
 
 ### Added

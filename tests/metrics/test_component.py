@@ -123,6 +123,46 @@ async def test_metrics_installs_provider_on_enter() -> None:
     assert hub.active() is None
 
 
+async def test_metrics_binds_meters_taken_before_enter() -> None:
+    """A meter taken before `Metrics` entered gets real instruments on enter.
+
+    The OTel API hands out no-op proxy instruments while no global provider
+    is installed, so library instrumentors that take their meters at import
+    time hold proxies. Entering `Metrics` must bind them to the component's
+    provider, or their instruments stay no-op for the whole run.
+    """
+    # Arrange
+    meter = otel_metrics.get_meter("pre-existing-lib", version="1.2.3")
+    counter = meter.create_counter("early.count", unit="1")
+
+    # Act
+    micro = Grelmicro(uses=[Metrics(exporter="none")])
+    async with micro:
+        # Assert
+        assert counter._real_instrument is not None
+
+
+async def test_meters_taken_after_exit_are_fresh_proxies() -> None:
+    """A `get_meter()` call after exit returns a fresh proxy, not the corpse.
+
+    The component's provider is shut down on exit. Handing it out again
+    through the proxy provider would log OTel's "A shutdown MeterProvider
+    can not provide a Meter" warning on every later call, so the proxy
+    binding taken on enter is released on exit.
+    """
+    # Arrange
+    micro = Grelmicro(uses=[Metrics(exporter="none")])
+
+    # Act
+    async with micro:
+        pass
+    meter = otel_metrics.get_meter("after-exit-lib")
+    counter = meter.create_counter("late.count", unit="1")
+
+    # Assert
+    assert counter._real_instrument is None
+
+
 async def test_metrics_accepts_prebuilt_config() -> None:
     """`Metrics.from_config(...)` uses the pre-built `MetricsConfig` as-is."""
     config = MetricsConfig(exporter="none", service_name="payments")

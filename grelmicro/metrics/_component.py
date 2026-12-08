@@ -405,19 +405,32 @@ class Metrics:
         # `opentelemetry.metrics.set_meter_provider()` refuses to replace an
         # already-installed provider, so `Metrics` patches the private
         # `_METER_PROVIDER` global directly. A future OTel release can rename
-        # or remove this attribute; the guard below turns that into a clear
+        # or remove these attributes; the guard below turns that into a clear
         # error rather than a silent no-op patch.
-        if not hasattr(otel_internal, "_METER_PROVIDER"):
+        if not hasattr(otel_internal, "_METER_PROVIDER") or not hasattr(
+            otel_internal, "_PROXY_METER_PROVIDER"
+        ):
             msg = (
-                "opentelemetry.metrics no longer exposes `_METER_PROVIDER`. "
-                "Metrics relies on this private global to override the "
-                "installed provider. Pin a compatible opentelemetry-api "
+                "opentelemetry.metrics no longer exposes `_METER_PROVIDER` "
+                "or `_PROXY_METER_PROVIDER`. Metrics relies on these private "
+                "globals to override the installed provider and to bind "
+                "meters created before it. Pin a compatible opentelemetry-api "
                 "release or open an issue against grelmicro."
             )
             raise MetricsError(msg)
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
+        # Meters taken while no provider was installed are no-op proxies that
+        # the public setter would bind. Calling it here would consume its
+        # run-once guard and refuse a later legitimate call, so the proxy
+        # provider is bound directly instead, and `__aexit__` unbinds it.
+        # With a provider already installed there are no unbound proxies:
+        # meters taken since went to that provider directly.
+        if self._prior_provider is None:
+            otel_internal._PROXY_METER_PROVIDER.on_set_meter_provider(  # noqa: SLF001
+                self._provider
+            )
         _hub.activate(self)
         return self
 
@@ -459,6 +472,13 @@ class Metrics:
                     )
         finally:
             _hub.deactivate(self)
+            if self._prior_provider is None:
+                # Meters taken before this component entered were bound to
+                # its provider on enter; unbind the proxy provider so a later
+                # `get_meter()` makes a fresh proxy instead of routing to
+                # this (now shut-down) provider, which warns.
+                proxy_provider = otel_internal._PROXY_METER_PROVIDER  # noqa: SLF001
+                proxy_provider._real_meter_provider = None  # noqa: SLF001
             otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
             self._entered = False
             self._resolved = None
