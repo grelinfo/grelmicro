@@ -740,6 +740,7 @@ async def test_job_postgres_list_retry_frees_its_locks_for_a_held_job(
     }
 
 
+@pytest.mark.integration
 async def test_job_postgres_list_reads_only_the_jobs_it_scanned(
     provider: PostgresProvider, table_name: str
 ) -> None:
