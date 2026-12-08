@@ -13,7 +13,9 @@ import pytest
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from grelmicro.clock import VirtualClock
 
 from grelmicro import Grelmicro
 from grelmicro._config import reconfigurable_instances, reconfigure_all
@@ -33,7 +35,11 @@ from grelmicro.idempotency import (
     IdempotencyWaitTimeoutError,
     idempotent,
 )
-from grelmicro.idempotency._idempotency import _lift_deadline
+from grelmicro.idempotency._idempotency import (
+    _RECORD_PREFIX,
+    _decode_record,
+    _lift_deadline,
+)
 from grelmicro.providers.sqlite import SQLiteProvider
 
 pytestmark = [pytest.mark.timeout(10)]
@@ -183,7 +189,9 @@ class TestFirstExecutionAndReplay:
 
         await idem.run("k:1", lambda: "first")
 
-        assert await backend.get(key=f"{_CACHE_PREFIX}:idempotency:charge:k:1")
+        assert await backend.get(
+            key=f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:k:1"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +394,7 @@ class TestFingerprint:
     ) -> None:
         """A record of 0.45.1 replays only the payload it was stored for."""
         idem = Idempotency("charge", cache=cache)
-        await idem.run("key-1", lambda: "stored")
+        await cache.set("idempotency:charge:key-1", "stored")
         await cache._get_backend().set(
             key=f"{_CACHE_PREFIX}:idempotency:charge:key-1\x1ffp",
             value=b"abc",
@@ -924,7 +932,7 @@ async def test_idempotency_run_stores_with_the_ttl_it_started_with() -> None:
     await task
 
     # Assert
-    assert backend.ttls == [timedelta(seconds=3600)]
+    assert backend.ttls == [timedelta(seconds=3600)] * 2
 
 
 async def test_idempotency_fingerprint_never_overwrites_another_keys_response(
@@ -1027,14 +1035,16 @@ class TestSerializerInference:
         # Act
         async with micro:
             replay = await idem.run("k", lambda: _Response(id=1, ok=True))
-            stored = await backend.get(
-                key=f"{_CACHE_PREFIX}:idempotency:http:k"
+            record = _decode_record(
+                await backend.get(
+                    key=f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:http:k"
+                )
             )
 
         # Assert: the given cache pickled the response, JSON was never used
         assert replay == _Response(id=1, ok=True)
-        assert stored is not None
-        assert not stored.startswith(b"{")
+        assert record is not None
+        assert not record[1].startswith(b"{")
 
     def test_serializer_class_raises_at_construction(self) -> None:
         """Test that a serializer class is refused where it is passed."""
@@ -1053,3 +1063,302 @@ async def test_lift_deadline_leaves_an_expired_deadline_alone() -> None:
     _lift_deadline(scope)
 
     assert scope.when() == when
+
+
+# ---------------------------------------------------------------------------
+# One record per key
+# ---------------------------------------------------------------------------
+
+_TTL = timedelta(seconds=3600)
+_MARGIN_0_45_3 = timedelta(seconds=1)
+
+
+class _ClockedBackend(MemoryCacheAdapter):
+    """A memory backend that runs a step once after a chosen read or write."""
+
+    after_read: Callable[[], Awaitable[None]] | None = None
+    after_write: Callable[[], Awaitable[None]] | None = None
+
+    async def get(self, *, key: str) -> bytes | None:
+        value = await super().get(key=key)
+        await self._after_read()
+        return value
+
+    async def get_many(self, *, keys: Sequence[str]) -> dict[str, bytes]:
+        found = await super().get_many(keys=keys)
+        await self._after_read()
+        return found
+
+    async def set(
+        self,
+        *,
+        key: str,
+        value: bytes,
+        ttl: timedelta,
+        tags: Sequence[str] = (),
+    ) -> None:
+        await super().set(key=key, value=value, ttl=ttl, tags=tags)
+        step, self.after_write = self.after_write, None
+        if step is not None:
+            await step()
+
+    async def _after_read(self) -> None:
+        step, self.after_read = self.after_read, None
+        if step is not None:
+            await step()
+
+
+@pytest.fixture
+def clocked(
+    clock: VirtualClock, monkeypatch: pytest.MonkeyPatch
+) -> _ClockedBackend:
+    """Provide a memory backend whose entries expire on the virtual clock."""
+    monkeypatch.setattr(
+        "grelmicro.cache.memory.monotonic_ns",
+        lambda: round(clock.monotonic() * 10**9),
+    )
+    return _ClockedBackend()
+
+
+async def _store_as_0_45_3(
+    backend: MemoryCacheAdapter,
+    key: str,
+    response: dict[str, int],
+    fingerprint: str | None,
+) -> None:
+    """Store a response of `Idempotency("charge")` the way 0.45.3 stores it."""
+    scoped = f"idempotency:charge:{key}"
+    if fingerprint is not None:
+        await backend.set(
+            key=f"{_CACHE_PREFIX}:fp\x1f{scoped}",
+            value=fingerprint.encode(),
+            ttl=_TTL + _MARGIN_0_45_3,
+        )
+    await backend.set(
+        key=f"{_CACHE_PREFIX}:{scoped}",
+        value=JsonSerializer().dumps(response),
+        ttl=_TTL,
+    )
+
+
+_MISS = object()
+
+
+async def _replay_as_0_45_3(
+    backend: MemoryCacheAdapter, key: str, fingerprint: str | None
+) -> object:
+    """Read a key of `Idempotency("charge")` the way 0.45.3 reads it."""
+    scoped = f"idempotency:charge:{key}"
+    raw = await backend.get(key=f"{_CACHE_PREFIX}:{scoped}")
+    if raw is None:
+        return _MISS
+    stored = JsonSerializer().loads(raw)
+    if fingerprint is not None:
+        saved = await backend.get(key=f"{_CACHE_PREFIX}:fp\x1f{scoped}")
+        if saved is None:
+            saved = await backend.get(key=f"{_CACHE_PREFIX}:{scoped}\x1ffp")
+        if saved is not None and saved.decode() != fingerprint:
+            raise IdempotencyConflictError(name="charge", key=key)
+    return stored
+
+
+class TestOneRecord:
+    """A response and its fingerprint are stored and read as one record."""
+
+    async def test_a_store_writes_the_record_and_the_0_45_3_pair(
+        self, clocked: _ClockedBackend
+    ) -> None:
+        """One store writes the record, and the pair 0.45.3 reads, with the started TTL."""
+        cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+
+        await idem.run("key-1", lambda: "stored", fingerprint="abc")
+
+        expiries = {key: at for key, (_, at) in clocked._data.items()}
+        assert expiries == {
+            f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1": 3600
+            * 10**9,
+            f"{_CACHE_PREFIX}:fp\x1fidempotency:charge:key-1": 3601 * 10**9,
+            f"{_CACHE_PREFIX}:idempotency:charge:key-1": 3600 * 10**9,
+        }
+
+    async def test_a_replay_never_pairs_a_response_with_a_later_fingerprint(
+        self, clock: VirtualClock, clocked: _ClockedBackend
+    ) -> None:
+        """A response expiring and replaced mid-replay gives a conflict."""
+        cache = TTLCache(ttl=3600, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("key-1", lambda: "for abc", fingerprint="abc")
+
+        async def replace() -> None:
+            await clock.advance(3602)
+            await idem.run("key-1", lambda: "for xyz", fingerprint="xyz")
+
+        clocked.after_read = replace
+
+        with pytest.raises(IdempotencyConflictError):
+            await idem.run("key-1", lambda: "again", fingerprint="xyz")
+
+    async def test_a_write_gap_never_leaves_a_response_without_its_fingerprint(
+        self, clock: VirtualClock, clocked: _ClockedBackend
+    ) -> None:
+        """A slow write never lets a response outlive its fingerprint, so the replay conflicts."""
+        cache = TTLCache(ttl=3600, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+
+        async def stall() -> None:
+            await clock.advance(2)
+
+        clocked.after_write = stall
+        await idem.run("key-1", lambda: "for abc", fingerprint="abc")
+        await clock.advance(3600 - 0.5)
+
+        with pytest.raises(IdempotencyConflictError):
+            await idem.run("key-1", lambda: "for xyz", fingerprint="xyz")
+
+    @pytest.mark.parametrize("sent", ["abc", "xyz"])
+    async def test_a_call_without_a_fingerprint_stores_none(
+        self, clock: VirtualClock, clocked: _ClockedBackend, sent: str
+    ) -> None:
+        """A response stored without a fingerprint is never checked against an older one."""
+        cache = TTLCache(ttl=3600, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("key-1", lambda: "for abc", fingerprint="abc")
+        await clock.advance(3600 + 0.5)
+        await idem.run("key-1", lambda: "unchecked")
+
+        result = await idem.run("key-1", lambda: "again", fingerprint=sent)
+
+        assert result == "unchecked"
+
+    async def test_a_record_shaped_cache_key_never_reaches_a_record(
+        self, cache: TTLCache
+    ) -> None:
+        """A cache key spelled like an idempotency record stays its own entry."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("k", lambda: "stored", fingerprint="abc")
+        for key in (
+            "idempotency:charge:k",
+            "fp\x1fidempotency:charge:k",
+            "idempotency:charge:k\x1ffp",
+        ):
+            await cache.set(key, "other")
+
+        assert await idem.run("k", lambda: "again", fingerprint="abc") == (
+            "stored"
+        )
+
+    async def test_eviction_reaches_the_record(
+        self, backend: MemoryCacheAdapter
+    ) -> None:
+        """A cache with `maxsize` evicts the record of its oldest key."""
+        cache = TTLCache(
+            ttl=3600, maxsize=1, backend=backend, serializer=JsonSerializer()
+        )
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("k1", lambda: 1, fingerprint="abc")
+        await idem.run("k2", lambda: 2, fingerprint="abc")
+
+        assert await idem.run("k1", lambda: 3, fingerprint="abc") == 3  # noqa: PLR2004
+        assert cache.cache_info().currsize == 1
+        assert not [key for key in backend._data if "k2" in key]
+
+    async def test_a_replay_counts_one_hit(self, cache: TTLCache) -> None:
+        """A first execution counts its reads as misses and a replay as one hit."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("k", lambda: 1, fingerprint="abc")
+        first = cache.cache_info()
+
+        await idem.run("k", lambda: 2, fingerprint="abc")
+
+        assert (first.hits, first.misses) == (0, 2)
+        assert (cache.cache_info().hits, cache.cache_info().misses) == (1, 2)
+
+    @pytest.mark.parametrize(
+        ("stored", "sent", "replays"),
+        [
+            ("abc", "abc", True),
+            ("abc", "xyz", False),
+            ("abc", None, True),
+            (None, "xyz", True),
+        ],
+    )
+    async def test_a_record_stored_by_0_45_3_is_read(
+        self,
+        cache: TTLCache,
+        backend: MemoryCacheAdapter,
+        stored: str | None,
+        sent: str | None,
+        replays: bool,  # noqa: FBT001
+    ) -> None:
+        """A record of 0.45.3 replays only to the payload it was stored for."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await _store_as_0_45_3(backend, "key-1", {"n": 1}, stored)
+
+        if replays:
+            result = await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
+            assert result == {"n": 1}
+        else:
+            with pytest.raises(IdempotencyConflictError):
+                await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
+
+    @pytest.mark.parametrize("sent", ["abc", None])
+    async def test_0_45_3_replays_a_response_stored_now(
+        self, cache: TTLCache, backend: MemoryCacheAdapter, sent: str | None
+    ) -> None:
+        """A replica on 0.45.3 replays a response this version stored."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
+
+        assert await _replay_as_0_45_3(backend, "key-1", sent) == {"n": 1}
+
+    async def test_0_45_3_conflicts_on_a_response_stored_now(
+        self, cache: TTLCache, backend: MemoryCacheAdapter
+    ) -> None:
+        """A replica on 0.45.3 refuses another payload for a response stored now."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
+
+        with pytest.raises(IdempotencyConflictError):
+            await _replay_as_0_45_3(backend, "key-1", "xyz")
+
+    async def test_a_record_stored_now_wins_over_one_of_0_45_3(
+        self, cache: TTLCache, backend: MemoryCacheAdapter
+    ) -> None:
+        """A key stored by both versions replays the record of this one."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
+        await _store_as_0_45_3(backend, "key-1", {"n": 2}, "xyz")
+
+        result = await idem.run("key-1", lambda: {"n": 3}, fingerprint="abc")
+
+        assert result == {"n": 1}
+
+    async def test_a_record_of_another_version_is_a_miss(
+        self, cache: TTLCache, backend: MemoryCacheAdapter
+    ) -> None:
+        """A record whose layout this version does not know runs the work."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await backend.set(
+            key=f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1",
+            value=b'\x02\x00"unknown"',
+            ttl=_TTL,
+        )
+
+        result = await idem.run("key-1", lambda: "ran", fingerprint="abc")
+
+        assert result == "ran"
+
+    async def test_a_record_stored_again_evicts_nothing(
+        self, clock: VirtualClock, clocked: _ClockedBackend
+    ) -> None:
+        """A key run again after its record expired keeps its one entry."""
+        cache = TTLCache(
+            ttl=3600, maxsize=1, backend=clocked, serializer=JsonSerializer()
+        )
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await idem.run("k", lambda: 1)
+        await clock.advance(3601)
+
+        assert await idem.run("k", lambda: 2) == 2  # noqa: PLR2004
+        assert cache.cache_info().evictions == 0
