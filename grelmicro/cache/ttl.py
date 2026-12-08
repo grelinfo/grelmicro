@@ -291,8 +291,10 @@ class TTLCache(Generic[T]):
         self._hits = 0
         self._misses = 0
         self._evictions = 0
-        # LRU tracking (OrderedDict for O(1) move_to_end / popitem)
-        self._keys: OrderedDict[str, None] = OrderedDict()
+        # LRU tracking (OrderedDict for O(1) move_to_end / popitem). Each
+        # key maps to the backend keys of the records stored for it
+        # elsewhere, evicted with it.
+        self._keys: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._keys_backend: CacheBackend | None = None
         # Per-key in-process locks for get_or_set stampede protection.
         self._stampede = AsyncStampedeGuard()
@@ -407,13 +409,28 @@ class TTLCache(Generic[T]):
         backend = self._get_backend()
         raw = await backend.get(key=_stored_key(key))
         if raw is None:
-            self._misses += 1
-            _emit.incr(
-                "grelmicro.cache.operations",
-                self._op_attrs["miss"],
-                unit="{operation}",
-            )
+            self._count_miss()
             return default
+        self._count_hit(key, backend)
+        return self._deserialize(raw)
+
+    def _count_miss(self) -> None:
+        """Count one read that found nothing."""
+        self._misses += 1
+        _emit.incr(
+            "grelmicro.cache.operations",
+            self._op_attrs["miss"],
+            unit="{operation}",
+        )
+
+    def _count_hit(
+        self, key: str, backend: CacheBackend, records: tuple[str, ...] = ()
+    ) -> None:
+        """Count one read of `key` that found a value, and promote `key`.
+
+        `records` are the backend keys of records stored for `key` away
+        from its own backend key, evicted with it.
+        """
         self._hits += 1
         _emit.incr(
             "grelmicro.cache.operations",
@@ -421,8 +438,7 @@ class TTLCache(Generic[T]):
             unit="{operation}",
         )
         if self._maxsize > 0:
-            self._promote_hit(key, backend)
-        return self._deserialize(raw)
+            self._promote_hit(key, backend, records)
 
     def _fold(self, scope: BackendScope | None) -> Fold | None:
         """Return how far `get_or_set` folds misses, kept per scope."""
@@ -556,6 +572,26 @@ class TTLCache(Generic[T]):
 
         if self._maxsize > 0:
             self._promote(key)
+
+    async def _store_records(
+        self, key: str, records: Mapping[str, tuple[bytes, timedelta]]
+    ) -> None:
+        """Store each record, a backend key to its raw bytes and TTL, as the entry of `key`.
+
+        The records are written in order. With `maxsize`, `key` is tracked
+        like a value of its own, and an eviction of `key` deletes every
+        record too.
+        """
+        backend = self._get_backend()
+        if self._maxsize > 0:
+            self._track(backend)
+            if key not in self._keys:
+                while len(self._keys) >= self._maxsize:
+                    await self._evict(backend)
+        for record, (raw, ttl) in records.items():
+            await backend.set(key=record, value=raw, ttl=ttl)
+        if self._maxsize > 0:
+            self._promote(key, tuple(records))
 
     async def get_or_set(
         self,
@@ -844,12 +880,18 @@ class TTLCache(Generic[T]):
             evictions=self._evictions,
         )
 
-    def _promote(self, key: str) -> None:
-        """Move a key to the most-recently-used position."""
-        self._keys[key] = None
+    def _promote(self, key: str, records: tuple[str, ...] = ()) -> None:
+        """Move a key to the most-recently-used position.
+
+        `records` are kept with the key. Without them, the key keeps the
+        records it had.
+        """
+        self._keys[key] = records or self._keys.get(key, ())
         self._keys.move_to_end(key)
 
-    def _promote_hit(self, key: str, backend: CacheBackend) -> None:
+    def _promote_hit(
+        self, key: str, backend: CacheBackend, records: tuple[str, ...] = ()
+    ) -> None:
         """Promote a key read from `backend`.
 
         A key this cache does not track yet starts being tracked only
@@ -857,7 +899,7 @@ class TTLCache(Generic[T]):
         """
         self._track(backend)
         if key in self._keys or len(self._keys) < self._maxsize:
-            self._promote(key)
+            self._promote(key, records)
 
     def _track(self, backend: CacheBackend) -> None:
         """Track keys on `backend`, forgetting those tracked on another one."""
@@ -869,12 +911,9 @@ class TTLCache(Generic[T]):
         """Evict the least recently used entry (first in key list)."""
         if not self._keys:  # pragma: no cover
             return
-        lru_key, _ = self._keys.popitem(last=False)
-        await backend.delete_many(
-            keys=[
-                _stored_key(lru_key),
-                f"{_stored_key(lru_key)}{_STALE_SUFFIX}",
-                f"{_stored_key(lru_key)}{_XFETCH_SUFFIX}",
-            ]
-        )
+        lru_key, records = self._keys.popitem(last=False)
+        stored = _stored_key(lru_key)
+        keys = [stored, f"{stored}{_STALE_SUFFIX}", f"{stored}{_XFETCH_SUFFIX}"]
+        keys.extend(record for record in records if record != stored)
+        await backend.delete_many(keys=keys)
         self._evictions += 1

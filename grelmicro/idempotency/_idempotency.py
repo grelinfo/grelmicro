@@ -36,7 +36,7 @@ from grelmicro.cache._stampede import (
     _has_lock_backend,
     _stampede_lock_name,
 )
-from grelmicro.cache.ttl import _CACHE_PREFIX, TTLCache
+from grelmicro.cache.ttl import _CACHE_PREFIX, TTLCache, _stored_key
 from grelmicro.coordination.lock import Lock
 from grelmicro.errors import _AMBIENT_SCOPE_NOTE, _AmbientMissError
 from grelmicro.idempotency.config import IdempotencyConfig
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
+    from grelmicro.cache._protocol import CacheBackend
     from grelmicro.cache.serializers import CacheSerializer
     from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
 
@@ -62,10 +63,17 @@ T = TypeVar("T", default=Any)
 _SENTINEL = object()
 
 _FINGERPRINT_PREFIX = "fp\x1f"
-"""What the storage key of a fingerprint record starts with, before the scoped key.
+"""What the storage key of a fingerprint record of 0.45.3 and earlier starts with.
 
-No response record starts with it. The `\x1f` separator is valid in a
-Postgres text key.
+It comes before the scoped key. `TTLCache` never stores a value under a key
+that starts with it. The `\x1f` separator is valid in a Postgres text key.
+"""
+
+_RECORD_PREFIX = f"{_FINGERPRINT_PREFIX}rec\x1f"
+"""What the storage key of a record starts with, before the scoped key.
+
+A record holds a response and its fingerprint. A scoped key starts with
+`idempotency:`, so no fingerprint record of 0.45.3 has this storage key.
 """
 
 _OLD_FINGERPRINT_SUFFIX = "\x1ffp"
@@ -74,8 +82,60 @@ _OLD_FINGERPRINT_SUFFIX = "\x1ffp"
 `TTLCache` never stores a value under a key that ends with it.
 """
 
-_FINGERPRINT_MARGIN = timedelta(seconds=1)
-"""How much longer the fingerprint is kept than the response it guards."""
+_OLD_FINGERPRINT_MARGIN = timedelta(seconds=1)
+"""How much longer 0.45.3 keeps a fingerprint than the response it guards."""
+
+_RECORD_VERSION = 1
+"""The first byte of a record, which names its layout."""
+
+
+def _record_keys(scoped: str) -> tuple[str, str, str]:
+    """Return the backend keys of the record, and of the fingerprint and response of 0.45.3."""
+    return (
+        f"{_CACHE_PREFIX}:{_RECORD_PREFIX}{scoped}",
+        f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}",
+        _stored_key(scoped),
+    )
+
+
+def _encode_record(fingerprint: str | None, response: bytes) -> bytes:
+    """Return the record of `response` and its optional `fingerprint`.
+
+    The record is the version byte, a byte that is 1 when a fingerprint
+    follows and 0 otherwise, then the fingerprint as a 4-byte big-endian
+    length and its UTF-8 bytes, then the response.
+    """
+    if fingerprint is None:
+        return bytes((_RECORD_VERSION, 0)) + response
+    encoded = fingerprint.encode()
+    return (
+        bytes((_RECORD_VERSION, 1))
+        + len(encoded).to_bytes(4, "big")
+        + encoded
+        + response
+    )
+
+
+def _decode_record(raw: bytes | None) -> tuple[str | None, bytes] | None:
+    """Return the fingerprint and the response of a record.
+
+    Returns None for no record, for a record of another version, and for
+    a record that does not decode cleanly.
+    """
+    if raw is None or raw[:1] != bytes((_RECORD_VERSION,)):
+        return None
+    flag = raw[1:2]
+    if flag == b"\x00":
+        return None, raw[2:]
+    if flag != b"\x01" or len(raw) < 6:  # noqa: PLR2004
+        return None
+    end = 6 + int.from_bytes(raw[2:6], "big")
+    if end > len(raw):
+        return None
+    try:
+        return raw[6:end].decode(), raw[end:]
+    except UnicodeDecodeError:
+        return None
 
 
 class Operation(Generic[T]):
@@ -1134,26 +1194,57 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
     async def _replay(self, key: str, fingerprint: str | None) -> Any:  # noqa: ANN401
         """Return the stored response, or the miss sentinel.
 
+        Reads the record of `key` and the response of 0.45.3 and earlier in
+        one read, and replays the record when both are there. A record that
+        does not decode is read as no record. A response of
+        0.45.3 is checked against the fingerprint stored beside it.
+
         Raises `IdempotencyConflictError` when a fingerprint is given and
         the stored fingerprint differs.
         """
         scoped = self._scoped(key)
         cache = self._get_cache()
-        stored = await cache.get(scoped, cast("T", _SENTINEL))
-        if stored is _SENTINEL:
-            return _SENTINEL
-        if fingerprint is not None:
-            backend = cache._get_backend()  # noqa: SLF001
-            saved = await backend.get(
-                key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}"
-            )
-            if saved is None:
-                saved = await backend.get(
-                    key=f"{_CACHE_PREFIX}:{scoped}{_OLD_FINGERPRINT_SUFFIX}"
-                )
-            if saved is not None and saved.decode() != fingerprint:
-                raise IdempotencyConflictError(name=self._name, key=key)
+        backend = cache._get_backend()  # noqa: SLF001
+        records = _record_keys(scoped)
+        record_key, _, response_key = records
+        found = await backend.get_many(keys=[record_key, response_key])
+        record = _decode_record(found.get(record_key))
+        if record is not None:
+            saved, raw = record
+            try:
+                stored = cache._deserialize(raw)  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                # A record that does not decode is read as no record.
+                record = None
+            else:
+                cache._count_hit(scoped, backend, records)  # noqa: SLF001
+        if record is None:
+            old = found.get(response_key)
+            if old is None:
+                cache._count_miss()  # noqa: SLF001
+                return _SENTINEL
+            cache._count_hit(scoped, backend)  # noqa: SLF001
+            stored = cache._deserialize(old)  # noqa: SLF001
+            saved = None
+            if fingerprint is not None:
+                saved = await self._old_fingerprint(backend, scoped)
+        if fingerprint is not None and saved not in (None, fingerprint):
+            raise IdempotencyConflictError(name=self._name, key=key)
         return stored
+
+    @staticmethod
+    async def _old_fingerprint(
+        backend: CacheBackend, scoped: str
+    ) -> str | None:
+        """Return the fingerprint 0.45.3 or earlier stored for `scoped`."""
+        saved = await backend.get(
+            key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}"
+        )
+        if saved is None:
+            saved = await backend.get(
+                key=f"{_CACHE_PREFIX}:{scoped}{_OLD_FINGERPRINT_SUFFIX}"
+            )
+        return None if saved is None else saved.decode()
 
     async def _persist(
         self,
@@ -1162,17 +1253,27 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         fingerprint: str | None,
         ttl: timedelta,
     ) -> None:
-        """Store the response and the optional fingerprint under `ttl`."""
+        """Store the response and the optional fingerprint as one record under `ttl`.
+
+        The fingerprint and the response are written first, as 0.45.3
+        stores them, so a replica still on 0.45.3 replays the response and
+        checks the fingerprint. That pair can be dropped in 0.46. The
+        record is written last, so it expires after the pair and a replay
+        never falls back to a response that outlived its fingerprint.
+        """
         scoped = self._scoped(key)
         cache = self._get_cache()
+        response_raw = cache._serialize(response)  # noqa: SLF001
+        record_key, fingerprint_key, response_key = _record_keys(scoped)
+        records: dict[str, tuple[bytes, timedelta]] = {}
         if fingerprint is not None:
-            # Store the guard first so a response never outlives its check.
-            await cache._get_backend().set(  # noqa: SLF001
-                key=f"{_CACHE_PREFIX}:{_FINGERPRINT_PREFIX}{scoped}",
-                value=fingerprint.encode(),
-                ttl=ttl + _FINGERPRINT_MARGIN,
+            records[fingerprint_key] = (
+                fingerprint.encode(),
+                ttl + _OLD_FINGERPRINT_MARGIN,
             )
-        await cache.set(scoped, response, ttl)
+        records[response_key] = (response_raw, ttl)
+        records[record_key] = (_encode_record(fingerprint, response_raw), ttl)
+        await cache._store_records(scoped, records)  # noqa: SLF001
 
 
 async def _produce(factory: Callable[[], object]) -> object:

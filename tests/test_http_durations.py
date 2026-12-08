@@ -208,7 +208,11 @@ async def test_idempotency_fingerprint_outlives_the_response_by_a_second(
         op.store({"status": "ok"})
 
     # Assert
-    assert sorted(backend.ttls.values()) == [ttl, ttl + timedelta(seconds=1)]
+    assert sorted(backend.ttls.values()) == [
+        ttl,
+        ttl,
+        ttl + timedelta(seconds=1),
+    ]
 
 
 # --- Response cache ---
