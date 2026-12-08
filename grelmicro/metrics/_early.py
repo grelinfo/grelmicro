@@ -14,19 +14,18 @@ from typing import Any
 from opentelemetry.metrics import (
     Meter,
     MeterProvider,
+    NoOpCounter,
     NoOpMeter,
     NoOpMeterProvider,
 )
-
-from grelmicro.metrics.errors import MetricsError
 
 _logger = logging.getLogger(__name__)
 
 _PROXY = "_PROXY_METER_PROVIDER"
 """OpenTelemetry global that hands out the proxy meters."""
 
-_BINDING = "_real_meter_provider"
-"""Proxy provider attribute that holds the provider it routes to."""
+_PIECES = ("_real_meter_provider", "_meters", "_lock")
+"""Proxy provider attributes the binding reads and writes."""
 
 
 class _IdleMeter(NoOpMeter):
@@ -128,49 +127,107 @@ class _TolerantMeterProvider(MeterProvider):
         schema_url: str | None = None,
         attributes: Any = None,  # noqa: ANN401
     ) -> Meter:
-        """Return a tolerant meter of the SDK provider."""
+        """Return a tolerant meter of the SDK provider.
+
+        A meter with no name stays a no-op, as the SDK would warn about it.
+        """
+        if not name:
+            return NoOpMeter(name, version=version, schema_url=schema_url)
         return _TolerantMeter(
             self._provider.get_meter(name, version, schema_url, attributes)
         )
 
 
-def proxy_provider(otel_internal: Any) -> Any:  # noqa: ANN401
-    """Return the OpenTelemetry proxy provider.
+_checked: dict[type, bool] = {}
+"""Whether each proxy provider type behaves as the binding relies on."""
 
-    Raises:
-        MetricsError: If OpenTelemetry no longer exposes the private names
-            the binding relies on.
+
+def _behaves_as_relied_on(proxy_type: type) -> bool:
+    """Return whether a fresh `proxy_type` keeps proxying under an idle meter.
+
+    The idle meter is falsy, so a proxy meter bound to it must still hand
+    out proxy instruments that a later binding reaches.
+    """
+    probe = proxy_type()
+    meter = probe.get_meter("grelmicro.probe")
+    probe.on_set_meter_provider(_IDLE)
+    instrument = meter.create_counter("grelmicro.probe")
+    return (
+        probe._real_meter_provider is _IDLE  # noqa: SLF001
+        and list(probe._meters) == [meter]  # noqa: SLF001
+        and callable(getattr(meter, "on_set_meter_provider", None))
+        and not isinstance(instrument, NoOpCounter)
+    )
+
+
+def proxy_provider(otel_internal: Any) -> Any | None:  # noqa: ANN401
+    """Return the OpenTelemetry proxy provider, or `None` to skip binding.
+
+    The binding relies on private OpenTelemetry names. When one is missing
+    or behaves differently, it is skipped, and `Metrics` works as if it
+    did not exist.
     """
     proxy = getattr(otel_internal, _PROXY, None)
-    for owner, name in ((otel_internal, _PROXY), (proxy, _BINDING)):
-        if not hasattr(owner, name):
-            msg = (
-                f"opentelemetry.metrics no longer exposes `{name}`. Metrics "
-                "relies on it to bind the meters taken before it started. "
-                "Pin a compatible opentelemetry-api release or open an "
-                "issue against grelmicro."
-            )
-            raise MetricsError(msg)
+    usable = (
+        proxy is not None
+        and all(hasattr(proxy, name) for name in _PIECES)
+        and callable(getattr(proxy, "on_set_meter_provider", None))
+    )
+    if usable:
+        proxy_type = type(proxy)
+        if proxy_type not in _checked:
+            try:
+                _checked[proxy_type] = _behaves_as_relied_on(proxy_type)
+            except Exception as exc:  # noqa: BLE001
+                _checked[proxy_type] = False
+                _skip(exc)
+        usable = _checked[proxy_type]
+    if not usable:
+        _skip()
+        return None
     return proxy
 
 
-def bind(proxy: Any, provider: MeterProvider) -> MeterProvider:  # noqa: ANN401
+def _skip(exc: BaseException | None = None) -> None:
+    """Log that the meters taken before `Metrics` started stay no-op."""
+    _logger.debug(
+        "Metrics skips binding the meters taken before it started: this "
+        "OpenTelemetry release differs from the one it was built against.",
+        exc_info=exc,
+    )
+
+
+def bind(proxy: Any, provider: MeterProvider) -> MeterProvider | None:  # noqa: ANN401
     """Make the meters and instruments `proxy` handed out record on `provider`.
 
-    Returns the provider that now backs `proxy`, to pass to `release`.
+    Returns the provider that now backs `proxy`, to pass to `release`, or
+    `None` when the binding failed and was undone.
     """
     bound = _TolerantMeterProvider(provider)
-    proxy.on_set_meter_provider(bound)
+    try:
+        proxy.on_set_meter_provider(bound)
+    except BaseException as exc:
+        release(proxy, bound)
+        if not isinstance(exc, Exception):
+            raise
+        _skip(exc)
+        return None
     return bound
 
 
 def release(proxy: Any, bound: MeterProvider) -> None:  # noqa: ANN401
     """Make the early meters and instruments drop measurements again.
 
-    Does nothing when `bound` no longer backs `proxy`. Meters taken after
-    the release are proxies again, so the next run binds them.
+    Does nothing when `bound` no longer backs `proxy`. The check, the
+    detach and the reset happen under the proxy lock, so a meter taken
+    meanwhile is a proxy that the next run binds.
     """
-    if getattr(proxy, _BINDING) is not bound:
-        return
-    proxy.on_set_meter_provider(_IDLE)
-    setattr(proxy, _BINDING, None)
+    with proxy._lock:  # noqa: SLF001
+        if proxy._real_meter_provider is not bound:  # noqa: SLF001
+            return
+        proxy._real_meter_provider = None  # noqa: SLF001
+        for meter in proxy._meters:  # noqa: SLF001
+            try:
+                meter.on_set_meter_provider(_IDLE)
+            except Exception as exc:  # noqa: BLE001
+                _skip(exc)

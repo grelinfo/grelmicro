@@ -428,9 +428,11 @@ class Metrics:
             proxy = _early.proxy_provider(otel_internal)
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
-        otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
         if proxy is not None:
-            self._early = (proxy, _early.bind(proxy, self._provider))
+            bound = _early.bind(proxy, self._provider)
+            if bound is not None:
+                self._early = (proxy, bound)
+        otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
         _hub.activate(self)
         return self
 
