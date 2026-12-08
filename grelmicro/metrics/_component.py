@@ -179,6 +179,7 @@ class Metrics:
         self._entered: bool = False
         self._provider: Any = None
         self._prior_provider: Any = None
+        self._early: tuple[Any, Any] | None = None
         self._prometheus_registry: Any = None
         self._meters: dict[str, Meter] = {}
 
@@ -389,6 +390,9 @@ class Metrics:
     async def __aenter__(self) -> Self:
         """Build the `MeterProvider` and install it as the global provider.
 
+        With no global provider installed before, the meters and instruments
+        a library took through the OpenTelemetry API record on this provider.
+
         When the exporter auto-disables (default `auto` exporter, no endpoint),
         this is a true no-op: no provider is built, the process-global meter
         provider is left untouched, and no instruments are emitted.
@@ -415,8 +419,19 @@ class Metrics:
                 "release or open an issue against grelmicro."
             )
             raise MetricsError(msg)
+        # With no provider installed, meters taken so far are OpenTelemetry
+        # proxies. They are bound to this provider and released on exit.
+        proxy = None
+        if otel_internal._METER_PROVIDER is None:  # noqa: SLF001
+            from grelmicro.metrics import _early  # noqa: PLC0415
+
+            proxy = _early.proxy_provider(otel_internal)
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
+        if proxy is not None:
+            bound = _early.bind(proxy, self._provider)
+            if bound is not None:
+                self._early = (proxy, bound)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
         _hub.activate(self)
         return self
@@ -433,6 +448,9 @@ class Metrics:
         A slow or broken exporter must not hang application shutdown, so the
         call runs in a daemon thread bounded by `shutdown_timeout`. On timeout
         a warning is logged and the global provider is restored regardless.
+
+        The meters and instruments a library took before enter drop their
+        measurements again, until the next `Metrics` starts.
         """
         if self._provider is None:
             # Auto-disabled on enter: nothing was installed, nothing to undo.
@@ -444,6 +462,10 @@ class Metrics:
         import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
 
         try:
+            if self._early is not None:
+                from grelmicro.metrics import _early  # noqa: PLC0415
+
+                _early.release(*self._early)
             shutdown = getattr(self._provider, "shutdown", None)
             if callable(shutdown):  # pragma: no branch
                 timeout = (
@@ -464,6 +486,7 @@ class Metrics:
             self._resolved = None
             self._provider = None
             self._prior_provider = None
+            self._early = None
             self._prometheus_registry = None
             self._meters = {}
         return None
