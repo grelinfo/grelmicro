@@ -1078,6 +1078,11 @@ class _ClockedBackend(MemoryCacheAdapter):
 
     after_read: Callable[[], Awaitable[None]] | None = None
     after_write: Callable[[], Awaitable[None]] | None = None
+    fail_on: str | None = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes: list[str] = []
 
     async def get(self, *, key: str) -> bytes | None:
         value = await super().get(key=key)
@@ -1097,6 +1102,10 @@ class _ClockedBackend(MemoryCacheAdapter):
         ttl: timedelta,
         tags: Sequence[str] = (),
     ) -> None:
+        if key == self.fail_on:
+            msg = "write failed"
+            raise RuntimeError(msg)
+        self.writes.append(key)
         await super().set(key=key, value=value, ttl=ttl, tags=tags)
         step, self.after_write = self.after_write, None
         if step is not None:
@@ -1241,8 +1250,14 @@ class TestOneRecord:
             "idempotency:charge:k",
             "fp\x1fidempotency:charge:k",
             "idempotency:charge:k\x1ffp",
+            "fp\x1frec\x1fidempotency:charge:k",
         ):
             await cache.set(key, "other")
+        await idem.run(
+            "fp\x1frec\x1fidempotency:charge:k",
+            lambda: "other",
+            fingerprint="x",
+        )
 
         assert await idem.run("k", lambda: "again", fingerprint="abc") == (
             "stored"
@@ -1362,3 +1377,73 @@ class TestOneRecord:
 
         assert await idem.run("k", lambda: 2) == 2  # noqa: PLR2004
         assert cache.cache_info().evictions == 0
+
+    async def test_the_record_is_written_after_the_0_45_3_pair(
+        self, clocked: _ClockedBackend
+    ) -> None:
+        """The fingerprint and the response of 0.45.3 are written first, the record last."""
+        cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+
+        await idem.run("key-1", lambda: "stored", fingerprint="abc")
+
+        assert clocked.writes == [
+            f"{_CACHE_PREFIX}:fp\x1fidempotency:charge:key-1",
+            f"{_CACHE_PREFIX}:idempotency:charge:key-1",
+            f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1",
+        ]
+
+    @pytest.mark.parametrize(
+        ("sent", "replays"), [("abc", True), (None, True), ("xyz", False)]
+    )
+    async def test_a_failed_record_write_reads_the_same_on_both_versions(
+        self,
+        clocked: _ClockedBackend,
+        sent: str | None,
+        replays: bool,  # noqa: FBT001
+    ) -> None:
+        """When the record write fails, 0.45.3 and this version read the same pair."""
+        cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        clocked.fail_on = (
+            f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1"
+        )
+        with pytest.raises(RuntimeError, match="write failed"):
+            await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
+
+        if replays:
+            old = await _replay_as_0_45_3(clocked, "key-1", sent)
+            new = await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
+            assert old == new == {"n": 1}
+        else:
+            with pytest.raises(IdempotencyConflictError):
+                await _replay_as_0_45_3(clocked, "key-1", sent)
+            with pytest.raises(IdempotencyConflictError):
+                await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param(b"\x01", id="no-flag"),
+            pytest.param(b'\x01\x02"x"', id="bad-flag"),
+            pytest.param(b"\x01\x01\x00\x00", id="short-length"),
+            pytest.param(b"\x01\x01\x00\x00\x00\x09abc", id="length-past-end"),
+            pytest.param(b'\x01\x01\x00\x00\x00\x02\xff\xfe"x"', id="bad-utf8"),
+            pytest.param(b'\x01\x00"x"garbage', id="trailing-garbage"),
+            pytest.param(b"\x01\x00{", id="undecodable-response"),
+        ],
+    )
+    async def test_a_damaged_record_is_a_miss(
+        self, cache: TTLCache, backend: MemoryCacheAdapter, raw: bytes
+    ) -> None:
+        """A record that does not decode cleanly runs the work."""
+        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
+        await backend.set(
+            key=f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1",
+            value=raw,
+            ttl=_TTL,
+        )
+
+        result = await idem.run("key-1", lambda: "ran", fingerprint="abc")
+
+        assert result == "ran"

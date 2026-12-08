@@ -119,14 +119,23 @@ def _encode_record(fingerprint: str | None, response: bytes) -> bytes:
 def _decode_record(raw: bytes | None) -> tuple[str | None, bytes] | None:
     """Return the fingerprint and the response of a record.
 
-    Returns None for no record and for a record of another version.
+    Returns None for no record, for a record of another version, and for
+    a record that does not decode cleanly.
     """
     if raw is None or raw[:1] != bytes((_RECORD_VERSION,)):
         return None
-    if raw[1:2] == b"\x00":
+    flag = raw[1:2]
+    if flag == b"\x00":
         return None, raw[2:]
+    if flag != b"\x01" or len(raw) < 6:  # noqa: PLR2004
+        return None
     end = 6 + int.from_bytes(raw[2:6], "big")
-    return raw[6:end].decode(), raw[end:]
+    if end > len(raw):
+        return None
+    try:
+        return raw[6:end].decode(), raw[end:]
+    except UnicodeDecodeError:
+        return None
 
 
 class Operation(Generic[T]):
@@ -1186,7 +1195,8 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         """Return the stored response, or the miss sentinel.
 
         Reads the record of `key` and the response of 0.45.3 and earlier in
-        one read, and replays the record when both are there. A response of
+        one read, and replays the record when both are there. A record that
+        does not decode is read as no record. A response of
         0.45.3 is checked against the fingerprint stored beside it.
 
         Raises `IdempotencyConflictError` when a fingerprint is given and
@@ -1201,17 +1211,23 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         record = _decode_record(found.get(record_key))
         if record is not None:
             saved, raw = record
-            cache._count_hit(scoped, backend, records)  # noqa: SLF001
-        else:
+            try:
+                stored = cache._deserialize(raw)  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                # A record that does not decode is read as no record.
+                record = None
+            else:
+                cache._count_hit(scoped, backend, records)  # noqa: SLF001
+        if record is None:
             old = found.get(response_key)
             if old is None:
                 cache._count_miss()  # noqa: SLF001
                 return _SENTINEL
             cache._count_hit(scoped, backend)  # noqa: SLF001
-            saved, raw = None, old
+            stored = cache._deserialize(old)  # noqa: SLF001
+            saved = None
             if fingerprint is not None:
                 saved = await self._old_fingerprint(backend, scoped)
-        stored = cache._deserialize(raw)  # noqa: SLF001
         if fingerprint is not None and saved not in (None, fingerprint):
             raise IdempotencyConflictError(name=self._name, key=key)
         return stored
