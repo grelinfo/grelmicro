@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.45.4 - 2026-12-08
 
 ### Added
-* ✨ On Postgres, an idempotency record can join your own transaction. `Idempotency("orders", backend=postgres.idempotency_backend())` takes your connection in `within(conn, key)` and `run_within(conn, key, factory)`, so the work and its record commit together or not at all. A duplicate waits for the first transaction on any replica, then replays or runs. ([#1344](https://github.com/grelinfo/grelmicro/issues/1344))
+* ✨ On Postgres, an idempotency record can join your own transaction. `Idempotency("orders", backend=postgres.idempotency_backend())` takes your connection in `within(conn, key)` and `run_within(conn, key, factory)`, so the work and its record commit together or not at all. A duplicate waits for the first transaction on any replica, then replays or runs. ([#1468](https://github.com/grelinfo/grelmicro/pull/1468))
+* ✨ `IdempotentRequests(postgres, key=route_scoped)` stores the record of each request in the request's own Postgres transaction, committed before the first byte of the response. The endpoint takes the connection through `TransactionConnection` on FastAPI, or `transaction_connection(request)` on Litestar and Starlette. A raise or a `5xx` rolls back, so a retry runs again. ([#1485](https://github.com/grelinfo/grelmicro/pull/1485))
+
+### Fixed
+* 🐛 `Idempotency` stores a response and its fingerprint as one record, so a replay never pairs the fingerprint of one run with the response of another. Records stored by 0.45.3 are still read, and replicas still on 0.45.3 replay what this version stored. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
+
+### Internal
+* ✅ `Idempotency` runs end to end on real Redis, Valkey, Postgres and SQLite, so the capability matrix lists it as Preview there. ([#1488](https://github.com/grelinfo/grelmicro/pull/1488))
+* ✅ A test that starts a container without the `integration` mark fails at once, and the Sentinel tests check the password without pinning the other redis-py options. ([#1489](https://github.com/grelinfo/grelmicro/pull/1489), [#1483](https://github.com/grelinfo/grelmicro/pull/1483))
+* ⬆️ The development lock takes filelock 4.3.2, which clears its security alerts. Installs of grelmicro are not affected. ([#1486](https://github.com/grelinfo/grelmicro/pull/1486))
 
 ## 0.45.3 - 2026-12-07
 
