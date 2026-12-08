@@ -97,6 +97,12 @@ async with micro:
 
 Use `counter` for values that only increase, `up_down_counter` for values that rise and fall, `gauge` for a last-known value, and `histogram` for distributions. Keep attribute keys bounded: a small fixed set like `channel` is fine, but never use unbounded values like user ids or cache keys.
 
+### Instruments from other libraries
+
+A library that takes its meters from OpenTelemetry, such as an instrumentor set up at import, records into the component's provider while the app runs, even when it took them before the app started.
+
+An instrument created during a run belongs to that run. After the app stops, it records nothing, and it does not move to the next run when the same process starts the app again, as in tests or a reload. The same holds for a meter taken during a run from a provider object a library kept from before the start. Take meters and instruments again after each start, or create them before the first one.
+
 ## Prometheus endpoint
 
 With the `prometheus` exporter, register an [`OpsServer`](http/server.md). It serves `GET /metrics` in the Prometheus exposition format on port 8080, next to the health probes, and away from the port your users reach:
