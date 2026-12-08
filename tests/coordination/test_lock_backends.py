@@ -484,6 +484,34 @@ async def test_takeover_after_expiry_bumps_fencing_token(
     assert fence2 > fence1
 
 
+async def test_same_holder_after_expiry_gets_a_new_fencing_token(
+    backend: LockBackend, expire_duration: timedelta, expire_wait: float
+) -> None:
+    """The same holder taking its expired lease again gets a greater fencing token.
+
+    A lock compares that token with the one it holds, so an extend after
+    the lease expired reports the loss even when no peer took the lease.
+    """
+    # Arrange
+    name = "test_fence_same_holder_expiry" + uuid4().hex
+    token = uuid4().hex
+
+    # Act
+    fence1 = await backend.acquire(
+        name=name, token=token, duration=expire_duration
+    )
+    await sleep(expire_wait)
+    fence2 = await backend.acquire(
+        name=name, token=token, duration=expire_duration
+    )
+    await backend.release(name=name, token=token)
+
+    # Assert
+    assert fence1 is not None
+    assert fence2 is not None
+    assert fence2 > fence1
+
+
 async def test_reacquire_after_release_keeps_climbing(
     backend: LockBackend,
 ) -> None:
