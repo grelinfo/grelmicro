@@ -196,6 +196,61 @@ async def test_the_prometheus_collector_stays_off_the_default_registry() -> (
         assert _sample(REGISTRY, "private_calls_total") is None
 
 
+async def test_an_instrument_created_before_enter_records() -> None:
+    """A library counter created before `Metrics` enters records inside it."""
+    import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
+
+    proxy = otel_internal._PROXY_METER_PROVIDER
+    counter = proxy.get_meter("early.lib").create_counter("early.calls")
+
+    micro = Grelmicro(uses=[Metrics(exporter="prometheus")])
+
+    async with micro:
+        counter.add(1)
+        registry = micro.metrics.prometheus_registry
+        assert _sample(registry, "early_calls_total") == 1
+
+    assert proxy._real_meter_provider is None
+
+
+async def test_the_proxy_returns_to_its_earlier_provider_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On exit the proxy meters point back at the provider they had."""
+    import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
+
+    proxy = otel_internal._PROXY_METER_PROVIDER
+    earlier = MeterProvider()
+    monkeypatch.setattr(proxy, "_real_meter_provider", earlier)
+
+    async with Grelmicro(uses=[Metrics(exporter="none")]) as micro:
+        assert proxy._real_meter_provider is micro.metrics.provider
+
+    assert proxy._real_meter_provider is earlier
+
+
+async def test_a_counter_created_between_lifecycles_records_into_the_next_one() -> (
+    None
+):
+    """A counter created while no `Metrics` is active records in the next one."""
+    import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
+
+    proxy = otel_internal._PROXY_METER_PROVIDER
+
+    async with Grelmicro(uses=[Metrics(exporter="prometheus")]):
+        pass
+
+    # Between lifecycles `get_meter()` goes through the proxy again, and the
+    # meters it hands out must be proxies a later `Metrics` can bind.
+    counter = proxy.get_meter("between.lib").create_counter("between.calls")
+    assert proxy._real_meter_provider is None
+
+    async with Grelmicro(uses=[Metrics(exporter="prometheus")]) as micro:
+        counter.add(1)
+        registry = micro.metrics.prometheus_registry
+        assert _sample(registry, "between_calls_total") == 1
+
+
 async def test_metrics_meter_cached_per_name() -> None:
     """`meter(name)` returns the same instance for the same scope name."""
     micro = Grelmicro(uses=[Metrics(exporter="none")])

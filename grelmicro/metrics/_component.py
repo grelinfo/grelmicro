@@ -179,6 +179,7 @@ class Metrics:
         self._entered: bool = False
         self._provider: Any = None
         self._prior_provider: Any = None
+        self._prior_proxy_target: Any = None
         self._prometheus_registry: Any = None
         self._meters: dict[str, Meter] = {}
 
@@ -392,6 +393,10 @@ class Metrics:
         When the exporter auto-disables (default `auto` exporter, no endpoint),
         this is a true no-op: no provider is built, the process-global meter
         provider is left untouched, and no instruments are emitted.
+
+        Instruments a library created before any provider was installed are
+        OpenTelemetry proxies, and they are bound to the new provider here,
+        as `set_meter_provider()` would bind them.
         """
         config = self._resolve()
         self._entered = True
@@ -418,6 +423,17 @@ class Metrics:
         self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
+        # Instruments a library created before any provider was installed are
+        # proxies, and they record only once notified of a real provider.
+        # `set_meter_provider()` would notify them; patching the global
+        # directly skips that, so the proxy is bound here and restored on
+        # exit. A future OTel release without the proxy global is skipped
+        # rather than refused, because patching `_METER_PROVIDER` alone still
+        # works there.
+        proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+        if proxy is not None:  # pragma: no branch
+            self._prior_proxy_target = proxy._real_meter_provider  # noqa: SLF001
+            proxy.on_set_meter_provider(self._provider)
         _hub.activate(self)
         return self
 
@@ -433,6 +449,10 @@ class Metrics:
         A slow or broken exporter must not hang application shutdown, so the
         call runs in a daemon thread bounded by `shutdown_timeout`. On timeout
         a warning is logged and the global provider is restored regardless.
+
+        The OpenTelemetry proxy meters are pointed back at the provider they
+        had, or unbound, so instruments created between lifecycles are
+        proxies a later `Metrics` binds.
         """
         if self._provider is None:
             # Auto-disabled on enter: nothing was installed, nothing to undo.
@@ -460,13 +480,37 @@ class Metrics:
         finally:
             _hub.deactivate(self)
             otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
+            _restore_proxy(otel_internal, self._prior_proxy_target)
             self._entered = False
             self._resolved = None
             self._provider = None
             self._prior_provider = None
+            self._prior_proxy_target = None
             self._prometheus_registry = None
             self._meters = {}
         return None
+
+
+def _restore_proxy(otel_internal: Any, target: Any) -> None:  # noqa: ANN401
+    """Point the OpenTelemetry proxy meters back at `target` (or unbind them).
+
+    With no earlier target, the proxy hands out proxy meters again, so a later
+    `Metrics` binds them. A retained meter that kept its real meter would
+    hand out the shut-down provider's instruments directly, and those are
+    never re-bound by a later `Metrics`, so every retained meter is unbound
+    as well.
+    """
+    proxy = getattr(otel_internal, "_PROXY_METER_PROVIDER", None)
+    if proxy is None:  # pragma: no cover
+        return
+    if target is not None:
+        proxy.on_set_meter_provider(target)
+        return
+    with proxy._lock:  # noqa: SLF001
+        proxy._real_meter_provider = None  # noqa: SLF001
+        for meter in proxy._meters:  # noqa: SLF001
+            with meter._lock:  # noqa: SLF001
+                meter._real_meter = None  # noqa: SLF001
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109

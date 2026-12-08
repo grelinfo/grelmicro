@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 `Metrics` binds the OpenTelemetry proxy meters while it is active, as `set_meter_provider()` would: an instrument a library created before `Metrics` entered records during the lifecycle, and one created between two lifecycles records into the next one. On exit the proxy points back at the provider it had, or is unbound, so its meters hand out proxies again. ([#1435](https://github.com/grelinfo/grelmicro/issues/1435))
+
+
 ## 0.45.4 - 2026-12-08
 
 ### Added
