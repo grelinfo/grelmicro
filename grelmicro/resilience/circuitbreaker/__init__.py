@@ -37,6 +37,10 @@ from grelmicro.errors import _AmbientMissError
 from grelmicro.metrics import _emit
 from grelmicro.resilience._match import matches_raised_type
 from grelmicro.resilience._outcome import Outcome
+from grelmicro.resilience.circuitbreaker._admission import (
+    _Admission,
+    _round_aware,
+)
 from grelmicro.resilience.errors import CircuitBreakerError
 
 _STATE_CODE = {
@@ -92,14 +96,15 @@ def _finish_in_background(task: asyncio.Task[Any]) -> None:
 
 async def _to_the_end[T](
     work: Coroutine[Any, Any, T],
-    undo: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    undo: Callable[[T], Coroutine[Any, Any, None]] | None = None,
 ) -> T:
     """Await `work`, which runs to its end even when the caller is cancelled.
 
     `work` starts at once, in a task of its own. A cancellation of the
     caller is raised at once, and `work` goes on in the background. When
-    it then returns a true value, `undo` runs in the background too.
-    Otherwise the result of `work` is returned, or its error raised.
+    it then returns a true value, `undo` runs in the background too, with
+    that value. Otherwise the result of `work` is returned, or its error
+    raised.
     """
     loop = asyncio.get_running_loop()
     task = loop.create_task(work, eager_start=True)
@@ -117,7 +122,7 @@ async def _to_the_end[T](
                     and ended.result()
                 ):
                     _finish_in_background(
-                        loop.create_task(undo(), eager_start=True)
+                        loop.create_task(undo(ended.result()), eager_start=True)
                     )
 
             if task.done():
@@ -617,9 +622,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         # `__aexit__` pops it and uses its `when` filter to classify the
         # outcome. ContextVar isolates concurrent `async with cb:`
         # calls across tasks and supports nesting in the same task.
-        self._enter_stack: ContextVar[tuple[CircuitBreakerConfig, ...]] = (
-            ContextVar(f"_cb_enter_stack_{id(self)}", default=())
-        )
+        self._enter_stack: ContextVar[
+            tuple[tuple[CircuitBreakerConfig, _Admission], ...]
+        ] = ContextVar(f"_cb_enter_stack_{id(self)}", default=())
         # Bound strategy snapshot. Rebound lazily on first use after a
         # backend change or reconfigure.
         self._state = _State(config=config, strategy=None)
@@ -851,7 +856,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             backend._loop = asyncio.get_running_loop()  # noqa: SLF001
         state = self._state
         strategy = self._bound_strategy(backend)
-        if not await _to_the_end(strategy.try_acquire(), strategy.abandon):
+        rounds = _round_aware(strategy)
+        admission = await _to_the_end(rounds._admit(), rounds._give_back)  # noqa: SLF001
+        if not admission:
             _emit.incr(
                 "grelmicro.circuit_breaker.calls",
                 self._call_attrs["rejected"],
@@ -867,7 +874,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             )
         self._active_call_count += 1
         self._touched = monotonic()
-        self._enter_stack.set((*self._enter_stack.get(), state.config))
+        self._enter_stack.set(
+            (*self._enter_stack.get(), (state.config, admission))
+        )
         return self
 
     async def __aexit__(
@@ -882,22 +891,26 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         success/error classification matches the admission decision.
         """
         stack = self._enter_stack.get()
-        config = stack[-1]
+        config, admission = stack[-1]
         self._enter_stack.set(stack[:-1])
         self._release_call()
-        strategy = self._bound_strategy()
+        rounds = _round_aware(self._bound_strategy())
         if _counts_as_success(config, exc_type, exc_value):
-            snapshot = await _to_the_end(strategy.record_outcome(success=True))
+            snapshot = await _to_the_end(
+                rounds._record(success=True, admission=admission)  # noqa: SLF001
+            )
             self._total_success_count += 1
             result = "success"
         elif isinstance(exc_value, Exception):
-            snapshot = await _to_the_end(strategy.record_outcome(success=False))
+            snapshot = await _to_the_end(
+                rounds._record(success=False, admission=admission)  # noqa: SLF001
+            )
             self._total_error_count += 1
             self._last_error = exc_value
             self._last_error_time = datetime.now(UTC)
             result = "error"
         else:
-            await _to_the_end(strategy.abandon())
+            await _to_the_end(rounds._give_back(admission))  # noqa: SLF001
             return None
         _emit.incr(
             "grelmicro.circuit_breaker.calls",
@@ -1205,7 +1218,7 @@ class _ThreadAdapter:
                 "call through `asyncio.to_thread(...)`.",
             )
         config = cb._state.config  # noqa: SLF001
-        snapshot = asyncio.run_coroutine_threadsafe(
+        admission, snapshot = asyncio.run_coroutine_threadsafe(
             _async_admit(cb, backend), loop
         ).result()
         if snapshot is not None:
@@ -1219,7 +1232,7 @@ class _ThreadAdapter:
         if stack is None:
             stack = []
             self._tls.stack = stack
-        stack.append(config)
+        stack.append((config, admission))
         return self
 
     def __exit__(
@@ -1230,7 +1243,7 @@ class _ThreadAdapter:
     ) -> bool | None:
         """Exit the breaker context from a worker thread."""
         cb = self._cb
-        config = self._tls.stack.pop()
+        config, admission = self._tls.stack.pop()
         backend = cb.backend
         loop = backend._loop  # noqa: SLF001
         if loop is None:  # pragma: no cover
@@ -1238,28 +1251,32 @@ class _ThreadAdapter:
             # against a backend closed mid-context.
             raise_backend_not_open(f"CircuitBreaker {cb.name!r}")
         asyncio.run_coroutine_threadsafe(
-            _async_handle_exit(cb, backend, config, exc_type, exc_value), loop
+            _async_handle_exit(
+                cb, backend, config, admission, exc_type, exc_value
+            ),
+            loop,
         ).result()
         return None
 
 
 async def _async_admit(
     cb: CircuitBreaker, backend: CircuitBreakerBackend
-) -> CircuitBreakerSnapshot | None:
+) -> tuple[_Admission, CircuitBreakerSnapshot | None]:
     """Try to acquire a call. Runs on the backend loop.
 
-    Returns `None` when the call is admitted, and the refusing snapshot
-    otherwise, so the worker thread can report how long the circuit still
-    has to wait out.
+    Returns the admission, with no snapshot when the call is admitted and
+    the refusing snapshot otherwise, so the worker thread can report how
+    long the circuit still has to wait out.
 
     Mutates per-replica counters from the loop thread so worker threads
     never touch breaker state directly.
     """
     strategy = cb._bound_strategy(backend)  # noqa: SLF001
-    if await strategy.try_acquire():
+    admission = await _round_aware(strategy)._admit()  # noqa: SLF001
+    if admission:
         cb._active_call_count += 1  # noqa: SLF001
         cb._touched = monotonic()  # noqa: SLF001
-        return None
+        return admission, None
     _emit.incr(
         "grelmicro.circuit_breaker.calls",
         cb._call_attrs["rejected"],  # noqa: SLF001
@@ -1267,31 +1284,32 @@ async def _async_admit(
     )
     snapshot = await strategy.get_snapshot()
     cb._apply_snapshot(snapshot)  # noqa: SLF001
-    return snapshot
+    return admission, snapshot
 
 
 async def _async_handle_exit(
     cb: CircuitBreaker,
     backend: CircuitBreakerBackend,
     config: CircuitBreakerConfig,
+    admission: _Admission,
     exc_type: type[BaseException] | None,
     exc_value: BaseException | None,
 ) -> None:
     """Async wrapper around the breaker's exit path. Runs on the backend loop."""
     cb._release_call()  # noqa: SLF001
-    strategy = cb._bound_strategy(backend)  # noqa: SLF001
+    rounds = _round_aware(cb._bound_strategy(backend))  # noqa: SLF001
     if _counts_as_success(config, exc_type, exc_value):
-        snapshot = await strategy.record_outcome(success=True)
+        snapshot = await rounds._record(success=True, admission=admission)  # noqa: SLF001
         cb._total_success_count += 1  # noqa: SLF001
         result = "success"
     elif isinstance(exc_value, Exception):
-        snapshot = await strategy.record_outcome(success=False)
+        snapshot = await rounds._record(success=False, admission=admission)  # noqa: SLF001
         cb._total_error_count += 1  # noqa: SLF001
         cb._last_error = exc_value  # noqa: SLF001
         cb._last_error_time = datetime.now(UTC)  # noqa: SLF001
         result = "error"
     else:
-        await strategy.abandon()
+        await rounds._give_back(admission)  # noqa: SLF001
         return
     _emit.incr(
         "grelmicro.circuit_breaker.calls",

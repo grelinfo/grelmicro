@@ -17,6 +17,11 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
 )
+from grelmicro.resilience.circuitbreaker._admission import (
+    _Admission,
+    _outside_its_round,
+    _RoundAwareStrategy,
+)
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -125,7 +130,7 @@ class MemoryCircuitBreakerAdapter(CircuitBreakerBackend):
         )
 
 
-class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
+class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
     """In-memory consecutive-count strategy.
 
     Mirrors the Redis Lua semantics with `monotonic` time. Each method
@@ -195,7 +200,7 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
         self._states.pop(self._name, None)
         return _DEFAULT_SNAPSHOT
 
-    async def try_acquire(self) -> bool:
+    async def _admit(self) -> _Admission:
         """Atomic admission in the loop thread.
 
         A missing entry reads as `CLOSED`, and a closed circuit admits
@@ -204,20 +209,20 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
         """
         state = self._states.get(self._name)
         if state is None:
-            return True
+            return _Admission.CLOSED
 
         circuit = state.state
         if circuit in (
             CircuitBreakerState.CLOSED,
             CircuitBreakerState.FORCED_CLOSED,
         ):
-            return True
+            return _Admission.CLOSED
         if circuit == CircuitBreakerState.FORCED_OPEN:
-            return False
+            return _Admission.REFUSED
 
         return self._admit_recovering(state)
 
-    def _admit_recovering(self, state: _BreakerState) -> bool:
+    def _admit_recovering(self, state: _BreakerState) -> _Admission:
         """Admit against a circuit that is neither closed nor forced.
 
         `try_acquire` has already answered every other state, so the
@@ -226,11 +231,11 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
         now = monotonic()
         if now >= state.expires_at:
             self._live(now)
-            return True
+            return _Admission.CLOSED
 
         if state.state == CircuitBreakerState.OPEN:
             if now < state.opened_at + state.cool_down:
-                return False
+                return _Admission.REFUSED
             state.state = CircuitBreakerState.HALF_OPEN
             state.consecutive_error_count = 0
             state.consecutive_success_count = 0
@@ -242,12 +247,14 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
         if state.half_open_admit < self._half_open_capacity:
             state.half_open_admit += 1
             state.expires_at = now + _IDLE_TTL_SECONDS
-            return True
+            return _Admission.PROBE
 
-        return False
+        return _Admission.REFUSED
 
-    async def abandon(self) -> None:
+    async def _give_back(self, admission: _Admission) -> None:
         """Give back a probe slot the call never used."""
+        if admission is _Admission.CLOSED:
+            return
         state = self._live(monotonic())
         if (
             state.state == CircuitBreakerState.HALF_OPEN
@@ -255,11 +262,8 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
         ):
             state.half_open_admit -= 1
 
-    async def record_outcome(
-        self,
-        *,
-        success: bool,
-        duration: float = 0.0,  # noqa: ARG002
+    async def _record(
+        self, *, success: bool, admission: _Admission
     ) -> CircuitBreakerSnapshot:
         """Record a call outcome and apply any state transition."""
         now = monotonic()
@@ -269,6 +273,8 @@ class _MemoryConsecutiveCountStrategy(CircuitBreakerStrategy):
             CircuitBreakerState.FORCED_OPEN,
             CircuitBreakerState.FORCED_CLOSED,
             CircuitBreakerState.OPEN,
+        ) or _outside_its_round(
+            admission, half_open=state.state == CircuitBreakerState.HALF_OPEN
         ):
             return _snapshot_of(state)
 

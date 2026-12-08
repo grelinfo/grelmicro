@@ -29,6 +29,10 @@ from grelmicro.resilience.circuitbreaker import (
     _STATE_TTL_RESET_FACTOR,
     CircuitBreakerState,
 )
+from grelmicro.resilience.circuitbreaker._admission import (
+    _Admission,
+    _RoundAwareStrategy,
+)
 
 logger = getLogger("grelmicro")
 
@@ -707,16 +711,62 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         raise NotImplementedError(msg)
 
 
-class _PostgresConsecutiveCountStrategy(CircuitBreakerStrategy):
+class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
     """Postgres consecutive-count strategy.
 
     Mirrors the Redis adapter's semantics. Each method calls a PL/pgSQL
     function that holds `pg_advisory_xact_lock` for the breaker name, so
     the read, the counter update, and any state transition apply
     atomically across replicas.
+
+    The lock lasts until the statement's transaction ends. Admission
+    reads the state back in the same statement, under that lock, to tell
+    a probe from any other call. An outcome takes the lock, reads the
+    state, and records only when the call's round is still the current
+    one, all in one statement.
     """
 
-    _SQL_TRY_ACQUIRE = "SELECT {table_name}_cb_try_acquire_v2($1, $2);"
+    _SQL_ADMIT = """
+        SELECT a.admitted, s.r_state
+            FROM (
+                SELECT {table_name}_cb_try_acquire_v2($1, $2) AS admitted,
+                    $1::text AS name
+                OFFSET 0
+            ) a
+            CROSS JOIN LATERAL {table_name}_cb_get_state_v2(a.name) s;
+    """
+    _SQL_RECORD_IN_ROUND = """
+        WITH current AS MATERIALIZED (
+            SELECT l.name, s.*
+                FROM (
+                    SELECT pg_advisory_xact_lock(
+                            hashtextextended($1, {lock_namespace})
+                        ) AS held,
+                        $1::text AS name
+                    OFFSET 0
+                ) l
+                CROSS JOIN LATERAL {table_name}_cb_get_state_v2(l.name) s
+        ), checked AS MATERIALIZED (
+            SELECT current.*,
+                ($2::int = {probe}) <> (current.r_state = 'HALF_OPEN')
+                    AS outside
+            FROM current
+        )
+        SELECT r.* FROM checked
+            CROSS JOIN LATERAL {record} r
+            WHERE NOT checked.outside
+        UNION ALL
+        SELECT checked.r_state, checked.r_cerr, checked.r_csucc,
+                checked.r_opened_at, checked.r_retry_after
+            FROM checked
+            WHERE checked.outside;
+    """
+    """Record an outcome only while the round that admitted the call lasts.
+
+    `$2` is the call's admission. The lock is taken before the state is
+    read, and the record function takes it again in the same
+    transaction, so no other call changes the state in between.
+    """
     _SQL_RECORD_ERROR = (
         "SELECT * FROM {table_name}_cb_record_error_v2($1, $2, $3::bigint);"
     )
@@ -752,9 +802,6 @@ class _PostgresConsecutiveCountStrategy(CircuitBreakerStrategy):
         self._success_threshold = config.success_threshold
         self._reset_timeout_us = microseconds(config.reset_timeout)
         self._half_open_capacity = config.half_open_capacity
-        self._try_acquire_sql = self._SQL_TRY_ACQUIRE.format(
-            table_name=table_name
-        )
         self._record_error_sql = self._SQL_RECORD_ERROR.format(
             table_name=table_name
         )
@@ -766,27 +813,60 @@ class _PostgresConsecutiveCountStrategy(CircuitBreakerStrategy):
             table_name=table_name
         )
         self._get_state_sql = self._SQL_GET_STATE.format(table_name=table_name)
+        self._admit_sql = self._SQL_ADMIT.format(table_name=table_name)
+        self._success_in_round_sql, self._error_in_round_sql = (
+            self._SQL_RECORD_IN_ROUND.format(
+                table_name=table_name,
+                lock_namespace=_CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+                probe=_Admission.PROBE.value,
+                record=record.format(table_name=table_name),
+            )
+            for record in (
+                "{table_name}_cb_record_success_v2(checked.name, $3)",
+                "{table_name}_cb_record_error_v2(checked.name, $3, $4::bigint)",
+            )
+        )
 
-    async def try_acquire(self) -> bool:
+    async def _admit(self) -> _Admission:
         """Atomic admission via a PL/pgSQL function."""
-        result = await self._pool.fetchval(
-            self._try_acquire_sql,
+        row = await self._pool.fetchrow(
+            self._admit_sql,
             self._name,
             self._half_open_capacity,
         )
-        return bool(result)
+        if not row["admitted"]:
+            return _Admission.REFUSED
+        if row["r_state"] == CircuitBreakerState.HALF_OPEN:
+            return _Admission.PROBE
+        return _Admission.CLOSED
 
-    async def abandon(self) -> None:
+    async def _give_back(self, admission: _Admission) -> None:
         """Give back a probe slot the call never used."""
+        if admission is _Admission.CLOSED:
+            return
         await self._pool.execute(self._abandon_sql, self._name)
 
-    async def record_outcome(
-        self,
-        *,
-        success: bool,
-        duration: float = 0.0,  # noqa: ARG002
+    async def _record(
+        self, *, success: bool, admission: _Admission
     ) -> CircuitBreakerSnapshot:
         """Atomic outcome record with conditional state transition."""
+        if admission is not _Admission.UNKNOWN:
+            if success:
+                row = await self._pool.fetchrow(
+                    self._success_in_round_sql,
+                    self._name,
+                    admission.value,
+                    self._success_threshold,
+                )
+            else:
+                row = await self._pool.fetchrow(
+                    self._error_in_round_sql,
+                    self._name,
+                    admission.value,
+                    self._error_threshold,
+                    self._reset_timeout_us,
+                )
+            return self._unpack(row)
         if success:
             row = await self._pool.fetchrow(
                 self._record_success_sql,

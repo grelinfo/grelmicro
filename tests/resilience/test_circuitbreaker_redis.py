@@ -20,6 +20,7 @@ from grelmicro.resilience import (
 from grelmicro.resilience.circuitbreaker.redis import RedisCircuitBreakerAdapter
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._redis_cluster import CLUSTERS, cluster_provider, unique_prefix
+from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -663,3 +664,20 @@ async def test_redis_circuit_breaker_reads_a_circuit_opened_by_the_previous_vers
     # Assert
     assert snapshot.state is CircuitBreakerState.OPEN
     assert 0 < snapshot.retry_after <= RESET_TIMEOUT.total_seconds()
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+@pytest.mark.parametrize("scenario", ROUND_SCENARIOS)
+async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
+    backend: RedisCircuitBreakerAdapter,
+    scenario: Scenario,
+) -> None:
+    """A call that ends after its circuit moved on changes no other round."""
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        # Several times the reset timeout, on the server clock.
+        await asyncio.sleep(0.5)
+
+    await scenario(backend, reset_timeout, wait_out)

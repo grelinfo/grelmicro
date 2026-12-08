@@ -18,6 +18,10 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
 )
+from grelmicro.resilience.circuitbreaker._admission import (
+    _Admission,
+    _RoundAwareStrategy,
+)
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -174,7 +178,7 @@ class RedisCircuitBreakerAdapter(CircuitBreakerBackend):
         raise NotImplementedError(msg)
 
 
-class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
+class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
     """Redis consecutive-count strategy.
 
     Stores state in a Redis hash:
@@ -192,6 +196,10 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
 
     The scripts read both times back in whole microseconds and compare
     them with the Redis server clock in whole microseconds.
+
+    Admission answers 0 when refused, 1 outside a probe round and 2 for
+    a probe. The outcome scripts take that answer as an optional fourth
+    argument and leave the hash alone once the call's round has ended.
     """
 
     _LUA_TIME = """
@@ -208,6 +216,22 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
 
         local function to_seconds(us)
             return string.format("%.6f", us / 1000000)
+        end
+
+        local function outside_its_round(admission, state)
+            -- A probe belongs to a half-open circuit, any other call to
+            -- a circuit that is not. Without an admission, it counts.
+            if admission == 2 then return state ~= "HALF_OPEN" end
+            if admission == 1 then return state == "HALF_OPEN" end
+            return false
+        end
+
+        local function counters(key, state, opened_us)
+            local stored = redis.call("HMGET", key, "cerr", "csucc")
+            return {
+                state, tonumber(stored[1]) or 0, tonumber(stored[2]) or 0,
+                to_seconds(opened_us), "0"
+            }
         end
 
         local function remaining(state, opened_us, cool_us)
@@ -278,7 +302,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
             if ho_admit < capacity then
                 redis.call("HINCRBY", key, "ho_admit", 1)
                 redis.call("EXPIRE", key, ttl)
-                return 1
+                return 2
             end
             return 0
         end
@@ -294,6 +318,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
         local threshold = tonumber(ARGV[1])
         local reset_us = tonumber(ARGV[2])
         local ttl = tonumber(ARGV[3])
+        local admission = tonumber(ARGV[4])
 
         local stored = redis.call("HMGET", key, "state", "opened_at", "cool_down")
         local state = stored[1]
@@ -306,6 +331,10 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
                 state, 0, 0, to_seconds(opened_us),
                 remaining(state, opened_us, cool_us)
             }
+        end
+
+        if outside_its_round(admission, state) then
+            return counters(key, state, opened_us)
         end
 
         local cerr = redis.call("HINCRBY", key, "cerr", 1)
@@ -343,6 +372,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
         local threshold = tonumber(ARGV[1])
         local reset_us = tonumber(ARGV[2])
         local ttl = tonumber(ARGV[3])
+        local admission = tonumber(ARGV[4])
 
         local stored = redis.call("HMGET", key, "state", "opened_at", "cool_down")
         local state = stored[1]
@@ -355,6 +385,10 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
                 state, 0, 0, to_seconds(opened_us),
                 remaining(state, opened_us, cool_us)
             }
+        end
+
+        if outside_its_round(admission, state) then
+            return counters(key, state, opened_us)
         end
 
         local csucc = redis.call("HINCRBY", key, "csucc", 1)
@@ -467,7 +501,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
         self._lua_get_state = client.register_script(self._LUA_GET_STATE)
         self._lua_abandon = client.register_script(self._LUA_ABANDON)
 
-    async def try_acquire(self) -> bool:
+    async def _admit(self) -> _Admission:
         """Atomic admission via Lua."""
         result = await self._lua_try_acquire(
             keys=[self._key],
@@ -478,17 +512,16 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
             ],
             client=self._client,
         )
-        return bool(result)
+        return _Admission(int(result))
 
-    async def abandon(self) -> None:
+    async def _give_back(self, admission: _Admission) -> None:
         """Give back a probe slot the call never used."""
+        if admission is _Admission.CLOSED:
+            return
         await self._lua_abandon(keys=[self._key], client=self._client)
 
-    async def record_outcome(
-        self,
-        *,
-        success: bool,
-        duration: float = 0.0,  # noqa: ARG002
+    async def _record(
+        self, *, success: bool, admission: _Admission
     ) -> CircuitBreakerSnapshot:
         """Atomic outcome record with conditional state transition."""
         if success:
@@ -498,6 +531,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
                     self._success_threshold,
                     self._reset_timeout_us,
                     self._ttl_seconds,
+                    admission.value,
                 ],
                 client=self._client,
             )
@@ -508,6 +542,7 @@ class _RedisConsecutiveCountStrategy(CircuitBreakerStrategy):
                     self._error_threshold,
                     self._reset_timeout_us,
                     self._ttl_seconds,
+                    admission.value,
                 ],
                 client=self._client,
             )

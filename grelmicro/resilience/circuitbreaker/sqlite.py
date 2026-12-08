@@ -34,6 +34,11 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
 )
+from grelmicro.resilience.circuitbreaker._admission import (
+    _Admission,
+    _outside_its_round,
+    _RoundAwareStrategy,
+)
 
 logger = getLogger("grelmicro")
 
@@ -361,7 +366,7 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
         raise NotImplementedError(msg)
 
 
-class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
+class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
     """SQLite consecutive-count strategy.
 
     Ports the Postgres PL/pgSQL state machine to Python. Each method
@@ -464,20 +469,20 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
             ),
         )
 
-    async def try_acquire(self) -> bool:
+    async def _admit(self) -> _Admission:
         """Atomic admission inside a write transaction."""
         async with write_transaction(self._conn, self._lock):
-            return await self._try_acquire()
+            return await self._admit_in_transaction()
 
-    async def _try_acquire(self) -> bool:
+    async def _admit_in_transaction(self) -> _Admission:
         row = await self._read()
         if row.state in (
             CircuitBreakerState.CLOSED,
             CircuitBreakerState.FORCED_CLOSED,
         ):
-            return True
+            return _Admission.CLOSED
         if row.state == CircuitBreakerState.FORCED_OPEN:
-            return False
+            return _Admission.REFUSED
         if row.state == CircuitBreakerState.OPEN:
             if clock_microseconds() >= row.opened_at_us + row.cool_down_us:
                 row.state = CircuitBreakerState.HALF_OPEN
@@ -488,40 +493,45 @@ class _SQLiteConsecutiveCountStrategy(CircuitBreakerStrategy):
                 row.ho_admit = 0
                 await self._write(row)
             else:
-                return False
+                return _Admission.REFUSED
         if (
             row.state == CircuitBreakerState.HALF_OPEN
             and row.ho_admit < self._half_open_capacity
         ):
             row.ho_admit += 1
             await self._write(row)
-            return True
-        return False
+            return _Admission.PROBE
+        return _Admission.REFUSED
 
-    async def abandon(self) -> None:
+    async def _give_back(self, admission: _Admission) -> None:
         """Give back a probe slot the call never used."""
+        if admission is _Admission.CLOSED:
+            return
         async with write_transaction(self._conn, self._lock):
             row = await self._read()
             if row.state == CircuitBreakerState.HALF_OPEN and row.ho_admit > 0:
                 row.ho_admit -= 1
                 await self._write(row)
 
-    async def record_outcome(
-        self,
-        *,
-        success: bool,
-        duration: float = 0.0,  # noqa: ARG002
+    async def _record(
+        self, *, success: bool, admission: _Admission
     ) -> CircuitBreakerSnapshot:
         """Atomic outcome record with conditional state transition."""
         async with write_transaction(self._conn, self._lock):
-            return await self._record_outcome(success=success)
+            return await self._record_in_transaction(
+                success=success, admission=admission
+            )
 
-    async def _record_outcome(self, *, success: bool) -> CircuitBreakerSnapshot:
+    async def _record_in_transaction(
+        self, *, success: bool, admission: _Admission
+    ) -> CircuitBreakerSnapshot:
         row = await self._read()
         if row.state in (
             CircuitBreakerState.FORCED_OPEN,
             CircuitBreakerState.FORCED_CLOSED,
             CircuitBreakerState.OPEN,
+        ) or _outside_its_round(
+            admission, half_open=row.state == CircuitBreakerState.HALF_OPEN
         ):
             return _snapshot_of(row)
 
