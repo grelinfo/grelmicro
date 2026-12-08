@@ -1297,6 +1297,28 @@ async def test_lock_extend_after_another_worker_held_the_lease_raises(
     assert not await first.locked()
 
 
+async def test_lock_extend_after_its_lease_expired_unclaimed_raises(
+    locks: list[Lock],
+) -> None:
+    """`extend()` raises LockNotOwnedError once the lease expired, even with no peer.
+
+    The backend grants the free name again under a new fencing token. That
+    grant is released at once, so a peer takes the lock straight after.
+    """
+    # Arrange
+    first, second = locks
+    await first.acquire()
+    await sleep(0.03)
+
+    # Act & Assert
+    with pytest.raises(LockNotOwnedError):
+        await first.extend()
+    assert not await first.locked()
+    handle = await second.acquire_nowait()
+    await second.release()
+    assert handle.fencing_token is not None
+
+
 def test_lock_not_owned_error_is_a_coordination_error_not_a_backend_error() -> (
     None
 ):

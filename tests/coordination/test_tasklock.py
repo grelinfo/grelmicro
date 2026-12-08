@@ -981,6 +981,33 @@ async def test_tasklock_extend_after_a_peer_held_the_lease_raises_lock_not_owned
     assert not await backend.locked(name=BACKEND_LOCK_NAME)
 
 
+@pytest.mark.parametrize("extend", ["extend", "_extend_held"])
+async def test_tasklock_extend_after_its_lease_expired_unclaimed_raises_lock_not_owned_error(
+    backend: LockBackend, extend: str
+) -> None:
+    """An extension raises LockNotOwnedError once the lease expired, even with no peer."""
+    # Arrange
+    task_lock = TaskLock(
+        LOCK_NAME,
+        backend=backend,
+        worker=WORKER_1,
+        min_hold_duration=timedelta(milliseconds=10),
+        lease_duration=timedelta(milliseconds=20),
+    )
+    extended = False
+
+    # Act
+    with pytest.raises(LockNotOwnedError):  # noqa: PT012
+        async with task_lock:
+            await sleep(0.05)
+            await getattr(task_lock, extend)()
+            extended = True
+
+    # Assert
+    assert not extended
+    assert not await backend.locked(name=BACKEND_LOCK_NAME)
+
+
 async def test_tasklock_extend_backend_failure_raises_lock_extend_error(
     held_task_lock: TaskLock, backend: LockBackend, mocker: MockerFixture
 ) -> None:
