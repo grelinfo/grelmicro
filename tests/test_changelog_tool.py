@@ -165,6 +165,18 @@ def test_check_refuses_a_date_out_of_range(
     assert message in capsys.readouterr().err
 
 
+def test_check_accepts_a_cut_dated_the_day_of_the_last_release(
+    changelog_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two releases on one day, the second checked days later, pass."""
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
+    changelog_file.write_text(
+        SAMPLE.replace("## Unreleased", "## 0.40.0 - 2026-08-16"),
+        encoding="utf-8",
+    )
+    assert changelog.check("0.40.0", "2026-08-18") == 0
+
+
 def test_check_refuses_an_earlier_date_once_tagged(
     changelog_file: Path,
     monkeypatch: pytest.MonkeyPatch,
