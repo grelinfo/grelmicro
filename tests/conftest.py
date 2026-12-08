@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import AsyncIterator, Generator
+from typing import Any
 
 import pytest
 import structlog
@@ -200,14 +201,14 @@ def _containers_only_in_the_integration_tier() -> Generator[None]:
 
     init = DockerContainer.__init__
 
-    def guarded(self: DockerContainer, *args: object, **kwargs: object) -> None:
+    def guarded(self: DockerContainer, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         item = _running[0]
         if item is not None and item.get_closest_marker("integration") is None:
             pytest.fail(
                 f"{item.nodeid} starts a container but is not marked "
                 "integration. Mark it `@pytest.mark.integration`."
             )
-        init(self, *args, **kwargs)  # type: ignore[arg-type]
+        init(self, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(DockerContainer, "__init__", guarded)
