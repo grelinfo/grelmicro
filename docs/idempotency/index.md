@@ -241,7 +241,7 @@ For an HTTP route, `IdempotentRequests(postgres, key=...)` does all of this for 
 
 You open the transaction and you commit it. `run_within` takes your connection first, like [`outbox.publish`](../outbox/producer.md). The first call for a key runs the factory and stores its return value. A later call replays that value without running the factory.
 
-Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates two tables, `grelmicro_idempotency` for the records and `grelmicro_idempotency_guard`, which stays empty and refuses a commit that claimed a key without storing its response. It also starts a cleanup of expired records every minute. Pass `table_name=` to `idempotency_backend()` for other names. The guard table takes that name with `_guard` added. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
+Pass the store in `uses=` and the app opens it, with the provider it was built from. Opening it creates two tables, `grelmicro_idempotency` for the records and `grelmicro_idempotency_guard`, which stays empty and refuses a commit that claimed a key without storing its response. It also starts a cleanup of expired records every minute. Pass `cleanup_interval=` to change the period in seconds, or `None` to turn the cleanup off. Pass `table_name=` to `idempotency_backend()` for other names. The guard table takes that name with `_guard` added. Outside an app, open it yourself with `async with postgres, store:`. A store that is not open raises `OutOfContextError`, and the work does not run.
 
 ### The explicit form
 

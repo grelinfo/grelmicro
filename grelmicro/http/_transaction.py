@@ -215,7 +215,7 @@ class RequestTransaction:
             conn = await self._pool.acquire(timeout=self._timeout)
         except TimeoutError:
             raise TransactionUnavailableError(
-                self._timeout, RETRY_AFTER
+                timeout=self._timeout, retry_after=RETRY_AFTER
             ) from None
         try:
             transaction = conn.transaction()

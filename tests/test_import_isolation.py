@@ -7,7 +7,6 @@ already loaded cannot hide one the import pulls in.
 from __future__ import annotations
 
 import importlib
-import importlib.abc
 import json
 import os
 import pkgutil
@@ -284,20 +283,6 @@ def test_star_import_works_without_asyncpg(module: str) -> None:
     assert imported
 
 
-class _BlockAsyncpg(importlib.abc.MetaPathFinder):
-    """Refuse every import of asyncpg, as without the postgres extra."""
-
-    def find_spec(
-        self,
-        fullname: str,
-        path: object,  # noqa: ARG002
-        target: object = None,  # noqa: ARG002
-    ) -> None:
-        if fullname.split(".", maxsplit=1)[0] == "asyncpg":
-            msg = "asyncpg is not installed"
-            raise ImportError(msg)
-
-
 @pytest.mark.parametrize(
     ("module", "name"),
     [
@@ -316,18 +301,22 @@ class _BlockAsyncpg(importlib.abc.MetaPathFinder):
     ],
 )
 def test_transaction_accessor_loads_without_asyncpg(
-    module: str, name: str, monkeypatch: pytest.MonkeyPatch
+    module: str, name: str
 ) -> None:
     """Each transaction accessor module loads, and hands out its name, without asyncpg."""
     # Arrange
-    for loaded in [m for m in sys.modules if m.split(".")[0] == "asyncpg"]:
-        monkeypatch.delitem(sys.modules, loaded)
-    monkeypatch.delitem(sys.modules, module, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [_BlockAsyncpg(), *sys.meta_path])
+    code = (
+        f"{_WITHOUT_ASYNCPG}"
+        "import importlib, json\n"
+        f"loaded_module = importlib.import_module('{module}')\n"
+        "print(json.dumps(["
+        f"getattr(loaded_module, '{name}') is not None, "
+        "'asyncpg' in sys.modules]))"
+    )
 
     # Act
-    loaded_module = importlib.import_module(module)
+    found, loaded = json.loads(_run(code))
 
     # Assert
-    assert getattr(loaded_module, name) is not None
-    assert "asyncpg" not in sys.modules
+    assert found
+    assert not loaded

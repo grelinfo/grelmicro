@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
+import anyio.lowlevel
 import pytest
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -463,6 +465,26 @@ class TestRequestTransaction:
         assert pool.conn.log[-1] == "commit"
         assert pool.released == 1
 
+    async def test_an_anyio_cancel_scope_never_cuts_the_commit(self) -> None:
+        """An anyio deadline during the commit lets it finish, then the scope exits."""
+        # Arrange
+        pool = FakePool()
+        pool.conn.commit_gate = asyncio.Event()
+        transaction = _transaction(pool)
+        await transaction.connection()
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, pool.conn.commit_gate.set)
+
+        # Act
+        with anyio.move_on_after(0.01) as scope:
+            await transaction.end(commit=True)
+            await anyio.lowlevel.checkpoint()
+
+        # Assert
+        assert scope.cancelled_caught
+        assert pool.conn.log[-1] == "commit"
+        assert pool.released == 1
+
     async def test_a_commit_failing_after_a_cancel_is_logged(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -764,7 +786,7 @@ class TestCommitPoint:
         # Arrange
         async def app(scope: Scope, receive: Receive, send: Send) -> None:
             await _respond(200, b"x" * 100, chunks=4)(scope, receive, send)
-            raise TransactionUnavailableError(1.0)
+            raise TransactionUnavailableError(timeout=1.0)
 
         pool = FakePool()
 
@@ -1627,7 +1649,7 @@ class TestRaises:
         async def app(scope: Scope, receive: Receive, send: Send) -> None:  # noqa: ARG001
             message = "group"
             raise BaseExceptionGroup(
-                message, [TransactionUnavailableError(1.0)]
+                message, [TransactionUnavailableError(timeout=1.0)]
             )
 
         # Act
@@ -1657,7 +1679,7 @@ class TestRaises:
         # Arrange
         async def app(scope: Scope, receive: Receive, send: Send) -> None:
             await _respond()(scope, receive, send)
-            raise TransactionUnavailableError(1.0)
+            raise TransactionUnavailableError(timeout=1.0)
 
         # Act / Assert
         with pytest.raises(TransactionUnavailableError):

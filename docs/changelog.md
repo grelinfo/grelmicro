@@ -5,15 +5,17 @@
 ### Added
 * ✨ On Postgres, an idempotency record can join your own transaction. `Idempotency("orders", backend=postgres.idempotency_backend())` takes your connection in `within(conn, key)` and `run_within(conn, key, factory)`, so the work and its record commit together or not at all. A duplicate waits for the first transaction on any replica, then replays or runs. ([#1468](https://github.com/grelinfo/grelmicro/pull/1468))
 * ✨ `IdempotentRequests(postgres, key=route_scoped)` stores the record of each request in the request's own Postgres transaction, committed before the first byte of the response. The endpoint takes the connection through `TransactionConnection` on FastAPI, or `transaction_connection(request)` on Litestar and Starlette. A raise or a `5xx` rolls back, so a retry runs again. ([#1485](https://github.com/grelinfo/grelmicro/pull/1485))
+* ✨ `IdempotentRequests` and `IdempotencyMiddleware` take `max_response_size`, the largest response held for storage, apart from the request body cap `max_body_size` it defaults to. A larger response is sent and not stored, or rolls back with a Postgres source. ([#1485](https://github.com/grelinfo/grelmicro/pull/1485))
+* ✨ `postgres.idempotency_backend(cleanup_interval=...)` sets the seconds between two cleanups of expired records, one minute by default, and `None` turns the cleanup off. ([#1492](https://github.com/grelinfo/grelmicro/pull/1492))
 
 ### Changed
+* 📝 `Idempotency` is Preview on Redis, Valkey, Postgres and SQLite in the capability matrix, as it now runs end to end on each of them in CI. ([#1488](https://github.com/grelinfo/grelmicro/pull/1488))
 * ♻️ An `Idempotency` record lives under its own cache key, so deleting the response key yourself through a cache you share with it no longer forgets the replay. Until 0.46, each call also writes the two entries 0.45.3 reads, so the stored size per key doubles. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
 
 ### Fixed
 * 🐛 `Idempotency` stores a response and its fingerprint as one record, so a replay never pairs the fingerprint of one run with the response of another. Records stored by 0.45.3 are still read, and replicas still on 0.45.3 replay what this version stored. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
 
 ### Internal
-* ✅ `Idempotency` runs end to end on real Redis, Valkey, Postgres and SQLite, so the capability matrix lists it as Preview there. ([#1488](https://github.com/grelinfo/grelmicro/pull/1488))
 * ✅ A test that starts a container without the `integration` mark fails at once, and the Sentinel tests check the password without pinning the other redis-py options. ([#1489](https://github.com/grelinfo/grelmicro/pull/1489), [#1483](https://github.com/grelinfo/grelmicro/pull/1483))
 * ⬆️ The development lock takes filelock 4.3.2, which clears its security alerts. Installs of grelmicro are not affected. ([#1486](https://github.com/grelinfo/grelmicro/pull/1486))
 
