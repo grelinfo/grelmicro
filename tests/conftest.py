@@ -177,3 +177,38 @@ def _reset_ignored_env_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     _environment._reported_unknown.clear()
     _environment._undeclared_queued.clear()
     monkeypatch.setattr(_config, "_logging_configured", False)
+
+
+_running: list[pytest.Item | None] = [None]
+"""The test being set up or run, read by the container guard."""
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Note the test about to run, before any of its fixtures start."""
+    _running[0] = item
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _containers_only_in_the_integration_tier() -> Generator[None]:
+    """Fail a test that starts a container without the `integration` mark.
+
+    Such a test errors in the unit tier wherever Docker is missing, far from
+    its cause. The check runs when the container is built, so it also covers a
+    container a module or session fixture starts for its first test.
+    """
+    from testcontainers.core.container import DockerContainer  # noqa: PLC0415
+
+    init = DockerContainer.__init__
+
+    def guarded(self: DockerContainer, *args: object, **kwargs: object) -> None:
+        item = _running[0]
+        if item is not None and item.get_closest_marker("integration") is None:
+            pytest.fail(
+                f"{item.nodeid} starts a container but is not marked "
+                "integration. Mark it `@pytest.mark.integration`."
+            )
+        init(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(DockerContainer, "__init__", guarded)
+        yield
