@@ -6,6 +6,9 @@
 * ✨ On Postgres, an idempotency record can join your own transaction. `Idempotency("orders", backend=postgres.idempotency_backend())` takes your connection in `within(conn, key)` and `run_within(conn, key, factory)`, so the work and its record commit together or not at all. A duplicate waits for the first transaction on any replica, then replays or runs. ([#1468](https://github.com/grelinfo/grelmicro/pull/1468))
 * ✨ `IdempotentRequests(postgres, key=route_scoped)` stores the record of each request in the request's own Postgres transaction, committed before the first byte of the response. The endpoint takes the connection through `TransactionConnection` on FastAPI, or `transaction_connection(request)` on Litestar and Starlette. A raise or a `5xx` rolls back, so a retry runs again. ([#1485](https://github.com/grelinfo/grelmicro/pull/1485))
 
+### Changed
+* ♻️ An `Idempotency` record lives under its own cache key, so deleting the response key yourself through a cache you share with it no longer forgets the replay. Until 0.46, each call also writes the two entries 0.45.3 reads, so the stored size per key doubles. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
+
 ### Fixed
 * 🐛 `Idempotency` stores a response and its fingerprint as one record, so a replay never pairs the fingerprint of one run with the response of another. Records stored by 0.45.3 are still read, and replicas still on 0.45.3 replay what this version stored. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
 
