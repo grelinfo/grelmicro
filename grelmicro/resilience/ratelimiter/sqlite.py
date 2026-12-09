@@ -360,9 +360,12 @@ class _SQLiteGCRA(RateLimiterStrategy):
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (GCRA)."""
         full_key = f"{self._key_prefix}{key}"
-        seconds = time()
-        now = _gcra.to_microseconds(seconds)
         async with write_transaction(self._conn, self._lock):
+            # Read the clock inside the lock, like the token bucket does: a
+            # waiter must not decide, or store an arrival time, on a reading
+            # taken before it waited for the lock.
+            seconds = time()
+            now = _gcra.to_microseconds(seconds)
             async with self._conn.execute(
                 self._select_sql, (full_key,)
             ) as cursor:

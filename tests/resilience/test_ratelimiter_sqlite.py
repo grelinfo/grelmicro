@@ -262,3 +262,54 @@ async def test_failed_setup_leaves_a_borrowed_provider_open(
         # Assert
         async with provider.client.execute("SELECT 1;") as cursor:
             assert await cursor.fetchone() == (1,)
+
+
+async def test_gcra_acquire_reads_the_clock_inside_the_write_lock(
+    adapter: SQLiteRateLimiterAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A GCRA acquire that waits on the write lock decides on the clock inside it.
+
+    Reading the clock before taking the lock lets a waiter decide on a stale
+    time and store an earlier theoretical arrival time, so later callers are
+    over-admitted — the sliding-window half of the clock-under-lock defects.
+    """
+    # Arrange: a window of 2s at 10 requests, so one request costs 0.2s.
+    strategy = adapter.bind(SlidingWindowConfig(limit=10, window=2))
+    lock = adapter.provider.connection_lock
+
+    class FakeClock:
+        """Wall clock the test advances by hand."""
+
+        now = 1000.0
+
+        def __call__(self) -> float:
+            return FakeClock.now
+
+    monkeypatch.setattr(
+        "grelmicro.resilience.ratelimiter.sqlite.time", FakeClock()
+    )
+
+    # Spend the whole burst: the stored arrival time is now + 2s.
+    first = await strategy.acquire(key="stale", cost=10)
+    assert first.allowed is True
+    assert first.remaining == 0
+
+    # A waiter starts while the write lock is held by someone else.
+    await lock.acquire()
+    FakeClock.now = 1001.0  # the burst is still spent at this time
+    waiting = asyncio.create_task(strategy.acquire(key="stale", cost=1))
+    await asyncio.sleep(0.01)  # the waiter runs up to the lock
+
+    # While it waits, the window refills completely.
+    FakeClock.now = 1003.0
+    lock.release()
+    admitted = await waiting
+
+    # Assert: the waiter decided on the clock inside the lock, so right
+    # after it a full-burst acquire is denied. A stale reading taken before
+    # the lock would have stored an earlier arrival time and allowed it.
+    assert admitted.allowed is True
+    assert admitted.remaining == 9  # noqa: PLR2004
+    burst = await strategy.acquire(key="stale", cost=10)
+    assert burst.allowed is False
