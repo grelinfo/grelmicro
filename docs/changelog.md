@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.45.5 - 2026-12-09
 
 ### Changed
 * ♻️ Calling a provider method or `Coordination` attribute renamed in 0.42, such as `lock()`, raises an `AttributeError` that names the new name and links the migration guide. ([#1509](https://github.com/grelinfo/grelmicro/pull/1509))
