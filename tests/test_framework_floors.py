@@ -85,8 +85,9 @@ def test_fastapi_integration_refuses_an_older_starlette() -> None:
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module starlette 1.3.1 is older than 1.7.0, "
-        "try running 'pip install \"grelmicro[fastapi]\"'"
+        "DependencyVersionError Module starlette 1.3.1 is older than 1.7.0. "
+        "Add the fastapi extra to your app's dependencies, "
+        'for example "grelmicro[fastapi]", and reinstall.'
     )
 
 
@@ -99,8 +100,9 @@ def test_fastapi_integration_refuses_an_older_fastapi() -> None:
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1, "
-        "try running 'pip install \"grelmicro[fastapi]\"'"
+        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1. "
+        "Add the fastapi extra to your app's dependencies, "
+        'for example "grelmicro[fastapi]", and reinstall.'
     )
 
 
@@ -117,8 +119,9 @@ def test_fastapi_integration_refuses_an_older_fastapi_before_other_imports() -> 
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1, "
-        "try running 'pip install \"grelmicro[fastapi]\"'"
+        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1. "
+        "Add the fastapi extra to your app's dependencies, "
+        'for example "grelmicro[fastapi]", and reinstall.'
     )
 
 
@@ -226,8 +229,9 @@ def test_starlette_imports_refuse_an_older_starlette(module: str) -> None:
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module starlette 1.3.1 is older than 1.7.0, "
-        "try running 'pip install \"grelmicro[starlette]\"'"
+        "DependencyVersionError Module starlette 1.3.1 is older than 1.7.0. "
+        "Add the starlette extra to your app's dependencies, "
+        'for example "grelmicro[starlette]", and reinstall.'
     )
 
 
@@ -260,8 +264,9 @@ def test_require_refuses_older_and_floor_prereleases(version: str) -> None:
 
     # Assert
     assert str(caught.value) == (
-        f"Module starlette {version} is older than 1.7.0, "
-        "try running 'pip install \"grelmicro[starlette]\"'"
+        f"Module starlette {version} is older than 1.7.0. "
+        "Add the starlette extra to your app's dependencies, "
+        'for example "grelmicro[starlette]", and reinstall.'
     )
 
 
@@ -292,8 +297,9 @@ def test_require_refuses_a_version_without_a_number() -> None:
 
     # Assert
     assert str(caught.value) == (
-        "Could not read the version of module starlette, "
-        "try running 'pip install \"grelmicro[starlette]\"'"
+        "Could not read the version of module starlette. "
+        "Add the starlette extra to your app's dependencies, "
+        'for example "grelmicro[starlette]", and reinstall.'
     )
 
 
@@ -305,8 +311,9 @@ def test_require_refuses_a_module_with_no_version_at_all() -> None:
 
     # Assert
     assert str(caught.value) == (
-        "Could not read the version of module nowhere, "
-        "try running 'pip install \"grelmicro[starlette]\"'"
+        "Could not read the version of module nowhere. "
+        "Add the starlette extra to your app's dependencies, "
+        'for example "grelmicro[starlette]", and reinstall.'
     )
 
 

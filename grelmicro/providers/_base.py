@@ -35,6 +35,51 @@ PATTERNS: Final = (
 )
 """Every pattern a `Provider` builds a backend for, with `<pattern>_backend()`."""
 
+REMOVED_IN_0_42: Final = frozenset(
+    {
+        "lock",
+        "readwritelock",
+        "leaderelection",
+        "schedule",
+        "cache",
+        "outbox",
+        "ratelimiter",
+        "circuitbreaker",
+    }
+)
+"""Every `Provider` method 0.42 renamed to `<pattern>_backend()`."""
+
+BACKEND_NAMES_URL: Final = (
+    "https://grelmicro.grel.info/migration/#0-42-backend-names"
+)
+"""Migration guide section on the names 0.42 gave to backends."""
+
+
+def renamed_in_0_42(obj: object, name: str, renamed: str) -> AttributeError:
+    """Return the `AttributeError` for a name 0.42 renamed.
+
+    The message names the replacement and links the migration guide. `name`
+    and `obj` are set as on the `AttributeError` Python raises itself.
+    """
+    msg = (
+        f"'{type(obj).__name__}' object has no attribute '{name}'. "
+        f"0.42 renamed it {renamed}. See {BACKEND_NAMES_URL}"
+    )
+    return AttributeError(msg, name=name, obj=obj)
+
+
+def missing_attribute(parent: object, obj: object, name: str) -> object:
+    """Look `name` up past a `__getattr__`, raising what Python raises.
+
+    `parent` is `super()` from that `__getattr__`. A `__getattr__` later in
+    the MRO answers. Without one, the plain lookup runs again and raises its
+    own `AttributeError`, so a property that raised one keeps its message.
+    """
+    fallback = getattr(parent, "__getattr__", None)
+    if fallback is not None:
+        return fallback(name)
+    return object.__getattribute__(obj, name)
+
 
 class Provider(AbstractAsyncContextManager["Provider"]):
     """Base class for vendor connection providers.
@@ -80,6 +125,23 @@ class Provider(AbstractAsyncContextManager["Provider"]):
                     f"provider.{factory}()."
                 )
                 raise TypeError(msg)
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> object:
+            """Name the `_backend()` method behind a method 0.42 removed.
+
+            Runs only when the normal lookup misses. Reading or calling
+            `lock`, `cache` or another removed name raises an
+            `AttributeError` naming `lock_backend()` or its match. Any other
+            missing name raises the plain `AttributeError`.
+
+            Raises:
+                AttributeError: Unless a later `__getattr__` answers.
+            """
+            if name in REMOVED_IN_0_42:
+                raise renamed_in_0_42(self, name, f"{name}_backend()")
+            return missing_attribute(super(), self, name)
 
     _skips: int = 0
     """How many open apps `micro.fake()` left this Provider closed in.

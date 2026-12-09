@@ -1,6 +1,7 @@
 # Starlette
 
 - **Start here**: [Frameworks](../frameworks.md)
+- **Install**: the `starlette` extra is required. Combine it with your other extras, for example `"grelmicro[redis,starlette]"`. See [Installation](../installation.md#optional-extras).
 - **The errors**: [Error Responses](../http/errors.md)
 
 Everything here is pure ASGI, so it works on a plain Starlette app and on

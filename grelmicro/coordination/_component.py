@@ -39,7 +39,11 @@ from grelmicro.coordination.leaderelection import LeaderElection
 from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.readwritelock import ReadWriteLock
 from grelmicro.coordination.tasklock import TaskLock
-from grelmicro.providers._base import Provider
+from grelmicro.providers._base import (
+    Provider,
+    missing_attribute,
+    renamed_in_0_42,
+)
 from grelmicro.types import BackendScope
 
 if TYPE_CHECKING:
@@ -92,6 +96,13 @@ itself, the app's Provider discovery, and the backend scope check. The
 wrapping of a bare backend into its Component names the same backends by
 import string, in the same order, in `grelmicro._backend_kinds`.
 """
+
+
+_RENAMED_IN_0_42: Final = {
+    "rwlock_backend": "readwritelock_backend",
+    "election_backend": "leaderelection_backend",
+}
+"""Every `Coordination` property 0.42 renamed, with its new name."""
 
 
 def _slot_serving(backend: object) -> CoordinationBackend:
@@ -367,6 +378,24 @@ class Coordination:
             except NotImplementedError:
                 backend = None
             setattr(self, f"_{slot.keyword}_backend", backend)
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> object:
+            """Name the property behind a backend property 0.42 renamed.
+
+            Runs only when the normal lookup misses. Reading `rwlock_backend`
+            or `election_backend` raises an `AttributeError` naming
+            `readwritelock_backend` or `leaderelection_backend`. Any other
+            missing name raises the plain `AttributeError`.
+
+            Raises:
+                AttributeError: Unless a later `__getattr__` answers.
+            """
+            renamed = _RENAMED_IN_0_42.get(name)
+            if renamed is not None:
+                raise renamed_in_0_42(self, name, renamed)
+            return missing_attribute(super(), self, name)
 
     @property
     def name(self) -> str:
