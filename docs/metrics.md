@@ -99,9 +99,15 @@ Use `counter` for values that only increase, `up_down_counter` for values that r
 
 ### Instruments from other libraries
 
-A library that takes its meters from OpenTelemetry, such as an instrumentor set up at import, records into the component's provider while the app runs, even when it took them before the app started.
+A library that takes its meters from OpenTelemetry, such as an instrumentor set up at import, records into the component's provider while the app runs. When the same process starts the app again, as in tests or a reload, its instruments record in the new run. Between two runs they record nothing.
 
-An instrument created during a run belongs to that run. After the app stops, it records nothing, and it does not move to the next run when the same process starts the app again, as in tests or a reload. The same holds for a meter taken during a run from a provider object a library kept from before the start. Take meters and instruments again after each start, or create them before the first one.
+This holds for a meter taken before the first start, and for one taken at any time from a provider object that a library kept from before the start. A meter taken during a run through `metrics.get_meter()` still belongs to that run and records nothing after it. Take it again after each start, or before the first one.
+
+The counters, histograms and gauges that `micro.metrics` hands out record in the next run too, so one kept across a restart keeps working. An observable instrument made on `micro.metrics.meter()` belongs to its run.
+
+An observable instrument that a library made lives as long as the process, and every later run calls its callbacks. In a test suite, call `forget_observables()` after each test, as [Testing](testing.md#forget-observable-instruments) shows.
+
+`Metrics` warns with `Grelmicro047Warning` when you installed a meter provider of your own before the app starts. [Migration](migration.md#0-46-meter-provider) says what changes in 0.47.0.
 
 ## Prometheus endpoint
 

@@ -19,6 +19,9 @@ async with micro:
 assert log.count("acquire", name="user:u1") == 1
 ```
 
+`forget_observables()` drops the observable instruments a library created
+through OpenTelemetry, so a test's callbacks never run in the next test.
+
 `FakeVerifier` stands in for a `JWTVerifier`: each token is a name for the
 claims it carries, built with `fake_claims`, so no key is generated and no
 token is signed.
@@ -37,6 +40,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import sys
 from dataclasses import dataclass, field
 from time import time
 from typing import TYPE_CHECKING, Annotated, Any
@@ -59,6 +63,7 @@ __all__ = [
     "CallLog",
     "FakeVerifier",
     "fake_claims",
+    "forget_observables",
     "record",
 ]
 
@@ -191,6 +196,20 @@ def _wrap(
         return await method(*args, **kwargs)
 
     return wrapper
+
+
+def forget_observables() -> None:
+    """Drop the observable instruments that libraries created.
+
+    An observable instrument a library takes through the OpenTelemetry API
+    lives for the whole process, and every later `Metrics` run calls its
+    callbacks. Call this after a test stops its app, so the next test starts
+    with none. An instrument a library created before the first start is
+    bound again by the next start. grelmicro's own metrics are not affected.
+    """
+    proxy = sys.modules.get("grelmicro.metrics._proxy")
+    if proxy is not None:
+        proxy.PROVIDER.forget_observables()
 
 
 def fake_claims(

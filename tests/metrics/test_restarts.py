@@ -1,0 +1,321 @@
+"""Meters taken at any time record across `Metrics` restarts.
+
+Each case takes four meters: one before start (early), one during run 1 from
+a provider object kept from before start (cached), one during run 1 through
+the global (during), and grelmicro's own (own). Then it starts again.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import sys
+import warnings
+from typing import TYPE_CHECKING, Any
+
+import opentelemetry.metrics._internal as otel_internal
+import pytest
+from opentelemetry import metrics as otel_metrics
+from opentelemetry.metrics import Observation
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+from grelmicro import Grelmicro, Grelmicro047Warning
+from grelmicro._deprecation import (
+    METER_PROVIDER_AFTER_START,
+    METER_PROVIDER_LEFT_IN_PLACE,
+)
+from grelmicro.metrics import Metrics
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from opentelemetry.metrics import CallbackOptions
+
+    from grelmicro.metrics._proxy import PermanentMeterProvider
+    from tests.metrics.conftest import MetricsHarness
+
+
+@pytest.fixture
+def proxy(monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: ANN401
+    """Give the test a fresh OpenTelemetry proxy and no global provider."""
+    fresh = otel_internal._ProxyMeterProvider()
+    monkeypatch.setattr(otel_internal, "_PROXY_METER_PROVIDER", fresh)
+    monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)
+    return fresh
+
+
+def _app(**kwargs: Any) -> Grelmicro:  # noqa: ANN401
+    """Return an app whose metrics read back through Prometheus."""
+    return Grelmicro(uses=[Metrics(exporter="prometheus")], **kwargs)
+
+
+def _sample(micro: Grelmicro, name: str) -> float | None:
+    """Return the first Prometheus sample named `name`, whatever its labels."""
+    registry = micro.metrics.prometheus_registry
+    assert registry is not None
+    for family in registry.collect():
+        for sample in family.samples:
+            if sample.name == name:
+                return sample.value
+    return None
+
+
+def _user_values(reader: InMemoryMetricReader) -> dict[str, float]:
+    """Return the value of each metric the user's provider recorded."""
+    data = reader.get_metrics_data()
+    if data is None:
+        return {}
+    values: dict[str, float] = {}
+    for resource in data.resource_metrics:
+        for scope in resource.scope_metrics:
+            for metric in scope.metrics:
+                point: Any = metric.data.data_points[0]
+                values[metric.name] = point.value
+    return values
+
+
+def _install(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> InMemoryMetricReader:
+    """Install a provider of the user, as `set_meter_provider()` does."""
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(otel_internal, "_METER_PROVIDER", provider)
+    proxy.on_set_meter_provider(provider)
+    return reader
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
+    """Early, cached and own meters record in each run, quietly."""
+    early = otel_metrics.get_meter("early.lib").create_counter("early.calls")
+    cached_provider = otel_metrics.get_meter_provider()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with _app() as micro:
+            cached = cached_provider.get_meter("cached.lib").create_counter(
+                "cached.calls"
+            )
+            during = otel_metrics.get_meter("during.lib").create_counter(
+                "during.calls"
+            )
+            own = micro.metrics.counter("own.calls")
+            for instrument in (early, cached, during, own):
+                instrument.add(1)
+            assert _sample(micro, "early_calls_total") == 1
+            assert _sample(micro, "cached_calls_total") == 1
+            assert _sample(micro, "during_calls_total") == 1
+            assert _sample(micro, "own_calls_total") == 1
+
+        with caplog.at_level(logging.DEBUG, logger="opentelemetry"):
+            cached_provider.get_meter("after.lib").create_counter("a").add(1)
+        async with _app() as micro:
+            for instrument in (early, cached, during, own):
+                instrument.add(2)
+            assert _sample(micro, "early_calls_total") == 2  # noqa: PLR2004
+            assert _sample(micro, "cached_calls_total") == 2  # noqa: PLR2004
+            assert _sample(micro, "during_calls_total") is None
+            assert _sample(micro, "own_calls_total") == 2  # noqa: PLR2004
+
+    assert caplog.records == []
+    assert [str(w.message) for w in caught] == []
+
+
+async def test_provider_installed_before_start(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Early and cached record on the user's provider, and W1 warns once."""
+    early = otel_metrics.get_meter("early.lib").create_counter("early.calls")
+    reader = _install(proxy, monkeypatch)
+    cached_provider = otel_metrics.get_meter_provider()
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        line = sys._getframe().f_lineno + 1
+        async with _app() as micro:
+            cached = cached_provider.get_meter("cached.lib").create_counter(
+                "cached.calls"
+            )
+            during = otel_metrics.get_meter("during.lib").create_counter(
+                "during.calls"
+            )
+            own = micro.metrics.counter("own.calls")
+            for instrument in (early, cached, during, own):
+                instrument.add(1)
+            assert _sample(micro, "early_calls_total") is None
+            assert _sample(micro, "cached_calls_total") is None
+            assert _sample(micro, "during_calls_total") == 1
+            assert _sample(micro, "own_calls_total") == 1
+
+    assert [
+        (w.category, str(w.message), w.filename, w.lineno) for w in record
+    ] == [
+        (
+            Grelmicro047Warning,
+            METER_PROVIDER_LEFT_IN_PLACE.message,
+            __file__,
+            line,
+        )
+    ]
+    assert _user_values(reader) == {"early.calls": 1, "cached.calls": 1}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with _app() as micro:
+            own.add(1)
+            assert _sample(micro, "own_calls_total") == 1
+    assert caught == []
+
+
+async def test_provider_installed_during_a_run(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider installed while `Metrics` runs warns W2 at stop, once."""
+    with pytest.warns(
+        Grelmicro047Warning,
+        match=re.escape(METER_PROVIDER_AFTER_START.message),
+    ) as record:
+        async with _app():
+            _install(proxy, monkeypatch)
+
+    assert record[0].filename == __file__
+    assert otel_internal._METER_PROVIDER is None
+
+    monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with _app():
+            _install(proxy, monkeypatch)
+    assert [str(w.message) for w in caught] == []
+
+
+async def test_provider_installed_between_runs(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider installed after a run warns W1 at the next start."""
+    async with _app():
+        pass
+    _install(proxy, monkeypatch)
+
+    with pytest.warns(
+        Grelmicro047Warning,
+        match=re.escape(METER_PROVIDER_LEFT_IN_PLACE.message),
+    ):
+        async with _app():
+            pass
+
+
+async def test_auto_disabled_metrics_never_warns(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `Metrics` that installs nothing leaves any provider alone, quietly."""
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", raising=False)
+    _install(proxy, monkeypatch)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with Grelmicro(uses=[Metrics()]):
+            _install(proxy, monkeypatch)
+    assert caught == []
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_two_apps_stopping_out_of_order_never_warn(
+    permanent_provider: PermanentMeterProvider,
+) -> None:
+    """With `allow_multiple`, another app's provider is grelmicro's own."""
+    first, second = _app(allow_multiple=True), _app(allow_multiple=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await first.__aenter__()
+        await second.__aenter__()
+        assert permanent_provider.inner is second.metrics.provider
+        await first.__aexit__(None, None, None)
+        assert permanent_provider.inner is second.metrics.provider
+        await second.__aexit__(None, None, None)
+
+    assert caught == []
+    assert not permanent_provider.runs(None)
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_typed_helpers_record_in_the_next_run() -> None:
+    """Each typed helper hands out an instrument kept across a restart."""
+    async with _app() as micro:
+        counter = micro.metrics.counter("kept.calls")
+        histogram = micro.metrics.histogram("kept.seconds")
+        up_down = micro.metrics.up_down_counter("kept.open")
+        gauge = micro.metrics.gauge("kept.size")
+
+    async with _app() as micro:
+        counter.add(1)
+        histogram.record(2)
+        up_down.add(3)
+        gauge.set(4)
+
+        assert _sample(micro, "kept_calls_total") == 1
+        assert _sample(micro, "kept_seconds_sum") == 2  # noqa: PLR2004
+        assert _sample(micro, "kept_open") == 3  # noqa: PLR2004
+        assert _sample(micro, "kept_size") == 4  # noqa: PLR2004
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_an_observable_of_metrics_meter_belongs_to_its_run() -> None:
+    """An observable made on `Metrics.meter()` is observed in its run alone."""
+    calls: list[int] = []
+
+    def _level(_options: CallbackOptions) -> Iterable[Observation]:
+        calls.append(1)
+        return [Observation(1)]
+
+    async with _app() as micro:
+        micro.metrics.meter("app").create_observable_gauge(
+            "app.level", callbacks=[_level]
+        )
+        assert _sample(micro, "app_level") == 1
+
+    async with _app() as micro:
+        assert _sample(micro, "app_level") is None
+    assert calls == [1]
+
+
+def test_metrics_meter_of_a_run_not_bound_is_the_sdk_meter(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A component the proxy does not record on hands out its SDK meter."""
+    meter = metrics_reader.component.meter("x")
+
+    assert type(meter).__module__.startswith("opentelemetry.sdk")
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_an_early_observable_is_one_instrument_across_restarts(
+    permanent_provider: PermanentMeterProvider,
+) -> None:
+    """Each start binds an early observable again, never a second copy."""
+    calls: list[int] = []
+
+    def _level(_options: CallbackOptions) -> Iterable[Observation]:
+        calls.append(1)
+        return [Observation(1)]
+
+    otel_metrics.get_meter("early.lib").create_observable_gauge(
+        "early.level", callbacks=[_level]
+    )
+
+    for run in range(1, 4):
+        async with _app() as micro:
+            assert _sample(micro, "early_level") == 1
+            assert len(calls) == run
+
+    [meter] = permanent_provider._pinned
+    assert len(meter._observables) == 1

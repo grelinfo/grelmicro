@@ -8,6 +8,7 @@ it. A test fails once the changelog reaches the release that should switch
 the default or remove the old name.
 """
 
+import contextlib
 import importlib
 import os
 import warnings
@@ -20,15 +21,26 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 """Frames under this directory are skipped by `warn(outside=True)`."""
 
+_SKIPPED = (_PACKAGE_DIR, contextlib.__file__)
+"""Frames `warn(outside=True)` skips.
+
+They are grelmicro's own, and the exit stack that enters each component.
+"""
+
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -106,14 +118,14 @@ class FutureChange:
 
         `stacklevel` counts from the function that calls `warn`, so the
         default reports the line that called that function. With `outside`,
-        the warning reports the first line outside grelmicro instead, for a
-        change reached through several grelmicro frames.
+        the warning reports the first line outside grelmicro and `contextlib`
+        instead, for a change reached through several grelmicro frames.
         """
         if outside:
             warnings.warn(
                 self.message,
                 self.category,
-                skip_file_prefixes=(_PACKAGE_DIR,),
+                skip_file_prefixes=_SKIPPED,
             )
             return
         warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)
@@ -468,6 +480,29 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+METER_PROVIDER_LEFT_IN_PLACE = FutureChange(
+    change="`Metrics` leaves a meter provider installed before it started "
+    "in place",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="set_meter_provider",
+    remedy="Meters that other libraries take will record on that provider, "
+    "and grelmicro's own metrics on `Metrics`. Install no meter provider of "
+    "your own to keep every metric on `Metrics`.",
+)
+"""A meter provider installed before `Metrics` started stays the global one."""
+
+METER_PROVIDER_AFTER_START = FutureChange(
+    change="OpenTelemetry refuses a meter provider installed after `Metrics` "
+    "started",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="set_meter_provider",
+    remedy="Install your meter provider before the app starts.",
+)
+"""A meter provider installed while `Metrics` runs is refused."""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +511,7 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    METER_PROVIDER_LEFT_IN_PLACE,
+    METER_PROVIDER_AFTER_START,
 )
 """Every behavior change, rename and removal that currently warns."""
