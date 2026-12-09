@@ -99,7 +99,7 @@ Use `counter` for values that only increase, `up_down_counter` for values that r
 
 ### Instruments from other libraries
 
-A library that takes its meters from OpenTelemetry, such as an instrumentor set up at import, records into the component's provider while the app runs, even when it took them before the app started.
+A library that takes its meters from OpenTelemetry, such as an instrumentor set up at import, records into the component's provider while the app runs, even when it took them before the app started. Its observable callbacks run at each collection. This holds when no meter provider of your own was installed before the start. With one installed, those meters record into your provider.
 
 An instrument created during a run belongs to that run. After the app stops, it records nothing, and it does not move to the next run when the same process starts the app again, as in tests or a reload. The same holds for a meter taken during a run from a provider object a library kept from before the start. Take meters and instruments again after each start, or create them before the first one.
 
