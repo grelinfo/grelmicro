@@ -103,9 +103,9 @@ A library that takes its meters from OpenTelemetry, such as an instrumentor set 
 
 This holds for a meter taken before the first start, and for one taken at any time from a provider object that a library kept from before the start. A meter taken during a run through `metrics.get_meter()` still belongs to that run and records nothing after it. Take it again after each start, or before the first one.
 
-The counters, histograms and gauges that `micro.metrics` hands out record in the next run too, so one kept across a restart keeps working. An observable instrument made on `micro.metrics.meter()` belongs to its run.
+The counters, histograms and gauges that `micro.metrics` hands out record in the next run too, so one kept across a restart keeps working. A bound method saved from one, such as `add = counter.add`, stays with the run it was saved in. Keep the instrument and call `counter.add()` instead. While two apps run side by side with `allow_multiple=True`, each app's instruments record in that app.
 
-An observable instrument that a library made lives as long as the process, and every later run calls its callbacks. In a test suite, call `forget_observables()` after each test, as [Testing](testing.md#forget-observable-instruments) shows.
+An observable instrument created during a run belongs to that run, and the next start calls nothing of it. One that a library created before the first start, or between two runs, lives as long as the process, and every later run calls its callbacks. In a test suite, call `forget_observables()` after each test, as [Testing](testing.md#forget-observable-instruments) shows.
 
 `Metrics` warns with `Grelmicro047Warning` when you installed a meter provider of your own before the app starts. [Migration](migration.md#0-46-meter-provider) says what changes in 0.47.0.
 

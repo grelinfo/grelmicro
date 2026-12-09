@@ -57,13 +57,22 @@ def _attributes_key(attributes: Any) -> Any:  # noqa: ANN401
 class PermanentMeterProvider(MeterProvider):
     """Meter provider whose meters record on the provider of the current run.
 
-    `swap` makes a run's provider record, and `release` hands back to the
-    run started before it, or to no-op meters when none is left. The newest
-    run records.
+    `swap` makes a run's provider record, and `release` hands back to
+    another run still going, or to no-op meters when none is left. The
+    newest run records, or the oldest one with `oldest=True`.
+
+    An observable instrument created while a run is going belongs to that
+    run. One created between runs is observed by every later run.
     """
 
-    def __init__(self) -> None:
-        """Start with no run, so every meter is a no-op."""
+    def __init__(self, *, oldest: bool = False, strict: bool = False) -> None:
+        """Start with no run, so every meter is a no-op.
+
+        With `strict`, an instrument the SDK refuses when it is created
+        raises, as the SDK does. Otherwise it is a no-op.
+        """
+        self._oldest = oldest
+        self._strict = strict
         self._lock = threading.Lock()
         """Guards the meters, the runs, the inner provider and the generation."""
         self._swap_lock = threading.Lock()
@@ -97,20 +106,14 @@ class PermanentMeterProvider(MeterProvider):
         version: str | None = None,
         schema_url: str | None = None,
         attributes: Any = None,  # noqa: ANN401
-        *,
-        pin: bool = True,
     ) -> _Meter:
-        """Return the meter for these arguments.
-
-        With `pin=False`, an observable instrument the meter creates belongs
-        to the current run alone, as one created on its SDK meter would.
-        """
-        key = (name, version, schema_url, _attributes_key(attributes), pin)
+        """Return the meter for these arguments."""
+        key = (name, version, schema_url, _attributes_key(attributes))
         with self._lock:
             meter = self._meters.get(key)
             if meter is not None:
                 return meter
-            meter = _Meter(self, name, version, schema_url, attributes, pin=pin)
+            meter = _Meter(self, name, version, schema_url, attributes)
             self._meters[key] = meter
             inner, generation = self._inner, self._generation
         meter._bind(inner, generation)  # noqa: SLF001
@@ -144,11 +147,15 @@ class PermanentMeterProvider(MeterProvider):
             return any(run is provider for run in self._runs)
 
     def swap(self, provider: MeterProvider) -> None:
-        """Make every meter and instrument record on `provider`."""
+        """Start the run of `provider`, and record on it if it is the newest.
+
+        With `oldest=True`, it records only when no other run is going.
+        """
         with self._swap_lock:
             with self._lock:
                 self._runs.append(provider)
-            self._bind_all(provider)
+                target = self._runs[0] if self._oldest else provider
+            self._bind_all(target)
 
     def release(self, provider: MeterProvider) -> bool:
         """Stop recording on `provider`, in any order of runs.
@@ -166,7 +173,10 @@ class PermanentMeterProvider(MeterProvider):
                 if index is None:
                     return False
                 del self._runs[index]
-                target = self._runs[-1] if self._runs else _IDLE
+                if not self._runs:
+                    target: MeterProvider = _IDLE
+                else:
+                    target = self._runs[0 if self._oldest else -1]
             self._bind_all(target)
             return True
 
@@ -202,14 +212,11 @@ class _Meter(Meter):
         version: str | None,
         schema_url: str | None,
         attributes: Any,  # noqa: ANN401
-        *,
-        pin: bool,
     ) -> None:
         """Start as a no-op meter, until the first binding."""
         super().__init__(name, version=version, schema_url=schema_url)
         self._owner = owner
         self._attributes = attributes
-        self._pin = pin
         self._lock = threading.Lock()
         self._real: Meter = _NOOP
         self._generation = -1
@@ -241,9 +248,10 @@ class _Meter(Meter):
 
     def _add(self, cls: type[_Instrument], kwargs: dict[str, Any]) -> Any:  # noqa: ANN401
         """Return a `cls` instrument bound to the current real meter."""
+        strict = self._owner._strict  # noqa: SLF001
         observable = cls._record is None
-        if observable and not self._pin:
-            return _create(self._real, cls._factory, kwargs)
+        if observable and self._owner._inner is not _IDLE:  # noqa: SLF001
+            return _create(self._real, cls._factory, kwargs, strict=strict)
         instrument = cls(self, kwargs)
         with self._lock:
             if observable:
@@ -260,7 +268,7 @@ class _Meter(Meter):
         if observable:
             with self._owner._lock:  # noqa: SLF001
                 self._owner._pinned.add(self)  # noqa: SLF001
-        instrument._bind(real, generation)
+        instrument._bind(real, generation, strict=strict)
         return instrument
 
     def create_counter(
@@ -360,11 +368,22 @@ class _Meter(Meter):
         )
 
 
-def _create(meter: Meter, factory: str, kwargs: dict[str, Any]) -> Any:  # noqa: ANN401
-    """Return `factory` of `meter`, or a no-op instrument if it raises."""
+def _create(
+    meter: Meter,
+    factory: str,
+    kwargs: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> Any:  # noqa: ANN401
+    """Return `factory` of `meter`, or a no-op instrument if it raises.
+
+    With `strict`, the error is raised instead.
+    """
     try:
         return getattr(meter, factory)(**kwargs)
     except Exception:
+        if strict:
+            raise
         _logger.debug(
             "OpenTelemetry refused instrument %r",
             kwargs.get("name"),
@@ -409,9 +428,11 @@ class _Instrument:
         """The description."""
         return self._kwargs["description"]
 
-    def _bind(self, meter: Meter, generation: int) -> None:
+    def _bind(
+        self, meter: Meter, generation: int, *, strict: bool = False
+    ) -> None:
         """Take the real instrument of `meter`, unless a newer binding ran."""
-        real = _create(meter, self._factory, self._kwargs)
+        real = _create(meter, self._factory, self._kwargs, strict=strict)
         with self._meter._lock:  # noqa: SLF001
             if generation < self._generation:
                 return
@@ -493,4 +514,11 @@ class _ObservableGauge(_Instrument, ObservableGauge):
 
 
 PROVIDER = PermanentMeterProvider()
-"""The provider every `Metrics` run records through."""
+"""The provider the meters of other libraries record through."""
+
+OWN = PermanentMeterProvider(oldest=True, strict=True)
+"""The provider of the meters `Metrics.meter()` hands out.
+
+It records on the oldest run going, so each app's own instruments record in
+that app while another app runs beside it.
+"""

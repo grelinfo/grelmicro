@@ -74,6 +74,9 @@ def permanent_provider(
     """
     fresh = _proxy.PermanentMeterProvider()
     monkeypatch.setattr(_proxy, "PROVIDER", fresh)
+    monkeypatch.setattr(
+        _proxy, "OWN", _proxy.PermanentMeterProvider(oldest=True, strict=True)
+    )
     monkeypatch.setattr(_component, "_process", _component._Process())
     return fresh
 

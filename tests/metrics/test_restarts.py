@@ -7,9 +7,12 @@ the global (during), and grelmicro's own (own). Then it starts again.
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
+import subprocess
 import sys
+import textwrap
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +29,7 @@ from grelmicro._deprecation import (
     METER_PROVIDER_LEFT_IN_PLACE,
 )
 from grelmicro.metrics import Metrics
+from grelmicro.metrics import _hub as hub
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -48,6 +52,10 @@ def proxy(monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: ANN401
 def _app(**kwargs: Any) -> Grelmicro:  # noqa: ANN401
     """Return an app whose metrics read back through Prometheus."""
     return Grelmicro(uses=[Metrics(exporter="prometheus")], **kwargs)
+
+
+_APP_LINE = _app.__code__.co_firstlineno + 2
+"""The line of `_app` that builds `Metrics`, where its warnings point."""
 
 
 def _sample(micro: Grelmicro, name: str) -> float | None:
@@ -135,7 +143,6 @@ async def test_provider_installed_before_start(
 
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        line = sys._getframe().f_lineno + 1
         async with _app() as micro:
             cached = cached_provider.get_meter("cached.lib").create_counter(
                 "cached.calls"
@@ -158,7 +165,7 @@ async def test_provider_installed_before_start(
             Grelmicro047Warning,
             METER_PROVIDER_LEFT_IN_PLACE.message,
             __file__,
-            line,
+            _APP_LINE,
         )
     ]
     assert _user_values(reader) == {"early.calls": 1, "cached.calls": 1}
@@ -183,7 +190,7 @@ async def test_provider_installed_during_a_run(
         async with _app():
             _install(proxy, monkeypatch)
 
-    assert record[0].filename == __file__
+    assert (record[0].filename, record[0].lineno) == (__file__, _APP_LINE)
     assert otel_internal._METER_PROVIDER is None
 
     monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)
@@ -301,7 +308,7 @@ def test_metrics_meter_of_a_run_not_bound_is_the_sdk_meter(
 async def test_an_early_observable_is_one_instrument_across_restarts(
     permanent_provider: PermanentMeterProvider,
 ) -> None:
-    """Each start binds an early observable again, never a second copy."""
+    """An early observable is created again in each run, and kept by none."""
     calls: list[int] = []
 
     def _level(_options: CallbackOptions) -> Iterable[Observation]:
@@ -317,5 +324,195 @@ async def test_an_early_observable_is_one_instrument_across_restarts(
             assert _sample(micro, "early_level") == 1
             assert len(calls) == run
 
-    [meter] = permanent_provider._pinned
-    assert len(meter._observables) == 1
+    assert permanent_provider._pinned == set()
+
+
+class _Pool:
+    """An object of one run, read by an observable callback."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def observe(self, _options: CallbackOptions) -> Iterable[Observation]:
+        return [Observation(self.size)]
+
+
+@pytest.mark.parametrize("source", ["early", "cached", "metrics"])
+async def test_an_observable_made_at_each_start_reads_its_own_run(
+    proxy: Any,  # noqa: ANN401
+    permanent_provider: PermanentMeterProvider,
+    source: str,
+) -> None:
+    """An observable created during a run belongs to that run alone."""
+    del proxy
+    early = otel_metrics.get_meter("lib")
+    cached_provider = otel_metrics.get_meter_provider()
+
+    for run in range(1, 4):
+        async with _app() as micro:
+            meter = {
+                "early": early,
+                "cached": cached_provider.get_meter("lib"),
+                "metrics": micro.metrics.meter("lib"),
+            }[source]
+            pool = _Pool(run * 10)
+            meter.create_observable_gauge("pool.size", callbacks=[pool.observe])
+            assert _sample(micro, "pool_size") == run * 10
+
+    assert permanent_provider._pinned == set()
+
+
+async def test_a_stop_warning_raised_as_an_error_still_stops_the_run(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+    permanent_provider: PermanentMeterProvider,
+) -> None:
+    """Under `filterwarnings = error`, W2 raises only after the stop is done."""
+    micro = _app()
+    runs: list[Any] = []
+
+    async def _run_and_install() -> None:
+        async with micro:
+            runs.append(micro.metrics.provider)
+            _install(proxy, monkeypatch)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(Grelmicro047Warning):
+            await _run_and_install()
+
+    [run] = runs
+
+    assert not permanent_provider.runs(run)
+    assert run._shutdown
+    assert hub.active() is None
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_each_app_keeps_its_own_metrics() -> None:
+    """With `allow_multiple`, an app's helpers record in that app alone."""
+    first, second = _app(allow_multiple=True), _app(allow_multiple=True)
+
+    async with first:
+        kept = first.metrics.counter("first.calls")
+        async with second:
+            kept.add(1)
+            first.metrics.counter("first.calls").add(1)
+            second.metrics.counter("second.calls").add(1)
+
+            assert _sample(first, "first_calls_total") == 2  # noqa: PLR2004
+            assert _sample(second, "first_calls_total") is None
+            assert _sample(second, "second_calls_total") == 1
+
+
+@pytest.mark.usefixtures("proxy")
+@pytest.mark.parametrize("helper", ["counter", "histogram", "gauge", "meter"])
+async def test_a_name_the_sdk_refuses_raises_from_metrics(helper: str) -> None:
+    """`Metrics` raises on a refused instrument name, as the SDK does."""
+    async with _app() as micro:
+        create = (
+            micro.metrics.meter("app").create_counter
+            if helper == "meter"
+            else getattr(micro.metrics, helper)
+        )
+        with pytest.raises(Exception, match="name"):
+            create("bad name!")
+
+
+@pytest.mark.usefixtures("proxy")
+async def test_a_typed_helper_returns_one_instrument_per_name_and_run() -> None:
+    """Repeated calls return the same instrument, bound once."""
+    async with _app() as micro:
+        counter = micro.metrics.counter("calls", unit="1")
+
+        assert micro.metrics.counter("calls", unit="1") is counter
+        assert micro.metrics.up_down_counter("open") is (
+            micro.metrics.up_down_counter("open")
+        )
+
+
+async def test_the_start_warning_names_the_line_that_built_metrics(
+    proxy: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under a framework lifespan, W1 still reports the user's line."""
+    from starlette.applications import Starlette  # noqa: PLC0415
+    from starlette.testclient import TestClient  # noqa: PLC0415
+
+    _install(proxy, monkeypatch)
+    app = Starlette()
+    line = sys._getframe().f_lineno + 1
+    micro = Grelmicro(uses=[Metrics(exporter="prometheus")])
+    micro.install(app)
+
+    with pytest.warns(Grelmicro047Warning) as record, TestClient(app):
+        pass
+
+    assert [(w.filename, w.lineno) for w in record] == [(__file__, line)]
+
+
+def test_restarts_in_a_fresh_process_keep_no_stale_observable(
+    tmp_path: Any,  # noqa: ANN401
+) -> None:
+    """Restarting with nothing reset between runs leaves nothing behind."""
+    script = tmp_path / "restarts.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import asyncio, gc
+            from opentelemetry import metrics
+            from opentelemetry.metrics import Observation
+            from grelmicro import Grelmicro
+            from grelmicro.metrics import Metrics, _proxy
+
+            meter = metrics.get_meter("lib")
+            counter = meter.create_counter("lib.calls")
+            seen = []
+
+            def sample(micro, name):
+                for family in micro.metrics.prometheus_registry.collect():
+                    for item in family.samples:
+                        if item.name == name:
+                            return item.value
+
+            async def main():
+                for run in range(1, 6):
+                    app = Grelmicro(
+                        uses=[Metrics(exporter="prometheus")],
+                        environment="test",
+                    )
+                    async with app as micro:
+                        size = run * 10
+                        meter.create_observable_gauge(
+                            "pool.size",
+                            callbacks=[lambda _o, s=size: [Observation(s)]],
+                        )
+                        counter.add(1)
+                        kept = micro.metrics.counter("own.calls")
+                        kept.add(1)
+                        seen.append(
+                            (
+                                sample(micro, "pool_size"),
+                                sample(micro, "lib_calls_total"),
+                                sample(micro, "own_calls_total"),
+                            )
+                        )
+                gc.collect()
+                print(seen)
+                print(len(_proxy.PROVIDER._pinned), len(_proxy.PROVIDER._meters))
+
+            asyncio.run(main())
+            """
+        )
+    )
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+
+    seen, sizes = result.stdout.strip().splitlines()
+    assert ast.literal_eval(seen) == [(run * 10, 1, 1) for run in range(1, 6)]
+    assert sizes.split()[0] == "0"

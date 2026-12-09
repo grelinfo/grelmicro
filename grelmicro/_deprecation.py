@@ -8,7 +8,6 @@ it. A test fails once the changelog reaches the release that should switch
 the default or remove the old name.
 """
 
-import contextlib
 import importlib
 import os
 import warnings
@@ -27,12 +26,6 @@ from grelmicro.errors import (
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 """Frames under this directory are skipped by `warn(outside=True)`."""
-
-_SKIPPED = (_PACKAGE_DIR, contextlib.__file__)
-"""Frames `warn(outside=True)` skips.
-
-They are grelmicro's own, and the exit stack that enters each component.
-"""
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
@@ -118,14 +111,14 @@ class FutureChange:
 
         `stacklevel` counts from the function that calls `warn`, so the
         default reports the line that called that function. With `outside`,
-        the warning reports the first line outside grelmicro and `contextlib`
-        instead, for a change reached through several grelmicro frames.
+        the warning reports the first line outside grelmicro instead, for a
+        change reached through several grelmicro frames.
         """
         if outside:
             warnings.warn(
                 self.message,
                 self.category,
-                skip_file_prefixes=_SKIPPED,
+                skip_file_prefixes=(_PACKAGE_DIR,),
             )
             return
         warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)

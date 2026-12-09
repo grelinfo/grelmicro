@@ -505,3 +505,70 @@ def test_threads_record_and_create_through_many_swaps(
         for name, value in last.values().items()
         if name.startswith("made.")
     ) == len(created)
+
+
+def test_an_observable_created_during_a_run_belongs_to_it(
+    permanent_provider: PermanentMeterProvider,
+) -> None:
+    """The next run never calls the callback of a run already stopped."""
+    meter = permanent_provider.get_meter("lib")
+    first, second = _Run(), _Run()
+    permanent_provider.swap(first.provider)
+    callback = _Counted()
+    meter.create_observable_gauge("level", callbacks=[callback])
+    assert first.values() == {"level": 1}
+    permanent_provider.release(first.provider)
+
+    permanent_provider.swap(second.provider)
+
+    assert second.values() == {}
+    assert permanent_provider._pinned == set()
+
+
+def test_the_oldest_run_records_when_asked() -> None:
+    """With `oldest=True`, a later run never takes over the earlier one."""
+    provider = _proxy.PermanentMeterProvider(oldest=True)
+    counter = provider.get_meter("lib").create_counter("calls")
+    first, second = _Run(), _Run()
+    provider.swap(first.provider)
+    provider.swap(second.provider)
+    counter.add(1)
+    provider.release(first.provider)
+    counter.add(2)
+
+    assert first.values() == {"calls": 1}
+    assert second.values() == {"calls": 2}
+
+
+@pytest.mark.parametrize("observable", [False, True])
+def test_a_strict_provider_raises_on_a_refused_instrument(
+    observable: bool,  # noqa: FBT001
+) -> None:
+    """With `strict=True`, a name the SDK refuses raises where it is created."""
+    provider = _proxy.PermanentMeterProvider(strict=True)
+    run = _Run()
+    provider.swap(run.provider)
+    meter = provider.get_meter("lib")
+
+    create = (
+        (lambda: meter.create_observable_gauge("bad name!", callbacks=[]))
+        if observable
+        else (lambda: meter.create_counter("bad name!"))
+    )
+
+    with pytest.raises(Exception, match="name"):
+        create()
+
+
+def test_a_strict_provider_binds_a_kept_instrument_quietly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A later run that refuses a kept instrument makes it a no-op."""
+    provider = _proxy.PermanentMeterProvider(strict=True)
+    counter = provider.get_meter("lib").create_counter("calls")
+
+    with caplog.at_level(logging.DEBUG, logger="grelmicro.metrics"):
+        provider.swap(_RefusingProvider())
+        counter.add(1)
+
+    assert "refused meter 'lib'" in caplog.text

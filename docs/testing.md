@@ -109,8 +109,9 @@ async def test_login_takes_the_lock() -> None:
 
 ## Forget observable instruments
 
-An observable instrument that a library takes through OpenTelemetry lives as
-long as the process, so every later `Metrics` run calls its callbacks. Call
+An observable instrument that a library creates through OpenTelemetry between
+two runs lives as long as the process, so every later `Metrics` run calls its
+callbacks. One created during a run belongs to that run. Call
 `forget_observables()` after each test, so the next test starts with none:
 
 ```python

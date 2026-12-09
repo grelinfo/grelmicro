@@ -142,6 +142,7 @@ raises](#0-42-raising).
 
 - With a meter provider of your own installed before the app starts, `Metrics` still sets its own provider in its place while the app runs, and now warns with `Grelmicro047Warning`. From 0.47.0 it leaves yours in place. [Choose where metrics go](#0-46-meter-provider).
 - A meter provider installed while the app runs is still dropped when the app stops, and now warns with `Grelmicro047Warning`. From 0.47.0 OpenTelemetry refuses it. [Install it before the app starts](#0-46-meter-provider).
+- `micro.metrics.meter()` returns a grelmicro meter, not the SDK one, and two `create_counter("x")` calls on it return two objects. [Compare values, not objects](#0-46-metrics-meter).
 - From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider, not an SDK `MeterProvider`. Nothing warns. [Read `micro.metrics.provider`](#0-46-meter-provider).
 - From 0.47.0, OpenTelemetry refuses a meter provider installed between two runs of the app. Nothing warns. [Install it before the app starts](#0-46-meter-provider).
 
@@ -184,6 +185,16 @@ async with micro:
 From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider
 while you installed none, not an SDK `MeterProvider`. Code that needs the SDK
 provider reads `micro.metrics.provider`, now and after the switch.
+
+### `micro.metrics.meter()` returns a grelmicro meter {#0-46-metrics-meter}
+
+`micro.metrics.meter()` returns a grelmicro meter, not the SDK meter, so its
+counters, histograms and gauges record in every later run of the app.
+`micro.metrics.counter("x")` still returns the same instrument for each call
+within one run. Two `create_counter("x")` calls on the meter return two
+objects that record on the same counter, so compare their values, not the
+objects. A bound method saved from an instrument, such as
+`add = counter.add`, stays with the run it was saved in.
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
