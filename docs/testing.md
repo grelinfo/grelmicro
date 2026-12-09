@@ -107,6 +107,27 @@ async def test_login_takes_the_lock() -> None:
     assert log.count("acquire", name="user:u1") == 1
 ```
 
+## Forget observable instruments
+
+An observable instrument that a library takes through OpenTelemetry lives as
+long as the process, so every later `Metrics` run calls its callbacks. Call
+`forget_observables()` after each test, so the next test starts with none:
+
+```python
+import pytest
+
+from grelmicro.testing import forget_observables
+
+
+@pytest.fixture(autouse=True)
+def _forget_observables():
+    yield
+    forget_observables()
+```
+
+An instrument a library created before the first start is bound again by the
+next start. grelmicro's own metrics are not affected.
+
 ## Test an authenticated app
 
 `AuthenticatedRequests` takes any verifier that answers `verify(token)`. In a

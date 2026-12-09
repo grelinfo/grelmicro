@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Deprecated
+* 🗑️ `Metrics` warns with `Grelmicro047Warning` when it starts over a meter provider of your own, or stops after one was installed while it ran. From 0.47.0 it leaves yours in place and OpenTelemetry refuses one installed later. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
+
+### Fixed
+* 🐛 A meter taken from a provider object kept from before the start, and a counter, histogram or gauge from `micro.metrics`, records in every later run of the app, not only the first. `forget_observables()` in `grelmicro.testing` drops the observable instruments a library made, between tests. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
+
 ## 0.45.4 - 2026-12-08
 
 ### Added
