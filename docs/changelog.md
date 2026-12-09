@@ -3,8 +3,8 @@
 ## Unreleased
 
 ### Changed
-* ♻️ Calling a provider method or `Coordination` attribute renamed in 0.42, such as `lock()`, raises an `AttributeError` that names the new name and links the migration guide. ([#1508](https://github.com/grelinfo/grelmicro/pull/1508))
-* ♻️ A framework older than its extra allows raises a `DependencyVersionError` that says to add the extra to your dependencies, such as `grelmicro[fastapi]`, and the framework pages say each integration needs its extra. ([#1508](https://github.com/grelinfo/grelmicro/pull/1508))
+* ♻️ Calling a provider method or `Coordination` attribute renamed in 0.42, such as `lock()`, raises an `AttributeError` that names the new name and links the migration guide. ([#1509](https://github.com/grelinfo/grelmicro/pull/1509))
+* ♻️ A framework older than its extra allows raises a `DependencyVersionError` that says to add the extra to your dependencies, such as `grelmicro[fastapi]`, and the framework pages say each integration needs its extra. ([#1509](https://github.com/grelinfo/grelmicro/pull/1509))
 
 ### Fixed
 * 🐛 Meters and instruments a library took from OpenTelemetry before `Metrics` started record during the run, and stop recording when it stops, unless a meter provider of your own was installed first. Before, they recorded nothing. Their series now appear in exports, and their observable callbacks run at each collection. ([#1497](https://github.com/grelinfo/grelmicro/pull/1497), [#1501](https://github.com/grelinfo/grelmicro/pull/1501))
