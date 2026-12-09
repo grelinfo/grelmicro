@@ -44,8 +44,17 @@ Nothing else about how your framework answers a request changes. The
 per-request binding adds one middleware that sets a context variable, and
 changes nothing a client can see.
 
+Each integration needs its framework extra. Declare it in your app's
+dependencies next to the other extras you use:
+
+```bash
+uv add "grelmicro[redis,fastapi]"
+```
+
 The extra installs the framework and sets the oldest version grelmicro runs
-on. Install it even when your app already depends on the framework.
+on. Declare it even when your app already depends on the framework. Without
+it, your resolver can pick an older framework, and importing the integration
+then raises `DependencyVersionError`.
 [Installation](installation.md#optional-extras) lists each floor.
 
 ## The OpenAPI schema

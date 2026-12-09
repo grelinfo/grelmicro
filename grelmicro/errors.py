@@ -472,8 +472,8 @@ class DependencyVersionError(GrelmicroError, ImportError):
     """Raised at import when a framework is older than its extra allows.
 
     The message names the version found, the oldest version grelmicro runs
-    on and the grelmicro extra that installs a matching one. A module whose
-    version cannot be read is refused the same way.
+    on and the grelmicro extra to add to the app's dependencies. A module
+    whose version cannot be read is refused the same way.
     """
 
     def __init__(
@@ -485,14 +485,17 @@ class DependencyVersionError(GrelmicroError, ImportError):
         extra: str,
     ) -> None:
         """Initialize the error."""
-        install = f"try running 'pip install \"grelmicro[{extra}]\"'"
+        install = (
+            f"Add the {extra} extra to your app's dependencies, "
+            f'for example "grelmicro[{extra}]", and reinstall.'
+        )
         if version is None:
             message = (
-                f"Could not read the version of module {module}, {install}"
+                f"Could not read the version of module {module}. {install}"
             )
         else:
             message = (
-                f"Module {module} {version} is older than {floor}, {install}"
+                f"Module {module} {version} is older than {floor}. {install}"
             )
         super().__init__(message)
 
