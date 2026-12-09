@@ -189,7 +189,8 @@ provider reads `micro.metrics.provider`, now and after the switch.
 ### `micro.metrics.meter()` returns a grelmicro meter {#0-46-metrics-meter}
 
 `micro.metrics.meter()` returns a grelmicro meter, not the SDK meter, so its
-counters, histograms and gauges record in every later run of the app.
+counters, histograms and gauges record in every later run of the same app,
+and only in that app while another one runs beside it.
 `micro.metrics.counter("x")` still returns the same instrument for each call
 within one run. Two `create_counter("x")` calls on the meter return two
 objects that record on the same counter, so compare their values, not the

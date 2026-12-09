@@ -525,21 +525,6 @@ def test_an_observable_created_during_a_run_belongs_to_it(
     assert permanent_provider._pinned == set()
 
 
-def test_the_oldest_run_records_when_asked() -> None:
-    """With `oldest=True`, a later run never takes over the earlier one."""
-    provider = _proxy.PermanentMeterProvider(oldest=True)
-    counter = provider.get_meter("lib").create_counter("calls")
-    first, second = _Run(), _Run()
-    provider.swap(first.provider)
-    provider.swap(second.provider)
-    counter.add(1)
-    provider.release(first.provider)
-    counter.add(2)
-
-    assert first.values() == {"calls": 1}
-    assert second.values() == {"calls": 2}
-
-
 @pytest.mark.parametrize("observable", [False, True])
 def test_a_strict_provider_raises_on_a_refused_instrument(
     observable: bool,  # noqa: FBT001
@@ -572,3 +557,21 @@ def test_a_strict_provider_binds_a_kept_instrument_quietly(
         counter.add(1)
 
     assert "refused meter 'lib'" in caplog.text
+
+
+def test_an_observable_made_again_between_runs_takes_the_new_callbacks(
+    permanent_provider: PermanentMeterProvider,
+) -> None:
+    """The newest callbacks win, and the meter keeps one observable."""
+    meter: Any = permanent_provider.get_meter("lib")
+    callbacks = [_Counted() for _ in range(3)]
+
+    for callback in callbacks:
+        meter.create_observable_gauge("level", callbacks=[callback])
+        run = _Run()
+        permanent_provider.swap(run.provider)
+        assert run.values() == {"level": 1}
+        permanent_provider.release(run.provider)
+
+    assert [c.calls for c in callbacks] == [1, 1, 1]
+    assert len(meter._observables) == 1

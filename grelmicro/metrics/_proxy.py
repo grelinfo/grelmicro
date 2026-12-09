@@ -43,6 +43,9 @@ _IDLE = NoOpMeterProvider()
 _NOOP = NoOpMeter("grelmicro.metrics")
 """The meter that makes an instrument the SDK refuses."""
 
+_LIVE: weakref.WeakSet[PermanentMeterProvider] = weakref.WeakSet()
+"""Every permanent provider still in use, for `forget_observables`."""
+
 
 def _attributes_key(attributes: Any) -> Any:  # noqa: ANN401
     """Return a hashable key for the meter `attributes`."""
@@ -59,20 +62,20 @@ class PermanentMeterProvider(MeterProvider):
 
     `swap` makes a run's provider record, and `release` hands back to
     another run still going, or to no-op meters when none is left. The
-    newest run records, or the oldest one with `oldest=True`.
+    newest run records.
 
     An observable instrument created while a run is going belongs to that
     run. One created between runs is observed by every later run.
     """
 
-    def __init__(self, *, oldest: bool = False, strict: bool = False) -> None:
+    def __init__(self, *, strict: bool = False) -> None:
         """Start with no run, so every meter is a no-op.
 
         With `strict`, an instrument the SDK refuses when it is created
         raises, as the SDK does. Otherwise it is a no-op.
         """
-        self._oldest = oldest
         self._strict = strict
+        _LIVE.add(self)
         self._lock = threading.Lock()
         """Guards the meters, the runs, the inner provider and the generation."""
         self._swap_lock = threading.Lock()
@@ -147,15 +150,11 @@ class PermanentMeterProvider(MeterProvider):
             return any(run is provider for run in self._runs)
 
     def swap(self, provider: MeterProvider) -> None:
-        """Start the run of `provider`, and record on it if it is the newest.
-
-        With `oldest=True`, it records only when no other run is going.
-        """
+        """Start the run of `provider` and record on it."""
         with self._swap_lock:
             with self._lock:
                 self._runs.append(provider)
-                target = self._runs[0] if self._oldest else provider
-            self._bind_all(target)
+            self._bind_all(provider)
 
     def release(self, provider: MeterProvider) -> bool:
         """Stop recording on `provider`, in any order of runs.
@@ -173,10 +172,7 @@ class PermanentMeterProvider(MeterProvider):
                 if index is None:
                     return False
                 del self._runs[index]
-                if not self._runs:
-                    target: MeterProvider = _IDLE
-                else:
-                    target = self._runs[0 if self._oldest else -1]
+                target = self._runs[-1] if self._runs else _IDLE
             self._bind_all(target)
             return True
 
@@ -260,7 +256,9 @@ class _Meter(Meter):
                     None,
                 )
                 if twin is not None:
-                    return twin
+                    if _callbacks(twin) == _callbacks(instrument):
+                        return twin
+                    self._observables.remove(twin)
                 self._observables.append(instrument)
             else:
                 self._instruments.add(instrument)
@@ -443,15 +441,22 @@ class _Instrument:
 
 
 def _same(first: _Instrument, second: _Instrument) -> bool:
-    """Return whether two observable instruments are the same one created twice."""
+    """Return whether two observable instruments name the same instrument.
+
+    Their callbacks may differ. The newer one then replaces the older one.
+    """
     mine, theirs = first._kwargs, second._kwargs  # noqa: SLF001
     return (
         type(first) is type(second)
         and mine["name"].strip().lower() == theirs["name"].strip().lower()
         and mine["unit"] == theirs["unit"]
         and mine["description"] == theirs["description"]
-        and tuple(mine["callbacks"] or ()) == tuple(theirs["callbacks"] or ())
     )
+
+
+def _callbacks(instrument: _Instrument) -> tuple[Any, ...]:
+    """Return the callbacks of an observable instrument."""
+    return tuple(instrument._kwargs["callbacks"] or ())  # noqa: SLF001
 
 
 class _Counter(_Instrument, Counter):
@@ -516,9 +521,8 @@ class _ObservableGauge(_Instrument, ObservableGauge):
 PROVIDER = PermanentMeterProvider()
 """The provider the meters of other libraries record through."""
 
-OWN = PermanentMeterProvider(oldest=True, strict=True)
-"""The provider of the meters `Metrics.meter()` hands out.
 
-It records on the oldest run going, so each app's own instruments record in
-that app while another app runs beside it.
-"""
+def forget_observables() -> None:
+    """Drop the observable instruments every live provider keeps."""
+    for provider in list(_LIVE):
+        provider.forget_observables()

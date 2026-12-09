@@ -199,17 +199,22 @@ def _wrap(
 
 
 def forget_observables() -> None:
-    """Drop the observable instruments that libraries created.
+    """Drop the observable instruments created between two `Metrics` runs.
 
-    An observable instrument a library takes through the OpenTelemetry API
-    lives for the whole process, and every later `Metrics` run calls its
-    callbacks. Call this after a test stops its app, so the next test starts
-    with none. An instrument a library created before the first start is
-    bound again by the next start. grelmicro's own metrics are not affected.
+    An observable instrument created between two runs, on a meter that
+    grelmicro handed out, is kept for the whole process, and every later run
+    calls its callbacks. This covers a meter a library took during a run
+    and kept, and a kept `micro.metrics.meter()` meter. Call this after a
+    test stops its app, so the next test starts with none.
+
+    An observable created during a run already ends with that run. One
+    created on a meter that a library took from OpenTelemetry before the
+    first start is kept by OpenTelemetry itself, and every start binds it
+    again, as it does without grelmicro.
     """
     proxy = sys.modules.get("grelmicro.metrics._proxy")
     if proxy is not None:
-        proxy.PROVIDER.forget_observables()
+        proxy.forget_observables()
 
 
 def fake_claims(

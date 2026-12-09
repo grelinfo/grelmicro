@@ -109,10 +109,10 @@ async def test_login_takes_the_lock() -> None:
 
 ## Forget observable instruments
 
-An observable instrument that a library creates through OpenTelemetry between
-two runs lives as long as the process, so every later `Metrics` run calls its
-callbacks. One created during a run belongs to that run. Call
-`forget_observables()` after each test, so the next test starts with none:
+An observable instrument created between two `Metrics` runs lives as long as
+the process, so every later run calls its callbacks. One created during a run
+belongs to that run. Call `forget_observables()` after each test, so the next
+test starts with none:
 
 ```python
 import pytest
@@ -126,8 +126,11 @@ def _forget_observables():
     forget_observables()
 ```
 
-An instrument a library created before the first start is bound again by the
-next start. grelmicro's own metrics are not affected.
+It drops the observables created on a meter a library took during a run and
+kept, and on a kept `micro.metrics.meter()` meter. One created on a meter that
+a library took from OpenTelemetry before the first start is kept by
+OpenTelemetry itself, and every start binds it again, as it does without
+grelmicro. grelmicro's own metrics are not affected.
 
 ## Test an authenticated app
 

@@ -189,6 +189,11 @@ class Metrics:
         self._sdk_meters: dict[str, Meter] = {}
         self._instruments: dict[tuple[str, str, str, str], Any] = {}
         self._site = call_site()
+        self._own: Any = None
+        """The permanent provider of the meters `meter()` hands out.
+
+        It records on the runs of this component alone.
+        """
 
     @classmethod
     def from_config(
@@ -312,9 +317,9 @@ class Metrics:
 
         Its counters, histograms and gauges record in the run that is
         current when they record, so one kept across a restart records in
-        the next run. Its observable instruments belong to this run. While
-        an app started earlier still runs beside this one, it returns the
-        meter of this run's SDK provider, so each app records its own.
+        the next run of this component. Its observable instruments belong
+        to this run. Each component records its own, even while another app
+        runs beside it.
 
         When the exporter auto-disables (default `auto` exporter, no endpoint),
         no provider is installed and this returns a no-op `Meter` from the OTel
@@ -329,11 +334,9 @@ class Metrics:
         sdk_meter = self._sdk_meter(name)
         if self._provider is None:
             return sdk_meter
-        from grelmicro.metrics import _proxy  # noqa: PLC0415
-
-        if self._provider is not _proxy.OWN.inner:
+        if self._own is None or not self._own.runs(self._provider):
             return sdk_meter
-        meter = _proxy.OWN.meter(name)
+        meter = self._own.meter(name)
         self._meters[name] = meter
         return meter
 
@@ -479,13 +482,14 @@ class Metrics:
             proxy = _early.proxy_provider(otel_internal)
         self._provider, self._prometheus_registry = _build_provider(config)
         _proxy.PROVIDER.swap(self._provider)
-        _proxy.OWN.swap(self._provider)
+        self._own = self._own or _proxy.PermanentMeterProvider(strict=True)
+        self._own.swap(self._provider)
         if proxy is not None:
             try:
                 bound = _early.bind(proxy, _proxy.PROVIDER)
             except BaseException:
                 _proxy.PROVIDER.release(self._provider)
-                _proxy.OWN.release(self._provider)
+                self._own.release(self._provider)
                 raise
             if bound is not None:
                 _process.early = (proxy, bound)
@@ -527,7 +531,7 @@ class Metrics:
             else None
         )
         _proxy.PROVIDER.release(self._provider)
-        _proxy.OWN.release(self._provider)
+        self._own.release(self._provider)
         newest = _proxy.PROVIDER.inner
         running = _proxy.PROVIDER.runs(newest)
         try:

@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Added
-* ✨ `forget_observables()` in `grelmicro.testing` drops the observable instruments a library created between two runs, so a test's callbacks never run in the next test. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
+* ✨ `forget_observables()` in `grelmicro.testing` drops the observable instruments created between two runs, so a test's callbacks never run in the next test. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
 
 ### Deprecated
 * 🗑️ `Metrics` warns with `Grelmicro047Warning` when it starts over a meter provider of your own, or stops after one was installed while it ran. From 0.47.0 it leaves yours in place and OpenTelemetry refuses one installed later. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))

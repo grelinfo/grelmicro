@@ -98,12 +98,13 @@ def _install(
 @pytest.mark.usefixtures("proxy")
 async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
     """Early, cached and own meters record in each run, quietly."""
+    app = _app()
     early = otel_metrics.get_meter("early.lib").create_counter("early.calls")
     cached_provider = otel_metrics.get_meter_provider()
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        async with _app() as micro:
+        async with app as micro:
             cached = cached_provider.get_meter("cached.lib").create_counter(
                 "cached.calls"
             )
@@ -120,7 +121,7 @@ async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
 
         with caplog.at_level(logging.DEBUG, logger="opentelemetry"):
             cached_provider.get_meter("after.lib").create_counter("a").add(1)
-        async with _app() as micro:
+        async with app as micro:
             for instrument in (early, cached, during, own):
                 instrument.add(2)
             assert _sample(micro, "early_calls_total") == 2  # noqa: PLR2004
@@ -137,13 +138,14 @@ async def test_provider_installed_before_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Early and cached record on the user's provider, and W1 warns once."""
+    app = _app()
     early = otel_metrics.get_meter("early.lib").create_counter("early.calls")
     reader = _install(proxy, monkeypatch)
     cached_provider = otel_metrics.get_meter_provider()
 
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
-        async with _app() as micro:
+        async with app as micro:
             cached = cached_provider.get_meter("cached.lib").create_counter(
                 "cached.calls"
             )
@@ -172,7 +174,7 @@ async def test_provider_installed_before_start(
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        async with _app() as micro:
+        async with app as micro:
             own.add(1)
             assert _sample(micro, "own_calls_total") == 1
     assert caught == []
@@ -257,13 +259,14 @@ async def test_two_apps_stopping_out_of_order_never_warn(
 @pytest.mark.usefixtures("proxy")
 async def test_typed_helpers_record_in_the_next_run() -> None:
     """Each typed helper hands out an instrument kept across a restart."""
-    async with _app() as micro:
+    app = _app()
+    async with app as micro:
         counter = micro.metrics.counter("kept.calls")
         histogram = micro.metrics.histogram("kept.seconds")
         up_down = micro.metrics.up_down_counter("kept.open")
         gauge = micro.metrics.gauge("kept.size")
 
-    async with _app() as micro:
+    async with app as micro:
         counter.add(1)
         histogram.record(2)
         up_down.add(3)
@@ -388,21 +391,69 @@ async def test_a_stop_warning_raised_as_an_error_still_stops_the_run(
     assert hub.active() is None
 
 
+_ORDERS = {
+    "nested": "+a +b -b -a",
+    "first-out-first": "+a +b -a -b",
+    "restarts-beside": "+a +b -a +a -b +b -a -b",
+    "restarts-alone": "+a +b -a -b +b -b +a -a",
+}
+"""Start (+) and stop (-) orders of two apps running side by side."""
+
+
+def _keep(micro: Grelmicro, name: str) -> dict[str, Any]:
+    """Return one instrument of each synchronous kind `micro` hands out."""
+    return {
+        "counter": micro.metrics.counter(f"{name}.calls"),
+        "up_down": micro.metrics.up_down_counter(f"{name}.open"),
+        "histogram": micro.metrics.histogram(f"{name}.seconds"),
+        "gauge": micro.metrics.gauge(f"{name}.size"),
+        "raw": micro.metrics.meter("app").create_counter(f"{name}.raw"),
+    }
+
+
 @pytest.mark.usefixtures("proxy")
-async def test_each_app_keeps_its_own_metrics() -> None:
-    """With `allow_multiple`, an app's helpers record in that app alone."""
-    first, second = _app(allow_multiple=True), _app(allow_multiple=True)
+@pytest.mark.parametrize("order", sorted(_ORDERS))
+async def test_each_app_keeps_its_own_metrics_in_any_order(order: str) -> None:
+    """Kept and new instruments of an app record in that app alone.
 
-    async with first:
-        kept = first.metrics.counter("first.calls")
-        async with second:
-            kept.add(1)
-            first.metrics.counter("first.calls").add(1)
-            second.metrics.counter("second.calls").add(1)
+    Instruments kept from an earlier run record in the next run of the same
+    app, whatever runs beside it and in whatever order the apps stop.
+    """
+    apps = {"a": _app(allow_multiple=True), "b": _app(allow_multiple=True)}
+    kept: dict[str, dict[str, Any]] = {}
+    counts = {"a": 0, "b": 0}
+    running: list[str] = []
 
-            assert _sample(first, "first_calls_total") == 2  # noqa: PLR2004
-            assert _sample(second, "first_calls_total") is None
-            assert _sample(second, "second_calls_total") == 1
+    for step, op in enumerate(_ORDERS[order].split(), start=1):
+        name, micro = op[1], apps[op[1]]
+        if op[0] == "+":
+            await micro.__aenter__()
+            running.append(name)
+            counts[name] = 0
+            kept.setdefault(name, _keep(micro, name))
+        else:
+            await micro.__aexit__(None, None, None)
+            running.remove(name)
+        for instruments in kept.values():
+            instruments["counter"].add(1)
+            instruments["up_down"].add(1)
+            instruments["histogram"].record(1)
+            instruments["gauge"].set(step)
+            instruments["raw"].add(1)
+        for name in running:
+            counts[name] += 1
+            micro = apps[name]
+            other = "b" if name == "a" else "a"
+            micro.metrics.counter(f"{name}.fresh").add(1)
+            assert _sample(micro, f"{name}_fresh_total") == counts[name]
+            assert _sample(micro, f"{other}_fresh_total") is None
+            assert _sample(micro, f"{name}_calls_total") == counts[name]
+            assert _sample(micro, f"{name}_raw_total") == counts[name]
+            assert _sample(micro, f"{name}_open") == counts[name]
+            assert _sample(micro, f"{name}_seconds_sum") == counts[name]
+            assert _sample(micro, f"{name}_size") == step
+            assert _sample(micro, f"{other}_calls_total") is None
+            assert _sample(micro, f"{other}_raw_total") is None
 
 
 @pytest.mark.usefixtures("proxy")
@@ -516,3 +567,56 @@ def test_restarts_in_a_fresh_process_keep_no_stale_observable(
     seen, sizes = result.stdout.strip().splitlines()
     assert ast.literal_eval(seen) == [(run * 10, 1, 1) for run in range(1, 6)]
     assert sizes.split()[0] == "0"
+
+
+def test_forget_observables_drops_every_kept_observable(
+    tmp_path: Any,  # noqa: ANN401
+) -> None:
+    """With nothing reset by a fixture, both kinds of kept meter forget."""
+    script = tmp_path / "forget.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import asyncio
+            from opentelemetry import metrics
+            from opentelemetry.metrics import Observation
+            from grelmicro import Grelmicro
+            from grelmicro.metrics import Metrics
+            from grelmicro.testing import forget_observables
+
+            calls = []
+
+            def callback(tag):
+                def observe(_options):
+                    calls.append(tag)
+                    return [Observation(1)]
+                return observe
+
+            async def main():
+                micro = Grelmicro(
+                    uses=[Metrics(exporter="prometheus")], environment="test"
+                )
+                cached = metrics.get_meter_provider()
+                async with micro:
+                    own = micro.metrics.meter("mine")
+                    kept = cached.get_meter("kept")
+                own.create_observable_gauge("own", callbacks=[callback("own")])
+                kept.create_observable_gauge("kept", callbacks=[callback("kept")])
+                forget_observables()
+                async with micro:
+                    list(micro.metrics.prometheus_registry.collect())
+                print(sorted(set(calls)))
+
+            asyncio.run(main())
+            """
+        )
+    )
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(script)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+
+    assert result.stdout.strip() == "[]"
