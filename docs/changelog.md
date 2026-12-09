@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 Meters and instruments a library took from OpenTelemetry before `Metrics` started record during the run, and stop recording when it stops, unless a meter provider of your own was installed first. Before, they recorded nothing. Their series now appear in exports, and their observable callbacks run at each collection. ([#1497](https://github.com/grelinfo/grelmicro/pull/1497), [#1501](https://github.com/grelinfo/grelmicro/pull/1501))
+* 🐛 A `CircuitBreaker` counts an outcome only in the round that admitted the call. In half-open, a call admitted while closed no longer frees a probe slot, closes or reopens the circuit, or moves the consecutive counters, so more calls are rejected while the probes run. A probe error after the circuit closed no longer reopens it. ([#1499](https://github.com/grelinfo/grelmicro/pull/1499))
+
+### Internal
+* ✅ New tests cover a lock extended after its lease expired with no other holder, the span and metric names of nested Litestar mounts, and a release cut dated the day of the last release. ([#1496](https://github.com/grelinfo/grelmicro/pull/1496), [#1498](https://github.com/grelinfo/grelmicro/pull/1498), [#1500](https://github.com/grelinfo/grelmicro/pull/1500))
+
 ## 0.45.4 - 2026-12-08
 
 ### Added
