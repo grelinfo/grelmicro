@@ -726,6 +726,7 @@ async def test_get_raises_on_non_404_get() -> None:
 # --- Integration tests ---
 
 _DURATION = timedelta(seconds=1)
+_UNPROCESSABLE = 422
 _EXPIRE_WAIT = _DURATION.total_seconds() + 2.0
 
 
@@ -882,6 +883,62 @@ async def test_metadata_roundtrip(
     fetched = await backend.get(name=name)
     assert fetched is not None
     assert dict(fetched.metadata) == metadata
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60, func_only=True)
+@pytest.mark.xdist_group("k3s")
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("deployment/region", id="slash"),
+        pytest.param("pod name", id="space"),
+        pytest.param("", id="empty"),
+        pytest.param("k" * 64, id="64-characters"),
+        pytest.param("-pod", id="leading-dash"),
+        pytest.param("pod.", id="trailing-dot"),
+        pytest.param("région", id="non-ascii"),
+    ],
+)
+async def test_the_api_server_refuses_a_key_outside_the_rule(
+    backend: KubernetesLeaderElectionAdapter, key: str
+) -> None:
+    """A metadata key `LeaderElection` warns about fails the acquire with 422."""
+    name = "badkey-" + uuid4().hex
+
+    with pytest.raises(ApiError) as caught:
+        await backend.acquire_or_renew(
+            name=name,
+            token=uuid4().hex,
+            duration=_DURATION,
+            metadata={key: "value"},
+        )
+
+    assert caught.value.status.code == _UNPROCESSABLE
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60, func_only=True)
+@pytest.mark.xdist_group("k3s")
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("k" * 63, id="63-characters"),
+        pytest.param("p", id="one-letter"),
+        pytest.param("Pod.name_v-1", id="dot-underscore-dash-inside"),
+    ],
+)
+async def test_the_api_server_takes_a_key_inside_the_rule(
+    backend: KubernetesLeaderElectionAdapter, key: str
+) -> None:
+    """A metadata key `LeaderElection` takes round-trips through the Lease."""
+    name = "goodkey-" + uuid4().hex
+
+    record = await backend.acquire_or_renew(
+        name=name, token=uuid4().hex, duration=_DURATION, metadata={key: "v"}
+    )
+
+    assert dict(record.metadata) == {key: "v"}
 
 
 @pytest.mark.integration
