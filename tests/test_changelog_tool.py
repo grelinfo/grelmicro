@@ -255,7 +255,7 @@ def test_entries_added_after_the_cut_are_reported(
     changelog_file.write_text(
         text.replace(
             f"## 0.40.0 - {TODAY}",
-            "## Unreleased\n\n* ✨ Merged after the cut.\n\n## 0.40.0 - "
+            "## Unreleased\n\n### Fixed\n\n* 🐛 Merged after the cut.\n\n## 0.40.0 - "
             + TODAY,
         ),
         encoding="utf-8",
@@ -276,8 +276,8 @@ def test_an_undated_section_is_dated_rather_than_skipped(
     """
     monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
     changelog_file.write_text(
-        "# Changelog\n\n## 0.40.0\n\n* ✨ Added by hand.\n\n"
-        "## 0.39.0 - 2026-08-16\n\n* ✨ Old.\n",
+        "# Changelog\n\n## 0.40.0\n\n### Added\n\n* ✨ Added by hand.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
         encoding="utf-8",
     )
     assert changelog.release("0.40.0", TODAY) == 0
@@ -316,7 +316,8 @@ def test_check_reports_each_way_a_section_is_not_ready(
     assert changelog.check("9.9.9", TODAY) == 1
 
     changelog_file.write_text(
-        "# Changelog\n\n## 0.40.0\n\n* ✨ Undated.\n", encoding="utf-8"
+        "# Changelog\n\n## 0.40.0\n\n### Added\n\n* ✨ Undated.\n",
+        encoding="utf-8",
     )
     assert changelog.check("0.40.0", TODAY) == 1
     # The undated branch and the wrong-date branch both return 1, so the
@@ -324,8 +325,8 @@ def test_check_reports_each_way_a_section_is_not_ready(
     assert "carries no date" in capsys.readouterr().err
 
     changelog_file.write_text(
-        "# Changelog\n\n## 0.40.0 - 2020-01-01\n\n* ✨ Stale.\n\n"
-        "## 0.39.0 - 2020-02-01\n\n* ✨ Older.\n",
+        "# Changelog\n\n## 0.40.0 - 2020-01-01\n\n### Added\n\n* ✨ Stale.\n\n"
+        "## 0.39.0 - 2020-02-01\n\n### Added\n\n* ✨ Older.\n",
         encoding="utf-8",
     )
     assert changelog.check("0.40.0", TODAY) == 1
@@ -438,3 +439,187 @@ def test_every_breaking_entry_sits_under_breaking() -> None:
     """Every `💥` entry in the changelog sits under `### Breaking`."""
     text = changelog.CHANGELOG.read_text(encoding="utf-8")
     assert changelog.misfiled_breaking(text) == []
+
+
+# ---------------------------------------------------------------- one parser
+# The cut, `check`, `notes` and the release audit all read the changelog
+# through `parse`, so none of them can see a structure another misses (#1402).
+
+
+def test_the_current_changelog_parses_with_no_error() -> None:
+    """The one parser accepts the changelog exactly as it is.
+
+    Every rule below is refused somewhere today, so the bar is the file the
+    project already ships: a parser stricter than its own changelog gates
+    every release on a rewrite that was never planned.
+    """
+    _found, errors = changelog.parse(changelog.CHANGELOG.read_text("utf-8"))
+
+    assert errors == []
+
+
+def test_an_indented_entry_is_refused(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry that starts indented describes nothing the audit can count.
+
+    The cut's `lstrip()` accepted it, so a release was cut from a section
+    whose entries all read as zero to the audit.
+    """
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Added\n\n    * ✨ Only indented.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "indented" in capsys.readouterr().err
+
+
+def test_an_entry_above_the_first_sub_heading_is_refused(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry directly under `## Unreleased` sits under no `###` heading.
+
+    The cut accepted it and the audit counted it as zero, so it shipped in
+    the tag while no rule saw it.
+    """
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n* 💥 Directly under the section.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "outside a `###` heading" in capsys.readouterr().err
+
+
+def test_a_dash_entry_is_refused(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `- ` bullet is not an entry, under a heading or not.
+
+    A Breaking entry written with `- ` counted as zero everywhere, so a
+    patch could carry a break no reader ever saw.
+    """
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Breaking\n\n- 💥 A dash break.\n"
+        "* ✨ A star entry.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "`- ` bullet is not an entry" in capsys.readouterr().err
+
+
+def test_a_heading_inside_a_fence_is_not_a_section(
+    changelog_file: Path,
+) -> None:
+    """A fenced example is content, not structure.
+
+    A `## 0.9.9 - 2026-01-01` line inside a fenced block became a section,
+    so `notes` printed the example as a release's body.
+    """
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Added\n\n* ✨ Real entry.\n\n"
+        "```\n## 0.9.9 - 2026-01-01\n```\n",
+        encoding="utf-8",
+    )
+    assert changelog.notes("0.9.9") == 1
+    assert "0.9.9" not in changelog.sections(
+        changelog_file.read_text(encoding="utf-8")
+    )
+
+
+def test_duplicate_sections_are_refused(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A keep-both merge leaves two headings, and the cut renamed the first.
+
+    The parser kept the last body, `check` read that one, and the release
+    carried the first section's entries under a heading nobody read.
+    """
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Added\n\n* ✨ One.\n\n"
+        "## Unreleased\n\n### Fixed\n\n* 🐛 Two.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "duplicate section `Unreleased`" in capsys.readouterr().err
+
+
+def test_check_refuses_a_section_of_only_headings(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A section that holds only `### Fixed` describes nothing to release.
+
+    `check` read a non-empty body and passed, so a tag was cut against a
+    changelog that said nothing.
+    """
+    changelog_file.write_text(
+        f"# Changelog\n\n## 0.40.0 - {TODAY}\n\n### Fixed\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.check("0.40.0", TODAY) == 1
+    assert "holds no entries" in capsys.readouterr().err
+
+
+def test_a_same_day_recut_of_headings_only_is_refused(
+    changelog_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-run of the cut on a headings-only section returns failure too.
+
+    The cut dated for today answered success without ever looking for an
+    entry, so the empty release shipped as long as the first run succeeded.
+    """
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
+    changelog_file.write_text(
+        f"# Changelog\n\n## 0.40.0 - {TODAY}\n\n### Fixed\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.40.0", TODAY) == 1
+
+
+@pytest.mark.parametrize("version", ["0.46.0banana", "0.40.0a1", "0.40.0\n"])
+def test_the_cut_refuses_a_version_that_is_not_strict(
+    changelog_file: Path, version: str
+) -> None:
+    """Only a bare `X.Y.Z` is a release version, matched against the whole string.
+
+    The old pattern accepted `0.46.0banana`, every pre-release form and a
+    trailing newline, and wrote them into headings the audit then refused.
+    """
+    assert changelog.release(version, TODAY) == 1
+    assert "## 0.40.0" not in changelog_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("command", ["check", "notes"])
+@pytest.mark.usefixtures("changelog_file")
+def test_check_and_notes_refuse_a_version_that_is_not_strict(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`check` and `notes` validate the version the way the cut does.
+
+    Both accepted any text and reported `no section for ...`, which reads
+    as a missing section rather than a refused version.
+    """
+    if command == "check":
+        assert changelog.check("0.46.0banana", TODAY) == 1
+    else:
+        assert changelog.notes("0.46.0banana") == 1
+    assert "is not a release version" in capsys.readouterr().err
+
+
+def test_a_failed_tag_query_counts_as_tagged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A query that fails is unknown, not an answer of no.
+
+    When the version's own query failed but the full tag list answered,
+    the version counted as untagged and a released section could be
+    re-dated.
+    """
+
+    def _tags(pattern: str = "") -> str | None:
+        return None if pattern else "0.39.0\n0.38.1"
+
+    monkeypatch.setattr(changelog, "_git_tags", _tags)
+    assert changelog.is_tagged("0.40.0") is True

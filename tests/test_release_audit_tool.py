@@ -238,6 +238,62 @@ def test_changelog_check_lets_a_patch_list_a_changed_fix(
     assert check.status == "PASS"
 
 
+def test_changelog_check_fails_a_dash_breaking_entry_in_a_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `- ` bullet is not an entry, so the changelog does not parse.
+
+    A Breaking entry written with `- ` counted as zero everywhere, so a
+    patch could carry a break no reader ever saw.
+    """
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Breaking\n\n"
+        f"- 💥 A dash break.\n\n### Fixed\n\n* 🐛 A fix.\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.status == "FAIL"
+    assert "`- ` bullet is not an entry" in check.failures[0]
+
+
+def test_changelog_check_passes_a_fenced_example_as_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fenced diff block is content, never an entry or a parse error.
+
+    The `- ` and `+ ` lines a fenced diff carries must not trip the rule
+    that refuses a `- ` bullet, and must not be counted.
+    """
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Changed\n\n"
+        f"* ♻️ A change.\n\n```diff\n- old\n+ new\n```\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.status == "PASS"
+    assert release_audit.count_entries(
+        release_audit.release_body("0.43.2", text)[1]
+    ) == {
+        "Breaking": 0,
+        "Added": 0,
+        "Changed": 1,
+        "Deprecated": 0,
+        "Fixed": 0,
+        "Security": 0,
+        "Docs": 0,
+        "Internal": 0,
+    }
+
+
+def test_parse_version_matches_the_whole_string() -> None:
+    """A trailing newline or extra text is not a version the audit accepts."""
+    assert release_audit.parse_version("0.43.2") == (0, 43, 2)
+    assert release_audit.parse_version("0.43.2\n") is None
+    assert release_audit.parse_version("0.43.2banana") is None
+
+
 def test_api_diff_lists_added_removed_and_changed() -> None:
     """A new member is an addition, and only a differing value is a change."""
     diff = release_audit.api_diff(OLD_API, NEW_API)

@@ -167,8 +167,13 @@ class Check:
 
 
 def parse_version(version: str) -> tuple[int, int, int] | None:
-    """Return `(major, minor, patch)`, or None for anything but `X.Y.Z`."""
-    match = SEMVER.match(version)
+    """Return `(major, minor, patch)`, or None for anything but `X.Y.Z`.
+
+    Matched against the whole string: a trailing newline or extra text
+    is not a version, so the audit refuses exactly what the changelog
+    cut refuses.
+    """
+    match = SEMVER.fullmatch(version)
     if not match:
         return None
     major, minor, patch = (int(part) for part in match.groups())
@@ -203,33 +208,29 @@ def last_release(version: str, tags: Iterable[str]) -> str | None:
 
 
 def count_entries(body: str) -> dict[str, int]:
-    """Return the number of `* ` entries under each `###` heading of `body`.
+    """Return the number of entries under each `###` heading of `body`.
 
-    Every heading in `SECTIONS` is present, at zero when absent. Other
-    headings appear only when they hold an entry.
+    Read through the one changelog parser, so an entry counted here is an
+    entry the cut would have written, and nothing else. Every heading in
+    `SECTIONS` is present, at zero when absent. Other headings appear
+    only when they hold an entry.
     """
     counts = dict.fromkeys(SECTIONS, 0)
-    heading: str | None = None
-    for line in body.splitlines():
-        if line.startswith("### "):
-            name = line[4:].strip()
-            heading = ALIASES.get(name, name)
-        elif line.startswith("* ") and heading is not None:
-            counts[heading] = counts.get(heading, 0) + 1
+    for heading, _line in changelog.entries(body):
+        name = heading[4:].strip() if heading else ""
+        name = ALIASES.get(name, name)
+        counts[name] = counts.get(name, 0) + 1
     return counts
 
 
 def entries_under(body: str, section: str) -> list[str]:
     """Return the entry lines under `section`, an aliased name included."""
-    found: list[str] = []
-    heading: str | None = None
-    for line in body.splitlines():
-        if line.startswith("### "):
-            name = line[4:].strip()
-            heading = ALIASES.get(name, name)
-        elif line.startswith("* ") and heading == section:
-            found.append(line)
-    return found
+    return [
+        line
+        for heading, line in changelog.entries(body)
+        if heading
+        and ALIASES.get(heading[4:].strip(), heading[4:].strip()) == section
+    ]
 
 
 def patch_violations(kind: Kind, counts: Mapping[str, int]) -> list[str]:
@@ -259,6 +260,9 @@ def changelog_check(
 ) -> Check:
     """Check the version against the changelog and the patch policy."""
     check = Check("1. Version and changelog")
+    _found, parse_errors = changelog.parse(text)
+    for error in parse_errors:
+        check.fail(f"the changelog does not parse: {error}")
     output = io.StringIO()
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         code = changelog.check(version, today)
