@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Internal
+* 👷 The cut, `check`, `notes` and the release audit read the changelog through one parser: a fenced example is content, a duplicate section name, a `- ` or indented bullet and an entry outside a `###` heading are refused, `check` and the cut require an entry, only a bare `X.Y.Z` is a version, and a failed tag query counts as tagged. ([#1512](https://github.com/grelinfo/grelmicro/pull/1512))
+
 ## 0.45.5 - 2026-12-09
 
 ### Changed
