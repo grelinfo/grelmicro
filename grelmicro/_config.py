@@ -469,17 +469,16 @@ def _reject_cross_arm_env(
     believe a limit is enforced when it is not, which is the silent drift
     this contract exists to prevent.
 
+    A variable matches in any case, as the environment is read.
+
     Raises:
         SettingsValidationError: If a variable at the instance address
             names a field belonging to another algorithm.
     """
     if kind_env_prefix is None:
         return
-    found = sorted(
-        f"{env_prefix}{field.upper()}"
-        for field in sibling
-        if f"{env_prefix}{field.upper()}" in os.environ
-    )
+    wanted = {f"{env_prefix}{field}".upper() for field in sibling}
+    found = sorted(key for key in os.environ if key.upper() in wanted)
     if not found:
         return
     kind = _running_kind(config_cls)

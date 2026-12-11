@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+* ♻️ A named `RateLimiter` refuses at construction a variable of the other algorithm spelled in lowercase or mixed case, like it refuses the uppercase one. Such a variable was ignored before. ([#1518](https://github.com/grelinfo/grelmicro/pull/1518))
+
 ### Fixed
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
 
