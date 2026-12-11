@@ -262,3 +262,49 @@ async def test_failed_setup_leaves_a_borrowed_provider_open(
         # Assert
         async with provider.client.execute("SELECT 1;") as cursor:
             assert await cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        TokenBucketConfig(capacity=10, refill_rate=5),
+        SlidingWindowConfig(limit=10, window=2),
+    ],
+)
+async def test_acquire_that_waits_for_the_write_lock_decides_on_the_time_it_gets_it(
+    adapter: SQLiteRateLimiterAdapter,
+    config: RateLimiterConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An acquire that waits for the write lock reads the clock once it holds it.
+
+    A clock read before the wait stores an older state, so the next acquire
+    gets the waited seconds a second time.
+    """
+    # Arrange
+    now = [1000.0]
+    monkeypatch.setattr(
+        "grelmicro.resilience.ratelimiter.sqlite.time", lambda: now[0]
+    )
+    strategy = adapter.bind(config)
+    lock = adapter.provider.connection_lock
+    spent = await strategy.acquire(key="waited", cost=10)
+    assert spent.remaining == 0
+
+    # Act
+    await lock.acquire()
+    try:
+        now[0] = 1001.0
+        waiting = asyncio.create_task(strategy.acquire(key="waited", cost=1))
+        while not lock._waiters:  # noqa: ASYNC110
+            await asyncio.sleep(0)
+        now[0] = 1003.0
+    finally:
+        lock.release()
+    admitted = await waiting
+    burst = await strategy.acquire(key="waited", cost=10)
+
+    # Assert
+    assert admitted.allowed is True
+    assert admitted.remaining == 9  # noqa: PLR2004
+    assert burst.allowed is False
