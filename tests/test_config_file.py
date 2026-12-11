@@ -204,6 +204,37 @@ async def test_path_behind_an_unreadable_directory_raises(
         parent.chmod(0o700)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions enforced for the current user",
+)
+async def test_directory_listed_but_not_traversable_raises(
+    tmp_path: Path,
+) -> None:
+    """A directory whose entries can be named but not reached raises."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "GREL_LOCK_X").write_text("1")
+    secrets.chmod(0o400)
+    try:
+        with pytest.raises(PermissionError):
+            await FileConfigAdapter(secrets).load()
+    finally:
+        secrets.chmod(0o700)
+
+
+async def test_directory_skips_a_broken_link_and_a_subdirectory(
+    tmp_path: Path,
+) -> None:
+    """Only regular files are keys, so a dangling link or a folder is skipped."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "GREL_LOCK_X").write_text("1")
+    (secrets / "nested").mkdir()
+    (secrets / "dangling").symlink_to(tmp_path / "missing")
+    assert await FileConfigAdapter(secrets).load() == {"GREL_LOCK_X": "1"}
+
+
 async def test_unchanged_source_returns_none(tmp_path: Path) -> None:
     """A second load with no change returns None."""
     path = tmp_path / "config.json"
