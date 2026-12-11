@@ -182,6 +182,9 @@ def install(
     Raises:
         TypeError: If a flood limit would run behind the router, before
             anything is wired.
+        RuntimeError: If a rate limit meters by `by_caller` or
+            `by_claim(...)` and no `AuthenticatedRequests` is registered,
+            before anything is wired.
     """
     _refuse_flood(
         app,
@@ -191,6 +194,7 @@ def install(
             if hasattr(component, "asgi_middleware")
         ],
     )
+    _refuse_unverified_callers(app, micro.components)
     _warn_if_metadata_unrouted(app, micro)
 
     async def _open_micro() -> None:
@@ -695,6 +699,39 @@ def _refuse_flood(app: Litestar, components: Sequence[Any]) -> None:
             "grelmicro.http._ratelimit", "RateLimitMiddleware"
         ):
             raise TypeError(_FLOOD_BEHIND_ROUTER)
+
+
+def _refuse_unverified_callers(
+    app: Litestar, components: Sequence[Any]
+) -> None:
+    """Refuse a rate limit keyed by the caller on an app that verifies none.
+
+    Reads the registered components and a `RateLimitMiddleware` the app
+    passed to `Litestar(middleware=[...])`. Nothing is read when no rate
+    limit was ever built.
+
+    Raises:
+        RuntimeError: Naming the rate limit and the fix.
+    """
+    limiting = sys.modules.get("grelmicro.http._ratelimit")
+    if limiting is None:
+        return
+    keys = limiting.registered_keys(
+        [
+            component
+            for component in components
+            if hasattr(component, "asgi_middleware")
+        ]
+    )
+    keys.extend(
+        (
+            "The RateLimitMiddleware passed to Litestar(middleware=[...])",
+            arguments.get("key"),
+        )
+        for declared_class, arguments in _routed_middleware(app)
+        if declared_class is limiting.RateLimitMiddleware
+    )
+    limiting.refuse_unverified_callers(keys, components)
 
 
 def install_route_gate(

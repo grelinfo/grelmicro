@@ -69,6 +69,8 @@ if _typing.TYPE_CHECKING:
         RateLimitedRequests,
         RateLimitedRequestsConfig,
         RateLimitMiddleware,
+        by_caller,
+        by_claim,
     )
     from grelmicro.http._response_cache import (
         CachedResponses,
@@ -119,6 +121,8 @@ __all__ = [
     "StoredResponse",
     "TMFError",
     "TransactionUnavailableError",
+    "by_caller",
+    "by_claim",
     "caller_scoped",
     "check_freshness",
     "check_precondition",
@@ -161,6 +165,8 @@ _LAZY: dict[str, str] = {
     "StoredResponse": "grelmicro.http._idempotency",
     "TMFError": "grelmicro.http._tmf",
     "TransactionUnavailableError": "grelmicro.http.errors",
+    "by_caller": "grelmicro.http._ratelimit",
+    "by_claim": "grelmicro.http._ratelimit",
     "caller_scoped": "grelmicro.http._idempotency",
     "check_freshness": "grelmicro.http._conditional",
     "check_precondition": "grelmicro.http._conditional",

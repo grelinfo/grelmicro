@@ -144,6 +144,9 @@ def install(
     Raises:
         TypeError: If the app's own `RateLimitMiddleware` would stand in for
             a registered flood limit, before anything is wired.
+        RuntimeError: If a rate limit meters by `by_caller` or
+            `by_claim(...)` and no `AuthenticatedRequests` is registered,
+            before anything is wired.
     """
     _wire(app, micro, ambient=ambient)
     reader = _wire_route_reading(app)
@@ -156,6 +159,9 @@ def _wire(app: Starlette, micro: Grelmicro, *, ambient: bool) -> None:
     Raises:
         TypeError: If the app's own `RateLimitMiddleware` would stand in for
             a registered flood limit, before anything is wired.
+        RuntimeError: If a rate limit meters by `by_caller` or
+            `by_claim(...)` and no `AuthenticatedRequests` is registered,
+            before anything is wired.
     """
     _refuse_replaced_flood(
         app,
@@ -165,11 +171,13 @@ def _wire(app: Starlette, micro: Grelmicro, *, ambient: bool) -> None:
             if hasattr(component, "asgi_middleware")
         ],
     )
+    _refuse_unverified_callers(app, micro.components)
     previous = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncGenerator[Any]:
         _check_binding_outermost(app)
+        _refuse_unverified_callers(app, micro.components)
         _check_request_transactions(app, micro.components)
         async with previous(app) as state, micro:
             yield state
@@ -435,6 +443,65 @@ def _refuse_replaced_flood(app: Starlette, components: Sequence[Any]) -> None:
             "or remove it and keep the registered component."
         )
         raise TypeError(msg)
+
+
+_RATE_LIMIT_MODULE: Final = "grelmicro.http._ratelimit"
+"""The module of `RateLimitMiddleware`, loaded once a rate limit is built."""
+
+
+def _refuse_unverified_callers(
+    app: Starlette, components: Sequence[Any]
+) -> None:
+    """Refuse a rate limit keyed by the caller on an app that verifies none.
+
+    Reads the registered components, a `RateLimitMiddleware` the app added
+    itself, and on FastAPI the `RateLimited` dependencies of its routes.
+    Nothing is read when no rate limit was ever built.
+
+    Raises:
+        RuntimeError: Naming the rate limit and the fix.
+    """
+    limiting = sys.modules.get(_RATE_LIMIT_MODULE)
+    if limiting is None:
+        return
+    keys = limiting.registered_keys(
+        [
+            component
+            for component in components
+            if hasattr(component, "asgi_middleware")
+        ]
+    )
+    keys.extend(
+        ("The app's own RateLimitMiddleware", entry.kwargs.get("key"))
+        for entry in app.user_middleware
+        if entry.cls is limiting.RateLimitMiddleware
+    )
+    keys.extend(_route_keys(app, limiting.METERED_BY))
+    limiting.refuse_unverified_callers(keys, components)
+
+
+def _route_keys(app: Starlette, marker: str) -> list[tuple[str, object]]:
+    """Return the key of each route rate limit a FastAPI route runs.
+
+    A route's dependencies are walked all the way down, the ones a router
+    or the app declares included. A Starlette route has none.
+    """
+    keys: list[tuple[str, object]] = []
+    for route in app.routes:
+        dependant = getattr(route, "dependant", None)
+        pending = list(getattr(dependant, "dependencies", ()))
+        while pending:
+            dependency = pending.pop()
+            call = dependency.call
+            if hasattr(call, marker):
+                keys.append(
+                    (
+                        f"RateLimited() on {getattr(route, 'path', '/')}",
+                        getattr(call, marker),
+                    )
+                )
+            pending.extend(dependency.dependencies)
+    return keys
 
 
 def install_middleware(

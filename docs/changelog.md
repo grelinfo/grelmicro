@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+* ✨ `RateLimitedRequests(key=by_caller)` meters each caller `AuthenticatedRequests` verified, by issuer and subject, and `key=by_claim("tenant_id")` by a claim such as the client or the tenant. A request without a verified caller is metered by its address. The same keys work on `RateLimitMiddleware` and FastAPI's `RateLimited`. ([#1524](https://github.com/grelinfo/grelmicro/pull/1524))
+
 ### Fixed
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
 

@@ -22,8 +22,10 @@ except ImportError:  # pragma: no cover - the reimport test walks this
 from typing_extensions import Doc
 
 from grelmicro.http._ratelimit import (
+    METERED_BY,
     bucket_of,
     check_route_limiters,
+    is_caller_key,
     spend,
     state_on,
 )
@@ -57,7 +59,9 @@ def RateLimited(  # noqa: N802
         Doc(
             "Builds the bucket key from the ASGI scope, replacing the "
             "resolved caller, the same as the middleware takes. Return "
-            "`None` to leave a call unmetered."
+            "`None` to leave a call unmetered. `by_caller` and "
+            "`by_claim(...)` meter the caller `AuthenticatedRequests` "
+            "verified, and a call without one by its address."
         ),
     ] = None,
     trusted: Annotated[
@@ -99,6 +103,9 @@ def RateLimited(  # noqa: N802
     `trusted` resolves here. Without either, and without `key`, the call
     is left unmetered rather than metered under the ingress.
 
+    `micro.install(app)` refuses `key=by_caller` or `key=by_claim(...)` on
+    an app that registers no `AuthenticatedRequests`.
+
     Read more in the [Rate Limit](../http/rate-limit.md) docs.
     """
     if not HAS_FASTAPI:  # pragma: no cover - the reimport test walks this
@@ -121,7 +128,7 @@ def RateLimited(  # noqa: N802
         scope = request.scope
         bucket = bucket_of(scope, key=key, trusted=trusted)
         if bucket.key is None:
-            if not reported and key is None:
+            if not reported and (key is None or is_caller_key(key)):
                 reported.append(True)
                 _logger.warning(
                     "RateLimited() found no caller to meter on %s, so this "
@@ -151,6 +158,7 @@ def RateLimited(  # noqa: N802
         for name, value in state_on(scope, stated).items():
             response.headers[name] = value
 
+    setattr(metered, METERED_BY, key)
     return _Depends(metered)
 
 
