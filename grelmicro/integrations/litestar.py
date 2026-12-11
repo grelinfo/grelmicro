@@ -183,8 +183,8 @@ def install(
         TypeError: If a flood limit would run behind the router, before
             anything is wired.
         RuntimeError: If a rate limit meters by `by_caller` or
-            `by_claim(...)` and no `AuthenticatedRequests` is registered,
-            before anything is wired.
+            `by_claim(...)` and runs before any authentication, before
+            anything is wired.
     """
     _refuse_flood(
         app,
@@ -198,6 +198,7 @@ def install(
     _warn_if_metadata_unrouted(app, micro)
 
     async def _open_micro() -> None:
+        _refuse_unverified_callers(app, micro.components)
         _check_request_transactions(app, micro.components)
         await micro.__aenter__()
 
@@ -704,11 +705,16 @@ def _refuse_flood(app: Litestar, components: Sequence[Any]) -> None:
 def _refuse_unverified_callers(
     app: Litestar, components: Sequence[Any]
 ) -> None:
-    """Refuse a rate limit keyed by the caller on an app that verifies none.
+    """Refuse a rate limit keyed by the caller that runs before authentication.
 
-    Reads the registered components and a `RateLimitMiddleware` the app
-    passed to `Litestar(middleware=[...])`. Nothing is read when no rate
-    limit was ever built.
+    A registered `AuthenticatedRequests` wraps the app in front of every
+    middleware it declares, unless the app declares the same middleware
+    class itself, which install then keeps instead. A registered
+    `RateLimitedRequests` runs behind it, or behind the app's own when the
+    app declares the component's middleware. A middleware the app, a
+    router, a controller or a handler declares runs in that order, so a
+    `RateLimitMiddleware` among them counts only behind authentication.
+    Nothing is read when no rate limit was ever built.
 
     Raises:
         RuntimeError: Naming the rate limit and the fix.
@@ -716,22 +722,90 @@ def _refuse_unverified_callers(
     limiting = sys.modules.get("grelmicro.http._ratelimit")
     if limiting is None:
         return
-    keys = limiting.registered_keys(
-        [
-            component
-            for component in components
-            if hasattr(component, "asgi_middleware")
-        ]
+    wrapping = [
+        component
+        for component in components
+        if hasattr(component, "asgi_middleware")
+    ]
+    authentication = next(
+        (component for component in wrapping if authenticates(component)),
+        None,
     )
-    keys.extend(
-        (
-            "The RateLimitMiddleware passed to Litestar(middleware=[...])",
-            arguments.get("key"),
+    front = authentication is not None and not _already_wired(
+        app, authentication.asgi_middleware()[0]
+    )
+    behind = authentication is not None and _declared_by_app(
+        app, authentication
+    )
+    for where, key in limiting.registered_keys(wrapping):
+        if not (front or behind):
+            limiting.refuse_unverified(where, key)
+    _refuse_before(
+        limiting,
+        _routed_middleware(app),
+        "The RateLimitMiddleware passed to Litestar(middleware=[...])",
+        verified=front,
+    )
+    for path, declared in _handler_middleware(app):
+        _refuse_before(
+            limiting,
+            declared,
+            f"The RateLimitMiddleware Litestar runs for {path}",
+            verified=front,
         )
-        for declared_class, arguments in _routed_middleware(app)
-        if declared_class is limiting.RateLimitMiddleware
+
+
+def _refuse_before(
+    limiting: Any,  # noqa: ANN401
+    declared: Sequence[tuple[Any, dict[str, Any]]],
+    where: str,
+    *,
+    verified: bool,
+) -> None:
+    """Refuse a rate limit by caller in `declared`, outermost first, before authentication.
+
+    Raises:
+        RuntimeError: Naming the rate limit and the fix.
+    """
+    authenticating = _loaded(
+        "grelmicro.http._authentication", "AuthenticatedRequestsMiddleware"
     )
-    limiting.refuse_unverified_callers(keys, components)
+    for middleware, arguments in declared:
+        if not isinstance(middleware, type):
+            continue
+        if authenticating is not None and issubclass(
+            middleware, authenticating
+        ):
+            verified = True
+        elif limiting.is_rate_limit(middleware) and not verified:
+            limiting.refuse_unverified(where, arguments.get("key"))
+
+
+def _handler_middleware(
+    app: Litestar,
+) -> list[tuple[str, list[tuple[Any, dict[str, Any]]]]]:
+    """Return the middleware each handler runs, outermost first, with its path.
+
+    The app's, then its router's, its controller's and its own.
+    """
+    # Litestar lists a handler's middleware innermost first.
+    return [
+        (
+            route.path,
+            [
+                (
+                    getattr(entry, "middleware", entry),
+                    dict(getattr(entry, "kwargs", {})),
+                )
+                for entry in reversed(handler.resolve_middleware())
+            ],
+        )
+        for route in app.routes
+        for handler in (
+            getattr(route, "route_handlers", None)
+            or [cast("Any", route).route_handler]
+        )
+    ]
 
 
 def install_route_gate(

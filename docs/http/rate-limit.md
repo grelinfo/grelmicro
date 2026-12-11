@@ -114,6 +114,12 @@ A claim is a string or an integer. A token whose claim is missing, or of
 another type, is metered by its issuer and subject, and the first one is
 logged.
 
+Meter by a claim the issuer sets for each caller. A claim the client
+chooses, such as `scope`, lets a caller pick its own budget. A claim minted
+anew with each token or session is refused where it is written: `jti`,
+`iat`, `exp`, `nbf`, `auth_time`, `sid`, `nonce`, `at_hash`, `c_hash` and
+`uti`.
+
 The same key works on a route:
 
 ```python
@@ -143,8 +149,10 @@ On each framework:
     --8<-- "http/rate_limit_caller_starlette.py"
     ```
 
-Only a token that verified names a budget. No subject or claim value is
-stored: the budget is named by a SHA-256 digest, so the subject never
+Only a token that verified names a budget. The caller is read off the
+token `AuthenticatedRequests` verified, never off `request.user`, so a
+layer that sets another user changes no budget. No subject or claim value
+is stored: the budget is named by a SHA-256 digest, so the subject never
 reaches the store, a log or a response.
 
 #### What meters a refused request
@@ -163,8 +171,23 @@ It never picks the budget of the caller its token claims.
 [What each flood meets](authentication.md#what-each-flood-meets) covers
 what stops the requests no limiter sees.
 
-`micro.install(app)` refuses `by_caller` and `by_claim` without a registered
-`AuthenticatedRequests`, since no caller would ever be verified.
+`micro.install(app)`, and the app's startup for what was added later,
+refuse `by_caller` and `by_claim` on a rate limit that runs before
+authentication, since it would meter every request by its address:
+
+- Any of them, without `AuthenticatedRequests`.
+- On Starlette and FastAPI, a `RateLimitMiddleware` the app added itself,
+  unless the app added `AuthenticatedRequestsMiddleware` before it. The
+  app's own middleware runs outside the registered components. Register
+  `RateLimitedRequests` instead.
+- On Litestar, a `RateLimitMiddleware` the app, a controller or a handler
+  declares ahead of the authentication it runs behind, and a registered
+  `RateLimitedRequests` beside an `AuthenticatedRequestsMiddleware` the app
+  declares with arguments of its own.
+
+A rate limit on a mounted app, on an included router and on each route is
+read too. A middleware you build and run without `micro.install(app)` is
+never read, so place it behind `AuthenticatedRequestsMiddleware` yourself.
 
 ## Metering one route
 

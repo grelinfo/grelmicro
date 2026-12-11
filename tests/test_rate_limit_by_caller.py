@@ -11,22 +11,24 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
 from hypothesis import given
 from hypothesis import strategies as st
-from litestar import Litestar, get
+from litestar import Controller, Litestar, get
 from litestar.middleware import DefineMiddleware
+from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 
 from grelmicro import Grelmicro
 from grelmicro._caller import encoded_field, issuer_field
 from grelmicro.http import (
     AuthenticatedRequests,
+    AuthenticatedRequestsMiddleware,
     ErrorResponses,
     RateLimitedRequests,
     RateLimitMiddleware,
@@ -125,11 +127,11 @@ def caller(
 
 
 def verified(user: object) -> Scope:
-    """Return the scope of a request `AuthenticatedRequests` verified."""
+    """Return the scope of a request `AuthenticatedRequests` verified as `user`."""
     return {
         "type": "http",
         "user": user,
-        TOKEN_SCOPE_KEY: _verified_token("token", None),
+        TOKEN_SCOPE_KEY: _verified_token("token", None, user),
     }
 
 
@@ -1001,43 +1003,6 @@ async def test_a_tenant_shares_one_budget_across_its_callers() -> None:
     assert other == HTTP_200_OK
 
 
-async def test_a_starlette_middleware_added_by_hand_meters_each_caller() -> (
-    None
-):
-    """The middleware takes the same keys, behind registered authentication."""
-
-    # Arrange
-    async def orders(_request: Request) -> JSONResponse:
-        return JSONResponse([])
-
-    app = Starlette(
-        routes=[Route("/orders", orders)],
-        middleware=[
-            Middleware(
-                RateLimitMiddleware,
-                limiters=[limiter()],
-                key=by_caller,
-                trusted=TrustedProxies(PROXIES),
-            )
-        ],
-    )
-    Grelmicro(
-        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
-    ).install(app)
-
-    # Act
-    async with async_client(app) as client:
-        statuses = [
-            (
-                await client.get("/orders", headers=bearer(token(subject)))
-            ).status_code
-            for subject in (SUBJECT, OTHER_SUBJECT)
-        ]
-
-    # Assert
-    assert statuses == [HTTP_200_OK, HTTP_200_OK]
-
-
 @pytest.mark.parametrize(
     "build",
     [Starlette, lambda: Litestar([])],
@@ -1055,3 +1020,642 @@ def test_an_app_that_never_built_a_rate_limit_loads_none(
 
     # Assert
     assert "grelmicro.http._ratelimit" not in sys.modules
+
+
+# --- Only the caller authentication verified names a budget ---
+
+
+PER_CALLER = ([HTTP_200_OK] * LIMIT + [HTTP_429_TOO_MANY_REQUESTS], HTTP_200_OK)
+"""Alice spends her budget, and Bob behind the same address still has his."""
+
+BY_ADDRESS = (
+    [HTTP_200_OK] * LIMIT + [HTTP_429_TOO_MANY_REQUESTS],
+    HTTP_429_TOO_MANY_REQUESTS,
+)
+"""Alice spends the budget of the address, and Bob finds it spent."""
+
+
+async def alice_then_bob(
+    app: Any,  # noqa: ANN401
+    path: str = "/orders",
+    headers: Callable[[int], dict[str, str]] = lambda _: {},
+) -> tuple[list[int], int]:
+    """Send three requests as Alice, then one as Bob, from one address."""
+    async with async_client(app) as client:
+        alice = [
+            (
+                await client.get(
+                    path, headers={**bearer(token(SUBJECT)), **headers(index)}
+                )
+            ).status_code
+            for index in range(LIMIT + 1)
+        ]
+        bob = (
+            await client.get(path, headers=bearer(token(OTHER_SUBJECT)))
+        ).status_code
+    return alice, bob
+
+
+class _Somebody:
+    """A caller another authentication layer named from a header."""
+
+    is_authenticated = True
+    issuer = ISSUER
+
+    def __init__(self, subject: str) -> None:
+        """Name the caller `subject`."""
+        self.subject = subject
+        self.claims = {"sub": subject, "azp": subject}
+
+
+def _rotating(index: int) -> dict[str, str]:
+    """Return a header naming another caller on each request."""
+    return {"x-user": f"user-{index}"}
+
+
+class RewriteUser:
+    """Pure ASGI middleware that names the caller from the `x-user` header."""
+
+    def __init__(self, app: Any) -> None:  # noqa: ANN401
+        """Wrap `app`."""
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Any, send: Any) -> None:  # noqa: ANN401
+        """Overwrite `scope["user"]` when the header is there."""
+        for name, value in scope.get("headers", ()):
+            if name == b"x-user":
+                scope["user"] = _Somebody(value.decode())
+        await self.app(scope, receive, send)
+
+
+def test_a_rewritten_user_never_changes_the_bucket() -> None:
+    """The bucket is read off the verified token, never off `scope["user"]`."""
+    # Arrange
+    scope = verified(caller(SUBJECT))
+    before = by_caller(scope)
+
+    # Act
+    scope["user"] = caller(OTHER_SUBJECT)
+
+    # Assert
+    assert by_caller(scope) == before
+    assert by_claim("azp")(scope) == before
+
+
+async def test_a_rewritten_user_is_ignored_on_fastapi() -> None:
+    """A dependency naming another caller before the route limit changes nothing."""
+    # Arrange
+    app = FastAPI()
+
+    def rewrite(request: Request) -> None:
+        header = request.headers.get("x-user")
+        if header is not None:
+            request.scope["user"] = _Somebody(header)
+
+    @app.get(
+        "/orders",
+        dependencies=[
+            Depends(rewrite),
+            RateLimited(limiter(), key=by_caller),
+        ],
+    )
+    async def orders() -> list[str]:
+        return []
+
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, headers=_rotating)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+async def test_a_rewritten_user_is_ignored_on_starlette() -> None:
+    """A middleware between authentication and the limiter changes nothing."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = Starlette(
+        routes=[Route("/orders", orders)],
+        middleware=[
+            Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
+            Middleware(RewriteUser),
+            Middleware(
+                RateLimitMiddleware,
+                limiters=[limiter()],
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            ),
+        ],
+    )
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, headers=_rotating)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+@pytest.mark.filterwarnings(
+    "ignore::grelmicro.errors.MiddlewarePlacementWarning"
+)
+async def test_a_rewritten_user_is_ignored_on_litestar() -> None:
+    """A middleware the app runs before its limiter changes nothing."""
+    # Arrange
+    app = Litestar(
+        [_litestar_orders()],
+        middleware=[  # ty: ignore[invalid-argument-type]
+            RewriteUser,
+            _declared_limiter(),
+        ],
+    )
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, headers=_rotating)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+def _litestar_orders(**options: Any) -> Any:  # noqa: ANN401
+    """Return a Litestar handler serving `/orders`."""
+
+    @get("/orders", **options)
+    async def orders() -> list[str]:
+        return []
+
+    return orders
+
+
+def _declared_limiter(cls: type[Any] = RateLimitMiddleware) -> DefineMiddleware:
+    """Return a rate limit by caller declared for `Litestar(middleware=[...])`."""
+    return DefineMiddleware(
+        cls,
+        limiters=[limiter()],
+        key=by_caller,
+        trusted=TrustedProxies(PROXIES),
+    )
+
+
+def _declared_authentication() -> DefineMiddleware:
+    """Return authentication declared for `Litestar(middleware=[...])`."""
+    return DefineMiddleware(
+        AuthenticatedRequestsMiddleware,  # ty: ignore[invalid-argument-type]
+        verifier=verifier(),
+    )
+
+
+class OwnRateLimit(RateLimitMiddleware):
+    """A rate limit middleware of the app's own making."""
+
+
+# --- A limiter running before authentication is refused ---
+
+
+@pytest.mark.parametrize(
+    "build", [FastAPI, Starlette], ids=["fastapi", "starlette"]
+)
+@pytest.mark.parametrize(
+    "cls", [RateLimitMiddleware, OwnRateLimit], ids=["ours", "subclass"]
+)
+def test_a_middleware_the_app_added_runs_before_authentication(
+    build: type[Starlette], cls: type[RateLimitMiddleware]
+) -> None:
+    """The app's own middleware sits outside the registered authentication."""
+    # Arrange
+    app = build()
+    app.add_middleware(
+        cls,
+        limiters=[limiter()],
+        key=by_caller,
+        trusted=TrustedProxies(PROXIES),
+    )
+    micro = Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    )
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"app's own RateLimitMiddleware"):
+        micro.install(app)
+
+
+def test_a_middleware_added_after_install_is_refused_at_startup() -> None:
+    """`add_middleware` puts it outside everything install placed."""
+    # Arrange
+    app = FastAPI()
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiters=[limiter()],
+        key=by_caller,
+        trusted=TrustedProxies(PROXIES),
+    )
+
+    # Act and Assert
+    with (
+        pytest.raises(RuntimeError, match=r"app's own RateLimitMiddleware"),
+        TestClient(app),
+    ):
+        pass  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    "build", [FastAPI, Starlette], ids=["fastapi", "starlette"]
+)
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["registered", "unregistered"]
+)
+async def test_authentication_the_app_added_before_its_limiter_meters_each_caller(
+    build: type[Starlette],
+    registered: bool,  # noqa: FBT001
+) -> None:
+    """The app placed both, authentication outside, so each caller is metered."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = build(
+        routes=[Route("/orders", orders)],
+        middleware=[
+            Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
+            Middleware(
+                RateLimitMiddleware,
+                limiters=[limiter()],
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            ),
+        ],
+    )
+    uses: list[Any] = [ErrorResponses()]
+    if registered:
+        uses.append(AuthenticatedRequests(verifier()))
+    Grelmicro(uses=uses).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+def test_a_mounted_app_metering_by_caller_without_authentication_is_refused() -> (
+    None
+):
+    """A mounted app's own middleware is read too."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])  # pragma: no cover
+
+    mounted = Starlette(
+        routes=[Route("/orders", orders)],
+        middleware=[
+            Middleware(
+                RateLimitMiddleware,
+                limiters=[limiter()],
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            )
+        ],
+    )
+    app = Starlette(routes=[Mount("/v1", mounted)])
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"meters with key=by_caller"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+def test_a_mounted_fastapi_route_without_authentication_is_refused() -> None:
+    """A mounted FastAPI app's routes are read too."""
+    # Arrange
+    mounted = FastAPI()
+
+    @mounted.get(
+        "/orders", dependencies=[RateLimited(limiter(), key=by_caller)]
+    )
+    async def orders() -> list[str]:
+        return []  # pragma: no cover
+
+    app = FastAPI()
+    app.mount("/v1", mounted)
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"RateLimited\(\) on /v1/orders"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+@pytest.mark.parametrize("where", ["route", "router"])
+def test_an_included_route_without_authentication_is_refused(
+    where: str,
+) -> None:
+    """The routes of an included router are read, and its own dependencies."""
+    # Arrange
+    limit = RateLimited(
+        limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+    )
+    router = APIRouter(dependencies=[limit] if where == "router" else [])
+
+    @router.get("/orders", dependencies=[limit] if where == "route" else [])
+    async def orders() -> list[str]:
+        return []  # pragma: no cover
+
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"RateLimited\(\) on /v1/orders"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+def test_a_router_included_after_install_is_refused_at_startup() -> None:
+    """The app's startup reads included routers again."""
+    # Arrange
+    router = APIRouter()
+
+    @router.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    async def orders() -> list[str]:
+        return []  # pragma: no cover
+
+    app = FastAPI()
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+    app.include_router(router, prefix="/v1")
+
+    # Act and Assert
+    with (
+        pytest.raises(RuntimeError, match=r"RateLimited\(\) on /v1/orders"),
+        TestClient(app),
+    ):
+        pass  # pragma: no cover
+
+
+async def test_an_included_route_with_authentication_meters_each_caller() -> (
+    None
+):
+    """With `AuthenticatedRequests`, an included route meters each caller."""
+    # Arrange
+    router = APIRouter()
+
+    @router.get(
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
+    async def orders() -> list[str]:
+        return []
+
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, "/v1/orders")
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["registered", "unregistered"]
+)
+def test_a_litestar_limiter_declared_before_authentication_is_refused(
+    registered: bool,  # noqa: FBT001
+) -> None:
+    """Declared ahead of the authentication, it meters before any caller is verified."""
+    # Arrange
+    app = Litestar(
+        [_litestar_orders()],
+        middleware=[_declared_limiter(), _declared_authentication()],
+    )
+    uses: list[Any] = [ErrorResponses()]
+    if registered:
+        uses.append(AuthenticatedRequests(verifier()))
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"meters with key=by_caller"):
+        Grelmicro(uses=uses).install(app)
+
+
+def test_a_litestar_component_beside_authentication_the_app_declared_is_refused() -> (
+    None
+):
+    """The app's authentication runs behind the router, after the component."""
+    # Arrange
+    app = Litestar(
+        [_litestar_orders()], middleware=[_declared_authentication()]
+    )
+    micro = Grelmicro(uses=_uses())
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"RateLimitedRequests meters with"):
+        micro.install(app)
+
+
+@pytest.mark.parametrize("layer", ["controller", "handler"])
+def test_a_litestar_layer_limiter_without_authentication_is_refused(
+    layer: str,
+) -> None:
+    """Middleware a controller or a handler declares is read too.
+
+    A router copies its middleware arguments, which a limiter cannot be.
+    """
+    # Arrange
+    limit = _declared_limiter(OwnRateLimit)
+    if layer == "controller":
+
+        class Orders(Controller):
+            path = "/v1"
+            middleware = [limit]  # noqa: RUF012
+
+            @get("/orders")
+            async def orders(self) -> list[str]:
+                return []  # pragma: no cover
+
+        handlers: list[Any] = [Orders]
+    else:
+        handlers = [_litestar_orders(middleware=[limit])]
+    app = Litestar(handlers)
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"meters with key=by_caller"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+def test_a_litestar_handler_limiter_before_its_authentication_is_refused() -> (
+    None
+):
+    """The app's limiter runs before authentication a handler declares."""
+    # Arrange
+    app = Litestar(
+        [_litestar_orders(middleware=[_declared_authentication()])],
+        middleware=[_declared_limiter()],
+    )
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"meters with key=by_caller"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+async def test_a_litestar_limiter_declared_after_authentication_meters_each_caller() -> (
+    None
+):
+    """Declared behind the app's own authentication, it meters each caller."""
+    # Arrange
+    app = Litestar(
+        [_litestar_orders()],
+        middleware=[_declared_authentication(), _declared_limiter()],
+    )
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+async def test_a_litestar_handler_limiter_behind_authentication_meters_each_caller() -> (
+    None
+):
+    """A handler's own limiter runs once the registered authentication passed it on."""
+    # Arrange
+    app = Litestar([_litestar_orders(middleware=[_declared_limiter()])])
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+@pytest.mark.parametrize("name", ["sid", "nonce", "at_hash", "c_hash", "uti"])
+def test_a_claim_that_changes_per_session_or_token_is_refused(
+    name: str,
+) -> None:
+    """Each of these is minted anew, so a caller could rotate it."""
+    # Act and Assert
+    with pytest.raises(ValueError, match="changes with every token"):
+        by_claim(name)
+
+
+def test_a_litestar_handler_registered_after_install_is_refused_at_startup() -> (
+    None
+):
+    """The app's startup reads the handlers again."""
+    # Arrange
+    app = Litestar([])
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+    app.register(_litestar_orders(middleware=[_declared_limiter()]))
+
+    # Act
+    with pytest.raises(BaseExceptionGroup) as raised, LitestarTestClient(app):
+        pass  # pragma: no cover
+
+    # Assert
+    assert raised.group_contains(
+        RuntimeError, match=r"Litestar runs for /orders"
+    )
+
+
+def _passing(app: Any) -> Any:  # noqa: ANN401
+    """Return `app` as it is, a middleware that is a function."""
+    return app
+
+
+@pytest.mark.filterwarnings(
+    "ignore::grelmicro.errors.MiddlewarePlacementWarning"
+)
+async def test_a_middleware_that_is_a_function_is_passed_over() -> None:
+    """Only middleware classes are read, on every framework."""
+    # Arrange
+    starlette = _starlette(_uses())
+    starlette.user_middleware.insert(0, Middleware(_passing))
+    litestar = Litestar([_litestar_orders()], middleware=[_passing])
+    Grelmicro(uses=_uses()).install(litestar)
+
+    # Act
+    alice, bob = await alice_then_bob(litestar)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+    with TestClient(starlette):
+        pass
+
+
+def test_an_app_mounted_inside_itself_is_read_once() -> None:
+    """A router met again on its own path is not walked twice."""
+    # Arrange
+    app = Starlette()
+    app.router.routes.append(Mount("/again", app))
+
+    # Act and Assert
+    _no_authentication(lambda _scope: "tenant").install(app)
+
+
+def test_a_router_included_in_an_included_router_is_read() -> None:
+    """An include within an include is read all the way down."""
+    # Arrange
+    inner = APIRouter()
+
+    @inner.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    async def orders() -> list[str]:
+        return []  # pragma: no cover
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/inner")
+    app = FastAPI()
+    app.include_router(outer, prefix="/v1")
+
+    # Act and Assert
+    with pytest.raises(
+        RuntimeError, match=r"RateLimited\(\) on /v1/inner/orders"
+    ):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+async def _asgi_app(scope: Scope, receive: Any, send: Any) -> None:  # noqa: ANN401
+    """Stand in for an app no walk enters."""
+    await _ok(scope, receive, send)  # pragma: no cover
+
+
+def test_mounts_and_plain_routes_carry_no_route_limit() -> None:
+    """A router mount, an app mount and a plain route of an include are read."""
+
+    # Arrange
+    async def plain(_request: Request) -> JSONResponse:
+        return JSONResponse([])  # pragma: no cover
+
+    router = APIRouter()
+    router.add_route("/plain", plain)
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    app.router.routes.extend(
+        [
+            Mount("/routes", routes=[Route("/plain", plain)]),
+            Mount("/asgi", app=_asgi_app),
+        ]
+    )
+
+    # Act and Assert
+    _no_authentication(lambda _scope: "tenant").install(app)

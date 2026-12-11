@@ -29,7 +29,6 @@ from grelmicro._caller import (
     issuer_field,
     subject_of,
 )
-from grelmicro._component import authenticates
 from grelmicro._config import (
     Live,
     Reconfigurable,
@@ -62,7 +61,7 @@ from grelmicro.resilience.ratelimiter.sliding_window import (
     SlidingWindowConfig,
 )
 from grelmicro.security.clientip import resolve_client_address
-from grelmicro.security.principal import VerifiedToken
+from grelmicro.security.principal import VerifiedToken, principal_of
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -881,7 +880,20 @@ _CALLER_KEY_VERSION: Final = "v1"
 _CALLER_CLAIMS: Final = frozenset({"sub", "iss"})
 """The claims `by_caller` meters by already."""
 
-_ROTATING_CLAIMS: Final = frozenset({"jti", "iat", "exp", "nbf", "auth_time"})
+_ROTATING_CLAIMS: Final = frozenset(
+    {
+        "jti",
+        "iat",
+        "exp",
+        "nbf",
+        "auth_time",
+        "sid",
+        "nonce",
+        "at_hash",
+        "c_hash",
+        "uti",
+    }
+)
 """The claims a caller changes by fetching another token."""
 
 
@@ -931,9 +943,12 @@ class _CallerKey:
 
     def __call__(self, scope: Scope) -> str | None:
         """Return the bucket of the verified caller, or `None` for none."""
-        if not isinstance(scope.get(TOKEN_SCOPE_KEY), VerifiedToken):
+        token = scope.get(TOKEN_SCOPE_KEY)
+        if not isinstance(token, VerifiedToken):
             return None
-        caller = scope.get("user")
+        # The caller the verifier read off the token, never `scope["user"]`,
+        # which a later layer may have rewritten.
+        caller = principal_of(token)
         if not is_authenticated(caller):
             return None
         claim = self._claim
@@ -979,7 +994,8 @@ def by_caller(
     Pass it as `key=` to `RateLimitedRequests`, `RateLimitMiddleware` or
     `RateLimited`. The bucket is a digest of the caller's issuer and subject
     together, so two issuers never share one and the subject never reaches
-    the store in clear.
+    the store in clear. The caller is read off the verified token, never
+    off `scope["user"]`, which a later layer may set to someone else.
 
     A request without a verified caller returns `None`. Passed as `key=`,
     such a request is metered by its client address, resolved through
@@ -994,7 +1010,9 @@ def by_claim(
     """Return a key that meters by one claim of the verified token.
 
     Use it for the client, such as `azp` or `client_id`, or the tenant. The
-    bucket is a digest of the issuer, the claim name and its value.
+    bucket is a digest of the issuer, the claim name and its value. Use a
+    claim the issuer sets for each caller, never one the client chooses,
+    such as `scope`.
 
     A token whose claim is missing, or is not a non-empty string or an
     integer, is metered by its issuer and subject, as `by_caller` meters
@@ -1005,8 +1023,9 @@ def by_claim(
     Raises:
         TypeError: If `name` is not a string.
         ValueError: If `name` is empty, is `sub` or `iss`, or is a claim
-            that changes with every token (`jti`, `iat`, `exp`, `nbf`,
-            `auth_time`), which a caller could rotate to dodge the limit.
+            that changes with every token or session (`jti`, `iat`, `exp`,
+            `nbf`, `auth_time`, `sid`, `nonce`, `at_hash`, `c_hash`,
+            `uti`), which a caller could rotate to dodge the limit.
     """
     if not isinstance(name, str):
         msg = f"by_claim() takes the name of a claim, not a {type(name).__name__}."
@@ -1036,30 +1055,34 @@ def is_caller_key(key: object) -> bool:
     return key is by_caller or isinstance(key, _CallerKey)
 
 
-def refuse_unverified_callers(
-    keys: Annotated[
-        Iterable[tuple[str, object]],
-        Doc("Each meter of the app, named for the error, and its key."),
-    ],
-    components: Annotated[Iterable[object], Doc("The registered components.")],
+def is_rate_limit(middleware: object) -> bool:
+    """Return whether `middleware` is `RateLimitMiddleware` or a subclass of it."""
+    return isinstance(middleware, type) and issubclass(
+        middleware, RateLimitMiddleware
+    )
+
+
+def refuse_unverified(
+    where: Annotated[str, Doc("The rate limit, named for the error.")],
+    key: Annotated[object, Doc("The key it meters with.")],
 ) -> None:
-    """Refuse a caller key on an app that registers no authentication.
+    """Refuse a caller key on a rate limit no authentication runs before.
+
+    A key of your own is never refused.
 
     Raises:
-        RuntimeError: Naming the meter, its key and the fix.
+        RuntimeError: Naming the rate limit, its key and the fix.
     """
-    if any(authenticates(component) for component in components):
+    if not is_caller_key(key):
         return
-    for where, key in keys:
-        if is_caller_key(key):
-            msg = (
-                f"{where} meters with key={key!r}, and no "
-                f"AuthenticatedRequests is registered, so no caller is ever "
-                f"verified and every request would be metered by its address. "
-                f"Register AuthenticatedRequests, or drop key= to meter by "
-                f"address with trusted= alone."
-            )
-            raise RuntimeError(msg)
+    name = "by_caller" if key is by_caller else repr(key)
+    msg = (
+        f"{where} meters with key={name}, and no AuthenticatedRequests "
+        f"verifies a caller before it runs, so every request would be "
+        f"metered by its address. Register AuthenticatedRequests so it runs "
+        f"first, or drop key= to meter by address with trusted= alone."
+    )
+    raise RuntimeError(msg)
 
 
 def registered_keys(

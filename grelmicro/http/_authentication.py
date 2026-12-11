@@ -972,7 +972,7 @@ class AuthenticatedRequestsMiddleware:
             self._record(scope, error)
             await _refuse(scope, receive, send, error)
             return
-        verified = _verified_token(token, _expiry_of(caller))
+        verified = _verified_token(token, _expiry_of(caller), caller)
         check = self._check
         if check is not None:
             try:
