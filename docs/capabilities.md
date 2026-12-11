@@ -139,6 +139,24 @@ A level does not say whether replicas share state. See [the backend check](deplo
 
     The [changelog](changelog.md) has the date of each version.
 
+## Core features
+
+`1.0` ships when every core feature is ✅ Stable. The other features can be at
+any level. A core Pattern counts on Memory, Redis, Valkey, Postgres and SQLite.
+
+- `Grelmicro` setup and `install`
+- `Lock`
+- `@tasks.every` and `@tasks.cron`
+- `TTLCache`
+- `RateLimiter`
+- `CircuitBreaker`, `Retry` and `Timeout`
+- `HealthChecks`
+- `Log`, `Trace` and `Metrics`
+- FastAPI, Starlette, Litestar and FastStream
+
+A feature that is not core and still 🧪 at `1.0` can break in a minor after
+it, and it always warns first, as [Versions and upgrades](versioning.md#after-10) says.
+
 ## Pick a backend
 
 - **Memory**: tests and single-process apps.
