@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Internal
+
+* 👷 The changelog cut, `check`, `notes` and the release audit read the changelog through one parser that skips fenced blocks and refuses a duplicate section, a stray entry or a version that is not X.Y.Z. The audit fails a patch that adds a warning, a minor that removes a name no release warned about, a missing baseline tag, a nightly that is not green and a dry run of another version. ([#1513](https://github.com/grelinfo/grelmicro/pull/1513))
+
 ## 0.45.5 - 2026-12-09
 
 ### Changed
