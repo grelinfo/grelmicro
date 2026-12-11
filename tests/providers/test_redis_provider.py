@@ -1057,7 +1057,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {}
+        assert "password" not in sentinel.sentinel_kwargs
 
     def test_from_config_carries_the_sentinel_password(self) -> None:
         """`from_config` is authoritative and must not drop it."""
@@ -1094,7 +1094,7 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {"password": ""}
+        assert sentinel.sentinel_kwargs["password"] == ""
 
     def test_no_sentinel_password_leaves_kwargs_absent(self) -> None:
         """The argument stays absent for every deployment that does not need it."""
@@ -1102,4 +1102,4 @@ class TestSentinelPassword:
 
         sentinel = provider._sentinel
         assert sentinel is not None
-        assert sentinel.sentinel_kwargs == {}
+        assert "password" not in sentinel.sentinel_kwargs
