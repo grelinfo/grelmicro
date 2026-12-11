@@ -10,7 +10,7 @@ import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from logging import getLogger
-from typing import Annotated, Any, Literal, Self, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, Self, TypeVar
 
 from pydantic import Discriminator, PositiveFloat, ValidationError
 from typing_extensions import Doc
@@ -24,6 +24,7 @@ from grelmicro._config import (
     refuse_retired_env,
     warn_ignored_env,
 )
+from grelmicro._key_checks import KeyTemplate
 from grelmicro._wrapping import (
     generator_message,
     is_generator,
@@ -41,7 +42,7 @@ from grelmicro.resilience.shield._adaptive_gate import _AdaptiveGate
 from grelmicro.resilience.shield._api import ApiShieldConfig
 from grelmicro.resilience.shield._internal import InternalShieldConfig
 from grelmicro.resilience.shield._key import default_cache_key
-from grelmicro.resilience.shield._profile import _BaseShieldConfig
+from grelmicro.resilience.shield._profile import KEY_TEMPLATE, _BaseShieldConfig
 from grelmicro.resilience.shield._retry_budget import _RetryBudget
 from grelmicro.resilience.shield._slow import SlowShieldConfig
 from grelmicro.resilience.shield._timeout_estimator import _TimeoutEstimator
@@ -140,6 +141,7 @@ def _resolve_config_from_env(
     max_rate: float | None,
     cache: Any,  # noqa: ANN401
     cache_key: Callable[..., str] | None,
+    key_template: str | None,
     fallback: Callable[..., Any] | None,
 ) -> _BaseShieldConfig:
     """Build the `profile` preset, filling unpassed values from the environment.
@@ -173,6 +175,8 @@ def _resolve_config_from_env(
         kwargs["cache"] = cache
     if cache_key is not None:
         kwargs["cache_key"] = cache_key
+    if key_template is not None:
+        kwargs["key_template"] = key_template
     if fallback is not None:
         kwargs["fallback"] = fallback
     return _validate(cls, kwargs)
@@ -186,6 +190,7 @@ def _build_config(
     max_rate: float | None,
     cache: Any,  # noqa: ANN401
     cache_key: Callable[..., str] | None,
+    key_template: str | None,
     fallback: Callable[..., Any] | None,
     env_load: bool | None,
 ) -> _BaseShieldConfig:
@@ -201,6 +206,7 @@ def _build_config(
             max_rate=max_rate,
             cache=cache,
             cache_key=cache_key,
+            key_template=key_template,
             fallback=fallback,
         )
     cls = _PROFILE_BY_NAME[profile]
@@ -213,6 +219,8 @@ def _build_config(
         kwargs["cache"] = cache
     if cache_key is not None:
         kwargs["cache_key"] = cache_key
+    if key_template is not None:
+        kwargs["key_template"] = key_template
     if fallback is not None:
         kwargs["fallback"] = fallback
     if implicit:
@@ -245,6 +253,7 @@ class _State:
     retry_budget: _RetryBudget
     adaptive_gate: _AdaptiveGate
     timeout_estimator: _TimeoutEstimator
+    key_template: KeyTemplate | None
 
 
 async def _maybe_await(value: Any) -> Any:  # noqa: ANN401
@@ -315,6 +324,11 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
     Read more in the [Shield](../resilience/shield.md) docs.
     """
 
+    _IMMUTABLE_RECONFIGURE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"key_template"}
+    )
+    """The key template, because a new one moves every stored copy."""
+
     def __init__(
         self,
         name: Annotated[
@@ -355,7 +369,21 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 "Optional callable returning the cache key for a call. "
                 "Defaults to "
                 '`f"{name}:{module}.{qualname}:{stable_hash(args, kwargs)}"`, '
-                "where `module` and `qualname` name the function."
+                "where `module` and `qualname` name the function. Use it "
+                "for the fully dynamic case. For a key rendered from the "
+                "arguments, pass `key_template` instead. Passing both "
+                "raises `TypeError`."
+            ),
+        ] = None,
+        key_template: Annotated[
+            str | None,
+            Doc(
+                "Optional cache key template rendered from the call's "
+                'arguments, so `key_template="user:{user_id}"` keys the '
+                "copy under `user:42` for a call with `user_id=42`. A "
+                "literal template with no placeholders keys every call "
+                "under the same string. Passing both `cache_key` and "
+                "`key_template` raises `TypeError`."
             ),
         ] = None,
         fallback: Annotated[
@@ -388,7 +416,14 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             ),
         ] = None,
     ) -> None:
-        """Initialize the Shield instance with the `api` profile by default."""
+        """Initialize the Shield instance with the `api` profile by default.
+
+        Raises:
+            TypeError: If both `cache_key` and `key_template` are given.
+            SettingsValidationError: If a value fails validation, such as
+                a `key_template` that cannot be read or reads a positional
+                field.
+        """
         self._setup(
             name=name,
             config=_build_config(
@@ -398,6 +433,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 max_rate=max_rate,
                 cache=cache,
                 cache_key=cache_key,
+                key_template=key_template,
                 fallback=fallback,
                 env_load=env_load,
             ),
@@ -486,6 +522,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         max_rate: PositiveFloat | None = None,
         cache: Any = None,  # noqa: ANN401
         cache_key: Callable[..., str] | None = None,
+        key_template: str | None = None,
         fallback: Callable[[BaseException], Any]
         | Callable[[BaseException], Awaitable[Any]]
         | None = None,
@@ -498,6 +535,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             max_rate=max_rate,
             cache=cache,
             cache_key=cache_key,
+            key_template=key_template,
             fallback=fallback,
         )
 
@@ -510,6 +548,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         max_rate: PositiveFloat | None = None,
         cache: Any = None,  # noqa: ANN401
         cache_key: Callable[..., str] | None = None,
+        key_template: str | None = None,
         fallback: Callable[[BaseException], Any]
         | Callable[[BaseException], Awaitable[Any]]
         | None = None,
@@ -522,6 +561,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             max_rate=max_rate,
             cache=cache,
             cache_key=cache_key,
+            key_template=key_template,
             fallback=fallback,
         )
 
@@ -534,6 +574,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         max_rate: PositiveFloat | None = None,
         cache: Any = None,  # noqa: ANN401
         cache_key: Callable[..., str] | None = None,
+        key_template: str | None = None,
         fallback: Callable[[BaseException], Any]
         | Callable[[BaseException], Awaitable[Any]]
         | None = None,
@@ -546,6 +587,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             max_rate=max_rate,
             cache=cache,
             cache_key=cache_key,
+            key_template=key_template,
             fallback=fallback,
         )
 
@@ -559,6 +601,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         max_rate: PositiveFloat | None,
         cache: Any,  # noqa: ANN401
         cache_key: Callable[..., str] | None,
+        key_template: str | None,
         fallback: Callable[..., Any] | None,
         env_load: bool | None = None,
     ) -> Self:
@@ -574,6 +617,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             max_rate=max_rate,
             cache=cache,
             cache_key=cache_key,
+            key_template=key_template,
             fallback=fallback,
             env_load=env_load,
         )
@@ -602,6 +646,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
 
         Raises:
             TypeError: If `fn` is a generator function or is not async.
+            ValueError: If a cache is set and `key_template` names a
+                parameter `fn` does not take. `fn` does not run.
         """
         if not is_async_callable(fn):
             if is_generator(fn):
@@ -611,6 +657,9 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 f"Got {fn!r}. Wrap sync code in asyncio.to_thread(...)."
             )
             raise TypeError(msg)
+        template = self._state.key_template
+        if template is not None and self._state.config.cache is not None:
+            template.renderer(fn)
         return await self._execute(fn, args, kwargs)
 
     def __call__[**P, R](
@@ -626,6 +675,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             TypeError: If `fn` is a generator function or is not async,
                 or a registrar already holds it, so this would wrap
                 direct calls alone.
+            ValueError: If `key_template` names a parameter `fn` does
+                not take.
         """
         refuse_registered(fn, f"Shield {self._name!r}")
         if not is_async_callable(fn):
@@ -635,6 +686,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 f"Got {fn!r}. Wrap sync code in asyncio.to_thread(...)."
             )
             raise TypeError(msg)
+        if self._state.key_template is not None:
+            self._state.key_template.renderer(fn)
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -790,6 +843,8 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         custom = state.config.cache_key
         if custom is not None:
             return custom(*args, **kwargs)
+        if state.key_template is not None:
+            return state.key_template.renderer(fn)(args, kwargs)
         return default_cache_key(self._name, fn, args, kwargs)
 
     def _fire_and_forget_cache_set(
@@ -861,7 +916,20 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
 
         Swaps `self._state` to a fresh `_State` carrying new helpers.
         In-flight calls keep their captured snapshot end-to-end.
+
+        Raises:
+            SettingsValidationError: If `new_config` changes
+                `key_template`, which every decorated function was
+                checked against.
         """
+        current = self._config.key_template
+        if new_config.key_template != current:
+            msg = (
+                f"Shield {self._name!r} key_template is immutable and cannot "
+                f"change ({current!r} -> {new_config.key_template!r}). "
+                "Reuse the existing key_template on the new config."
+            )
+            raise SettingsValidationError(msg)
         self._state = self._build_state(new_config)
 
     def _build_state(self, config: _BaseShieldConfig) -> _State:
@@ -882,5 +950,10 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 initial_timeout=config.initial_timeout,
                 clamp_min=config.timeout_clamp_min,
                 clamp_max=config.timeout_clamp_max,
+            ),
+            key_template=(
+                KeyTemplate(config.key_template, KEY_TEMPLATE)
+                if config.key_template is not None
+                else None
             ),
         )

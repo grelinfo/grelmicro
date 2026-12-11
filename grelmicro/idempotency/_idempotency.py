@@ -973,7 +973,8 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
 
         Raises:
             TypeError: If `key` is a function, as when the instance
-                decorates one. `@idempotent(idem, key=...)` does that.
+                decorates one. `@idempotent(idem, key_template=...)` does
+                that.
             IdempotencyStateError: If this `Idempotency` has a `backend=`.
                 Use `within` instead.
         """
@@ -981,8 +982,8 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
             msg = (
                 f"Idempotency({self._name!r}) takes a key, got the function "
                 f"{named(key)}. To make a function idempotent, decorate it "
-                "with `@idempotent(idem, key=...)`, where `key` derives the "
-                "idempotency key from the call's arguments."
+                "with `@idempotent(idem, key_template=...)`, which renders "
+                "the idempotency key from the call's arguments."
             )
             raise TypeError(msg)
         self._refuse_backend("the block form idem(key)")

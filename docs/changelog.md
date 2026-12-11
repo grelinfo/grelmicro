@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+* ✨ `@idempotent` and `Shield` take `key_template="charge:{idempotency_key}"`, the key template `@cached` and `@limiter` take, rendered from the call's arguments and checked when decorating. ([#1522](https://github.com/grelinfo/grelmicro/pull/1522))
+
 ### Fixed
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
 

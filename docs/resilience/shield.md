@@ -75,13 +75,17 @@ Pass a `Cache` instance to `cache=`. Shield writes the return value on every suc
 
 - **On success**: `await cache.set(key, return_value)` runs fire-and-forget. A write failure is logged at debug and never propagates.
 - **On give-up**: `await cache.get(key)` runs. A hit returns the cached value. A miss continues to the next recovery path.
-- **Key**: `f"{shield.name}:{module}.{qualname}:{stable_hash(args, kwargs)}"` by default, where `module` and `qualname` name the function, so two functions on one Shield never share a key. Override it with `cache_key=`:
+- **Key**: `f"{shield.name}:{module}.{qualname}:{stable_hash(args, kwargs)}"` by default, where `module` and `qualname` name the function, so two functions on one Shield never share a key. Pass `key_template=` for a stable, readable key instead:
 
 ```python
 --8<-- "resilience/shield_cache_key.py"
 ```
 
-Non-hashable arguments (Pydantic models, dataclasses) are hashed via a stable `repr()`. A Pydantic `SecretStr`, `SecretBytes` or `Secret` is hashed by its secret value, so two callers with different secrets never share a key. Pass `cache_key=` for any other argument whose `repr()` hides what tells callers apart.
+`key_template=` follows the same rules as on [`@cached`](../cache/cached.md#custom-keys). The template fills in from the call's arguments, so `fetch_price("AAPL")` keys the copy under `price:AAPL`. Arguments not named in the template do not affect the key. A template that reads a positional field like `{0}`, or names a parameter the function does not take, raises `ValueError` at decoration time.
+
+For a key no template can express, pass a `cache_key=` function instead. It receives the call's own arguments and returns the key. Passing both `cache_key=` and `key_template=` raises `TypeError`.
+
+Non-hashable arguments (Pydantic models, dataclasses) are hashed via a stable `repr()`. A Pydantic `SecretStr`, `SecretBytes` or `Secret` is hashed by its secret value, so two callers with different secrets never share a key. Pass `key_template=` or `cache_key=` for any other argument whose `repr()` hides what tells callers apart.
 
 ### Custom fallback
 
@@ -187,7 +191,7 @@ Prefix: `GREL_SHIELD_{NAME_UPPER}_`. The default instance drops the name segment
 | `GREL_SHIELD_{NAME_UPPER}_WHEN` | `when` | CSV or JSON list of FQN strings (e.g. `httpx.TimeoutException,httpx.ConnectError`). Coerced to `Match.exception(...)`. Predicate forms cannot come from env. | required |
 | `GREL_SHIELD_{NAME_UPPER}_MAX_RATE` | `max_rate` | `float` or empty | unset |
 
-The profile, `cache`, `cache_key`, and `fallback` cannot come from env. Pick the profile with `Shield.internal`, `Shield.api` or `Shield.slow`, and pass the rest as keyword arguments.
+The profile, `cache`, `cache_key`, `key_template`, and `fallback` cannot come from env. Pick the profile with `Shield.internal`, `Shield.api` or `Shield.slow`, and pass the rest as keyword arguments.
 
 ```python
 --8<-- "resilience/shield_environmental.py"
