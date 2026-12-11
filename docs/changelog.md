@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
+
 ## 0.45.5 - 2026-12-09
 
 ### Changed
