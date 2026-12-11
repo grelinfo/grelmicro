@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,45 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+_METADATA_KEY_RULE = (
+    "A key takes 1 to 63 characters: letters, digits, `-`, `_` and `.`, "
+    "starting and ending with a letter or a digit."
+)
+"""The metadata key rule, as the warning words it."""
+
+INVALID_METADATA_KEY = FutureChange(
+    change="A `LeaderElection(metadata=)` key that is not a Kubernetes "
+    "annotation name raises `SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="metadata=",
+    remedy=f"Rename the key. {_METADATA_KEY_RULE}",
+)
+"""A leader election metadata key outside the annotation name rule is refused."""
+
+
+def invalid_metadata_keys(keys: list[str]) -> FutureChange:
+    """Return `INVALID_METADATA_KEY` worded for the refused `keys`.
+
+    `keys` holds one key or more, in the order they were passed.
+    """
+    names = ", ".join(repr(key) for key in keys)
+    noun = "key" if len(keys) == 1 else "keys"
+    subject = (
+        f"key {names} is not a Kubernetes annotation name, and raises"
+        if len(keys) == 1
+        else f"keys {names} are not Kubernetes annotation names, and raise"
+    )
+    return replace(
+        INVALID_METADATA_KEY,
+        change=f"`LeaderElection(metadata=)` {subject} "
+        "`SettingsValidationError`",
+        remedy="Until then the Kubernetes backend fails every acquire, so the "
+        f"worker never leads there, and every other backend stores the {noun}. "
+        f"{_METADATA_KEY_RULE}",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +520,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    INVALID_METADATA_KEY,
 )
 """Every behavior change, rename and removal that currently warns."""
