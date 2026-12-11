@@ -87,7 +87,7 @@ Use one pattern, a few, or all of them. Each one you add works with the ones you
 
 To move the shared state to another backend, change the provider line. The rest of the code stays the same.
 
-Every pattern behaves the same on each framework, and a [parity test](https://grelmicro.grel.info/frameworks/#how-the-claim-is-held) holds the claim. The hot paths run in a compiled Rust core: a JWT signature check is about four times faster than in a pure-Python library ([measurements](https://grelmicro.grel.info/architecture/jwt/#why-a-compiled-core), [benchmark script](https://github.com/grelinfo/grelmicro/blob/main/benchmarks/jwt_benchmark.py)).
+Every pattern behaves the same on each framework, and a [parity test](https://grelmicro.grel.info/frameworks/#how-the-claim-is-held) holds the claim. The hot paths run in a compiled Rust core. A JWT signature check measured four times faster than PyJWT on macOS, and 1.5 times faster on Linux arm64 ([measurements](https://grelmicro.grel.info/architecture/jwt/#why-a-compiled-core), [benchmark script](https://github.com/grelinfo/grelmicro/blob/main/benchmarks/jwt_benchmark.py)).
 
 Coming from another stack? See the mapping for [Spring Boot](https://grelmicro.grel.info/coming-from/spring-boot/), [Quarkus](https://grelmicro.grel.info/coming-from/quarkus/), [Django](https://grelmicro.grel.info/coming-from/django/), [Laravel](https://grelmicro.grel.info/coming-from/laravel/) or [Symfony](https://grelmicro.grel.info/coming-from/symfony/).
 

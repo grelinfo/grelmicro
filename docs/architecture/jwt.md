@@ -7,15 +7,26 @@ measured before it was made.
 This is the worked example for [Rust](rust.md), which has the rule the
 measurements here produced, and what else does and does not clear it.
 
-Numbers come from an Apple M4, macOS arm64, CPython 3.12.12, RS256 with a
-2048-bit key, best of seven runs with the garbage collector off. Treat the
-ratios as the result and the absolute figures as one machine's.
+The page holds two sets of numbers. The current set was measured on
+2026-12-11 with grelmicro 0.45.5 on CPython 3.14.10, in a Linux arm64 dev
+container with 6 cores on Apple Silicon. It covers the library comparison, the
+cost of a verification, a cache hit and a rejection, the digest key and the
+ban check. Each figure is the best of seven rounds with the garbage collector
+off, and the best of three runs, on RS256 with a 2048-bit key.
+
+The other tables are historical. They are the measurements each decision was
+made on, kept as the record of that decision: an Apple M4, macOS arm64,
+CPython 3.12.12, RS256 with a 2048-bit key, best of seven runs with the
+garbage collector off. Each one says so where it appears.
+
+Treat the ratios as the result and the absolute figures as one machine's.
 
 ## Why a compiled core
 
 Pure-Python JWT libraries spend most of a verification in Python, not in
-cryptography. Measured against the same token and the same claim policy, with
-every key pre-parsed so no candidate re-reads a PEM per call:
+cryptography. When the core was chosen, they were measured against the same
+token and the same claim policy, with every key pre-parsed so no candidate
+re-reads a PEM per call. Historical, on the M4 and CPython 3.12.12:
 
 | Library | ns per verification | vs PyJWT |
 | --- | ---: | ---: |
@@ -27,14 +38,34 @@ every key pre-parsed so no candidate re-reads a PEM per call:
 | jwcrypto 1.6.0 | 53,700 | 0.9x |
 | python-jose 3.5.0 | 64,400 | 0.7x |
 
-One detail costs more than the library choice: passing PyJWT a raw PEM instead
-of a loaded key object costs 1.8x on RS256, because the key is parsed again on
-every call. grelmicro parses every key once, when the verifier is built.
+Measured again the same way on Linux arm64 and CPython 3.14.10, the gap is
+smaller and the order changes:
+
+| Library | ns per verification | vs PyJWT |
+| --- | ---: | ---: |
+| Authlib 1.9.11 | 17,500 | 1.9x |
+| python-jose 3.5.0 | 19,000 | 1.7x |
+| joserfc 1.8.0 | 20,400 | 1.6x |
+| grelmicro core (Rust) | 21,500 | 1.5x |
+| PyJWT 2.15.1 | 32,700 | 1.0x |
+| jwcrypto 1.6.3 | 44,000 | 0.7x |
+
+pyjwt-rs publishes no wheel for this platform, so it has no row. Here the core
+is 1.5 times faster than PyJWT, and slower than Authlib, python-jose and
+joserfc, which check the RSA signature through OpenSSL in `cryptography`. The
+ratios from the M4 do not carry over to Linux arm64, so measure on the
+platform you deploy on.
+
+One detail costs as much as the library choice: passing PyJWT a raw PEM instead
+of a loaded key object costs 1.3x on RS256 here, and cost 1.8x on the M4,
+because the key is parsed again on every call. grelmicro parses every key once,
+when the verifier is built.
 
 ## Crypto provider
 
 `jsonwebtoken` ships no crypto provider by default. It has two, and the choice
-matters more than the choice of language:
+matters more than the choice of language. Historical, ns per verification on
+the M4:
 
 | Provider | HS256 | RS256 | ES256 | EdDSA |
 | --- | ---: | ---: | ---: | ---: |
@@ -83,7 +114,8 @@ it does not, those users get grelmicro but not `grelmicro[jwt]`.
 
 A verification is CPU work on the event loop thread. Seven ways to move it off
 were measured end to end through FastAPI under uvicorn, at 128 keep-alive
-connections, as a share of the same endpoint with no authentication:
+connections, as a share of the same endpoint with no authentication.
+Historical, on the M4:
 
 | Strategy | share of no-auth throughput | p99 |
 | --- | ---: | ---: |
@@ -95,8 +127,9 @@ connections, as a share of the same endpoint with no authentication:
 | `loop.run_in_executor` | 42% | 16.7 ms |
 | `anyio.to_thread.run_sync` | 42% | 25.7 ms |
 
-Inline won every run, on throughput and on p99. At around 12 microseconds a
-verification cannot repay a 40 to 60 microsecond event loop wakeup, and the
+Inline won every run, on throughput and on p99. At around 12 microseconds on
+the M4, a verification could not repay a 40 to 60 microsecond event loop
+wakeup, and the
 bottleneck is the Python in the ASGI stack, which offloading does not touch.
 
 The argument for offloading was fairness: verification on the loop thread
@@ -123,14 +156,13 @@ one thread to four, where holding the GIL flatlines at 1.03x.
 
 A client resends one token until it expires, so most verifications are repeats.
 The cache is the largest single win available, worth more than the choice of
-library: a hit is 226 ns against about 12,000 ns for a full verification.
+library: a hit is about 460 ns against about 22,000 ns for a full verification.
 
-That 226 ns is measured with the token decoded fresh from bytes on every call,
-which is what a request does. Measuring with one reused `str` gives 68 ns,
-because CPython caches a string's hash on the object after the first use. The
-reused figure is not what a service pays.
+That 460 ns is measured with the token decoded fresh from bytes on every call,
+which is what a request does. Reusing one `str` takes about 55 ns off, which is
+what decoding the token costs.
 
-Putting it in Rust was measured and lost:
+Putting it in Rust was measured and lost. Historical, on the M4:
 
 | Cache | single hit | 500-token working set | hits/s, 1 thread | 8 threads |
 | --- | ---: | ---: | ---: | ---: |
@@ -146,7 +178,7 @@ The cache is Python.
 The cache can key on the encoded token or on a digest of it. Keying on a digest
 means no live bearer token sits in memory for the lifetime of an entry. The
 question is where the hashing happens. Net of the 40 ns that decoding the
-header costs either way:
+header costs either way, historical, on the M4:
 
 | Placement | ns per hit |
 | --- | ---: |
@@ -174,8 +206,8 @@ them costs.
 
 ## Is SHA-512 a better default
 
-No. It is slower here, 409 ns against 272 ns through `hashlib`, and the gap is
-wider on x86, where SHA-NI accelerates SHA-256 and generally not SHA-512. A
+No. It was slower on the M4, 409 ns against 272 ns through `hashlib`, and the
+gap is wider on x86, where SHA-NI accelerates SHA-256 and generally not SHA-512. A
 cache key needs collision resistance and nothing else, and SHA-256 gives 128
 bits of it against a map holding at most a few thousand entries. SHA-512 buys
 no property this cache can use.
@@ -188,7 +220,7 @@ caller would be handed another caller's claims.
 
 Five replacement policies were measured on the workload that matters, which is
 tokens rotating as they expire. Capacity 1024, 800 clients, 200 second token
-lifetime, skewed client popularity:
+lifetime, skewed client popularity. Historical, on the M4:
 
 | Policy | hit cost | hit rate | entries held | entries dead | TTL honoured |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -216,11 +248,11 @@ entries, and the draining happens when a token is stored, never on a hit.
 
 ## The default keys on a digest
 
-Keying on a digest costs 94 ns on a hit, 0.78% of a verification, and a hit is
-still 38 times cheaper than verifying. For that price a process holds no live
+Keying on a digest costs about 160 ns on a hit, under 1% of a verification, and
+a hit is still about 48 times cheaper than verifying. For that price a process holds no live
 bearer token beyond the request that presented it, which matters wherever a
 heap dump, a core dump or swap is in the threat model. It is the default.
-`cache_key="token"` keeps the encoded token as the key and takes the 94 ns
+`cache_key="token"` keeps the encoded token as the key and takes the 160 ns
 back.
 
 ## The cache is shared, so it never walks itself
@@ -232,7 +264,7 @@ six seconds, `KeyError` from deleting a key another thread had already taken,
 and `RuntimeError` from a dict changing size while it was being read.
 
 Seven ways of fixing it were measured. Anything that raises is out whatever it
-costs, so correctness was measured first:
+costs, so correctness was measured first. Historical, on the M4:
 
 | Variant | raised | hit ns | hit rate | 8-thread hits/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -263,7 +295,7 @@ the lock dominates it.
 
 Moving the cache back into Rust was measured again with the digest key, since
 the map then hashes 32 bytes rather than 480. A read-write lock was measured
-too, because a hit is a read:
+too, because a hit is a read. Historical, on the M4:
 
 | Cache | ns per hit, net |
 | --- | ---: |
@@ -278,7 +310,8 @@ worth moving the TTL, the eviction policy and the settings across the
 boundary.
 
 `cachebox` was measured for the same reason, because it is written in Rust and
-uses the same SwissTable. Like for like, on the same key with the same work:
+uses the same SwissTable. Like for like, on the same key with the same work,
+historical, on the M4:
 
 | Operation | Python dict | cachebox |
 | --- | ---: | ---: |
@@ -297,19 +330,21 @@ bookkeeping at all.
 ## Rejections are not cached
 
 Refusing a token costs about as much as accepting one, because the signature
-has to be checked before any claim can be trusted:
+has to be checked before any claim can be trusted. Each figure includes raising
+and catching the error:
 
 | Outcome | ns |
 | --- | ---: |
-| Forged signature | 11,171 |
-| Wrong key | 11,109 |
-| Expired | 11,738 |
-| Wrong audience | 11,837 |
-| Malformed | 571 |
-| Unknown key | 1,021 |
+| Accepted, for reference | 21,500 |
+| Forged signature | 18,200 |
+| Wrong key | 18,200 |
+| Expired | 19,800 |
+| Wrong audience | 19,900 |
+| Malformed | 850 |
+| Unknown key | 1,470 |
 
-So a caller flooding forged signatures costs a core about 89,000 rejections a
-second, and caching them looks like the answer. It is not.
+So a caller flooding forged signatures holds a core at about 55,000 rejections
+a second, and caching them looks like the answer. It is not.
 
 A flood uses a fresh token each time, so a cache of rejections never hits.
 Worse, entries for tokens nobody will present again would evict the verified
@@ -334,7 +369,7 @@ not there.
 
 `AuthenticatedRequests` bans nobody unless it is given `bans=ClientBans()`.
 That stays the default, and the cost is not the reason: an honest caller pays
-55 ns for the check.
+42 ns for the check.
 
 The risk is who gets banned. A ban counts against the address `trusted=`
 resolves. When that set does not describe the deployment, the address is your
@@ -344,7 +379,7 @@ cannot check, so the operator turns bans on once it is.
 
 What a ban saves is processor time, not a secret. grelmicro verifies tokens and
 issues none, so there is no password or login to guess, and a signature cannot
-be guessed. A caller sending forged tokens costs a core about 11 µs each. A
+be guessed. A caller sending forged tokens costs a core about 18 µs each. A
 service behind an ingress that already sheds abusive clients loses little
 without bans. One exposed more directly should turn them on.
 
@@ -357,11 +392,11 @@ compiled one in.
 It is named for what it is rather than for JWT, because the crossing it pays
 for is not unique to tokens. Six places already hash with `hashlib`, for cache
 keys, ETags, idempotency fingerprints and shield keys, and `sha256_digest` in
-this crate is 164 ns against `hashlib`'s 272 ns on the same input, most of that
-difference being call overhead rather than hashing. If any of those ever moves,
+this crate was 164 ns against `hashlib`'s 272 ns on the same input on the M4,
+most of that difference being call overhead rather than hashing. If any of those ever moves,
 it belongs in this wheel rather than in a second one that would duplicate
 BoringSSL on disk. A pattern needing no crypto is the case for a separate
-crate, because the binary here is 2.38 MB and almost all of it is AWS-LC.
+crate, because the binary is about 2.4 MB and almost all of it is AWS-LC.
 
 Its wheel matrix has to track pydantic-core, which grelmicro already requires
 through pydantic. Anywhere pydantic-core has a wheel and this does not,
