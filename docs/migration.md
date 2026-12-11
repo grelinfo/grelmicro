@@ -164,6 +164,63 @@ LeaderElection("worker", metadata={"pod name": "web-1"})
 LeaderElection("worker", metadata={"pod_name": "web-1"})
 ```
 
+- With a meter provider of your own installed before the app starts, `Metrics` still sets its own provider in its place while the app runs, and now warns with `Grelmicro047Warning`. From 0.47.0 it leaves yours in place. [Choose where metrics go](#0-46-meter-provider).
+- A meter provider installed while the app runs is still dropped when the app stops, and now warns with `Grelmicro047Warning`. From 0.47.0 OpenTelemetry refuses it. [Install it before the app starts](#0-46-meter-provider).
+- `micro.metrics.meter()` returns a grelmicro meter, not the SDK one, and two `create_counter("x")` calls on it return two objects. [Compare values, not objects](#0-46-metrics-meter).
+- From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider, not an SDK `MeterProvider`. Nothing warns. [Read `micro.metrics.provider`](#0-46-meter-provider).
+- From 0.47.0, OpenTelemetry refuses a meter provider installed between two runs of the app. Nothing warns. [Install it before the app starts](#0-46-meter-provider).
+
+### A meter provider of your own stays in place in 0.47.0 {#0-46-meter-provider}
+
+Until 0.47.0, `Metrics` sets its own meter provider as the OpenTelemetry
+global while the app runs, in place of any provider you installed, and puts
+yours back when the app stops. From 0.47.0 it leaves a provider you installed
+before the start in place, as OpenTelemetry expects. Meters that other
+libraries take then record on your provider, and grelmicro's own metrics on
+`Metrics`.
+
+When it starts over a provider of yours, such as one that
+`opentelemetry-instrument` or `OTEL_PYTHON_METER_PROVIDER` installed,
+`Metrics` warns with `Grelmicro047Warning` once per process.
+
+- To keep every metric on `Metrics`, install no meter provider of your own.
+- To send the metrics of other libraries to your provider, keep it. The
+  switch in 0.47.0 does that.
+
+A provider installed while the app runs is dropped when the app stops, and
+`Metrics` warns with `Grelmicro047Warning` then. From 0.47.0, OpenTelemetry
+refuses it, and also one installed between two runs. Install it before the
+app starts.
+
+```python title="fragment"
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+
+# Before: warns, dropped when the app stops, refused from 0.47.0
+async with micro:
+    metrics.set_meter_provider(MeterProvider())
+
+# After: installed before the start, and kept in place from 0.47.0
+metrics.set_meter_provider(MeterProvider())
+async with micro:
+    ...
+```
+
+From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider
+while you installed none, not an SDK `MeterProvider`. Code that needs the SDK
+provider reads `micro.metrics.provider`, now and after the switch.
+
+### `micro.metrics.meter()` returns a grelmicro meter {#0-46-metrics-meter}
+
+`micro.metrics.meter()` returns a grelmicro meter, not the SDK meter, so its
+counters, histograms and gauges record in every later run of the same app,
+and only in that app while another one runs beside it.
+`micro.metrics.counter("x")` still returns the same instrument for each call
+within one run. Two `create_counter("x")` calls on the meter return two
+objects that record on the same counter, so compare their values, not the
+objects. A bound method saved from an instrument, such as
+`add = counter.add`, stays with the run it was saved in.
+
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
 ## 0.45

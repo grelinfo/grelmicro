@@ -512,6 +512,29 @@ def invalid_metadata_keys(keys: list[str]) -> FutureChange:
     )
 
 
+METER_PROVIDER_LEFT_IN_PLACE = FutureChange(
+    change="`Metrics` leaves a meter provider installed before it started "
+    "in place",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="set_meter_provider",
+    remedy="Meters that other libraries take will record on that provider, "
+    "and grelmicro's own metrics on `Metrics`. Install no meter provider of "
+    "your own to keep every metric on `Metrics`.",
+)
+"""A meter provider installed before `Metrics` started stays the global one."""
+
+METER_PROVIDER_AFTER_START = FutureChange(
+    change="OpenTelemetry refuses a meter provider installed after `Metrics` "
+    "started",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="set_meter_provider",
+    remedy="Install your meter provider before the app starts.",
+)
+"""A meter provider installed while `Metrics` runs is refused."""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -521,5 +544,9 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
     INVALID_METADATA_KEY,
+
+
+    METER_PROVIDER_LEFT_IN_PLACE,
+    METER_PROVIDER_AFTER_START,
 )
 """Every behavior change, rename and removal that currently warns."""

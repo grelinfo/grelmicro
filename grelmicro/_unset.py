@@ -43,7 +43,7 @@ class DefaultTableName(str):
 
 
 _PACKAGE_DIR: Final = f"{Path(__file__).parent}{os.sep}"
-"""Frames under this directory are passed over by `default_name_site`."""
+"""Frames under this directory are passed over by `call_site`."""
 
 
 class CallSite(NamedTuple):
@@ -56,15 +56,12 @@ class CallSite(NamedTuple):
     """The once-per-line warning registry of the module at that line."""
 
 
-def default_name_site(table_name: str) -> CallSite | None:
-    """Return the first line outside grelmicro, when `table_name` is a default.
+def call_site() -> CallSite:
+    """Return the first line outside grelmicro that led to this call.
 
-    An adapter calls it while it is built, so the warning it gives when it
-    opens reports the line that built it, such as `Grelmicro(uses=[...])`.
-    A name passed in returns `None`.
+    A component calls it while it is built, so a warning it gives later,
+    such as when it opens, reports the line that built it.
     """
-    if not isinstance(table_name, DefaultTableName):
-        return None
     frame: FrameType = sys._getframe(1)  # noqa: SLF001
     while frame.f_back is not None and frame.f_code.co_filename.startswith(
         _PACKAGE_DIR
@@ -77,6 +74,18 @@ def default_name_site(table_name: str) -> CallSite | None:
         module_globals.get("__name__", "<unknown>"),
         module_globals.setdefault("__warningregistry__", {}),
     )
+
+
+def default_name_site(table_name: str) -> CallSite | None:
+    """Return the first line outside grelmicro, when `table_name` is a default.
+
+    An adapter calls it while it is built, so the warning it gives when it
+    opens reports the line that built it, such as `Grelmicro(uses=[...])`.
+    A name passed in returns `None`.
+    """
+    if not isinstance(table_name, DefaultTableName):
+        return None
+    return call_site()
 
 
 def warn_default_table_name(

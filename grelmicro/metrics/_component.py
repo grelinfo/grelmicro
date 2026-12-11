@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 from typing_extensions import Doc
 
 from grelmicro._config import resolve_config
+from grelmicro._deprecation import (
+    METER_PROVIDER_AFTER_START,
+    METER_PROVIDER_LEFT_IN_PLACE,
+    FutureChange,
+)
+from grelmicro._unset import CallSite, call_site
 from grelmicro.errors import DependencyNotFoundError
 from grelmicro.metrics import _hub
 from grelmicro.metrics.config import (
@@ -178,10 +184,16 @@ class Metrics:
         self._resolved: MetricsConfig | None = None
         self._entered: bool = False
         self._provider: Any = None
-        self._prior_provider: Any = None
-        self._early: tuple[Any, Any] | None = None
         self._prometheus_registry: Any = None
         self._meters: dict[str, Meter] = {}
+        self._sdk_meters: dict[str, Meter] = {}
+        self._instruments: dict[tuple[str, str, str, str], Any] = {}
+        self._site = call_site()
+        self._own: Any = None
+        """The permanent provider of the meters `meter()` hands out.
+
+        It records on the runs of this component alone.
+        """
 
     @classmethod
     def from_config(
@@ -303,9 +315,36 @@ class Metrics:
     ) -> Meter:
         """Return an OTel `Meter` for `name`, cached per scope name.
 
+        Its counters, histograms and gauges record in the run that is
+        current when they record, so one kept across a restart records in
+        the next run of this component. Its observable instruments belong
+        to this run. Each component records its own, even while another app
+        runs beside it.
+
         When the exporter auto-disables (default `auto` exporter, no endpoint),
         no provider is installed and this returns a no-op `Meter` from the OTel
         global, so custom instruments stay safe to use unconditionally.
+
+        Raises:
+            RuntimeError: If accessed before the component has been entered.
+        """
+        meter = self._meters.get(name)
+        if meter is not None:
+            return meter
+        sdk_meter = self._sdk_meter(name)
+        if self._provider is None:
+            return sdk_meter
+        if self._own is None or not self._own.runs(self._provider):
+            return sdk_meter
+        meter = self._own.meter(name)
+        self._meters[name] = meter
+        return meter
+
+    def _sdk_meter(self, name: str) -> Meter:
+        """Return the meter `name` of this run's SDK provider, cached per run.
+
+        grelmicro's own metrics record through it. With no provider
+        installed, it is the no-op meter of the OTel global.
 
         Raises:
             RuntimeError: If accessed before the component has been entered.
@@ -317,10 +356,10 @@ class Metrics:
             from opentelemetry import metrics  # noqa: PLC0415
 
             return metrics.get_meter(name)
-        meter = self._meters.get(name)
+        meter = self._sdk_meters.get(name)
         if meter is None:
             meter = self._provider.get_meter(name)
-            self._meters[name] = meter
+            self._sdk_meters[name] = meter
         return meter
 
     def counter(
@@ -335,9 +374,7 @@ class Metrics:
         Raises:
             RuntimeError: If accessed before the component has been entered.
         """
-        return self.meter("grelmicro.metrics").create_counter(
-            name, unit=unit, description=description
-        )
+        return self._instrument("create_counter", name, unit, description)
 
     def histogram(
         self,
@@ -351,9 +388,7 @@ class Metrics:
         Raises:
             RuntimeError: If accessed before the component has been entered.
         """
-        return self.meter("grelmicro.metrics").create_histogram(
-            name, unit=unit, description=description
-        )
+        return self._instrument("create_histogram", name, unit, description)
 
     def up_down_counter(
         self,
@@ -367,8 +402,8 @@ class Metrics:
         Raises:
             RuntimeError: If accessed before the component has been entered.
         """
-        return self.meter("grelmicro.metrics").create_up_down_counter(
-            name, unit=unit, description=description
+        return self._instrument(
+            "create_up_down_counter", name, unit, description
         )
 
     def gauge(
@@ -383,9 +418,20 @@ class Metrics:
         Raises:
             RuntimeError: If accessed before the component has been entered.
         """
-        return self.meter("grelmicro.metrics").create_gauge(
-            name, unit=unit, description=description
-        )
+        return self._instrument("create_gauge", name, unit, description)
+
+    def _instrument(
+        self, factory: str, name: str, unit: str, description: str
+    ) -> Any:  # noqa: ANN401
+        """Return the instrument of a typed helper, created once per run."""
+        key = (factory, name, unit, description)
+        instrument = self._instruments.get(key)
+        if instrument is None:
+            instrument = getattr(self.meter("grelmicro.metrics"), factory)(
+                name, unit=unit, description=description
+            )
+            self._instruments[key] = instrument
+        return instrument
 
     async def __aenter__(self) -> Self:
         """Build the `MeterProvider` and install it as the global provider.
@@ -419,19 +465,34 @@ class Metrics:
                 "release or open an issue against grelmicro."
             )
             raise MetricsError(msg)
+        from grelmicro.metrics import _proxy  # noqa: PLC0415
+
+        prior = otel_internal._METER_PROVIDER  # noqa: SLF001
+        if prior is not None and not _proxy.PROVIDER.runs(prior):
+            _warn_once(METER_PROVIDER_LEFT_IN_PLACE, self._site)
+        if not _proxy.PROVIDER.runs(_proxy.PROVIDER.inner):
+            _process.prior = prior
         # With no provider installed, meters taken so far are OpenTelemetry
-        # proxies. They are bound to this provider and released on exit.
+        # proxies. They are bound to the permanent proxy until the last run
+        # stops.
         proxy = None
-        if otel_internal._METER_PROVIDER is None:  # noqa: SLF001
+        if prior is None and _process.early is None:
             from grelmicro.metrics import _early  # noqa: PLC0415
 
             proxy = _early.proxy_provider(otel_internal)
-        self._prior_provider = otel_internal._METER_PROVIDER  # noqa: SLF001
         self._provider, self._prometheus_registry = _build_provider(config)
+        _proxy.PROVIDER.swap(self._provider)
+        self._own = self._own or _proxy.PermanentMeterProvider(strict=True)
+        self._own.swap(self._provider)
         if proxy is not None:
-            bound = _early.bind(proxy, self._provider)
+            try:
+                bound = _early.bind(proxy, _proxy.PROVIDER)
+            except BaseException:
+                _proxy.PROVIDER.release(self._provider)
+                self._own.release(self._provider)
+                raise
             if bound is not None:
-                self._early = (proxy, bound)
+                _process.early = (proxy, bound)
         otel_internal._METER_PROVIDER = self._provider  # noqa: SLF001
         _hub.activate(self)
         return self
@@ -456,16 +517,29 @@ class Metrics:
             # Auto-disabled on enter: nothing was installed, nothing to undo.
             self._entered = False
             self._resolved = None
-            self._prior_provider = None
             return None
 
         import opentelemetry.metrics._internal as otel_internal  # noqa: PLC0415
 
+        from grelmicro.metrics import _proxy  # noqa: PLC0415
+
+        current = otel_internal._METER_PROVIDER  # noqa: SLF001
+        late = (
+            METER_PROVIDER_AFTER_START
+            if current is not self._provider
+            and not _proxy.PROVIDER.runs(current)
+            else None
+        )
+        _proxy.PROVIDER.release(self._provider)
+        self._own.release(self._provider)
+        newest = _proxy.PROVIDER.inner
+        running = _proxy.PROVIDER.runs(newest)
         try:
-            if self._early is not None:
+            if not running and _process.early is not None:
                 from grelmicro.metrics import _early  # noqa: PLC0415
 
-                _early.release(*self._early)
+                _early.release(*_process.early)
+                _process.early = None
             shutdown = getattr(self._provider, "shutdown", None)
             if callable(shutdown):  # pragma: no branch
                 timeout = (
@@ -481,15 +555,46 @@ class Metrics:
                     )
         finally:
             _hub.deactivate(self)
-            otel_internal._METER_PROVIDER = self._prior_provider  # noqa: SLF001
+            # The global stays the provider of another run still going, and
+            # otherwise goes back to the newest run or to the one before all.
+            if not _proxy.PROVIDER.runs(current):
+                otel_internal._METER_PROVIDER = (  # noqa: SLF001
+                    newest if running else _process.prior
+                )
             self._entered = False
             self._resolved = None
             self._provider = None
-            self._prior_provider = None
-            self._early = None
             self._prometheus_registry = None
             self._meters = {}
+            self._sdk_meters = {}
+            self._instruments = {}
+        if late is not None:
+            _warn_once(late, self._site)
         return None
+
+
+class _Process:
+    """What the `Metrics` runs of one process share."""
+
+    def __init__(self) -> None:
+        """Start with no run and no warning given."""
+        self.prior: Any = None
+        """The global meter provider before the first run still going."""
+        self.early: tuple[Any, Any] | None = None
+        """The OpenTelemetry proxy bound to the permanent proxy, and its target."""
+        self.warned: set[FutureChange] = set()
+        """The changes already warned."""
+
+
+_process = _Process()
+
+
+def _warn_once(change: FutureChange, site: CallSite) -> None:
+    """Warn `change` at `site`, the line that built `Metrics`, once per process."""
+    if change in _process.warned:
+        return
+    _process.warned.add(change)
+    change.warn_at(site)
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109

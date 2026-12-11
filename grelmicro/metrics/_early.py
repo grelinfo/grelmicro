@@ -3,7 +3,7 @@
 OpenTelemetry hands out proxy meters and instruments while no global meter
 provider is set. Its public `set_meter_provider()` binds them, but it works
 only once per process, so `Metrics` binds them through the same proxy
-provider and releases them on stop.
+provider to the permanent proxy provider, and releases them on stop.
 """
 
 from __future__ import annotations
@@ -55,88 +55,6 @@ class _IdleMeterProvider(NoOpMeterProvider):
 
 
 _IDLE = _IdleMeterProvider()
-
-_NOOP = NoOpMeter("grelmicro.metrics")
-
-
-class _TolerantMeter(Meter):
-    """Meter that makes an instrument the SDK refuses a no-op one.
-
-    Before `Metrics` started, such an instrument recorded nothing and raised
-    nothing. It stays that way, and the other early instruments still bind.
-    """
-
-    def __init__(self, meter: Meter) -> None:
-        """Wrap the SDK `meter`."""
-        super().__init__(
-            meter.name, version=meter.version, schema_url=meter.schema_url
-        )
-        self._meter = meter
-
-    def _create(self, method: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        """Return `method` of the SDK meter, or a no-op one if it raises."""
-        try:
-            return getattr(self._meter, method)(*args, **kwargs)
-        except Exception:
-            _logger.debug(
-                "OpenTelemetry refused an instrument of meter %r",
-                self.name,
-                exc_info=True,
-            )
-            return getattr(_NOOP, method)(*args, **kwargs)
-
-    def create_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_counter", *args, **kwargs)
-
-    def create_up_down_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_up_down_counter", *args, **kwargs)
-
-    def create_histogram(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_histogram", *args, **kwargs)
-
-    def create_gauge(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_gauge", *args, **kwargs)
-
-    def create_observable_counter(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_observable_counter", *args, **kwargs)
-
-    def create_observable_up_down_counter(
-        self,
-        *args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
-    ) -> Any:  # noqa: ANN401
-        return self._create(
-            "create_observable_up_down_counter", *args, **kwargs
-        )
-
-    def create_observable_gauge(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        return self._create("create_observable_gauge", *args, **kwargs)
-
-
-class _TolerantMeterProvider(MeterProvider):
-    """Provider that hands out tolerant meters of the SDK `provider`."""
-
-    def __init__(self, provider: MeterProvider) -> None:
-        """Wrap the SDK `provider`."""
-        self._provider = provider
-
-    def get_meter(
-        self,
-        name: str,
-        version: str | None = None,
-        schema_url: str | None = None,
-        attributes: Any = None,  # noqa: ANN401
-    ) -> Meter:
-        """Return a tolerant meter of the SDK provider.
-
-        A meter with no name stays a no-op, as the SDK would warn about it.
-        """
-        if not name:
-            return NoOpMeter(name, version=version, schema_url=schema_url)
-        return _TolerantMeter(
-            self._provider.get_meter(name, version, schema_url, attributes)
-        )
-
 
 _checked: dict[type, bool] = {}
 """Whether each proxy provider type behaves as the binding relies on."""
@@ -200,19 +118,19 @@ def _skip(exc: BaseException | None = None) -> None:
 def bind(proxy: Any, provider: MeterProvider) -> MeterProvider | None:  # noqa: ANN401
     """Make the meters and instruments `proxy` handed out record on `provider`.
 
-    Returns the provider that now backs `proxy`, to pass to `release`, or
-    `None` when the binding failed and was undone.
+    `provider` is the permanent proxy provider, which turns an instrument the
+    SDK refuses into a no-op one. Returns `provider`, to pass to `release`,
+    or `None` when the binding failed and was undone.
     """
-    bound = _TolerantMeterProvider(provider)
     try:
-        proxy.on_set_meter_provider(bound)
+        proxy.on_set_meter_provider(provider)
     except BaseException as exc:
-        release(proxy, bound)
+        release(proxy, provider)
         if not isinstance(exc, Exception):
             raise
         _skip(exc)
         return None
-    return bound
+    return provider
 
 
 def release(proxy: Any, bound: MeterProvider) -> None:  # noqa: ANN401

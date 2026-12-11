@@ -2,10 +2,18 @@
 
 ## Unreleased
 
+### Added
+* ✨ `forget_observables()` in `grelmicro.testing` drops the observable instruments created between two runs, so a test's callbacks never run in the next test. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
+
+### Deprecated
+* 🗑️ A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name, such as `pod name`, `deployment/region`, an empty key or one over 63 characters, warns with `Grelmicro047Warning` when the election is built, on every backend. The Kubernetes backend fails every acquire on such a key, so the worker never leads there. From 0.47.0 it raises `SettingsValidationError`. ([#1455](https://github.com/grelinfo/grelmicro/issues/1455))
+* 🗑️ `Metrics` warns with `Grelmicro047Warning` when it starts over a meter provider of your own, or stops after one was installed while it ran. From 0.47.0 it leaves yours in place and OpenTelemetry refuses one installed later. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
+
 ### Changed
 * ♻️ `FileConfigAdapter` raises `PermissionError` for a directory it can list but not enter, as documented. Before, it read the directory as empty, so a config key could win over a secret it never read. ([#1519](https://github.com/grelinfo/grelmicro/pull/1519))
 
 ### Fixed
+* 🐛 A meter taken from a provider object kept from before the start, and a counter, histogram or gauge from `micro.metrics`, records in every later run of the app, not only the first. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
 
 ## 0.45.5 - 2026-12-09
@@ -40,8 +48,6 @@
 * ✅ A test that starts a container without the `integration` mark fails at once, and the Sentinel tests check the password without pinning the other redis-py options. ([#1489](https://github.com/grelinfo/grelmicro/pull/1489), [#1483](https://github.com/grelinfo/grelmicro/pull/1483))
 * ⬆️ The development lock takes filelock 4.3.2, which clears its security alerts. Installs of grelmicro are not affected. ([#1486](https://github.com/grelinfo/grelmicro/pull/1486))
 
-### Deprecated
-* 🗑️ A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name, such as `pod name`, `deployment/region`, an empty key or one over 63 characters, warns with `Grelmicro047Warning` when the election is built, on every backend. The Kubernetes backend fails every acquire on such a key, so the worker never leads there. From 0.47.0 it raises `SettingsValidationError`. ([#1455](https://github.com/grelinfo/grelmicro/issues/1455))
 
 ## 0.45.3 - 2026-12-07
 
