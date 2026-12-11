@@ -81,10 +81,10 @@ async def _measure(
     would pass straight through after the first request.
     """
     for _ in range(WARMUP):
-        await handler(scope.copy(), _receive, _send)
+        await handler(dict(scope), _receive, _send)
     started = time.perf_counter()
     for _ in range(ROUNDS):
-        await handler(scope.copy(), _receive, _send)
+        await handler(dict(scope), _receive, _send)
     per_request = (time.perf_counter() - started) / ROUNDS * 1e9
     print(f"{label:<44} {per_request:8.0f} ns/request")  # noqa: T201
     return per_request
