@@ -275,9 +275,15 @@ def test_api_check_fails_a_patch_that_changes_the_api() -> None:
 
 
 def test_api_check_lets_a_minor_change_the_api_with_a_breaking_entry() -> None:
-    """A minor may break, as long as the changelog says so."""
+    """A minor may break a warned name, as long as the changelog says so."""
     check = release_audit.api_check(
-        "0.44.0", "0.43.1", OLD_API, NEW_API, NEW_API, breaking=1
+        "0.44.0",
+        "0.43.1",
+        OLD_API,
+        NEW_API,
+        NEW_API,
+        breaking=1,
+        retired=[Removal(old="Gone", use="`New`", removed_in="0.44.0")],
     )
     assert check.status == "PASS"
 
@@ -478,10 +484,10 @@ def test_python_check_passes_a_kept_floor() -> None:
     assert check.status == "PASS"
 
 
-def test_python_check_warns_without_the_tag_file() -> None:
+def test_python_check_fails_without_the_tag_file() -> None:
     """No pyproject at the tag leaves nothing to compare."""
     check = release_audit.python_check("minor", None, None, PYPROJECT)
-    assert check.status == "WARN"
+    assert check.status == "FAIL"
 
 
 def test_python_check_fails_without_a_floor() -> None:
@@ -514,6 +520,7 @@ def _runs(*conclusions: str) -> dict[str, list[dict[str, str]]]:
             {
                 "status": "completed",
                 "conclusion": conclusion,
+                "display_title": f"Release {AUDITED} dry run",
                 "head_sha": "a" * 40,
                 "html_url": "https://example.invalid/run",
                 "created_at": "2026-10-26T03:00:00Z",
@@ -532,34 +539,27 @@ def test_ci_check_passes_a_green_nightly_and_dry_run() -> None:
     fetch = _fetch(
         {NIGHTLY: _runs("success"), DRY_RUN: _runs("failure", "success")}
     )
-    check = release_audit.ci_check(fetch, "a" * 40)
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
     assert check.status == "PASS"
-    assert "- Dependabot alerts: not checked" in check.lines
 
 
 def test_ci_check_fails_a_red_nightly_and_a_missing_dry_run() -> None:
     """A failed nightly and no green dry run each fail."""
     fetch = _fetch({NIGHTLY: _runs("failure"), DRY_RUN: _runs()})
-    check = release_audit.ci_check(fetch, "a" * 40)
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
     assert check.failures == [
         "the latest nightly concluded failure",
-        f"no successful `release.yml` dry run at `{'a' * 8}`",
+        f"no successful `release.yml` dry run of {AUDITED} at `{'a' * 8}`",
     ]
-
-
-def test_ci_check_warns_on_a_cancelled_nightly() -> None:
-    """A cancelled nightly proves nothing, which is not a failure."""
-    fetch = _fetch({NIGHTLY: _runs("cancelled"), DRY_RUN: _runs("success")})
-    assert release_audit.ci_check(fetch, "a" * 40).status == "WARN"
 
 
 def test_ci_check_reports_a_rate_limit_without_passing() -> None:
     """An unreachable API never reads as a green dry run."""
     limited = GitHubError("rate limited until 04:00 UTC")
     fetch = _fetch({NIGHTLY: limited, DRY_RUN: limited})
-    check = release_audit.ci_check(fetch, "a" * 40)
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
     assert check.status == "FAIL"
-    assert "rate limited" in check.warnings[0]
+    assert all("rate limited" in failure for failure in check.failures)
 
 
 def test_summary_names_every_failure() -> None:
@@ -573,19 +573,6 @@ def test_summary_names_every_failure() -> None:
     assert ready is False
     assert "NOT READY" in text
     assert "- 2. Bad: broken" in text
-
-
-def test_load_pending_runs_a_deprecation_file_that_reads_its_own_path() -> None:
-    """The file of a release runs with `__file__` set, as an imported module does."""
-    source = (
-        "from pathlib import Path\n"
-        "_PACKAGE_DIR = Path(__file__).parent\n"
-        "ONE = 'one'\n"
-        "PENDING = (ONE,)\n"
-    )
-
-    assert release_audit._load_pending(source) == {"ONE": "one"}
-    assert release_audit._load_pending(None) == {}
 
 
 SHA = "a" * 40
@@ -739,28 +726,33 @@ RELEASED = "0.45.2"
 GATED = "_release_audit_previous_deprecation"
 
 
-def _audit_git(monkeypatch: pytest.MonkeyPatch, files: dict[str, str]) -> None:
+def _audit_git(
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    *,
+    listed: bool = True,
+) -> None:
     """Answer the audit's git calls for a clean `HEAD` one patch after a tag.
 
     `files` maps a path to its content at the tag. Any other file is read
-    from the working tree.
+    from the working tree. With `listed` false, git fails to list the tags.
     """
 
     def git(*args: str) -> subprocess.CompletedProcess[str]:
         out = ""
         if args[:2] == ("tag", "--list"):
+            if not listed:
+                return subprocess.CompletedProcess(args, 128, "", "fatal")
             out = f"0.45.1\n{RELEASED}\ncore-0.1.0\n"
         elif args == ("rev-parse", "HEAD"):
             out = SHA
+        elif args[0] == "ls-tree":
+            out = args[-1]
         elif args[0] == "show":
             path = args[1].split(":", 1)[1]
             out = files.get(path) or (release_audit.ROOT / path).read_text(
                 encoding="utf-8"
             )
-        elif args[0] == "log":
-            out = "c" * 40
-        elif args[:2] == ("tag", "--contains"):
-            out = "0.45.1\n"
         return subprocess.CompletedProcess(args, 0, out, "")
 
     monkeypatch.setattr(release_audit, "_git", git)
@@ -773,6 +765,7 @@ def _audit(
     *,
     released_on: str,
     files: dict[str, str],
+    listed: bool = True,
 ) -> tuple[int, str]:
     """Run the whole audit for a patch and return its exit code and report."""
     _patch_changelog(
@@ -783,7 +776,7 @@ def _audit(
         f"## 0.45.1 - {released_on}\n\n### Fixed\n\n* 🐛 Older.\n",
     )
     monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
-    _audit_git(monkeypatch, files)
+    _audit_git(monkeypatch, files, listed=listed)
     fetch = _fetch(
         {
             NIGHTLY: _runs("success"),
@@ -803,12 +796,19 @@ def _statuses(report: str) -> list[str]:
     )
 
 
-SWITCHED = (
-    "from grelmicro._deprecation import *  # noqa: F403\n"
-    "from grelmicro._deprecation import PENDING as _NOW, FutureChange\n"
-    "PENDING = (*_NOW, FutureChange(change='`x` changes', switch_in='0.46.0',"
-    " keep='x=1', adopt='x=2'))\n"
+CURRENT = (release_audit.ROOT / release_audit.DEPRECATION).read_text(
+    encoding="utf-8"
 )
+
+SWITCHED = re.sub(
+    r"^PENDING\b.*= \(",
+    "SWITCHED = FutureChange(change='`x` changes', switch_in='0.46.0',"
+    " keep='x=1', adopt='x=2')\n\\g<0>\n    SWITCHED,",
+    CURRENT,
+    count=1,
+    flags=re.MULTILINE,
+)
+"""The deprecation file at the tags, with one entry gone at `HEAD`."""
 
 
 def test_audit_reports_every_check_of_a_clean_patch(
@@ -864,13 +864,13 @@ def test_audit_reports_a_malformed_snapshot_as_one_failure(
     assert "## 2. Public API diff\n\n**FAIL**" in report
 
 
-def test_first_warned_is_unknown_without_a_dated_section(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_first_warned_is_unknown_without_a_dated_section() -> None:
     """A warning release with no dated section cannot date the warning."""
-    _audit_git(monkeypatch, {})
-    text = "# Changelog\n\n## 0.45.1\n\n* 🐛 Undated.\n"
-    assert release_audit._first_warned(GATE, text) is None
+    text = "# Changelog\n\n## 0.45.1\n\n### Fixed\n\n* 🐛 Undated.\n"
+    warned = release_audit.first_warned(
+        "GATE", GATE, text, ["0.45.1"], lambda _tag: {"GATE": GATE}
+    )
+    assert warned is None
 
 
 @pytest.mark.parametrize(
@@ -1152,15 +1152,22 @@ def test_remote_tags_reads_every_page() -> None:
         release_audit._remote_tags(lambda _path: full)
 
 
-def test_unchanged_entry_loaded_from_a_tag_is_not_reworded() -> None:
-    """The tag's file runs as its own module, so its classes are new ones."""
-    source = (release_audit.ROOT / release_audit.DEPRECATION).read_text(
-        encoding="utf-8"
+def test_load_pending_reads_the_entries_the_module_declares() -> None:
+    """Read as data, the file gives each entry its constant and its text."""
+    loaded = release_audit.load_pending(CURRENT)
+    imported = release_audit.keyed(_deprecation.PENDING, vars(_deprecation))
+    assert list(loaded) == list(imported)
+    for key, entry in loaded.items():
+        assert type(entry).__name__ == type(imported[key]).__name__
+        assert release_audit.entry_label(entry) == release_audit.entry_label(
+            imported[key]
+        )
+        assert release_audit.entry_release(
+            entry
+        ) == release_audit.entry_release(imported[key])
+    assert (
+        release_audit.revised(loaded, release_audit.load_pending(CURRENT)) == []
     )
-    previous = release_audit._load_pending(source)
-    assert previous is not None
-    current = release_audit.keyed(_deprecation.PENDING, vars(_deprecation))
-    assert release_audit.revised(previous, current) == []
 
 
 def test_audit_reports_an_unreadable_changelog_as_one_failure(
@@ -1187,3 +1194,420 @@ def test_audit_reports_an_unreadable_changelog_as_one_failure(
     assert len(_statuses(report)) == CHECKS + 1
     assert "## 1. Version and changelog\n\n**FAIL**" in report
     assert "could not read `docs/changelog.md`" in report
+
+
+@pytest.mark.parametrize(
+    "breaking",
+    [
+        "### Breaking\n\n- 💥 Dashed.",
+        "### Breaking\n\n  * 💥 Indented.",
+    ],
+)
+def test_changelog_check_fails_a_patch_with_an_entry_it_cannot_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, breaking: str
+) -> None:
+    """An entry the cut would refuse is never counted as zero in a patch."""
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n{breaking}\n\n"
+        "### Fixed\n\n* 🐛 A fix.\n\n## 0.43.1 - 2026-10-25\n\n### Fixed\n\n* 🐛 Old.\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.status == "FAIL"
+
+
+def test_changelog_check_passes_a_docs_patch_with_a_fenced_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `### Breaking` inside a fenced example is content, not a section."""
+    monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Docs\n\n* 📝 A page.\n\n"
+        "```markdown\n### Breaking\n* 💥 Example.\n```\n\n"
+        "## 0.43.1 - 2026-10-25\n\n### Fixed\n\n* 🐛 Old.\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.status == "PASS"
+
+
+@pytest.mark.parametrize("version", ["0.46.0\n", "0.46.0banana", "v0.46.0"])
+def test_parse_version_matches_the_whole_string(version: str) -> None:
+    """A trailing newline or extra text is not a version."""
+    assert release_audit.parse_version(version) is None
+
+
+LATER = FutureChange(
+    change="`Cache(ttl=)` defaults to `60`",
+    switch_in="0.47.0",
+    keep="ttl=None",
+    adopt="ttl=60",
+)
+
+
+def test_a_patch_that_adds_a_warning_fails() -> None:
+    """A patch never adds a `PENDING` entry, whatever heading lists it."""
+    check = release_audit.deprecation_check(
+        "0.45.6",
+        "0.45.5",
+        release_audit.keyed([LATER], {"LATER": LATER}),
+        {},
+        [],
+    )
+    assert check.status == "FAIL"
+    assert "`LATER`" in check.failures[0]
+    minor = release_audit.deprecation_check(
+        "0.46.0",
+        "0.45.5",
+        release_audit.keyed([LATER], {"LATER": LATER}),
+        {},
+        [],
+    )
+    assert minor.status == "PASS"
+
+
+def test_a_minor_that_removes_an_unwarned_name_fails() -> None:
+    """A name leaves the public API only after a release warned about it."""
+    check = release_audit.api_check(
+        "0.44.0", "0.43.1", OLD_API, NEW_API, NEW_API, breaking=1
+    )
+    assert check.status == "FAIL"
+    assert "`grelmicro.Gone`" in check.failures[0]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        Removal(old="Gone", use="`New`", removed_in="0.44.0"),
+        Rename(old="grelmicro.Gone", new="New", removed_in="0.44.0"),
+        Moved(module="grelmicro", homes={"Gone": "x"}, removed_in="0.44.0"),
+    ],
+)
+def test_a_minor_removes_a_name_a_pending_entry_retired(
+    entry: Removal | Rename | Moved,
+) -> None:
+    """A `Rename`, `Removal` or `Moved` at the last tag retires the name."""
+    check = release_audit.api_check(
+        "0.44.0",
+        "0.43.1",
+        OLD_API,
+        NEW_API,
+        NEW_API,
+        breaking=1,
+        retired=[entry],
+    )
+    assert check.status == "PASS"
+
+
+def test_a_removed_member_needs_a_warning_too() -> None:
+    """A classmethod gone from a kept class is a lost name."""
+    check = release_audit.api_check(
+        "0.44.0", "0.43.1", NEW_API, OLD_API, OLD_API, breaking=1
+    )
+    assert any("`grelmicro.Lock.from_url`" in f for f in check.failures)
+
+
+DEPRECATION_AT = """
+from grelmicro._gone import RemovedName
+
+class FutureChange:
+    '''Such as FutureChange(change="`Cron(gate=)` defaults to `leader`").'''
+
+OLDER = Removal(old="OldEnum", use=RemovedName.hint(), removed_in="0.46.0")
+{extra}
+PENDING: tuple[FutureChange, ...] = (OLDER,{pending})
+"""
+
+GATE_AT = (
+    'GATE = FutureChange(change="`Cron(gate=)` defaults to `leader`", '
+    'switch_in="0.44.0", keep="gate=None", adopt="gate=leader")'
+)
+
+
+def test_load_pending_reads_a_tag_file_as_data() -> None:
+    """A file that imports a removed name still loads, and is never run."""
+    previous = release_audit.load_pending(
+        DEPRECATION_AT.format(extra=GATE_AT, pending=" GATE")
+    )
+    assert list(previous) == ["OLDER", "GATE"]
+    assert release_audit.entry_label(previous["GATE"]) == GATE.change
+    assert release_audit.has_breaking_line(
+        previous["OLDER"], ["* 💥 `OldEnum` is gone."]
+    )
+    assert release_audit.load_pending(None) == {}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "PENDING = (",
+        "PENDING = (*_NOW,)",
+        "PENDING = (MISSING,)",
+        "ONE = 1\n",
+    ],
+)
+def test_load_pending_refuses_a_file_it_cannot_read(source: str) -> None:
+    """A file that is not shaped like a deprecation file is no answer."""
+    with pytest.raises(ValueError, match="deprecation"):
+        release_audit.load_pending(source)
+
+
+def test_first_warned_dates_the_entry_not_a_docstring_sharing_its_words() -> (
+    None
+):
+    """The oldest tag whose `PENDING` holds the entry dates its warning."""
+    files = {
+        "0.43.0": None,
+        "0.44.0": DEPRECATION_AT.format(extra="", pending=""),
+        "0.44.1": DEPRECATION_AT.format(extra=GATE_AT, pending=" GATE"),
+        "0.45.0": DEPRECATION_AT.format(extra=GATE_AT, pending=" GATE"),
+    }
+    text = (
+        "# Changelog\n\n## 0.45.0 - 2026-11-20\n\n"
+        "## 0.44.1 - 2026-11-10\n\n## 0.44.0 - 2026-10-01\n\n"
+        "## 0.43.0 - 2026-09-01\n"
+    )
+    warned = release_audit.first_warned(
+        "GATE",
+        release_audit.load_pending(files["0.45.0"])["GATE"],
+        text,
+        ["core-0.1.0", *files],
+        lambda tag: release_audit.load_pending(files[tag]),
+    )
+    assert warned == dt.date(2026, 11, 10)
+
+
+def test_first_warned_stops_at_a_tag_file_it_cannot_read() -> None:
+    """An older file that does not read can only date the warning later."""
+    files = {
+        "0.44.0": "PENDING = (*_BUILT,)",
+        "0.44.1": DEPRECATION_AT.format(extra=GATE_AT, pending=" GATE"),
+    }
+    text = "# Changelog\n\n## 0.44.1 - 2026-11-10\n\n## 0.44.0 - 2026-10-01\n"
+    warned = release_audit.first_warned(
+        "GATE",
+        GATE,
+        text,
+        list(files),
+        lambda tag: release_audit.load_pending(files[tag]),
+    )
+    assert warned == dt.date(2026, 11, 10)
+
+
+def test_load_pending_unpacks_a_literal_of_entries() -> None:
+    """`*NAME` of a tuple and `*NAME.values()` of a dict read as entries."""
+    source = (
+        "MOVED = (Moved(module='a.b', homes={'X': 'a'}, removed_in='0.45.0'),)\n"
+        "RENAMED = {True: Rename(old='x=True', new='y=1', removed_in='0.45.0')}\n"
+        "PENDING = (*MOVED, *RENAMED.values())\n"
+    )
+    assert list(release_audit.load_pending(source)) == [
+        "Moved a.b",
+        "Rename x=True",
+    ]
+
+
+def test_deprecation_check_dates_a_switch_by_its_key() -> None:
+    """The window reads the first warning of the entry's own constant."""
+    asked: list[str] = []
+
+    def warned_on(key: str) -> dt.date:
+        asked.append(key)
+        return dt.date(2026, 11, 20)
+
+    check = release_audit.deprecation_check(
+        "0.46.0",
+        "0.45.5",
+        {},
+        release_audit.keyed([LATER], {"LATER": LATER}),
+        ["* 💥 `ttl=None` is gone."],
+        warned_on=warned_on,
+        today=dt.date(2026, 12, 1),
+    )
+    assert asked == ["LATER"]
+    assert check.status == "FAIL"
+
+
+def test_every_check_fails_without_a_baseline_tag(changelog_file: str) -> None:
+    """With no release tag below the version, nothing was compared."""
+    checks = [
+        release_audit.changelog_check("0.43.3", None, changelog_file, TODAY),
+        release_audit.api_check("0.43.3", None, None, NEW_API, NEW_API, 0),
+        release_audit.deprecation_check("0.43.3", None, {}, None, []),
+        release_audit.python_check("patch", None, None, PYPROJECT),
+    ]
+    assert [check.status for check in checks] == ["FAIL"] * 4
+
+
+def test_api_and_python_checks_fail_without_the_tag_file() -> None:
+    """A tag that lacks the file to compare against compares nothing."""
+    api = release_audit.api_check("0.43.2", "0.43.1", None, NEW_API, NEW_API, 0)
+    python = release_audit.python_check("patch", "0.43.1", None, PYPROJECT)
+    assert api.status == python.status == "FAIL"
+
+
+def test_python_check_fails_an_unreadable_floor_at_the_tag() -> None:
+    """A pyproject at the tag with no floor gives nothing to compare."""
+    check = release_audit.python_check(
+        "patch", "0.43.1", "[project]\n", PYPROJECT
+    )
+    assert check.status == "FAIL"
+
+
+def test_at_tag_tells_a_git_error_from_a_missing_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing file is an empty answer, and a git error is no answer."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        if args[0] == "ls-tree":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "x", "")
+
+    monkeypatch.setattr(release_audit, "_git", git)
+    assert release_audit._at_tag("0.43.1", "missing.py") is None
+    monkeypatch.setattr(
+        release_audit,
+        "_git",
+        lambda *args: subprocess.CompletedProcess(args, 128, "", "fatal"),
+    )
+    with pytest.raises(release_audit.GitError, match="fatal"):
+        release_audit._at_tag("0.43.1", "missing.py")
+
+
+def _run(
+    conclusion: str | None,
+    status: str = "completed",
+    title: str = f"Release {AUDITED} dry run",
+) -> dict[str, Any]:
+    """Return one workflow run."""
+    return {
+        "status": status,
+        "conclusion": conclusion,
+        "display_title": title,
+        "head_sha": "a" * 40,
+        "html_url": "https://example.invalid/run",
+        "created_at": "2026-10-26T03:00:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    "nightly",
+    [
+        GitHubError("unreachable: timed out"),
+        {"workflow_runs": []},
+        {"workflow_runs": [_run(None, "in_progress")]},
+        {"workflow_runs": [_run("cancelled")]},
+        {"workflow_runs": [_run("skipped")]},
+    ],
+)
+def test_ci_check_fails_without_a_green_nightly(nightly: object) -> None:
+    """Only a completed, successful nightly passes."""
+    fetch = _fetch(
+        {NIGHTLY: nightly, DRY_RUN: {"workflow_runs": [_run("success")]}}
+    )
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
+    assert check.status == "FAIL"
+    assert len(check.failures) == 1
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        f"Release {AUDITED}",
+        "Release 0.45.9 dry run",
+        "Release",
+        f"Release {AUDITED}0 dry run",
+    ],
+)
+def test_ci_check_fails_a_dry_run_of_another_version(title: str) -> None:
+    """A run at the same commit counts only when it dry runs this version."""
+    fetch = _fetch(
+        {
+            NIGHTLY: _runs("success"),
+            DRY_RUN: {"workflow_runs": [_run("success", title=title)]},
+        }
+    )
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
+    assert check.status == "FAIL"
+
+
+def test_ci_check_asks_for_successful_dry_runs_and_no_alerts() -> None:
+    """The dry-run query filters on success, and Dependabot is not called."""
+    paths: list[str] = []
+    answers = {
+        NIGHTLY: _runs("success"),
+        DRY_RUN: {"workflow_runs": [_run("success")]},
+    }
+
+    def fetch(path: str) -> Any:  # noqa: ANN401
+        paths.append(path)
+        return _fetch(answers)(path)
+
+    check = release_audit.ci_check(fetch, "a" * 40, AUDITED)
+    assert check.status == "PASS"
+    assert [path.split("?")[0] for path in paths] == [
+        f"{NIGHTLY}/runs",
+        f"{DRY_RUN}/runs",
+    ]
+    assert "status=success" in paths[1]
+    assert any("Dependabot alerts are checked" in line for line in check.lines)
+
+
+def test_release_workflow_names_its_version_and_dry_run() -> None:
+    """The audit matches a dry run by the run name the workflow sets."""
+    workflow = (release_audit.ROOT / ".github/workflows/release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "run-name: Release ${{ github.event.release.tag_name || inputs.version }}"
+        "${{ inputs.dry_run && ' dry run' || '' }}"
+    ) in workflow
+
+
+def test_audit_is_not_ready_when_a_patch_adds_a_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An entry in `PENDING` at `HEAD` and missing at the tag fails a patch."""
+    without = re.sub(
+        r"(^PENDING\b.*= \(\n)    \w+,\n",
+        r"\1",
+        CURRENT,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert without != CURRENT
+    code, report = _audit(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        released_on="2026-11-25",
+        files={release_audit.DEPRECATION: without},
+    )
+    assert code == 1
+    assert "## 3. Deprecations\n\n**FAIL**" in report
+    assert "A patch never adds a warning." in report
+
+
+def test_audit_is_not_ready_when_git_cannot_list_the_tags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No tag list means no baseline, never a quiet pass."""
+    code, report = _audit(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        released_on="2026-11-25",
+        files={},
+        listed=False,
+    )
+    assert code == 1
+    assert _statuses(report)[:4] == ["FAIL"] * 4
+    assert "git could not list the tags" in report
