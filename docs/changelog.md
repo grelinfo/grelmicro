@@ -8,6 +8,7 @@
 ### Changed
 * ♻️ `FileConfigAdapter` raises `PermissionError` for a directory it can list but not enter, as documented. Before, it read the directory as empty, so a config key could win over a secret it never read. ([#1519](https://github.com/grelinfo/grelmicro/pull/1519))
 * 📝 In the capability matrix, `ReadWriteLock` is Preview on every backend CI runs it on. So are Litestar, `Stack`, `AccessLog`, `OpsServer`, `JWTVerifier`, `ClientBans`, `CachedResponses`, `ConditionalRequests`, `RateLimitedRequests` and `ErrorResponses`, now 3 months after they shipped. The last changes table counts the serious fixes of 0.45.2 to 0.45.5. ([#1256](https://github.com/grelinfo/grelmicro/issues/1256))
+* ♻️ A named `RateLimiter` refuses at construction a variable of the other algorithm spelled in lowercase or mixed case, like it refuses the uppercase one. Such a variable was ignored before. ([#1518](https://github.com/grelinfo/grelmicro/pull/1518))
 
 ### Fixed
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
