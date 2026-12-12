@@ -2090,3 +2090,80 @@ def test_a_wrapper_wrapping_itself_is_read_a_bounded_number_of_times() -> None:
 
     # Act and Assert
     _no_authentication(lambda _scope: "tenant").install(app)
+
+
+# --- A log names the route, never what the client wrote ---
+
+
+SECRET_PATH = "/jobs/reset-tok-9f8e7d%1B%5B31m"
+"""A path carrying a token-like segment and a terminal escape."""
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> str:
+    """Return every message the route rate limit logged."""
+    return "\n".join(
+        record.getMessage()
+        for record in records_of(caplog, "grelmicro.integrations.fastapi")
+    )
+
+
+@pytest.mark.parametrize("installed", [True, False], ids=["installed", "bare"])
+def test_a_route_with_no_caller_logs_its_template(
+    installed: bool,  # noqa: FBT001
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The template, or the method when none is known, and never the path."""
+    # Arrange
+    caplog.set_level(logging.WARNING)
+    app = FastAPI()
+
+    @app.get("/jobs/{job}", dependencies=[RateLimited(limiter())])
+    async def job(job: str) -> str:
+        return job
+
+    if installed:
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    # Act
+    with TestClient(app, client=("testclient", 50000)) as client:
+        client.get(SECRET_PATH)
+
+    # Assert
+    logged = _logged(caplog)
+    assert ("/jobs/{job}" if installed else "a GET route") in logged
+    assert "reset-tok" not in logged
+    assert "\x1b" not in logged
+    assert "%1B" not in logged
+
+
+def test_a_route_outside_authentication_logs_no_path(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The safety net names the method of a route it cannot template."""
+    # Arrange
+    caplog.set_level(logging.WARNING)
+    app = FastAPI()
+
+    @app.get(
+        "/jobs/{job}",
+        dependencies=[
+            RateLimited(
+                limiter(limit=10),
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            )
+        ],
+    )
+    async def job(job: str) -> str:
+        return job
+
+    # Act
+    with TestClient(app, client=ADDRESS) as client:
+        client.get(SECRET_PATH)
+
+    # Assert
+    logged = _logged(caplog)
+    assert "RateLimited() on a GET route meters with key=by_caller" in logged
+    assert "reset-tok" not in logged
+    assert "\x1b" not in logged
+    assert "%1B" not in logged

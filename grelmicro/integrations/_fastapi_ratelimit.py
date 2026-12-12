@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - the reimport test walks this
 
 from typing_extensions import Doc
 
+from grelmicro._paths import ROUTE_READER_KEY, route_template
 from grelmicro.http._ratelimit import (
     METERED_BY,
     bucket_of,
@@ -135,7 +136,7 @@ def RateLimited(  # noqa: N802
                 "RateLimited() on %s meters with key=%s outside "
                 "AuthenticatedRequests, so it meters every call by its "
                 "address. Register AuthenticatedRequests.",
-                scope.get("path", "the route"),
+                _route_of(scope),
                 key_name(key),
             )
         bucket = bucket_of(scope, key=key, trusted=trusted)
@@ -145,7 +146,7 @@ def RateLimited(  # noqa: N802
                 _logger.warning(
                     "RateLimited() found no caller to meter on %s, so this "
                     "route is metered not at all: %s",
-                    scope.get("path", "the route"),
+                    _route_of(scope),
                     "trusted= names a proxy that forwarded no caller, so "
                     "every caller behind it would share one budget"
                     if bucket.degraded
@@ -172,6 +173,18 @@ def RateLimited(  # noqa: N802
 
     setattr(metered, METERED_BY, key)
     return _Depends(metered)
+
+
+def _route_of(scope: Any) -> str:  # noqa: ANN401
+    """Return the route a log names a call by, never the path the client wrote.
+
+    The template of the route reached, such as `/jobs/{job}`, on an
+    installed app, and the method alone when no template is known.
+    """
+    template = route_template(scope) if ROUTE_READER_KEY in scope else None
+    if template is not None:
+        return template
+    return f"a {scope.get('method', 'HTTP')} route"
 
 
 RateLimited.__module__ = "grelmicro.integrations.fastapi"
