@@ -44,6 +44,7 @@ from grelmicro._async import (
 from grelmicro._duration import check_duration
 from grelmicro._key_checks import (
     KeyFunction,
+    KeyTemplate,
     check_key_choice,
     check_template_fields,
     template_fields,
@@ -352,22 +353,17 @@ def _private_cache(
     )
 
 
-def _check_templates(
-    func: Callable[..., Any], key_template: str | None, tags: Sequence[str]
-) -> None:
-    """Refuse a key or tag template that no call of `func` can render.
+def _check_tags(func: Callable[..., Any], tags: Sequence[str]) -> None:
+    """Refuse a tag template that no call of `func` can render.
 
-    A key template with no opening brace is the key as written. Every tag
-    is rendered.
+    Every tag is rendered.
 
     Raises:
-        ValueError: If a template cannot be read, reads a positional
-            field, or names a parameter `func` does not take.
+        ValueError: If a tag cannot be read, reads a positional field, or
+            names a parameter `func` does not take.
     """
-    templates = [("@cached tag template", tag) for tag in tags]
-    if key_template is not None and "{" in key_template:
-        templates.insert(0, ("@cached key template", key_template))
-    for what, template in templates:
+    what = "@cached tag template"
+    for template in tags:
         fields = template_fields(template, what)
         if fields:
             parameters = inspect.signature(func).parameters
@@ -687,27 +683,22 @@ def cached(  # noqa: PLR0913, C901
                 "functools.lru_cache for pure sync memoization."
             )
             raise TypeError(msg)
-        _check_templates(func, key_template, tags)
-        fold = _declared_fold(func, scope)
-        tag_spec = _TagSpec(tags, inspect.signature(func) if tags else None)
         resolved_key_function = key
-        if key_template is not None and "{" in key_template:
-            key_spec = _TagSpec((key_template,), inspect.signature(func))
+        if key_template is not None:
+            render_key = KeyTemplate(
+                key_template, "@cached key template"
+            ).renderer(func)
 
             def resolved_key_function(
                 _func: Callable[..., Any],
                 args: tuple[Any, ...],
                 kwargs: dict[str, Any],
             ) -> str:
-                return key_spec.render(args, kwargs)[0]
-        elif key_template is not None:
+                return render_key(args, kwargs)
 
-            def resolved_key_function(
-                _func: Callable[..., Any],
-                _args: tuple[Any, ...],
-                _kwargs: dict[str, Any],
-            ) -> str:
-                return key_template
+        _check_tags(func, tags)
+        fold = _declared_fold(func, scope)
+        tag_spec = _TagSpec(tags, inspect.signature(func) if tags else None)
 
         if is_async_gen_func:
             wrapper = _build_async_gen_wrapper(

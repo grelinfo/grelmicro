@@ -91,20 +91,30 @@ The first call for a key runs the factory and stores its return value. A later c
 
 ## Decorator
 
-`@idempotent` derives the key from the call arguments and stores the return value. It mirrors `@cached`.
+`@idempotent` renders the key from the call's arguments and stores the return value:
 
 ```python
 from grelmicro.idempotency import idempotent
 
 
-@idempotent(idem, key=lambda **kw: kw["idempotency_key"])
+@idempotent(idem, key_template="charge:{idempotency_key}")
 async def charge(*, amount: int, idempotency_key: str) -> ChargeResponse:
     return await do_charge(amount)
 ```
 
 The first call for a key runs the function and stores its return value. A later call with the same key replays the stored value without running the function.
 
-The instance itself is not a decorator. Writing `@idem` on a function raises `TypeError` and points at `@idempotent(idem, key=...)`.
+`key_template=` follows the same rules as on [`@cached`](../cache/cached.md#custom-keys). Each placeholder names a parameter, and a parameter the call leaves out fills in with its default. A template that reads a positional field like `{0}`, or names a parameter the function does not take, raises `ValueError` at decoration time.
+
+For a key no template can express, pass a `key=` function instead. It receives the call's own arguments and returns the key. This differs from `@cached`, whose `key=` function receives `(func, args, kwargs)`. Pass one of `key=` and `key_template=`. Passing both, or neither, raises `TypeError`.
+
+```python
+@idempotent(idem, key=lambda **kw: kw["idempotency_key"].lower())
+async def charge(*, amount: int, idempotency_key: str) -> ChargeResponse:
+    return await do_charge(amount)
+```
+
+The instance itself is not a decorator. Writing `@idem` on a function raises `TypeError` and points at `@idempotent(idem, key_template=...)`.
 
 ## Storage
 
