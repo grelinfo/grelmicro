@@ -3,13 +3,22 @@
 ## Unreleased
 
 ### Added
+* ✨ `@idempotent` and `Shield` take `key_template="charge:{idempotency_key}"`, the key template `@cached` and `@limiter` take, rendered from the call's arguments and checked when decorating. ([#1523](https://github.com/grelinfo/grelmicro/pull/1523))
 * ✨ `RateLimitedRequests(key=by_caller)` meters each caller `AuthenticatedRequests` verified, by issuer and subject, and `key=by_claim("tenant_id")` by a claim such as the client or the tenant. A request without a verified caller is metered by its address. The same keys work on `RateLimitMiddleware` and FastAPI's `RateLimited`. ([#1526](https://github.com/grelinfo/grelmicro/pull/1526))
 
 ### Changed
 * ♻️ `FileConfigAdapter` raises `PermissionError` for a directory it can list but not enter, as documented. Before, it read the directory as empty, so a config key could win over a secret it never read. ([#1519](https://github.com/grelinfo/grelmicro/pull/1519))
+* 📝 In the capability matrix, `ReadWriteLock` is Preview on every backend CI runs it on. So are Litestar, `Stack`, `AccessLog`, `OpsServer`, `JWTVerifier`, `ClientBans`, `CachedResponses`, `ConditionalRequests`, `RateLimitedRequests` and `ErrorResponses`, now 3 months after they shipped. The last changes table counts the serious fixes of 0.45.2 to 0.45.5. ([#1256](https://github.com/grelinfo/grelmicro/issues/1256))
+* ♻️ A named `RateLimiter` refuses at construction a variable of the other algorithm spelled in lowercase or mixed case, like it refuses the uppercase one. Such a variable was ignored before. ([#1518](https://github.com/grelinfo/grelmicro/pull/1518))
 
 ### Fixed
 * 🐛 On SQLite, a sliding window `RateLimiter` reads the clock once its acquire holds the write lock. An acquire that waited for the lock no longer stores an older time, so the next acquire is not admitted early. ([#1514](https://github.com/grelinfo/grelmicro/pull/1514))
+
+### Docs
+* 📝 [Versions and upgrades](versioning.md#fixes-land-on-the-newest-release) and the security policy say that a fix, a security fix included, ships only in the next release, and how a service pinned to an older minor gets a security fix. ([#1249](https://github.com/grelinfo/grelmicro/issues/1249))
+
+### Internal
+* 👷 The changelog cut, `check`, `notes` and the release audit read the changelog through one parser that skips fenced blocks and refuses a duplicate section, a stray entry or a version that is not X.Y.Z. The audit fails a patch that adds a warning, a minor that removes a name no release warned about, a missing baseline tag, a nightly that is not green and a dry run of another version. ([#1515](https://github.com/grelinfo/grelmicro/pull/1515))
 
 ## 0.45.5 - 2026-12-09
 

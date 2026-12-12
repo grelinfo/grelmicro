@@ -11,25 +11,33 @@ the error, and the other checks still run:
    `### Breaking`.
 2. Public API diff. Builds the public surface the way
    `tests/test_public_api.py` does and compares it with the snapshot at the
-   last released tag. A patch that removes or changes a name fails. A new
-   keyword-only parameter with a default is an addition, and a change to
-   an annotation alone warns.
-3. Deprecations. Lists every `PENDING` entry in `grelmicro/_deprecation.py`.
-   An entry due at this version fails. An entry is known by the constant
-   that declares it, and one gone since the last tag fails unless a
-   `### Breaking` line names its full retired name, module or setting. A
-   changed default that switches
-   less than `WARNING_WINDOW` after the release that first warned fails.
+   last released tag. A patch that removes or changes a name fails. A
+   minor that removes a name fails unless a `Rename`, `Removal` or `Moved`
+   entry at the last tag retires it. A new keyword-only parameter with a
+   default is an addition, and a change to an annotation alone warns.
+3. Deprecations. Reads `PENDING` in `grelmicro/_deprecation.py` at `HEAD`
+   and at each release tag as data, without running the file. An entry due
+   at this version fails, and so does a patch that adds an entry. An entry
+   is known by the constant that declares it, and one gone since the last
+   tag fails unless a `### Breaking` line names its full retired name,
+   module or setting. A changed default that switches less than
+   `WARNING_WINDOW` after the oldest release whose `PENDING` held it fails.
 4. Python versions. Compares the `requires-python` floor, the lowest
    Python minor the specifier allows, with the last tag. A floor raised
    in a patch, or above the newest supported Python minus two, fails.
 5. CI health. Reads the latest nightly `ci.yml` run on `main` and the
-   `release.yml` dry runs for `HEAD` from the public GitHub REST API. It
-   sends no token, makes one call per check and reports a rate limit as
-   such rather than retrying.
+   successful `release.yml` dry runs for `HEAD` from the public GitHub
+   REST API. Only a completed, successful nightly passes, and only a dry
+   run named for this version. It sends no token, makes one call per check
+   and reports a rate limit as such rather than retrying.
 6. Commit and tag. Fails a working tree with uncommitted changes, a
    `HEAD` that is not `main` on GitHub, and a version already tagged or
    not above the newest release tag.
+
+Missing evidence fails: no release tag to compare against, a git call that
+fails, a file at the tag that cannot be read, or a GitHub answer that
+cannot be had. A file that did not exist at the tag is read as empty where
+that has a meaning, such as no `PENDING` entries.
 
 The summary says READY or NOT READY and names every failure. The exit code
 is 0 when READY and 1 otherwise.
@@ -39,6 +47,7 @@ Run via `just release-audit <version>`.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import datetime as dt
@@ -49,13 +58,12 @@ import re
 import subprocess
 import sys
 import tomllib
-import types
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
@@ -81,7 +89,7 @@ SNAPSHOT = (
 DEPRECATION = "grelmicro/_deprecation.py"
 PYPROJECT = "pyproject.toml"
 
-SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 CLASSIFIER = re.compile(r"^Programming Language :: Python :: 3\.(\d+)$")
 
 WARNING_WINDOW = dt.timedelta(weeks=4)
@@ -111,8 +119,8 @@ ALIASES = {"Breaking Changes": "Breaking"}
 NOT_IN_PATCH = ("Breaking", "Deprecated")
 """The sections a patch release may not carry: a break or a new warning."""
 
-FAILED = frozenset({"failure", "timed_out", "startup_failure"})
-"""The run conclusions that mean the code failed, not that the run stopped."""
+KINDS = frozenset({"FutureChange", "Rename", "Removal", "Moved"})
+"""The `PENDING` entry classes the deprecation file declares."""
 
 Status = Literal["PASS", "WARN", "FAIL"]
 Kind = Literal["patch", "minor", "major"]
@@ -120,6 +128,10 @@ Kind = Literal["patch", "minor", "major"]
 
 class GitHubError(Exception):
     """A GitHub REST call that returned no usable answer."""
+
+
+class GitError(Exception):
+    """A git call that failed."""
 
 
 @dataclass
@@ -168,7 +180,7 @@ class Check:
 
 def parse_version(version: str) -> tuple[int, int, int] | None:
     """Return `(major, minor, patch)`, or None for anything but `X.Y.Z`."""
-    match = SEMVER.match(version)
+    match = SEMVER.fullmatch(version)
     if not match:
         return None
     major, minor, patch = (int(part) for part in match.groups())
@@ -202,34 +214,36 @@ def last_release(version: str, tags: Iterable[str]) -> str | None:
     return max(found)[1] if found else None
 
 
-def count_entries(body: str) -> dict[str, int]:
-    """Return the number of `* ` entries under each `###` heading of `body`.
+def _section(heading: str | None) -> str | None:
+    """Return the counted name of a `###` heading line, an alias resolved."""
+    if heading is None:
+        return None
+    name = heading[4:].strip()
+    return ALIASES.get(name, name)
 
+
+def count_entries(body: str) -> dict[str, int]:
+    """Return the number of entries under each `###` heading of `body`.
+
+    Entries are read by `changelog.entries`, the scanner the cut uses.
     Every heading in `SECTIONS` is present, at zero when absent. Other
     headings appear only when they hold an entry.
     """
     counts = dict.fromkeys(SECTIONS, 0)
-    heading: str | None = None
-    for line in body.splitlines():
-        if line.startswith("### "):
-            name = line[4:].strip()
-            heading = ALIASES.get(name, name)
-        elif line.startswith("* ") and heading is not None:
-            counts[heading] = counts.get(heading, 0) + 1
+    for heading, _ in changelog.entries(body):
+        name = _section(heading)
+        if name is not None:
+            counts[name] = counts.get(name, 0) + 1
     return counts
 
 
 def entries_under(body: str, section: str) -> list[str]:
     """Return the entry lines under `section`, an aliased name included."""
-    found: list[str] = []
-    heading: str | None = None
-    for line in body.splitlines():
-        if line.startswith("### "):
-            name = line[4:].strip()
-            heading = ALIASES.get(name, name)
-        elif line.startswith("* ") and heading == section:
-            found.append(line)
-    return found
+    return [
+        line
+        for heading, line in changelog.entries(body)
+        if _section(heading) == section
+    ]
 
 
 def patch_violations(kind: Kind, counts: Mapping[str, int]) -> list[str]:
@@ -272,7 +286,7 @@ def changelog_check(
     kind = release_kind(version)
     check.lines.append(f"- Version {version} is a {kind} release.")
     if last is None:
-        check.warn("no earlier release tag found to compare against")
+        check.fail(f"no release tag below {version} to compare against")
     else:
         check.lines.append(f"- Last released tag: {last}.")
     found = changelog.sections(text)
@@ -513,6 +527,65 @@ def api_diff(old: Mapping[str, Any], new: Mapping[str, Any]) -> ApiDiff:
     return diff
 
 
+def lost_names(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
+    """Return every public name in `old` that `new` no longer serves.
+
+    A symbol gone from its module, and a member such as `.from_url` gone
+    from a symbol that stays, as `module.Symbol.from_url`.
+    """
+    before, after = _symbols(old), _symbols(new)
+    lost = sorted(before.keys() - after.keys())
+    for name in sorted(before.keys() & after.keys()):
+        was, now = before[name], after[name]
+        if not isinstance(was, dict):
+            continue
+        kept = now.keys() if isinstance(now, dict) else set()
+        lost += [
+            f"{name}{key}"
+            for key in sorted(was.keys() - kept)
+            if key.startswith(".")
+        ]
+    return lost
+
+
+def retires(entry: Entry, name: str) -> bool:
+    """Return whether the `PENDING` entry `entry` warned that `name` goes.
+
+    A `Rename` or a `Removal` retires its `old` name, given in full or by
+    its last dotted parts. A `Moved` retires every name of its `module`.
+    """
+    module = getattr(entry, "module", None)
+    if isinstance(module, str) and (
+        name == module or name.startswith(f"{module}.")
+    ):
+        return True
+    old = getattr(entry, "old", None)
+    return isinstance(old, str) and (name == old or name.endswith(f".{old}"))
+
+
+def _unwarned(
+    old: Mapping[str, Any],
+    new: Mapping[str, Any],
+    retired: Iterable[Entry],
+    last: str,
+) -> list[str]:
+    """Return the failure for public names removed with no warning."""
+    entries = list(retired)
+    unwarned = [
+        name
+        for name in lost_names(old, new)
+        if not any(retires(entry, name) for entry in entries)
+    ]
+    if not unwarned:
+        return []
+    failure = (
+        f"{len(unwarned)} public names are removed with no warning at "
+        f"{last}: {', '.join(f'`{name}`' for name in unwarned)}. A "
+        f"`Rename`, `Removal` or `Moved` entry warns a release first."
+    )
+    return [failure]
+
+
 def api_check(
     version: str,
     last: str | None,
@@ -520,16 +593,24 @@ def api_check(
     new: Mapping[str, Any],
     committed: Mapping[str, Any] | None,
     breaking: int,
+    retired: Iterable[Entry] = (),
 ) -> Check:
-    """Check the public API diff against the release kind."""
+    """Check the public API diff against the release kind.
+
+    `retired` holds the `PENDING` entries at the last tag, which may
+    retire a name a minor removes.
+    """
     check = Check("2. Public API diff")
     if committed is not None and committed != new:
         check.warn(
             "the live surface differs from the committed snapshot, so "
             "`tests/test_public_api.py` fails at HEAD"
         )
+    if last is None:
+        check.fail(f"no release tag below {version} to compare against")
+        return check
     if old is None:
-        check.warn(f"no public API snapshot at tag {last}, so nothing to diff")
+        check.fail(f"no public API snapshot at tag {last}, so nothing to diff")
         return check
     diff = api_diff(old, new)
     check.lines.append(
@@ -558,11 +639,13 @@ def api_check(
                 f"a patch removes {len(diff.removed)} and changes "
                 f"{len(diff.changed)} public names or signatures"
             )
-    elif (diff.removed or diff.changed) and not breaking:
+        return check
+    if (diff.removed or diff.changed) and not breaking:
         check.warn(
             "public names are removed or changed, and the changelog has "
             "no Breaking entry"
         )
+    check.failures += _unwarned(old, new, retired, last)
     return check
 
 
@@ -576,10 +659,14 @@ def entry_release(entry: Entry) -> str:
 def entry_label(entry: Entry) -> str:
     """Return what a `PENDING` entry is about, as one short string.
 
-    The retired name for a rename or a removal, and the change itself for
-    a changed default.
+    The retired name for a rename or a removal, the change itself for a
+    changed default, and the module a move leaves.
     """
-    return str(getattr(entry, "old", None) or getattr(entry, "change", ""))
+    return str(
+        getattr(entry, "old", None)
+        or getattr(entry, "change", None)
+        or getattr(entry, "module", "")
+    )
 
 
 def _code(text: str) -> str:
@@ -726,6 +813,24 @@ def window_failures(
     return failures
 
 
+def added_in_patch(
+    version: str,
+    last: str,
+    pending: Mapping[str, Entry],
+    previous: Mapping[str, Entry],
+) -> list[str]:
+    """Return the failure for a patch whose `PENDING` adds an entry."""
+    added = [key for key in pending if key not in previous]
+    if not added or release_kind(version) != "patch":
+        return []
+    failure = (
+        f"a patch adds {len(added)} `PENDING` entries missing at {last}: "
+        f"{', '.join(f'`{key}`' for key in added)}. A patch never adds a "
+        f"warning."
+    )
+    return [failure]
+
+
 def deprecation_check(
     version: str,
     last: str | None,
@@ -733,13 +838,15 @@ def deprecation_check(
     previous: Mapping[str, Entry] | None,
     breaking: list[str],
     *,
-    warned_on: Callable[[Entry], dt.date | None] | None = None,
+    warned_on: Callable[[str], dt.date | None] | None = None,
     today: dt.date | None = None,
 ) -> Check:
     """Check the pending deprecations against the release.
 
-    With `warned_on` and `today`, a changed default that switched since the
-    last tag is also held to `WARNING_WINDOW`.
+    `previous` is `PENDING` at the last tag, None when there is no tag. With
+    `warned_on`, which dates the first warning of an entry by its key, and
+    `today`, a changed default that switched since the last tag is also
+    held to `WARNING_WINDOW`.
     """
     check = Check("3. Deprecations")
     overdue = due(pending.values(), version)
@@ -756,9 +863,10 @@ def deprecation_check(
             f"{len(overdue)} entries are due at {version}. Switch each one "
             f"and drop it from `PENDING` first."
         )
-    if previous is None:
-        check.warn(f"could not read `{DEPRECATION}` at tag {last}")
+    if previous is None or last is None:
+        check.fail(f"no release tag below {version} to compare against")
         return check
+    check.failures += added_in_patch(version, last, pending, previous)
     gone = switched(previous, pending)
     check.lines += ["", f"Switched since {last}: {len(gone)}."]
     changes = revised(previous, pending)
@@ -779,7 +887,12 @@ def deprecation_check(
             )
     if warned_on is not None and today is not None:
         for failure in window_failures(
-            [(entry, warned_on(entry)) for entry in gone], today
+            [
+                (entry, warned_on(key))
+                for key, entry in previous.items()
+                if key not in pending
+            ],
+            today,
         ):
             check.fail(failure)
     return check
@@ -863,9 +976,12 @@ def python_check(
         f"- Floor {floor[0]}.{floor[1]}, newest classifier "
         f"{newest[0]}.{newest[1]}."
     )
+    if last is None:
+        check.fail("no release tag to compare the Python floor against")
+        return check
     previous = pyproject_python(old)[0] if old is not None else None
     if previous is None:
-        check.warn(f"could not read the Python floor at tag {last}")
+        check.fail(f"could not read the Python floor at tag {last}")
         return check
     for failure in python_failures(kind, previous, floor, newest):
         check.fail(failure)
@@ -923,7 +1039,10 @@ def _workflow_runs(
 
 
 def _check_nightly(check: Check, fetch: Callable[[str], Any]) -> None:
-    """Record the latest scheduled `ci.yml` run on `main`."""
+    """Record the latest scheduled `ci.yml` run on `main`.
+
+    Only a completed, successful run passes.
+    """
     try:
         runs = _workflow_runs(
             fetch,
@@ -931,69 +1050,71 @@ def _check_nightly(check: Check, fetch: Callable[[str], Any]) -> None:
             "?branch=main&event=schedule&per_page=1",
         )
     except GitHubError as error:
-        check.warn(f"nightly not checked: {error}")
+        check.fail(f"nightly not checked: {error}")
         return
     if not runs:
-        check.warn("no scheduled `ci.yml` run on `main`")
+        check.fail("no scheduled `ci.yml` run on `main`")
         return
     nightly = runs[0]
-    conclusion = nightly.get("conclusion")
     check.lines.append(f"- Latest nightly: {_run_line(nightly)}")
     if nightly.get("status") != "completed":
-        check.warn("the latest nightly is still running")
-    elif conclusion in FAILED:
-        check.fail(f"the latest nightly concluded {conclusion}")
-    elif conclusion != "success":
-        check.warn(
-            f"the latest nightly concluded {conclusion}, so it proves nothing"
-        )
+        check.fail("the latest nightly is still running")
+    elif nightly.get("conclusion") != "success":
+        check.fail(f"the latest nightly concluded {nightly.get('conclusion')}")
+
+
+def dry_run_title(version: str) -> str:
+    """Return the run name `release.yml` gives a dry run of `version`."""
+    return f"Release {version} dry run"
 
 
 def _check_dry_runs(
-    check: Check, fetch: Callable[[str], Any], sha: str
+    check: Check, fetch: Callable[[str], Any], sha: str, version: str
 ) -> None:
-    """Record the manual `release.yml` runs at `sha`.
+    """Record the successful manual `release.yml` runs at `sha`.
 
-    A `release.yml` run carries no record of its inputs, so every manual
-    run at `sha` counts as a dry run.
+    Only a run named `dry_run_title(version)` counts, since `release.yml`
+    names each run after its version and its dry-run input.
     """
     try:
         runs = _workflow_runs(
             fetch,
             "/actions/workflows/release.yml/runs"
-            f"?event=workflow_dispatch&head_sha={sha}&per_page=20",
+            f"?event=workflow_dispatch&status=success&head_sha={sha}"
+            f"&per_page=100",
         )
     except GitHubError as error:
         check.fail(f"dry runs not checked: {error}")
         return
-    check.lines.append(f"- `release.yml` dry runs at `{sha[:8]}`: {len(runs)}")
-    check.lines += [f"  - {_run_line(run)}" for run in runs]
-    if not any(run.get("conclusion") == "success" for run in runs):
-        check.fail(f"no successful `release.yml` dry run at `{sha[:8]}`")
+    title = dry_run_title(version)
+    matching = [
+        run
+        for run in runs
+        if run.get("display_title") == title
+        and run.get("conclusion") == "success"
+    ]
+    check.lines.append(
+        f"- Successful `{title}` runs at `{sha[:8]}`: {len(matching)}"
+    )
+    check.lines += [f"  - {_run_line(run)}" for run in matching]
+    if not matching:
+        check.fail(
+            f"no successful `release.yml` dry run of {version} at `{sha[:8]}`"
+        )
 
 
-def _check_alerts(check: Check, fetch: Callable[[str], Any]) -> None:
-    """Record the open Dependabot alerts, which GitHub serves only with a token."""
-    try:
-        alerts = fetch("/dependabot/alerts?state=open&per_page=100")
-    except GitHubError:
-        check.lines.append("- Dependabot alerts: not checked")
-        return
-    check.lines.append(f"- Open Dependabot alerts: {len(alerts)}")
-    if alerts:
-        check.warn(f"{len(alerts)} open Dependabot alerts")
+def ci_check(fetch: Callable[[str], Any], sha: str, version: str) -> Check:
+    """Check the nightly CI run and the dry runs of `version` at `sha`.
 
-
-def ci_check(fetch: Callable[[str], Any], sha: str) -> Check:
-    """Check the nightly CI run and the release dry runs for `sha`.
-
-    Makes one `fetch` call for each. A third call looks for open
-    Dependabot alerts.
+    Makes one `fetch` call for each.
     """
     check = Check("5. CI health")
     _check_nightly(check, fetch)
-    _check_dry_runs(check, fetch, sha)
-    _check_alerts(check, fetch)
+    _check_dry_runs(check, fetch, sha, version)
+    check.lines.append(
+        "- Dependabot alerts are checked on GitHub, not by this audit, "
+        "since reading them needs a token."
+    )
     return check
 
 
@@ -1111,67 +1232,241 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _at_tag(tag: str | None, path: str) -> str | None:
-    """Return `path` as it was at `tag`, or None when it did not exist."""
+    """Return `path` as it was at `tag`, or None when it did not exist.
+
+    Raises `GitError` when git cannot answer.
+    """
     if tag is None:
         return None
-    result = _git("show", f"{tag}:{path}")
-    return result.stdout if result.returncode == 0 else None
+    listed = _git("ls-tree", "--name-only", tag, "--", path)
+    if listed.returncode != 0:
+        msg = f"`git ls-tree {tag} -- {path}` failed: {listed.stderr.strip()}"
+        raise GitError(msg)
+    if not listed.stdout.strip():
+        return None
+    shown = _git("show", f"{tag}:{path}")
+    if shown.returncode != 0:
+        msg = f"`git show {tag}:{path}` failed: {shown.stderr.strip()}"
+        raise GitError(msg)
+    return shown.stdout
 
 
-def _load_pending(source: str | None) -> dict[str, Entry] | None:
-    """Execute a `_deprecation.py` source and return its `PENDING`, keyed.
+@dataclass(frozen=True)
+class Source:
+    """An argument of a `PENDING` entry that is not a literal, as written."""
 
-    Returns an empty mapping when the file did not exist, and None when it
-    cannot be executed against the current package.
+    text: str
+
+
+def _argument(node: ast.expr) -> object:
+    """Return the value of a literal argument, else its `Source`."""
+    try:
+        return ast.literal_eval(node)
+    except ValueError, TypeError, SyntaxError, MemoryError, RecursionError:
+        return Source(ast.unparse(node))
+
+
+def _entry(node: ast.expr | None) -> Entry | None:
+    """Return the entry a `Kind(name=value, ...)` call declares, or None.
+
+    The entry is a frozen dataclass named after its kind, with one field
+    per keyword, so it reads like the class it was declared with.
+    """
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in KINDS
+        and not node.args
+        and all(keyword.arg for keyword in node.keywords)
+    ):
+        return None
+    values = {
+        str(keyword.arg): _argument(keyword.value) for keyword in node.keywords
+    }
+    kind = dataclasses.make_dataclass(node.func.id, list(values), frozen=True)
+    return cast("Entry", kind(**values))
+
+
+def _assigned(statement: ast.stmt) -> tuple[str, ast.expr] | None:
+    """Return `(name, value)` of a module-level assignment to one name."""
+    if (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+    ):
+        return statement.targets[0].id, statement.value
+    if (
+        isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+        and statement.value is not None
+    ):
+        return statement.target.id, statement.value
+    return None
+
+
+def _collection(value: ast.expr) -> list[Entry] | None:
+    """Return the entries of a tuple, list or dict literal of entries.
+
+    None when `value` is no such literal or holds anything else.
+    """
+    if isinstance(value, ast.Tuple | ast.List):
+        items: list[ast.expr | None] = list(value.elts)
+    elif isinstance(value, ast.Dict):
+        items = list(value.values)
+    else:
+        return None
+    found = [_entry(item) for item in items]
+    entries = [entry for entry in found if entry is not None]
+    return entries if len(entries) == len(found) else None
+
+
+def _starred(node: ast.expr) -> str | None:
+    """Return the name a `*NAME` or `*NAME.values()` unpacks, or None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "values"
+        and isinstance(node.func.value, ast.Name)
+        and not node.args
+    ):
+        return node.func.value.id
+    return None
+
+
+def _inline_key(entry: Entry) -> str:
+    """Return the key of an entry no constant declares: its kind and label."""
+    return f"{type(entry).__name__} {entry_label(entry)}"
+
+
+def _declarations(
+    tree: ast.Module,
+) -> tuple[dict[str, Entry], dict[str, list[Entry]], ast.expr | None]:
+    """Return the entry constants, entry collections and `PENDING` of a file."""
+    constants: dict[str, Entry] = {}
+    collections: dict[str, list[Entry]] = {}
+    pending: ast.expr | None = None
+    for statement in tree.body:
+        assigned = _assigned(statement)
+        if assigned is None:
+            continue
+        name, value = assigned
+        if name == "PENDING":
+            pending = value
+        elif (entry := _entry(value)) is not None:
+            constants[name] = entry
+        elif (entries := _collection(value)) is not None:
+            collections[name] = entries
+    return constants, collections, pending
+
+
+def _pending_item(
+    element: ast.expr,
+    constants: Mapping[str, Entry],
+    collections: Mapping[str, list[Entry]],
+) -> list[tuple[str, Entry]]:
+    """Return the keyed entries one element of `PENDING` declares.
+
+    Raises `ValueError` for an element that declares no entry.
+    """
+    if isinstance(element, ast.Name) and element.id in constants:
+        return [(element.id, constants[element.id])]
+    if isinstance(element, ast.Starred):
+        name = _starred(element.value)
+        if name is not None and name in collections:
+            return [(_inline_key(entry), entry) for entry in collections[name]]
+    elif (entry := _entry(element)) is not None:
+        return [(_inline_key(entry), entry)]
+    msg = (
+        f"`{DEPRECATION}` holds `{ast.unparse(element)}` in `PENDING`, "
+        f"which declares no entry"
+    )
+    raise ValueError(msg)
+
+
+def load_pending(source: str | None) -> dict[str, Entry]:
+    """Read `PENDING` from a `_deprecation.py` source as data, keyed.
+
+    The file is parsed, never run, so a file that imports a name since
+    removed still reads. An entry is keyed by the module constant that
+    declares it, or by its kind and label when declared inside `PENDING`
+    or in a tuple, list or dict literal that `PENDING` unpacks. An empty
+    mapping when the file did not exist. Raises `ValueError` when the
+    source does not parse or `PENDING` holds anything else.
     """
     if source is None:
         return {}
-    name = "_release_audit_previous_deprecation"
-    module = types.ModuleType(name)
-    module.__file__ = str(ROOT / DEPRECATION)
-    sys.modules[name] = module
     try:
-        exec(compile(source, DEPRECATION, "exec"), module.__dict__)  # noqa: S102
-    except Exception:  # noqa: BLE001  # an old file may import a removed name
-        return None
-    finally:
-        del sys.modules[name]
-    return keyed(module.__dict__.get("PENDING", ()), module.__dict__)
+        tree = ast.parse(source, DEPRECATION)
+    except SyntaxError as error:
+        msg = f"`{DEPRECATION}` does not parse: {error}"
+        raise ValueError(msg) from error
+    constants, collections, pending = _declarations(tree)
+    if not isinstance(pending, ast.Tuple | ast.List):
+        msg = f"`{DEPRECATION}` holds no `PENDING` tuple"
+        raise ValueError(msg)  # noqa: TRY004  # a malformed file
+    found: dict[str, Entry] = {}
+    for element in pending.elts:
+        found.update(_pending_item(element, constants, collections))
+    return found
 
 
-def _first_warned(entry: Entry, text: str) -> dt.date | None:
-    """Return the date of the first release whose `PENDING` held `entry`.
+def first_warned(
+    key: str,
+    entry: Entry,
+    text: str,
+    tags: Iterable[str],
+    pending_at: Callable[[str], Mapping[str, Entry]],
+) -> dt.date | None:
+    """Return the date of the oldest release that warned about `entry`.
 
-    Finds the commit that added the start of the entry's text to
-    `_deprecation.py`, the oldest release tag that contains it, and that
-    release's date in the changelog. None when any step finds nothing.
+    `entry` is known by `key`, the constant that declares it, and its kind.
+    `pending_at` returns the keyed `PENDING` at a tag. Walks back from the
+    newest of `tags` while each release's `PENDING` holds the entry, and
+    stops at a release whose file does not read, which can only date the
+    warning later. The date comes from that release's changelog heading.
+    None when the newest release does not hold the entry or its section
+    carries no date.
     """
-    needle = entry_label(entry)[:30]
-    added = _git(
-        "log", "--reverse", "--format=%H", f"-S{needle}", "--", DEPRECATION
-    ).stdout.split()
-    if not added:
-        return None
-    tags = _git("tag", "--contains", added[0]).stdout.split()
+    kind = type(entry).__name__
     released = sorted(
-        (parsed, tag)
-        for tag in tags
-        if (parsed := parse_version(tag)) is not None
+        (
+            (parsed, tag)
+            for tag in tags
+            if (parsed := parse_version(tag)) is not None
+        ),
+        reverse=True,
     )
-    if not released:
+    oldest: str | None = None
+    for _, tag in released:
+        try:
+            held = pending_at(tag).get(key)
+        except ValueError:
+            break
+        if held is None or type(held).__name__ != kind:
+            break
+        oldest = tag
+    if oldest is None:
         return None
-    tag = released[0][1]
-    date = changelog.sections(text).get(tag, (None, ""))[0]
+    date = changelog.sections(text).get(oldest, (None, ""))[0]
     if not date:
         return None
     try:
         return dt.date.fromisoformat(date)
     except ValueError as error:
-        msg = f"the `## {tag}` heading date {date} is not a valid date"
+        msg = f"the `## {oldest}` heading date {date} is not a valid date"
         raise ValueError(msg) from error
 
 
-READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError)
+READ_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    GitError,
+)
 """What reading or parsing a malformed input raises: a bad date, JSON or TOML."""
 
 
@@ -1185,9 +1480,8 @@ def guarded(title: str, build: Callable[[], Check]) -> Check:
         return check
 
 
-def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
+def audit(version: str, fetch: Callable[[str], Any] = github) -> int:  # noqa: C901
     """Print the report for `version`. Returns an exit code."""
-    from grelmicro import _deprecation  # noqa: PLC0415
     from tests.test_public_api import build_public_api  # noqa: PLC0415
 
     today = dt.datetime.now(tz=dt.UTC).date().isoformat()
@@ -1195,11 +1489,24 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
         text, unread = changelog.CHANGELOG.read_text(encoding="utf-8"), None
     except (OSError, ValueError) as error:
         text, unread = "", f"could not read `docs/changelog.md`: {error}"
-    tags = _git("tag", "--list").stdout.split()
-    last = last_release(version, tags)
+    listed = _git("tag", "--list")
+    tags = listed.stdout.split() if listed.returncode == 0 else None
+    last = last_release(version, tags or [])
+    ceiling = parse_version(last) if last else None
+    released = [
+        tag
+        for tag in tags or []
+        if ceiling and (parsed := parse_version(tag)) and parsed <= ceiling
+    ]
     sha = _git("rev-parse", "HEAD").stdout.strip()
     _, body = release_body(version, text)
     breaking = entries_under(body, "Breaking")
+    read: dict[str, dict[str, Entry]] = {}
+
+    def pending_at(tag: str) -> dict[str, Entry]:
+        if tag not in read:
+            read[tag] = load_pending(_at_tag(tag, DEPRECATION))
+        return read[tag]
 
     def api() -> Check:
         old = _at_tag(last, SNAPSHOT)
@@ -1211,6 +1518,7 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
             build_public_api(),
             json.loads(committed),
             len(breaking),
+            pending_at(last).values() if last else (),
         )
 
     def changes() -> Check:
@@ -1220,21 +1528,36 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
         check.fail(unread)
         return check
 
+    def deprecations() -> Check:
+        previous = pending_at(last) if last else None
+        return deprecation_check(
+            version,
+            last,
+            load_pending((ROOT / DEPRECATION).read_text(encoding="utf-8")),
+            previous,
+            breaking,
+            warned_on=lambda key: first_warned(
+                key, (previous or {})[key], text, released, pending_at
+            ),
+            today=dt.date.fromisoformat(today),
+        )
+
+    def commit() -> Check:
+        check = commit_check(
+            version,
+            sha,
+            _git("status", "--porcelain").stdout,
+            fetch,
+            tags or [],
+        )
+        if tags is None:
+            check.fail(f"git could not list the tags: {listed.stderr.strip()}")
+        return check
+
     checks = [
         guarded("1. Version and changelog", changes),
         guarded("2. Public API diff", api),
-        guarded(
-            "3. Deprecations",
-            lambda: deprecation_check(
-                version,
-                last,
-                keyed(_deprecation.PENDING, vars(_deprecation)),
-                _load_pending(_at_tag(last, DEPRECATION)),
-                breaking,
-                warned_on=lambda entry: _first_warned(entry, text),
-                today=dt.date.fromisoformat(today),
-            ),
-        ),
+        guarded("3. Deprecations", deprecations),
         guarded(
             "4. Python versions",
             lambda: python_check(
@@ -1244,13 +1567,8 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:
                 (ROOT / PYPROJECT).read_text(encoding="utf-8"),
             ),
         ),
-        guarded("5. CI health", lambda: ci_check(fetch, sha)),
-        guarded(
-            "6. Commit and tag",
-            lambda: commit_check(
-                version, sha, _git("status", "--porcelain").stdout, fetch, tags
-            ),
-        ),
+        guarded("5. CI health", lambda: ci_check(fetch, sha, version)),
+        guarded("6. Commit and tag", commit),
     ]
     ready, closing = summary(checks)
     print(f"# Release audit: {version}\n")

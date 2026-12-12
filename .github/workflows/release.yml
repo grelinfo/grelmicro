@@ -1,4 +1,6 @@
 name: Release
+# The release audit counts a dry run only when this name carries its version.
+run-name: Release ${{ github.event.release.tag_name || inputs.version }}${{ inputs.dry_run && ' dry run' || '' }}
 on:
   release:
     types:

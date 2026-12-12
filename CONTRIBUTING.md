@@ -523,14 +523,16 @@ Before every release, run `just release-audit 0.33.1` and paste the report
 into the release discussion. It checks the changelog against the patch
 policy: a patch has no Breaking or Deprecated entries. It lists the
 public API changes since the last tag and fails a patch that removes or
-changes a name. It fails on a deprecation due at this version, and on a
-changed default that switches less than 4 weeks after the release that
-first warned about it. It fails a Python floor raised in a patch or above
-the newest supported Python minus two. It also needs a green nightly on
-`main` and a green dry run of `release.yml` at `HEAD`. It fails a tree with
-uncommitted changes, a `HEAD` that is not `main` on GitHub, and a version
-that is already tagged or not above the newest release. It ends with READY
-or NOT READY.
+changes a name. It fails a minor that removes a name no release warned
+about. It fails on a deprecation due at this version, on a patch that adds
+a warning, and on a changed default that switches less than 4 weeks after
+the release that first warned about it. It fails a Python floor raised in
+a patch or above the newest supported Python minus two. It also needs a
+green nightly on `main` and a green dry run of `release.yml` for this
+version at `HEAD`. It fails a tree with uncommitted changes, a `HEAD` that
+is not `main` on GitHub, and a version that is already tagged or not above
+the newest release. Missing evidence fails too, such as no earlier release
+tag or a GitHub answer it cannot read. It ends with READY or NOT READY.
 
 ### Cutting a release
 

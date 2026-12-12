@@ -84,6 +84,22 @@ def test_instance_address_refuses_another_algorithms_field(
         RateLimiter.sliding_window("api", limit=_LIMIT, window=_WINDOW)
 
 
+@pytest.mark.parametrize(
+    "variable",
+    ["grel_ratelimiter_api_capacity", "Grel_RateLimiter_Api_Capacity"],
+)
+def test_instance_address_refuses_another_algorithms_field_in_any_case(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+) -> None:
+    """A foreign field spelled in another case fails like the uppercase one."""
+    monkeypatch.setenv("GREL_ENV_LOAD", "1")
+    monkeypatch.setenv(variable, str(_CAPACITY))
+
+    with pytest.raises(SettingsValidationError, match=variable):
+        RateLimiter.sliding_window("api", limit=_LIMIT, window=_WINDOW)
+
+
 def test_gate_off_logs_the_same_report_it_warns_for_a_foreign_field(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

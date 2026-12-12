@@ -878,7 +878,8 @@ async def test_cron_task_leader_gate_replays_missed_fire_on_gaining_leadership(
 ) -> None:
     """A worker that becomes leader replays the fire missed while none led."""
     name = "gained"
-    await schedule.claim(name, _previous_fire_epoch() - 120)
+    _freeze_now(mocker)
+    await schedule.claim(name, FROZEN_DUE - 120)
     election = _election()
     elected = asyncio.Event()
     mocker.patch.object(election, "is_leader", side_effect=elected.is_set)
@@ -901,6 +902,7 @@ async def test_cron_task_leader_gate_replays_missed_fire_on_gaining_leadership(
 
     assert ran_as_follower == 0
     assert samples.execution_count == 1
+    assert await schedule.last_fired(name) == FROZEN_DUE
 
 
 async def test_cron_task_leader_gate_follower_ticks_when_the_fire_comes(

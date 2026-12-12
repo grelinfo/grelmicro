@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ParamSpec, TypeVar, cast
 
 from typing_extensions import Doc
 
+from grelmicro._key_checks import KeyRenderer, KeyTemplate, check_key_choice
 from grelmicro._wrapping import refuse_registered
 
 if TYPE_CHECKING:
@@ -20,6 +21,17 @@ if TYPE_CHECKING:
 # is the working pattern, hence the `UP047` suppression below.
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+def _calling(
+    key: Callable[..., str],
+) -> Callable[[Callable[..., Any]], KeyRenderer]:
+    """Return a resolver whose key calls `key` with the call's arguments."""
+
+    def render(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
+        return key(*args, **kwargs)
+
+    return lambda _func: render
 
 
 def idempotent(
@@ -39,18 +51,35 @@ def idempotent(
     ],
     *,
     key: Annotated[
-        Callable[..., str],
+        Callable[..., str] | None,
         Doc(
             """
             Derive the idempotency key from the call arguments. Receives
             the same positional and keyword arguments as the decorated
-            function and returns the key string. Left untyped on purpose:
-            binding it to the decorated signature would reject the
-            documented `lambda **kw: kw["idempotency_key"]` form, because
-            the lambda would fix the signature the function has to match.
+            function and returns the key string. Use it for the fully
+            dynamic case. For a key rendered from the arguments, pass
+            `key_template=` instead. A string raises `TypeError`, and so
+            does passing both `key` and `key_template`, or neither.
+            Left untyped on purpose: binding it to the decorated signature
+            would reject the `lambda **kw: kw["idempotency_key"]` form,
+            because the lambda would fix the signature the function has
+            to match.
             """,
         ),
-    ],
+    ] = None,
+    key_template: Annotated[
+        str | None,
+        Doc(
+            """
+            Idempotency key template rendered from the call's arguments,
+            so ``key_template="charge:{idempotency_key}"`` keys the call
+            under ``charge:k1`` for a call with ``idempotency_key="k1"``.
+            A literal template with no placeholders keys every call under
+            the same string. Passing both `key` and `key_template` raises
+            `TypeError`.
+            """,
+        ),
+    ] = None,
     fingerprint: Annotated[
         Callable[..., str] | None,
         Doc(
@@ -80,19 +109,38 @@ def idempotent(
         A decorator that makes the function idempotent.
 
     Raises:
+        TypeError: If `key` is a string or not a function, or if both or
+            neither of `key` and `key_template` are given.
+        ValueError: If `key_template` cannot be read, reads a positional
+            field, or names a parameter the decorated function does not
+            take.
         IdempotencyStateError: If `idempotency` has a `backend=`. Use
             `run_within` inside your transaction instead.
     """
+    check_key_choice(key, key_template)
+    resolve: Callable[[Callable[..., Any]], KeyRenderer]
+    if key is not None:
+        resolve = _calling(key)
+    elif key_template is not None:
+        resolve = KeyTemplate(key_template, "@idempotent key template").renderer
+    else:
+        msg = (
+            "@idempotent needs key= or key_template= to name the "
+            "idempotency key, for example "
+            "key_template='charge:{idempotency_key}'."
+        )
+        raise TypeError(msg)
     idempotency._refuse_backend("@idempotent")  # noqa: SLF001
 
     def decorator(
         func: Callable[P, Coroutine[Any, Any, R]],
     ) -> Callable[P, Coroutine[Any, Any, R]]:
         refuse_registered(func, "@idempotent")
+        key_of = resolve(func)
 
         @functools.wraps(func)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            call_key = key(*args, **kwargs)
+            call_key = key_of(args, kwargs)
             call_fingerprint = (
                 fingerprint(*args, **kwargs)
                 if fingerprint is not None

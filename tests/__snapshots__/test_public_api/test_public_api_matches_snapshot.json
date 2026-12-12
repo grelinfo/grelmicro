@@ -449,7 +449,7 @@
       "()": "(*, replayed, response) -> 'None'"
     },
     "idempotent": {
-      "()": "(idempotency, *, key, fingerprint=None) -> 'Callable[[Callable[P, Coroutine[Any, Any, R]]], Callable[P, Coroutine[Any, Any, R]]]'"
+      "()": "(idempotency, *, key=None, key_template=None, fingerprint=None) -> 'Callable[[Callable[P, Coroutine[Any, Any, R]]], Callable[P, Coroutine[Any, Any, R]]]'"
     }
   },
   "grelmicro.idempotency.postgres": {
@@ -782,7 +782,7 @@
   },
   "grelmicro.resilience": {
     "ApiShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='api') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='api') -> None"
     },
     "Bulkhead": {
       "()": "(name, *, max_concurrent=None, max_wait=None, max_workers=None, uses=(), env_load=None) -> 'None'",
@@ -852,7 +852,7 @@
       "()": "(*, kind='fibonacci', base_delay=1.0, max_delay=30.0) -> None"
     },
     "InternalShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='internal') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='internal') -> None"
     },
     "LinearBackoff": {
       "()": "(*, kind='linear', base_delay=1.0, max_delay=30.0) -> None"
@@ -957,11 +957,11 @@
       "()": "(*, provider=None, env_prefix='SQLITE_', prefix='', table_name='grelmicro_rate_limiter', auto_migrate=True) -> 'None'"
     },
     "Shield": {
-      "()": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None, env_load=None, time_source=None, random_source=None) -> 'None'",
-      ".api": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'",
+      "()": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, env_load=None, time_source=None, random_source=None) -> 'None'",
+      ".api": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'",
       ".from_config": "(name, config, *, time_source=None, random_source=None) -> 'Self'",
-      ".internal": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'",
-      ".slow": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'"
+      ".internal": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'",
+      ".slow": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'"
     },
     "ShieldConfig": {
       "()": "(*args, **kwargs)"
@@ -970,7 +970,7 @@
       "()": "(*, fail_open=False, kind='sliding_window', limit, window) -> None"
     },
     "SlowShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='slow') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='slow') -> None"
     },
     "Stack": {
       "()": "(name, *, patterns) -> 'None'"
@@ -1066,23 +1066,23 @@
   },
   "grelmicro.resilience.shield": {
     "ApiShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='api') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='api') -> None"
     },
     "InternalShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='internal') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='internal') -> None"
     },
     "Shield": {
-      "()": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None, env_load=None, time_source=None, random_source=None) -> 'None'",
-      ".api": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'",
+      "()": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, env_load=None, time_source=None, random_source=None) -> 'None'",
+      ".api": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'",
       ".from_config": "(name, config, *, time_source=None, random_source=None) -> 'Self'",
-      ".internal": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'",
-      ".slow": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, fallback=None) -> 'Self'"
+      ".internal": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'",
+      ".slow": "(name, *, when=None, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None) -> 'Self'"
     },
     "ShieldConfig": {
       "()": "(*args, **kwargs)"
     },
     "SlowShieldConfig": {
-      "()": "(*, when, max_rate=None, cache=None, cache_key=None, fallback=None, kind='slow') -> None"
+      "()": "(*, when, max_rate=None, cache=None, cache_key=None, key_template=None, fallback=None, kind='slow') -> None"
     },
     "shield": null
   },
