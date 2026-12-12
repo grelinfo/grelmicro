@@ -2,7 +2,6 @@
 
 import asyncio
 import threading
-import time
 import types
 from asyncio import sleep
 from datetime import datetime, timedelta
@@ -13,6 +12,7 @@ import pytest
 from pytest_mock import MockFixture
 
 from grelmicro._config import reconfigure_all
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination._protocol import LockPrimitive
 from grelmicro.coordination.errors import LockExtendError, LockNotOwnedError
 from grelmicro.coordination.leaderelection import LeaderElection
@@ -925,35 +925,71 @@ async def test_interval_task_extension_follows_a_reconfigured_lease(
     assert extensions.call_count >= EXTENSIONS_AT_THE_NEW_PACE
 
 
+_virtual_clock = VirtualClock()
+"""The clock `_virtual_long_body` sleeps on, replaced per test."""
+
+
+async def _virtual_long_body() -> None:
+    """Sleep one and a half virtual seconds on `_virtual_clock`."""
+    await _virtual_clock.sleep(1.5)
+
+
+def _run_on_virtual_time(mocker: MockFixture) -> VirtualClock:
+    """Run the claim extension, task lock and memory backend on a virtual clock.
+
+    Lease expiry, extension waits and retry deadlines then depend on the
+    clock the test advances, never on how fast the machine runs.
+    """
+    clock = VirtualClock()
+
+    async def sleep_or_stop(seconds: float, stop: asyncio.Event) -> bool:
+        if not stop.is_set():
+            await clock.sleep(seconds)
+        return stop.is_set()
+
+    mocker.patch("grelmicro.task._interval.sleep_or_stop", sleep_or_stop)
+    mocker.patch(
+        "grelmicro.task._interval.time",
+        types.SimpleNamespace(monotonic=clock.monotonic),
+    )
+    mocker.patch("grelmicro.coordination.tasklock.monotonic", clock.monotonic)
+    mocker.patch("grelmicro.coordination.memory.monotonic", clock.monotonic)
+    mocker.patch(f"{__name__}._virtual_clock", clock)
+    return clock
+
+
 async def test_interval_task_extension_outlasts_a_short_backend_outage(
     mocker: MockFixture, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Extending keeps retrying while the lease lasts, so a short outage passes."""
     caplog.set_level("WARNING")
-    interval = 0.03
+    clock = _run_on_virtual_time(mocker)
+    interval = 0.25
     lease = interval * 4
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=lease),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = lease * 1.5
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     extend = lock._extend_held
-    back_at = time.monotonic() + lease * 0.85
+    back_at = lease * 0.85
 
     async def down_then_back() -> None:
-        if time.monotonic() < back_at:
+        if clock.monotonic() < back_at:
             raise LockExtendError(name="down")
         await extend()
 
     mocker.patch.object(lock, "_extend_held", side_effect=down_then_back)
 
-    await task._run_with_sync(task._sync_primitives)
+    run = asyncio.create_task(task._run_with_sync(task._sync_primitives))
+    while not run.done():
+        await clock.advance(lease / 1000)
+    await run
 
     assert not [
         r for r in records_of(caplog, "grelmicro") if r.levelname == "WARNING"
