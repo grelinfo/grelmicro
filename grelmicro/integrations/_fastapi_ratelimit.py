@@ -22,11 +22,15 @@ except ImportError:  # pragma: no cover - the reimport test walks this
 from typing_extensions import Doc
 
 from grelmicro.http._ratelimit import (
+    METERED_BY,
     bucket_of,
     check_route_limiters,
+    is_caller_key,
+    key_name,
     spend,
     state_on,
 )
+from grelmicro.http._requirement import AUTHENTICATION_KEY
 from grelmicro.resilience.errors import RateLimitExceededError
 from grelmicro.resilience.ratelimiter import RateLimiter
 from grelmicro.security.clientip import TrustedProxies
@@ -57,7 +61,9 @@ def RateLimited(  # noqa: N802
         Doc(
             "Builds the bucket key from the ASGI scope, replacing the "
             "resolved caller, the same as the middleware takes. Return "
-            "`None` to leave a call unmetered."
+            "`None` to leave a call unmetered. `by_caller` and "
+            "`by_claim(...)` meter the caller `AuthenticatedRequests` "
+            "verified, and a call without one by its address."
         ),
     ] = None,
     trusted: Annotated[
@@ -99,6 +105,9 @@ def RateLimited(  # noqa: N802
     `trusted` resolves here. Without either, and without `key`, the call
     is left unmetered rather than metered under the ingress.
 
+    `micro.install(app)` refuses `key=by_caller` or `key=by_claim(...)` on
+    an app that registers no `AuthenticatedRequests`.
+
     Read more in the [Rate Limit](../http/rate-limit.md) docs.
     """
     if not HAS_FASTAPI:  # pragma: no cover - the reimport test walks this
@@ -115,13 +124,23 @@ def RateLimited(  # noqa: N802
         raise TypeError(msg)
     check_route_limiters(limiters, cost=cost)
     reported: list[bool] = []
+    outside: list[bool] = [] if is_caller_key(key) else [True]
 
     async def metered(request: _Request, response: _Response) -> None:
         """Spend this call's tokens, and state what is left."""
         scope = request.scope
+        if not outside and AUTHENTICATION_KEY not in scope:
+            outside.append(True)
+            _logger.error(
+                "RateLimited() on %s meters with key=%s outside "
+                "AuthenticatedRequests, so it meters every call by its "
+                "address. Register AuthenticatedRequests.",
+                scope.get("path", "the route"),
+                key_name(key),
+            )
         bucket = bucket_of(scope, key=key, trusted=trusted)
         if bucket.key is None:
-            if not reported and key is None:
+            if not reported and (key is None or is_caller_key(key)):
                 reported.append(True)
                 _logger.warning(
                     "RateLimited() found no caller to meter on %s, so this "
@@ -151,6 +170,7 @@ def RateLimited(  # noqa: N802
         for name, value in state_on(scope, stated).items():
             response.headers[name] = value
 
+    setattr(metered, METERED_BY, key)
     return _Depends(metered)
 
 

@@ -83,6 +83,114 @@ same caller.
 key. It takes the ASGI scope and returns the bucket, or `None` to leave a
 request unmetered, on the component and on a route alike.
 
+### Metering each authenticated caller
+
+Behind a shared egress, many callers share one address. One caller spread
+over many addresses spends many budgets. With
+[`AuthenticatedRequests`](authentication.md), meter the caller instead:
+
+```python
+RateLimitedRequests(burst, key=by_caller, trusted=TrustedProxies(["10.0.0.0/8"]))
+```
+
+Each caller spends its own budget, named by the issuer and the subject of
+its verified token. Two issuers never share a budget, even for the same
+subject.
+
+A request without a verified caller is metered by its address, through
+`trusted=`. That covers an `Anonymous()` route and a path
+`AuthenticatedRequests` excludes. A token sent to an `Anonymous()` route is
+verified, so that caller spends its own budget there too.
+
+`by_claim` meters by another claim of the verified token:
+
+| Key | Meters by |
+|---|---|
+| `by_caller` | the issuer and the subject |
+| `by_claim("azp")` | the client the token was issued to |
+| `by_claim("tenant_id")` | the tenant, as your provider names the claim |
+
+A claim is a string or an integer. A token whose claim is missing, or of
+another type, is metered by its issuer and subject, and the first one is
+logged.
+
+Meter by a claim the issuer sets for each caller. A claim the client
+chooses, such as `scope`, lets a caller pick its own budget. A claim minted
+anew with each token or session is refused where it is written: `jti`,
+`iat`, `exp`, `nbf`, `auth_time`, `sid`, `nonce`, `at_hash`, `c_hash` and
+`uti`.
+
+The same key works on a route:
+
+```python
+@app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
+```
+
+On each framework:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "http/rate_limit_caller_fastapi.py"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "http/rate_limit_caller_litestar.py"
+    ```
+
+    Litestar has no route dependency, so a second `RateLimitedRequests` with
+    `include=` and a `name=` of its own gives a route its own budget.
+
+=== "Starlette"
+
+    ```python
+    --8<-- "http/rate_limit_caller_starlette.py"
+    ```
+
+Only a token that verified names a budget. The caller is read off the
+token `AuthenticatedRequests` verified, never off `request.user`, so a
+layer that sets another user changes no budget. No subject or claim value
+is stored: the budget is named by a SHA-256 digest, so the subject never
+reaches the store, a log or a response.
+
+#### What meters a refused request
+
+Authentication runs first, so a request it refuses spends no budget at all.
+It never picks the budget of the caller its token claims.
+
+| A request | Is metered by |
+|---|---|
+| With a verified token | its caller's budget |
+| Without a token, on a public route | its address |
+| Without a token, on a protected route | nothing, `401` before the limiter |
+| With a forged, expired or misdirected token | nothing, `401` before the limiter. `bans=` stops a source that keeps forging. |
+| Refused by `check=` | nothing, `401` before the limiter |
+
+[What each flood meets](authentication.md#what-each-flood-meets) covers
+what stops the requests no limiter sees.
+
+`micro.install(app)`, and the app's startup for what was added later,
+refuse `by_caller` and `by_claim` on a rate limit that runs before
+authentication, since it would meter every request by its address:
+
+- Any of them, without `AuthenticatedRequests`.
+- On Starlette and FastAPI, a `RateLimitMiddleware` the app added itself,
+  unless the app added `AuthenticatedRequestsMiddleware` before it. The
+  app's own middleware runs outside the registered components. Register
+  `RateLimitedRequests` instead.
+- On Litestar, a `RateLimitMiddleware` the app, a controller or a handler
+  declares ahead of the authentication it runs behind, and a registered
+  `RateLimitedRequests` beside an `AuthenticatedRequestsMiddleware` the app
+  declares with arguments of its own.
+
+A rate limit on a mounted app, in a mount's middleware, on an included
+router and on each route is read too. Install cannot read a middleware you
+wrap around the app yourself, nor a subclass that sets its own key. The
+first request such a limiter meters outside `AuthenticatedRequests` logs an
+error naming it, and it keeps metering by address.
+
 ## Metering one route
 
 `RateLimitedRequests` meters the app. A route that costs more than the rest,
@@ -248,7 +356,7 @@ same.
 | `*limiters` | the limiters every request spends |
 | `flood` | the limiter every request spends before routing |
 | `trusted` | the proxies whose forwarded entries may be believed |
-| `key` | builds the bucket key itself |
+| `key` | builds the bucket key itself, or `by_caller` and `by_claim(...)` to meter the verified caller |
 | `cost` | tokens one request spends of each |
 | `max_wait` | seconds a throttled request waits before it is refused |
 | `include` | paths metered, empty means every path |

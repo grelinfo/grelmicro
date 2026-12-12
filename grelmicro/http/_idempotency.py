@@ -8,7 +8,6 @@ so `micro.install(app)` adds it.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import logging
 import re
@@ -34,7 +33,8 @@ from pydantic import (
 )
 from typing_extensions import Doc
 
-from grelmicro._caller import is_authenticated, subject_of
+from grelmicro._caller import encoded_field as _encoded_key_field
+from grelmicro._caller import is_authenticated, issuer_field, subject_of
 from grelmicro._component import instantiate_if_class
 from grelmicro._config import (
     Live,
@@ -1088,20 +1088,6 @@ class IdempotencyMiddleware:
         return _default_storage_key(scope, key)
 
 
-def _encoded_key_field(name: str, value: str | bytes | None) -> str:
-    """Encode one typed, length-delimited field as backend-safe ASCII."""
-    if value is None:
-        return f"{name}=n0:"
-    kind = "b" if isinstance(value, bytes) else "s"
-    raw = (
-        value
-        if isinstance(value, bytes)
-        else value.encode("utf-8", errors="surrogatepass")
-    )
-    encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-    return f"{name}={kind}{len(raw)}:{encoded}"
-
-
 def _default_storage_key(
     scope: Scope,
     key: str,
@@ -1173,15 +1159,8 @@ def caller_scoped(scope: Scope, key: str) -> str:
             "callers with a subject, or pass a key= function of your own."
         )
         raise IdempotencyKeyFunctionError(msg)
-    issuer = getattr(caller, "issuer", None)
     material = "|".join(
-        (
-            route,
-            _encoded_key_field(
-                "issuer", issuer if isinstance(issuer, str) else None
-            ),
-            _encoded_key_field("subject", subject),
-        )
+        (route, issuer_field(caller), _encoded_key_field("subject", subject))
     ).encode("ascii")
     return (
         f"{_DEFAULT_KEY_VERSION}:caller:{hashlib.sha256(material).hexdigest()}"

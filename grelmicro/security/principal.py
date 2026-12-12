@@ -24,7 +24,7 @@ class VerifiedToken:
     Its `repr` never shows the token.
     """
 
-    __slots__ = ("expires_at", "value")
+    __slots__ = ("_principal", "expires_at", "value")
 
     value: str
     """The encoded token, exactly as the request presented it."""
@@ -32,6 +32,9 @@ class VerifiedToken:
     expires_at: int | None
     """When the token expires, in seconds since the epoch, or `None` when its
     verifier does not say."""
+
+    _principal: object
+    """The caller the verifier read off the token."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:  # noqa: ARG002
         """Refuse construction: only a token that verified becomes one."""
@@ -46,12 +49,25 @@ class VerifiedToken:
         return f"VerifiedToken(expires_at={self.expires_at!r})"
 
 
-def _verified_token(value: str, expires_at: int | None) -> VerifiedToken:
-    """Return `value` as a `VerifiedToken`, for a token that verified."""
+def _verified_token(
+    value: str, expires_at: int | None, principal: object = None
+) -> VerifiedToken:
+    """Return `value` as a `VerifiedToken`, for a token that verified.
+
+    `principal` is the caller the verifier read off the token, kept with
+    it so a later layer rewriting `scope["user"]` cannot change who it
+    names.
+    """
     token = object.__new__(VerifiedToken)
     token.value = value
     token.expires_at = expires_at
+    token._principal = principal
     return token
+
+
+def principal_of(token: VerifiedToken) -> object:
+    """Return the caller the verifier read off `token`, or `None`."""
+    return token._principal  # noqa: SLF001
 
 
 class Principal(Protocol):

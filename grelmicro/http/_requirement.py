@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AUTHENTICATED",
+    "AUTHENTICATION_KEY",
     "TOKEN_SCOPE_KEY",
     "Requirement",
     "declared_scopes",
@@ -36,6 +37,9 @@ __all__ = [
 
 TOKEN_SCOPE_KEY: Final = "grelmicro.verified_token"  # noqa: S105
 """Where the middleware leaves the bearer token it verified, as a `VerifiedToken`."""
+
+AUTHENTICATION_KEY: Final = "grelmicro.authentication"
+"""Set by the middleware on every request it handles, verified or not."""
 
 _MARKER: Final = "__grelmicro_authenticated__"
 """Set on what a route declares a requirement with, so a reader finds it.

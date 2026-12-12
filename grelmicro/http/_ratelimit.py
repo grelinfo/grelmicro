@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from logging import getLogger
 from math import ceil, inf
@@ -14,12 +16,19 @@ from typing import (
     Final,
     NamedTuple,
     Self,
+    cast,
 )
 from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, NonNegativeFloat, PositiveInt
 from typing_extensions import Doc
 
+from grelmicro._caller import (
+    encoded_field,
+    is_authenticated,
+    issuer_field,
+    subject_of,
+)
 from grelmicro._config import (
     Live,
     Reconfigurable,
@@ -40,6 +49,7 @@ from grelmicro.http._openapi import (
     error_format,
     operations_of,
 )
+from grelmicro.http._requirement import AUTHENTICATION_KEY, TOKEN_SCOPE_KEY
 from grelmicro.resilience._protocol import RateLimitResult
 from grelmicro.resilience.errors import RateLimitExceededError
 from grelmicro.resilience.ratelimiter import _config_limit, _validate_cost
@@ -51,6 +61,7 @@ from grelmicro.resilience.ratelimiter.sliding_window import (
     SlidingWindowConfig,
 )
 from grelmicro.security.clientip import resolve_client_address
+from grelmicro.security.principal import VerifiedToken, principal_of
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -72,12 +83,20 @@ if TYPE_CHECKING:
     Send = Callable[[Message], Awaitable[None]]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-__all__ = ["RateLimitMiddleware", "RateLimitedRequests"]
+__all__ = [
+    "RateLimitMiddleware",
+    "RateLimitedRequests",
+    "by_caller",
+    "by_claim",
+]
 
 logger = getLogger("grelmicro.http.ratelimit")
 
 _STATED = "grelmicro_rate_limit_stated"
 """Where a route leaves what it metered, for the middleware to state."""
+
+METERED_BY: Final = "__grelmicro_rate_limit_key__"
+"""Set on a route's rate limit dependency, holding the key it meters by."""
 
 _FLOODED = "grelmicro.flooded"
 """Where a request keeps the flood limiters it already spent."""
@@ -429,7 +448,9 @@ class RateLimitMiddleware:
             Doc(
                 "Builds the bucket key from the ASGI scope, replacing the "
                 "resolved caller. Return `None` to let a request through "
-                "unmetered."
+                "unmetered. `by_caller` and `by_claim(...)` meter the "
+                "caller `AuthenticatedRequests` verified, and a request "
+                "without one by its address, through `trusted`."
             ),
         ] = None,
         cost: Annotated[
@@ -480,8 +501,9 @@ class RateLimitMiddleware:
         """Initialize the middleware with the limiters it spends.
 
         Raises:
-            TypeError: If no limiter is given, or the caller cannot be
-                resolved because neither `trusted` nor `key` was given.
+            TypeError: If no limiter is given, the caller cannot be
+                resolved because neither `trusted` nor `key` was given, or
+                `key` is `by_caller` or `by_claim(...)` without `trusted`.
             ValueError: If a limiter is named something a `RateLimit`
                 header cannot carry, `flood` is named as one of
                 `limiters`, or `cost` is more than one of them can ever
@@ -504,10 +526,20 @@ class RateLimitMiddleware:
                 "which is the ingress rather than the caller behind it."
             )
             raise TypeError(msg)
+        if trusted is None and is_caller_key(key):
+            msg = (
+                f"RateLimitMiddleware(key={key!r}) needs trusted= too. A "
+                f"request without a verified caller is metered by its client "
+                f"address, and trusted= says which proxies to believe when "
+                f"resolving it."
+            )
+            raise TypeError(msg)
         self._flood = flood
         self._trusted = trusted
         self._key = key
         self._reported = False
+        self._caller_keyed = is_caller_key(key)
+        self._said_outside = False
         # A middleware built by hand owns its cell and never sees a new
         # snapshot, so the two doors read exactly the same way.
         self._live = (
@@ -664,8 +696,23 @@ class RateLimitMiddleware:
 
     def _key_of(self, scope: Scope) -> str | None:
         """Return the bucket this request is metered under."""
+        if (
+            self._caller_keyed
+            and not self._said_outside
+            and AUTHENTICATION_KEY not in scope
+        ):
+            self._said_outside = True
+            logger.error(
+                "RateLimitMiddleware meters with key=%s outside "
+                "AuthenticatedRequests, so it meters every request by its "
+                "address. Register RateLimitedRequests, or add it after "
+                "AuthenticatedRequestsMiddleware.",
+                key_name(self._key),
+            )
         bucket = bucket_of(scope, key=self._key, trusted=self._trusted)
-        if bucket.key is None and self._key is None:
+        if bucket.key is None and (
+            self._key is None or is_caller_key(self._key)
+        ):
             self._report_no_caller(degraded=bucket.degraded)
         return bucket.key
 
@@ -839,6 +886,244 @@ def _remaining(value: bytes | None) -> int | None:
         return None
 
 
+_CALLER_PREFIX: Final = "caller:"
+"""What starts a caller's bucket, which an address never starts with."""
+
+_CALLER_KEY_VERSION: Final = "v1"
+"""The version of the material a caller's bucket is a digest of."""
+
+_CALLER_CLAIMS: Final = frozenset({"sub", "iss"})
+"""The claims `by_caller` meters by already."""
+
+_ROTATING_CLAIMS: Final = frozenset(
+    {
+        "jti",
+        "iat",
+        "exp",
+        "nbf",
+        "auth_time",
+        "sid",
+        "nonce",
+        "at_hash",
+        "c_hash",
+        "uti",
+    }
+)
+"""The claims a caller changes by fetching another token."""
+
+
+def _digest(*fields: str) -> str:
+    """Return the bucket named by a SHA-256 digest of `fields`."""
+    material = "|".join((_CALLER_KEY_VERSION, *fields)).encode("ascii")
+    return _CALLER_PREFIX + hashlib.sha256(material).hexdigest()
+
+
+def _claim_field(caller: object, claim: str) -> str | None:
+    """Return the claim of the caller's token as an encoded field, or `None`.
+
+    A string names the value as it is, and an integer names it as a
+    number, so a tenant `"7"` and a tenant `7` are two. An empty string,
+    a boolean, and any other type name nothing.
+    """
+    claims = getattr(caller, "claims", None)
+    if not isinstance(claims, Mapping):
+        return None
+    value = claims.get(claim)
+    if isinstance(value, str):
+        return encoded_field("value", value) if value else None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return encoded_field("number", str(value))
+    return None
+
+
+class _CallerKey:
+    """Meter a request by its verified caller, or by one claim of its token.
+
+    The middleware and `RateLimited` recognize it, and meter a request
+    for which it returns `None` by its client address.
+    """
+
+    __slots__ = ("_claim", "_said")
+
+    def __init__(self, claim: str | None) -> None:
+        """Meter by `claim`, or by the issuer and the subject for `None`."""
+        self._claim = claim
+        self._said: set[str] = set()
+
+    def __repr__(self) -> str:
+        """Return how the key is written in code."""
+        if self._claim is None:
+            return "by_caller"
+        return f"by_claim({self._claim!r})"
+
+    def __call__(self, scope: Scope) -> str | None:
+        """Return the bucket of the verified caller, or `None` for none."""
+        token = scope.get(TOKEN_SCOPE_KEY)
+        if not isinstance(token, VerifiedToken):
+            return None
+        # The caller the verifier read off the token, never `scope["user"]`,
+        # which a later layer may have rewritten.
+        caller = principal_of(token)
+        if not is_authenticated(caller):
+            return None
+        claim = self._claim
+        if claim is not None:
+            value = _claim_field(caller, claim)
+            if value is not None:
+                return _digest(
+                    issuer_field(caller), encoded_field("claim", claim), value
+                )
+            self._say(
+                "claim",
+                f"{self!r} found a verified token without {claim!r} as a "
+                f"non-empty string or an integer, so its requests are "
+                f"metered by the issuer and the subject",
+            )
+        subject = subject_of(caller)
+        if subject is None:
+            self._say(
+                "subject",
+                f"{self!r} found a verified caller with no subject, so its "
+                f"requests are metered by their client address",
+            )
+            return None
+        return _digest(issuer_field(caller), encoded_field("subject", subject))
+
+    def _say(self, reason: str, message: str) -> None:
+        """Log `message` the first time `reason` happens, and never again."""
+        if reason in self._said:
+            return
+        self._said.add(reason)
+        logger.warning(message)
+
+
+_BY_CALLER = _CallerKey(None)
+"""The key `by_caller` meters with."""
+
+
+def by_caller(
+    scope: Annotated[Scope, Doc("The ASGI scope of the request.")],
+) -> str | None:
+    """Return the bucket of the caller `AuthenticatedRequests` verified.
+
+    Pass it as `key=` to `RateLimitedRequests`, `RateLimitMiddleware` or
+    `RateLimited`. The bucket is a digest of the caller's issuer and subject
+    together, so two issuers never share one and the subject never reaches
+    the store in clear. The caller is read off the verified token, never
+    off `scope["user"]`, which a later layer may set to someone else.
+
+    A request without a verified caller returns `None`. Passed as `key=`,
+    such a request is metered by its client address, resolved through
+    `trusted=`.
+    """
+    return _BY_CALLER(scope)
+
+
+def by_claim(
+    name: Annotated[str, Doc("The claim of the verified token to meter by.")],
+) -> Callable[[Scope], str | None]:
+    """Return a key that meters by one claim of the verified token.
+
+    Use it for the client, such as `azp` or `client_id`, or the tenant. The
+    bucket is a digest of the issuer, the claim name and its value. Use a
+    claim the issuer sets for each caller, never one the client chooses,
+    such as `scope`.
+
+    A token whose claim is missing, or is not a non-empty string or an
+    integer, is metered by its issuer and subject, as `by_caller` meters
+    it, and the first one is logged. A request without a verified caller
+    returns `None`. Passed as `key=`, such a request is metered by its
+    client address.
+
+    Raises:
+        TypeError: If `name` is not a string.
+        ValueError: If `name` is empty, is `sub` or `iss`, or is a claim
+            that changes with every token or session (`jti`, `iat`, `exp`,
+            `nbf`, `auth_time`, `sid`, `nonce`, `at_hash`, `c_hash`,
+            `uti`), which a caller could rotate to dodge the limit.
+    """
+    if not isinstance(name, str):
+        msg = f"by_claim() takes the name of a claim, not a {type(name).__name__}."
+        raise TypeError(msg)
+    if not name:
+        msg = "by_claim() takes the name of a claim, such as 'azp' or 'tenant_id'."
+        raise ValueError(msg)
+    if name in _CALLER_CLAIMS:
+        msg = (
+            f"by_claim({name!r}) meters by the issuer or the subject alone. "
+            f"Use key=by_caller, which meters by both together."
+        )
+        raise ValueError(msg)
+    if name in _ROTATING_CLAIMS:
+        msg = (
+            f"by_claim({name!r}) names a claim that changes with every token, "
+            f"so a caller would get a new budget by fetching a new token. "
+            f"Meter by a claim that names the caller, such as 'azp' or "
+            f"'tenant_id', or use key=by_caller."
+        )
+        raise ValueError(msg)
+    return _CallerKey(name)
+
+
+def is_caller_key(key: object) -> bool:
+    """Return whether `key` is `by_caller` or one `by_claim` returned."""
+    return key is by_caller or isinstance(key, _CallerKey)
+
+
+def key_name(key: object) -> str:
+    """Return `key` the way an app writes it, for a message."""
+    return "by_caller" if key is by_caller else repr(key)
+
+
+def is_rate_limit(middleware: object) -> bool:
+    """Return whether `middleware` is `RateLimitMiddleware` or a subclass of it."""
+    return isinstance(middleware, type) and issubclass(
+        middleware, RateLimitMiddleware
+    )
+
+
+def refuse_unverified(
+    where: Annotated[str, Doc("The rate limit, named for the error.")],
+    key: Annotated[object, Doc("The key it meters with.")],
+) -> None:
+    """Refuse a caller key on a rate limit no authentication runs before.
+
+    A key of your own is never refused.
+
+    Raises:
+        RuntimeError: Naming the rate limit, its key and the fix.
+    """
+    if not is_caller_key(key):
+        return
+    msg = (
+        f"{where} meters with key={key_name(key)}, and no AuthenticatedRequests "
+        f"verifies a caller before it runs, so every request would be "
+        f"metered by its address. Register AuthenticatedRequests so it runs "
+        f"first, or drop key= to meter by address with trusted= alone."
+    )
+    raise RuntimeError(msg)
+
+
+def registered_keys(
+    components: Annotated[
+        Iterable[object], Doc("The components that carry a middleware.")
+    ],
+) -> list[tuple[str, object]]:
+    """Return the key of each registered rate limit, named for an error."""
+    keys: list[tuple[str, object]] = []
+    for component in components:
+        middleware, options = cast("Any", component).asgi_middleware()
+        if middleware is RateLimitMiddleware:
+            name = getattr(component, "name", "default")
+            label = (
+                "RateLimitedRequests"
+                if name == "default"
+                else f"RateLimitedRequests(name={name!r})"
+            )
+            keys.append((label, options.get("key")))
+    return keys
+
+
 def bucket_of(
     scope: Annotated[Scope, Doc("The ASGI scope of the request.")],
     *,
@@ -862,9 +1147,15 @@ def bucket_of(
     one would let any of them spend the budget of all of them. It is
     said so rather than logged here, because what to say about it
     belongs to whoever asked, and each of them says it once.
+
+    `by_caller` and `by_claim(...)` fall back to the address for a
+    request without a verified caller. Any other `key` is taken as it
+    answers, `None` included.
     """
     if key is not None:
-        return _Bucket(key(scope), degraded=False)
+        built = key(scope)
+        if built is not None or not is_caller_key(key):
+            return _Bucket(built, degraded=False)
     state = scope.setdefault("state", {})
     resolved = state.get("client_address")
     if resolved is None and trusted is not None:
@@ -1068,7 +1359,9 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
             Doc(
                 "Builds the bucket key from the ASGI scope, replacing the "
                 "resolved caller. Return `None` to leave a request "
-                "unmetered."
+                "unmetered. `by_caller` and `by_claim(...)` meter the "
+                "caller `AuthenticatedRequests` verified, and a request "
+                "without one by its address, through `trusted`."
             ),
         ] = None,
         cost: Annotated[
@@ -1127,8 +1420,9 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
         """Meter every request through the registered middleware.
 
         Raises:
-            TypeError: If no limiter is given, or neither `trusted` nor
-                `key` says how to key the buckets.
+            TypeError: If no limiter is given, neither `trusted` nor `key`
+                says how to key the buckets, or `key` is `by_caller` or
+                `by_claim(...)` without `trusted`.
             ValueError: If a limiter is named something a `RateLimit`
                 header cannot carry, or `flood` is named as one of
                 `limiters`.
@@ -1227,8 +1521,9 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
         """Hold the configuration, the limiters, and the middleware's cell.
 
         Raises:
-            TypeError: If no limiter is given, or neither `trusted` nor
-                `key` says how to key the buckets.
+            TypeError: If no limiter is given, neither `trusted` nor `key`
+                says how to key the buckets, or `key` is `by_caller` or
+                `by_claim(...)` without `trusted`.
         """
         if not limiters:
             msg = (
@@ -1245,6 +1540,15 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
                 "of the app, or `key=` to build the bucket key from the "
                 "request. Without either, every caller behind a proxy "
                 "would share one bucket."
+            )
+            raise TypeError(msg)
+        if trusted is None and is_caller_key(key):
+            msg = (
+                f"RateLimitedRequests(key={key!r}) needs trusted= too. A "
+                f"request without a verified caller is metered by its client "
+                f"address, and trusted= says which proxies to believe when "
+                f"resolving it. Pass `trusted=TrustedProxies([...])` with the "
+                f"proxies in front of the app."
             )
             raise TypeError(msg)
         self._name = name
