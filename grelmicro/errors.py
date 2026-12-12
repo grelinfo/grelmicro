@@ -161,7 +161,7 @@ class GrelmicroFutureWarning(FutureWarning):
     ```
 
     Each switching release also has its own subclass, such as
-    `Grelmicro046Warning` for every change that lands in 0.46.0. The
+    `Grelmicro047Warning` for every change that lands in 0.47.0. The
     `switch_in` attribute is that release.
     """
 
@@ -212,9 +212,29 @@ class Grelmicro046Warning(GrelmicroFutureWarning):
     ```toml
     filterwarnings = ["error::grelmicro.Grelmicro046Warning"]
     ```
+
+    Every change it announced has landed, so grelmicro no longer emits it.
+    It stays importable, so a filter that names it keeps loading.
     """
 
     switch_in: ClassVar[str] = "0.46.0"
+
+
+class Grelmicro047Warning(GrelmicroFutureWarning):
+    """Warned for a change that lands in 0.47.0.
+
+    The change is a default, a read-back value, a check result, or a removed
+    name or value.
+
+    A filter on it promotes or silences every change that lands in 0.47.0
+    and leaves the other releases alone:
+
+    ```toml
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+    """
+
+    switch_in: ClassVar[str] = "0.47.0"
 
 
 class MiddlewarePlacementError(GrelmicroError, RuntimeError):

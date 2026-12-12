@@ -128,7 +128,7 @@ def _observe(
     """Create the observable gauge `name` on `component`, once per lifecycle."""
     get_instrument(
         name,
-        lambda: component.meter("grelmicro.metrics").create_observable_gauge(
-            name, callbacks=[callback], unit=unit
-        ),
+        lambda: component._sdk_meter(  # noqa: SLF001
+            "grelmicro.metrics"
+        ).create_observable_gauge(name, callbacks=[callback], unit=unit),
     )

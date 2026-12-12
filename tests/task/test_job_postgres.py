@@ -18,7 +18,6 @@ from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.task import JobStatus
 from grelmicro.task._protocol import Beat, JobBackend
 from grelmicro.task.postgres import PostgresJobAdapter, _rows_affected
-from tests._future import DEFAULT_TABLE_NAMES
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 
@@ -91,7 +90,6 @@ def test_job_postgres_provider_factory_returns_the_adapter() -> None:
     assert PostgresJobAdapter.scope == "cluster"
 
 
-@DEFAULT_TABLE_NAMES
 def test_job_postgres_coordination_resolves_the_job_store() -> None:
     """A `Coordination` on a `PostgresProvider` holds its jobs there."""
     # Arrange

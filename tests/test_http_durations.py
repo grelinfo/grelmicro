@@ -194,10 +194,10 @@ def test_idempotent_requests_from_config_ignores_the_ttl_in_environment(
         pytest.param(MAX_DURATION, id="max"),
     ],
 )
-async def test_idempotency_fingerprint_outlives_the_response_by_a_second(
+async def test_idempotency_record_keeps_the_ttl(
     ttl: timedelta,
 ) -> None:
-    """The fingerprint is kept one second past the response, even at 100 years."""
+    """The record of a response and its fingerprint keeps the TTL, even at 100 years."""
     # Arrange
     backend = _RecordingBackend()
     cache = TTLCache(backend=backend, serializer=JsonSerializer())
@@ -208,11 +208,7 @@ async def test_idempotency_fingerprint_outlives_the_response_by_a_second(
         op.store({"status": "ok"})
 
     # Assert
-    assert sorted(backend.ttls.values()) == [
-        ttl,
-        ttl,
-        ttl + timedelta(seconds=1),
-    ]
+    assert list(backend.ttls.values()) == [ttl]
 
 
 # --- Response cache ---

@@ -349,14 +349,15 @@ PRAGMA on it.
 
 ### Table names
 
-`table_names="legacy"` keeps the current default table names of the lock,
-read-write lock and schedule stores the provider builds, such as `locks`.
-`"prefixed"` adopts the `grelmicro_` prefix now, such as `grelmicro_locks`.
-The other stores already have the prefix and keep their names. Left
-unset, each of the three warns when it opens, because the default becomes
-`"prefixed"` in 0.46.0. It is never read from the environment, so set it
-in code or in `SQLiteConfig`. See [the 0.45 migration
-notes](../migration.md#0-45-table-prefix).
+The lock, read-write lock and schedule stores the provider builds default
+to `grelmicro_` plus their name from before 0.46.0, such as
+`grelmicro_locks`. `table_names="legacy"` keeps the old names, such as
+`locks`. `"prefixed"` takes the new names and checks nothing. The other
+stores already have the prefix and keep their names. Left unset, a store
+that finds only its old table refuses to open, and one that finds both
+warns. It is never read from the environment, so set it in code or in
+`SQLiteConfig`. See [the 0.46 migration
+notes](../migration.md#0-46-table-prefix).
 
 ## Memory
 

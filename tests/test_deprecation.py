@@ -18,6 +18,7 @@ from grelmicro._deprecation import (
 )
 from grelmicro.errors import (
     Grelmicro045Warning,
+    Grelmicro046Warning,
     GrelmicroConfigWarning,
     GrelmicroFutureWarning,
 )
@@ -273,6 +274,14 @@ def test_nothing_pending_is_due_in_0_45() -> None:
     assert stale(PENDING, "0.45.0") == []
     assert all(
         not issubclass(entry.category, Grelmicro045Warning) for entry in PENDING
+    )
+
+
+def test_nothing_pending_is_due_in_0_46() -> None:
+    """0.46.0 switched every change 0.45 warned about, so none is pending."""
+    assert stale(PENDING, "0.46.0") == []
+    assert all(
+        not issubclass(entry.category, Grelmicro046Warning) for entry in PENDING
     )
 
 

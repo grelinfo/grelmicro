@@ -36,6 +36,7 @@
     },
     "Grelmicro045Warning": null,
     "Grelmicro046Warning": null,
+    "Grelmicro047Warning": null,
     "GrelmicroConfigWarning": null,
     "GrelmicroError": null,
     "GrelmicroFutureWarning": null,
@@ -351,7 +352,7 @@
       ".from_config": "(config, *, source=None, name='default', namespace='http', ttl=None, cache=None, requires=None, key=None, skip=None, openapi=True) -> 'IdempotentRequests'"
     },
     "IdempotentRequestsConfig": {
-      "()": "(*, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), require_key=False, fingerprint_body=False, max_body_size=1048576, max_response_size=None, pool_timeout=5.0, max_wait=10.0, include=(), exclude=(), reused_status=422) -> None"
+      "()": "(*, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), require_key=False, fingerprint_body=True, max_body_size=1048576, max_response_size=None, pool_timeout=5.0, max_wait=10.0, include=(), exclude=(), reused_status=422) -> None"
     },
     "OpsServer": {
       "()": "(*, enabled=None, port=None, host=None, show_details=None, request_timeout=None, shutdown_timeout=None, max_connections=None, name='default', env_prefix=None, env_load=None) -> 'None'",
@@ -1273,6 +1274,9 @@
     },
     "fake_claims": {
       "()": "(subject, *scopes, issuer=None, audience=None, expires_at=4102444800, issued_at=None, token_id=None, not_before=None, **claims) -> 'JWTClaims'"
+    },
+    "forget_observables": {
+      "()": "() -> 'None'"
     },
     "record": {
       "()": "(backend) -> 'CallLog'"

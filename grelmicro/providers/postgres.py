@@ -29,7 +29,10 @@ from grelmicro._unset import CallSite, DefaultTableName
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
 from grelmicro.providers._sqlalchemy import EnginePool, validate_engine
-from grelmicro.providers._table_names import resolve_table_names
+from grelmicro.providers._table_names import (
+    check_default_table,
+    resolve_table_names,
+)
 from grelmicro.providers._url import validate_url
 from grelmicro.types import SecretUrl, TableNames, _InputHidingModel
 
@@ -88,7 +91,7 @@ class PostgresConfig(_InputHidingModel):
         any_case(TableNames),
         Doc(
             "The default table names of the stores the provider builds, "
-            "`legacy` or `prefixed`. None keeps the current names and warns."
+            "`legacy` or `prefixed`. None takes the `prefixed` names."
         ),
     ] = None
 
@@ -218,13 +221,12 @@ class PostgresProvider(Provider):
             Doc(
                 """
                 The default table names of the stores this provider builds.
-                `legacy` keeps the current names, such as `locks`.
-                `prefixed` gives each the `grelmicro_` prefix, such as
-                `grelmicro_locks`. Either one silences the
-                `Grelmicro046Warning` a default table name gives. A
-                `table_name=` passed to a store wins. When omitted, stores
-                keep the current names and warn. It is never read from the
-                environment. The default becomes `prefixed` in 0.46.0.
+                `legacy` keeps the names from before 0.46.0, such as
+                `locks`. `prefixed` gives each the `grelmicro_` prefix, such
+                as `grelmicro_locks`. When omitted, stores take the
+                `prefixed` names, and a store whose database holds only its
+                `legacy` table refuses to open. A `table_name=` passed to a
+                store wins. It is never read from the environment.
                 """,
             ),
         ] = None,
@@ -468,8 +470,8 @@ class PostgresProvider(Provider):
     def table_names(self) -> TableNames | None:
         """The default table names of the stores this provider builds.
 
-        None while it is left unset, so each store keeps its current default
-        table name and warns when it opens.
+        None while it is left unset, so each store takes its `prefixed`
+        default table name and checks for its `legacy` table when it opens.
         """
         return self._table_names
 
@@ -832,21 +834,22 @@ def _longest_table_name(*suffixes: str) -> int:
     return _IDENTIFIER_MAX - max(len(suffix.encode()) for suffix in suffixes)
 
 
-def _warn_long_table_name(
+def _check_long_table_name(
     value: str, *, adapter: str, argument: str, longest: int
 ) -> None:
-    """Warn when `value` is longer than `longest`, at the first line outside grelmicro.
+    """Raise `SettingsValidationError` when `value` is longer than `longest`.
 
-    `adapter` is the call that took `value` as `argument`. A name within
-    `longest` warns nothing.
+    `adapter` is the call that took `value` as `argument`.
     """
     if len(value) <= longest:
         return
-    from grelmicro._deprecation import long_table_name  # noqa: PLC0415
-
-    long_table_name(
-        value, adapter=adapter, argument=argument, longest=longest
-    ).warn(outside=True)
+    msg = (
+        f"`{adapter}({argument}={value!r})` is longer than the {longest} "
+        "characters it takes. Postgres cuts the names the adapter builds "
+        "from it, such as its indexes and functions, at 63 bytes. "
+        f"Pass a `{argument}` of {longest} characters or fewer."
+    )
+    raise SettingsValidationError(msg)
 
 
 _SQL_QUALIFIED_TABLE = """
@@ -860,28 +863,29 @@ _SQL_SPLIT_TABLES = (
     f"SELECT {_SQL_QUALIFIED_TABLE.format(index=1)}, "
     f"{_SQL_QUALIFIED_TABLE.format(index=2)};"
 )
-"""The schema-qualified names of the old and the new default table."""
+"""The schema-qualified names of the old and the new default table, or NULL."""
 
 
-async def _warn_split_tables(
+async def _check_default_table(
     conn: Connection, table_name: str, *, adapter: str, at: CallSite | None
 ) -> None:
-    """Warn when `table_name` is a default and its 0.46.0 table exists too.
+    """Refuse or warn when `table_name` is a default and its old table exists.
 
-    Run it on the connection of the setup transaction, after the table is
-    created. `adapter` is the class that took `table_name`. The warning names
-    both tables with their schema and reports the line `at`, kept when the
-    adapter was built. A name passed in checks and warns nothing.
+    Run it on the connection of the setup transaction, before the table is
+    created. `adapter` is the class that took `table_name`. The messages
+    name each table with its schema, and a warning reports the line `at`,
+    kept when the adapter was built. A name passed in checks nothing.
+
+    Raises:
+        SettingsValidationError: When only the old table exists.
     """
     if not isinstance(table_name, DefaultTableName) or at is None:
         return
     row = await conn.fetchrow(
-        _SQL_SPLIT_TABLES, str(table_name), table_name.becomes
+        _SQL_SPLIT_TABLES, table_name.was, str(table_name)
     )
-    if row is None or row[1] is None:
+    if row is None or row[0] is None:
         return
-    from grelmicro._deprecation import split_tables  # noqa: PLC0415
-
-    split_tables(
-        adapter=adapter, old=row[0] or str(table_name), new=row[1]
-    ).warn_at(at)
+    check_default_table(
+        table_name, adapter=adapter, old=row[0], new=row[1], at=at
+    )

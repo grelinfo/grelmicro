@@ -932,7 +932,7 @@ async def test_idempotency_run_stores_with_the_ttl_it_started_with() -> None:
     await task
 
     # Assert
-    assert backend.ttls == [timedelta(seconds=3600)] * 2
+    assert backend.ttls == [timedelta(seconds=3600)]
 
 
 async def test_idempotency_fingerprint_never_overwrites_another_keys_response(
@@ -1150,46 +1150,23 @@ async def _store_as_0_45_3(
     )
 
 
-_MISS = object()
-
-
-async def _replay_as_0_45_3(
-    backend: MemoryCacheAdapter, key: str, fingerprint: str | None
-) -> object:
-    """Read a key of `Idempotency("charge")` the way 0.45.3 reads it."""
-    scoped = f"idempotency:charge:{key}"
-    raw = await backend.get(key=f"{_CACHE_PREFIX}:{scoped}")
-    if raw is None:
-        return _MISS
-    stored = JsonSerializer().loads(raw)
-    if fingerprint is not None:
-        saved = await backend.get(key=f"{_CACHE_PREFIX}:fp\x1f{scoped}")
-        if saved is None:
-            saved = await backend.get(key=f"{_CACHE_PREFIX}:{scoped}\x1ffp")
-        if saved is not None and saved.decode() != fingerprint:
-            raise IdempotencyConflictError(name="charge", key=key)
-    return stored
-
-
 class TestOneRecord:
     """A response and its fingerprint are stored and read as one record."""
 
-    async def test_a_store_writes_the_record_and_the_0_45_3_pair(
-        self, clocked: _ClockedBackend
+    @pytest.mark.parametrize("fingerprint", ["abc", None])
+    async def test_a_store_writes_one_record_with_the_started_ttl(
+        self, clocked: _ClockedBackend, fingerprint: str | None
     ) -> None:
-        """One store writes the record, and the pair 0.45.3 reads, with the started TTL."""
+        """One store writes the record alone, not the pair 0.45.3 reads."""
         cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
         idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
 
-        await idem.run("key-1", lambda: "stored", fingerprint="abc")
+        await idem.run("key-1", lambda: "stored", fingerprint=fingerprint)
 
+        record = f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1"
+        assert clocked.writes == [record]
         expiries = {key: at for key, (_, at) in clocked._data.items()}
-        assert expiries == {
-            f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1": 3600
-            * 10**9,
-            f"{_CACHE_PREFIX}:fp\x1fidempotency:charge:key-1": 3601 * 10**9,
-            f"{_CACHE_PREFIX}:idempotency:charge:key-1": 3600 * 10**9,
-        }
+        assert expiries == {record: 3600 * 10**9}
 
     async def test_a_replay_never_pairs_a_response_with_a_later_fingerprint(
         self, clock: VirtualClock, clocked: _ClockedBackend
@@ -1207,23 +1184,6 @@ class TestOneRecord:
 
         with pytest.raises(IdempotencyConflictError):
             await idem.run("key-1", lambda: "again", fingerprint="xyz")
-
-    async def test_a_write_gap_never_leaves_a_response_without_its_fingerprint(
-        self, clock: VirtualClock, clocked: _ClockedBackend
-    ) -> None:
-        """A slow write never lets a response outlive its fingerprint, so the replay conflicts."""
-        cache = TTLCache(ttl=3600, backend=clocked, serializer=JsonSerializer())
-        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
-
-        async def stall() -> None:
-            await clock.advance(2)
-
-        clocked.after_write = stall
-        await idem.run("key-1", lambda: "for abc", fingerprint="abc")
-        await clock.advance(3600 - 0.5)
-
-        with pytest.raises(IdempotencyConflictError):
-            await idem.run("key-1", lambda: "for xyz", fingerprint="xyz")
 
     @pytest.mark.parametrize("sent", ["abc", "xyz"])
     async def test_a_call_without_a_fingerprint_stores_none(
@@ -1317,26 +1277,6 @@ class TestOneRecord:
             with pytest.raises(IdempotencyConflictError):
                 await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
 
-    @pytest.mark.parametrize("sent", ["abc", None])
-    async def test_0_45_3_replays_a_response_stored_now(
-        self, cache: TTLCache, backend: MemoryCacheAdapter, sent: str | None
-    ) -> None:
-        """A replica on 0.45.3 replays a response this version stored."""
-        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
-        await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
-
-        assert await _replay_as_0_45_3(backend, "key-1", sent) == {"n": 1}
-
-    async def test_0_45_3_conflicts_on_a_response_stored_now(
-        self, cache: TTLCache, backend: MemoryCacheAdapter
-    ) -> None:
-        """A replica on 0.45.3 refuses another payload for a response stored now."""
-        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
-        await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
-
-        with pytest.raises(IdempotencyConflictError):
-            await _replay_as_0_45_3(backend, "key-1", "xyz")
-
     async def test_a_record_stored_now_wins_over_one_of_0_45_3(
         self, cache: TTLCache, backend: MemoryCacheAdapter
     ) -> None:
@@ -1378,31 +1318,10 @@ class TestOneRecord:
         assert await idem.run("k", lambda: 2) == 2  # noqa: PLR2004
         assert cache.cache_info().evictions == 0
 
-    async def test_the_record_is_written_after_the_0_45_3_pair(
+    async def test_a_failed_record_write_stores_nothing(
         self, clocked: _ClockedBackend
     ) -> None:
-        """The fingerprint and the response of 0.45.3 are written first, the record last."""
-        cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
-        idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
-
-        await idem.run("key-1", lambda: "stored", fingerprint="abc")
-
-        assert clocked.writes == [
-            f"{_CACHE_PREFIX}:fp\x1fidempotency:charge:key-1",
-            f"{_CACHE_PREFIX}:idempotency:charge:key-1",
-            f"{_CACHE_PREFIX}:{_RECORD_PREFIX}idempotency:charge:key-1",
-        ]
-
-    @pytest.mark.parametrize(
-        ("sent", "replays"), [("abc", True), (None, True), ("xyz", False)]
-    )
-    async def test_a_failed_record_write_reads_the_same_on_both_versions(
-        self,
-        clocked: _ClockedBackend,
-        sent: str | None,
-        replays: bool,  # noqa: FBT001
-    ) -> None:
-        """When the record write fails, 0.45.3 and this version read the same pair."""
+        """When the record write fails, nothing is left to replay, so the work runs again."""
         cache = TTLCache(ttl=60, backend=clocked, serializer=JsonSerializer())
         idem: Idempotency = Idempotency("charge", ttl=3600, cache=cache)
         clocked.fail_on = (
@@ -1410,16 +1329,11 @@ class TestOneRecord:
         )
         with pytest.raises(RuntimeError, match="write failed"):
             await idem.run("key-1", lambda: {"n": 1}, fingerprint="abc")
+        clocked.fail_on = None
 
-        if replays:
-            old = await _replay_as_0_45_3(clocked, "key-1", sent)
-            new = await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
-            assert old == new == {"n": 1}
-        else:
-            with pytest.raises(IdempotencyConflictError):
-                await _replay_as_0_45_3(clocked, "key-1", sent)
-            with pytest.raises(IdempotencyConflictError):
-                await idem.run("key-1", lambda: {"n": 2}, fingerprint=sent)
+        assert clocked._data == {}
+        result = await idem.run("key-1", lambda: {"n": 2}, fingerprint="abc")
+        assert result == {"n": 2}
 
     @pytest.mark.parametrize(
         "raw",

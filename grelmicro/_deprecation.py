@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Literal
 
 from grelmicro._unset import CallSite
+from grelmicro._wrapping import named
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +30,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -265,216 +271,102 @@ class Moved:
         return value
 
 
-UNKNOWN_REQUIRES = FutureChange(
-    change="A `requires=` value that names no scope raises "
-    "`SettingsValidationError`",
-    switch_in="0.46.0",
-    keep=None,
-    adopt='requires="cluster"',
-    remedy='Pass `"process"`, `"host"` or `"cluster"`.',
+_METADATA_KEY_RULE = (
+    "A key takes 1 to 63 characters: letters, digits, `-`, `_` and `.`, "
+    "starting and ending with a letter or a digit."
 )
-"""A component `requires=` that names no scope, in any case, is refused."""
+"""The metadata key rule, as the warning words it."""
+
+INVALID_METADATA_KEY = FutureChange(
+    change="A `LeaderElection(metadata=)` key that is not a Kubernetes "
+    "annotation name raises `SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="metadata=",
+    remedy=f"Rename the key. {_METADATA_KEY_RULE}",
+)
+"""A leader election metadata key outside the annotation name rule is refused."""
 
 
-def unknown_requires(value: object) -> FutureChange:
-    """Return `UNKNOWN_REQUIRES` worded for the refused `value`.
+def invalid_metadata_keys(keys: list[str]) -> FutureChange:
+    """Return `INVALID_METADATA_KEY` worded for the refused `keys`.
 
-    It says what `value` does until the switch: an empty one reads as the
-    component's default, and any other turns the backend scope check off.
+    `keys` holds one key or more, in the order they were passed.
     """
-    until = (
-        "Until then it reads as the default."
-        if not value
-        else "Until then the backend scope check passes over it."
+    names = ", ".join(repr(key) for key in keys)
+    noun = "key" if len(keys) == 1 else "keys"
+    subject = (
+        f"key {names} is not a Kubernetes annotation name, and raises"
+        if len(keys) == 1
+        else f"keys {names} are not Kubernetes annotation names, and raise"
     )
     return replace(
-        UNKNOWN_REQUIRES,
-        change=f"`requires={value!r}` names no scope, and raises "
+        INVALID_METADATA_KEY,
+        change=f"`LeaderElection(metadata=)` {subject} "
         "`SettingsValidationError`",
-        remedy=f'{until} Pass `"process"`, `"host"` or `"cluster"`.',
+        remedy="Until then the Kubernetes backend fails every acquire, so the "
+        f"worker never leads there, and every other backend stores the {noun}. "
+        f"{_METADATA_KEY_RULE}",
     )
 
 
-LONG_TABLE_NAME = FutureChange(
-    change="A Postgres table name that cuts a name built from it raises "
-    "`SettingsValidationError`",
-    switch_in="0.46.0",
+METER_PROVIDER_LEFT_IN_PLACE = FutureChange(
+    change="`Metrics` leaves a meter provider installed before it started "
+    "in place",
+    switch_in="0.47.0",
     keep=None,
-    adopt="table_name=",
-    remedy="Pass a shorter table name.",
+    adopt="set_meter_provider",
+    remedy="Meters that other libraries take will record on that provider, "
+    "and grelmicro's own metrics on `Metrics`. Install no meter provider of "
+    "your own to keep every metric on `Metrics`.",
 )
-"""A Postgres table name that cuts a name built from it is refused."""
+"""A meter provider installed before `Metrics` started stays the global one."""
 
-
-def long_table_name(
-    value: str, *, adapter: str, argument: str, longest: int
-) -> FutureChange:
-    """Return `LONG_TABLE_NAME` worded for the refused `value`.
-
-    `adapter` is the call that took `value` as `argument`, and `longest` is
-    the longest table name it takes.
-    """
-    return replace(
-        LONG_TABLE_NAME,
-        change=f"`{adapter}({argument}={value!r})` is longer than the "
-        f"{longest} characters it takes, and raises `SettingsValidationError`",
-        adopt=f"{argument}=",
-        remedy="Until then Postgres cuts the names the adapter builds from "
-        "it, such as its indexes and functions, at 63 bytes, so one can be "
-        "left out or replace another with no error. A table name takes only "
-        "ASCII letters, digits and underscores, one byte each. "
-        f"Pass a `{argument}` of {longest} characters or fewer.",
-    )
-
-
-def _table_names_remedy(provider: str) -> str:
-    """Return the advice to pick the table names on `provider`."""
-    return (
-        f'Pass `table_names="legacy"` to `{provider}` to keep the current '
-        'table names, or `table_names="prefixed"` to adopt the new ones now. '
-        "A `table_name=` passed to the store wins."
-    )
-
-
-DEFAULT_TABLE_NAME = FutureChange(
-    change="`PostgresLockAdapter(table_name=)` defaults to `grelmicro_locks`",
-    switch_in="0.46.0",
-    keep='table_names="legacy"',
-    adopt='table_names="prefixed"',
-    remedy=_table_names_remedy("PostgresProvider"),
-)
-"""A default table name takes the `grelmicro_` prefix."""
-
-
-def default_table_name(*, adapter: str, new: str) -> FutureChange:
-    """Return `DEFAULT_TABLE_NAME` worded for `adapter`.
-
-    `new` is its default table name from 0.46.0. The advice names the
-    provider that builds `adapter`.
-    """
-    provider = (
-        "PostgresProvider"
-        if adapter.startswith("Postgres")
-        else "SQLiteProvider"
-    )
-    return replace(
-        DEFAULT_TABLE_NAME,
-        change=f"`{adapter}(table_name=)` defaults to `{new}`",
-        remedy=_table_names_remedy(provider),
-    )
-
-
-INHERITED_OUTBOX_TOPIC = FutureChange(
-    change="A payload model that inherits `__outbox_topic__` takes its "
-    "class name as its outbox topic",
-    switch_in="0.46.0",
+METER_PROVIDER_AFTER_START = FutureChange(
+    change="OpenTelemetry refuses a meter provider installed after `Metrics` "
+    "started",
+    switch_in="0.47.0",
     keep=None,
-    adopt="__outbox_topic__",
-    remedy="Set `__outbox_topic__` on the model itself to pick its topic.",
+    adopt="set_meter_provider",
+    remedy="Install your meter provider before the app starts.",
 )
-"""A payload model takes its class name, not a parent's `__outbox_topic__`."""
+"""A meter provider installed while `Metrics` runs is refused."""
 
-
-def inherited_outbox_topic(
-    *, model: str, parent: str, topic: str
-) -> FutureChange:
-    """Return `INHERITED_OUTBOX_TOPIC` worded for `model`.
-
-    `model` inherits `topic` from `parent`, each named as the message names
-    it.
-    """
-    return replace(
-        INHERITED_OUTBOX_TOPIC,
-        change=f"`{model}` takes its class name as its outbox topic",
-        remedy=f"Until then it inherits `{topic}` from `{parent}`. "
-        f'Set `__outbox_topic__ = "{topic}"` on `{model}` to keep the '
-        f'current topic, or `__outbox_topic__ = "{model}"` to take its '
-        "class name now.",
-    )
-
-
-GENERIC_OUTBOX_TOPIC = FutureChange(
-    change="A parametrized generic payload model takes the outbox topic of "
-    "its generic origin",
-    switch_in="0.46.0",
+GENERATOR_FUNCTION = FutureChange(
+    change="`Retry`, `Fallback` and `CircuitBreaker` refuse a generator "
+    "function with `TypeError`",
+    switch_in="0.47.0",
     keep=None,
-    adopt="__outbox_topic__",
-    remedy="Set `__outbox_topic__` on the generic model to pick its topic.",
+    adopt="Retry(...)(consumer)",
+    remedy="Wrap the function that consumes it, or the call inside the body.",
 )
-"""A parametrized generic payload model takes its origin's name as its topic."""
+"""A generator function passed to `Retry` or `Fallback` is refused.
+
+So is a sync one passed to `CircuitBreaker`.
+"""
 
 
-def generic_outbox_topic(*, model: str, origin: str) -> FutureChange:
-    """Return `GENERIC_OUTBOX_TOPIC` worded for `model`.
+def generator_function(function: object, by: str) -> FutureChange:
+    """Return `GENERATOR_FUNCTION` worded for `function` and the decorator `by`.
 
-    `model` is a parametrization of `origin`, such as `Event[int]` of
-    `Event`, each named as the message names it.
+    `by` is the decorator as it reads in the message, such as
+    `"Retry 'db'"` or `"@fallback"`.
     """
     return replace(
-        GENERIC_OUTBOX_TOPIC,
-        change=f"`{model}` and every other parametrization of `{origin}` "
-        f"take the outbox topic `{origin}`",
-        remedy=f"Until then the topic of `{model}` is `{model}`. "
-        f"Set `__outbox_topic__` on `{origin}` to pick one topic for all of "
-        f'them now, or `__outbox_topic__ = "{model}"` on a subclass of '
-        f"`{model}` to keep this topic.",
-    )
-
-
-SPLIT_TABLES = FutureChange(
-    change="`PostgresLockAdapter` opens `public.locks` while "
-    "`public.grelmicro_locks` exists, the table it defaults to",
-    switch_in="0.46.0",
-    keep=None,
-    adopt="table_names=",
-    remedy="Replicas may be split across the two tables, each seeing only "
-    "its own state. Give every replica the same `table_names=` on its "
-    "provider.",
-)
-"""An adapter opens its old default table while the new one exists."""
-
-
-def split_tables(*, adapter: str, old: str, new: str) -> FutureChange:
-    """Return `SPLIT_TABLES` worded for `adapter`.
-
-    `old` is the table it opens, and `new` the one it defaults to from 0.46.0,
-    each as the message names it.
-    """
-    return replace(
-        SPLIT_TABLES,
-        change=f"`{adapter}` opens `{old}` while `{new}` exists, "
-        "the table it defaults to",
-    )
-
-
-DEFAULT_FINGERPRINT_BODY = FutureChange(
-    change="`IdempotentRequests(fingerprint_body=)` defaults to `True`",
-    switch_in="0.46.0",
-    keep="fingerprint_body=False",
-    adopt="fingerprint_body=True",
-)
-"""A key reused with a different body is refused by default."""
-
-
-def default_fingerprint_body(owner: str) -> FutureChange:
-    """Return `DEFAULT_FINGERPRINT_BODY` worded for `owner`.
-
-    `owner` is the class that took `fingerprint_body`, such as
-    `IdempotencyMiddleware`.
-    """
-    return replace(
-        DEFAULT_FINGERPRINT_BODY,
-        change=f"`{owner}(fingerprint_body=)` defaults to `True`",
+        GENERATOR_FUNCTION,
+        change=f"{by} refuses the generator function {named(function)} "
+        "with `TypeError`",
+        remedy="A generator runs its body while it is iterated and not "
+        f"when it is called, so {by} only wraps building the generator "
+        "and protects nothing. Wrap the function that consumes it, or the "
+        "call inside the body.",
     )
 
 
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
-    UNKNOWN_REQUIRES,
-    LONG_TABLE_NAME,
-    DEFAULT_TABLE_NAME,
-    SPLIT_TABLES,
-    INHERITED_OUTBOX_TOPIC,
-    GENERIC_OUTBOX_TOPIC,
-    DEFAULT_FINGERPRINT_BODY,
+    INVALID_METADATA_KEY,
+    METER_PROVIDER_LEFT_IN_PLACE,
+    METER_PROVIDER_AFTER_START,
+    GENERATOR_FUNCTION,
 )
 """Every behavior change, rename and removal that currently warns."""
