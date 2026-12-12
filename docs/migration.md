@@ -136,6 +136,36 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name still works on every backend but Kubernetes, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename the key](#0-46-metadata-keys).
+
+### A leader election metadata key outside the annotation rule warns {#0-46-metadata-keys}
+
+The Kubernetes backend stores each metadata key as the `grelmicro.io/<key>`
+annotation of its Lease. A key that is not an annotation name, such as
+`pod name`, `deployment/region`, an empty key or one over 63 characters, fails
+every acquire there, so the worker never leads. The other backends store it.
+
+Such a key now warns with `Grelmicro047Warning` at the line that built the
+election, on every backend, and the warning names the key. From 0.47.0 the same
+line raises `SettingsValidationError`. A key takes 1 to 63 characters: letters,
+digits, `-`, `_` and `.`, starting and ending with a letter or a digit.
+
+```python
+from grelmicro.coordination import LeaderElection
+
+# Before: warns, and never leads on Kubernetes
+LeaderElection("worker", metadata={"pod name": "web-1"})
+
+# After: checked, and the same in 0.47.0
+LeaderElection("worker", metadata={"pod_name": "web-1"})
+```
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}

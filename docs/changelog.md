@@ -51,6 +51,9 @@
 * ✅ A test that starts a container without the `integration` mark fails at once, and the Sentinel tests check the password without pinning the other redis-py options. ([#1489](https://github.com/grelinfo/grelmicro/pull/1489), [#1483](https://github.com/grelinfo/grelmicro/pull/1483))
 * ⬆️ The development lock takes filelock 4.3.2, which clears its security alerts. Installs of grelmicro are not affected. ([#1486](https://github.com/grelinfo/grelmicro/pull/1486))
 
+### Deprecated
+* 🗑️ A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name, such as `pod name`, `deployment/region`, an empty key or one over 63 characters, warns with `Grelmicro047Warning` when the election is built, on every backend. The Kubernetes backend fails every acquire on such a key, so the worker never leads there. From 0.47.0 it raises `SettingsValidationError`. ([#1455](https://github.com/grelinfo/grelmicro/issues/1455))
+
 ## 0.45.3 - 2026-12-07
 
 ### Added

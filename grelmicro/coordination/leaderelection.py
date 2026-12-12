@@ -1,6 +1,7 @@
 """Leader Election."""
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from logging import getLogger
@@ -44,6 +45,30 @@ from grelmicro.errors import OutOfContextError, WouldBlockError
 from grelmicro.metrics import _emit
 
 logger = getLogger("grelmicro.leader_election")
+
+_METADATA_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
+"""A metadata key: the name segment of a Kubernetes annotation key.
+
+1 to 63 ASCII characters, letters, digits, `-`, `_` and `.`, starting and
+ending with a letter or a digit. The Kubernetes backend stores each key as the
+`grelmicro.io/<key>` annotation of its Lease.
+"""
+
+
+def _warn_invalid_metadata_keys(metadata: Mapping[str, str] | None) -> None:
+    """Warn once for the keys of `metadata` outside `_METADATA_KEY`.
+
+    The warning names every such key and reports the first line outside
+    grelmicro. Valid keys warn nothing.
+    """
+    invalid = [
+        key for key in metadata or {} if not _METADATA_KEY.fullmatch(str(key))
+    ]
+    if not invalid:
+        return
+    from grelmicro._deprecation import invalid_metadata_keys  # noqa: PLC0415
+
+    invalid_metadata_keys(invalid).warn(outside=True)
 
 
 _NO_BACKEND: Final = (
@@ -315,9 +340,14 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             Mapping[str, str] | None,
             Doc(
                 """
-                Free-form key/value pairs stored on the lease while this worker
-                leads, for observability (pod name, version, region). Other
-                workers read them via `LeaderElection.record`.
+                Key/value pairs stored on the lease while this worker leads,
+                for observability (pod name, version, region). Other workers
+                read them via `LeaderElection.record`.
+
+                Each key takes 1 to 63 characters: letters, digits, `-`, `_`
+                and `.`, starting and ending with a letter or a digit. Any
+                other key warns with `Grelmicro047Warning` when the election
+                is built, and raises `SettingsValidationError` from 0.47.0.
                 """,
             ),
         ] = None,
@@ -387,8 +417,13 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             Mapping[str, str] | None,
             Doc(
                 """
-                Free-form key/value pairs stored on the lease while this worker
-                leads, for observability.
+                Key/value pairs stored on the lease while this worker leads,
+                for observability.
+
+                Each key takes 1 to 63 characters: letters, digits, `-`, `_`
+                and `.`, starting and ending with a letter or a digit. Any
+                other key warns with `Grelmicro047Warning` when the election
+                is built, and raises `SettingsValidationError` from 0.47.0.
                 """,
             ),
         ] = None,
@@ -407,6 +442,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
     ) -> None:
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
+        _warn_invalid_metadata_keys(metadata)
         self._name = name
         self._config = config
         self._metadata: dict[str, str] = dict(metadata or {})
