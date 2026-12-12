@@ -30,8 +30,12 @@ import asyncpg
 import httpx
 import pytest
 
-from grelmicro.http._idempotency_transaction import decode_record
-from tests.http_transaction.apps import FRAMEWORKS
+from grelmicro.http._idempotency_transaction import (
+    decode_record,
+    encode_record,
+)
+from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
+from tests.http_transaction.apps import FRAMEWORKS, SCHEMA
 from tests.http_transaction.test_servers import HOST, Server
 
 if TYPE_CHECKING:
@@ -265,6 +269,11 @@ class Committed:
 async def _committed(
     dsn: str, run: str, keys: set[str]
 ) -> tuple[dict[str, Committed], int]:
+    """Return what Postgres committed for `keys`, and the advisory locks held.
+
+    Everything is read in one snapshot, taken when the locks are counted, so
+    a request still running on a server is seen whole or not at all.
+    """
     prints = {
         fingerprint_of(key, amount): (key, amount)
         for key in keys
@@ -273,37 +282,40 @@ async def _committed(
     found = {key: Committed([], []) for key in keys}
     conn = await asyncpg.connect(dsn)
     try:
-        for row in await conn.fetch(
-            f"SELECT fingerprint, response, pending FROM {TABLE} "  # noqa: S608
-            "WHERE fingerprint = ANY($1::text[])",
-            list(prints),
-        ):
-            key, amount = prints[row["fingerprint"]]
-            status, headers, body = decode_record(row["response"] or b"\x01")
-            kept = [
-                (n.decode("latin-1").lower(), v.decode("latin-1"))
-                for n, v in headers
-            ]
-            found[key].records.append(
-                Record(
-                    row["fingerprint"],
-                    amount,
-                    status,
-                    _kept(kept),
-                    body,
-                    row["pending"],
-                )
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            locks = await conn.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
             )
-        for row in await conn.fetch(
-            "SELECT id, ref, amount FROM orders WHERE ref LIKE $1",
-            f"{run}-%",
-        ):
-            found[row["ref"]].orders.append((row["id"], row["amount"]))
-        locks = await conn.fetchval(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"
-        )
+            records = await conn.fetch(
+                f"SELECT fingerprint, response, pending FROM {TABLE} "  # noqa: S608
+                "WHERE fingerprint = ANY($1::text[])",
+                list(prints),
+            )
+            orders = await conn.fetch(
+                "SELECT id, ref, amount FROM orders WHERE ref LIKE $1",
+                f"{run}-%",
+            )
     finally:
         await conn.close()
+    for row in records:
+        key, amount = prints[row["fingerprint"]]
+        status, headers, body = decode_record(row["response"] or b"\x01")
+        kept = [
+            (n.decode("latin-1").lower(), v.decode("latin-1"))
+            for n, v in headers
+        ]
+        found[key].records.append(
+            Record(
+                row["fingerprint"],
+                amount,
+                status,
+                _kept(kept),
+                body,
+                row["pending"],
+            )
+        )
+    for row in orders:
+        found[row["ref"]].orders.append((row["id"], row["amount"]))
     return found, locks
 
 
@@ -595,3 +607,97 @@ def test_checker_catches_a_broken_invariant(
 ) -> None:
     """Each broken invariant is reported."""
     assert any(broken in violation for violation in check(history, committed))
+
+
+async def _create_tables(dsn: str) -> None:
+    """Create the orders and idempotency tables the checker reads."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(SCHEMA)
+        await conn.execute(PostgresIdempotencyAdapter.create_table_sql(TABLE))
+    finally:
+        await conn.close()
+
+
+async def _commit_order(dsn: str, key: str, *, record: bool) -> int:
+    """Commit an order for `key`, and its record when `record` is set."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(PostgresIdempotencyAdapter.create_table_sql(TABLE))
+        async with conn.transaction():
+            order = await conn.fetchval(
+                "INSERT INTO orders (ref, amount) VALUES ($1, 0) RETURNING id",
+                key,
+            )
+            if record:
+                await conn.execute(
+                    f"INSERT INTO {TABLE} "  # noqa: S608
+                    "(name, key, fingerprint, response, expires_at, pending) "
+                    "VALUES ('http', $1, $2, $3, now() + interval '1 day', "
+                    "NULL)",
+                    key,
+                    fingerprint_of(key, 0),
+                    encode_record(
+                        201, [(b"content-type", b"application/json")], b"{}"
+                    ),
+                )
+    finally:
+        await conn.close()
+    return order
+
+
+class _CommitMidRead:
+    """An asyncpg connection that lets a request commit after its first fetch."""
+
+    def __init__(self, conn: asyncpg.Connection, commit: Any) -> None:  # noqa: ANN401
+        """Wrap `conn`, running `commit` once, right after its first fetch."""
+        self._conn = conn
+        self._commit = commit
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        """Pass everything else to the connection."""
+        return getattr(self._conn, name)
+
+    async def fetch(self, *args: Any) -> Any:  # noqa: ANN401
+        """Fetch, then let the request commit once."""
+        rows = await self._conn.fetch(*args)
+        commit, self._commit = self._commit, None
+        if commit is not None:
+            await commit()
+        return rows
+
+
+@pytest.mark.integration
+async def test_checker_reads_a_commit_whole_or_not_at_all(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that commits while the checker reads breaks no invariant."""
+    run = uuid.uuid4().hex[:12]
+    key = f"{run}-0-0"
+    await _create_tables(dsn)
+    connect = asyncpg.connect
+
+    async def connecting(dsn: str) -> _CommitMidRead:
+        return _CommitMidRead(
+            await connect(dsn),
+            lambda: _commit_order(dsn, key, record=True),
+        )
+
+    monkeypatch.setattr(asyncpg, "connect", connecting)
+    committed, _ = await _committed(dsn, run, {key})
+    assert check([], committed) == []
+
+
+@pytest.mark.integration
+async def test_checker_reads_an_order_committed_without_its_record(
+    dsn: str,
+) -> None:
+    """An order committed without its record is reported."""
+    run = uuid.uuid4().hex[:12]
+    key = f"{run}-0-0"
+    await _create_tables(dsn)
+    order = await _commit_order(dsn, key, record=False)
+    committed, _ = await _committed(dsn, run, {key})
+    assert check([], committed) == [
+        f"{key}: orders [({order}, 0)] with no record"
+    ]
