@@ -29,6 +29,7 @@ from grelmicro.errors import (
     GrelmicroConfigWarning,
     GrelmicroFutureWarning,
     SettingsValidationError,
+    SplitTablesWarning,
 )
 from grelmicro.providers.postgres import PostgresConfig, PostgresProvider
 from grelmicro.providers.sqlite import SQLiteConfig, SQLiteProvider
@@ -244,7 +245,8 @@ def _both_message(adapter: type, old: str, new: str) -> str:
         f"`{old}` still exists. A replica that uses `{old}` does not share "
         f"its state with this one. Give every replica the same "
         "`table_names=` on its provider, then drop the table none of them "
-        "uses."
+        "uses. [split-tables] "
+        "https://grelmicro.grel.info/diagnostics/#split-tables"
     )
 
 
@@ -269,7 +271,8 @@ async def test_sqlite_opening_the_default_beside_the_old_table_warns(
     assert [str(warning.message) for warning in caught] == [
         _both_message(adapter, old, new)
     ]
-    assert caught[0].category is GrelmicroConfigWarning
+    assert caught[0].category is SplitTablesWarning
+    assert issubclass(SplitTablesWarning, GrelmicroConfigWarning)
     assert caught[0].filename == __file__
     assert backend._table_name == new
 
@@ -625,8 +628,10 @@ async def test_postgres_opening_the_default_beside_the_old_table_names_both(
 ) -> None:
     """A store left on 0.45 tables beside the new one says so, with schemas."""
     # Arrange
-    await _reset(postgres_url, "unused", old, new)
+    await _reset(postgres_url, new, old)
     async with PostgresProvider(postgres_url) as provider:
+        async with adapter(provider=provider, table_name=new):
+            pass
         backend = adapter(provider=provider)
 
         # Act

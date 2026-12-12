@@ -57,7 +57,7 @@ already have the prefix and keep their names.
 
 Left unset, a store that finds only its old table refuses to open with
 `SettingsValidationError`. A store that finds both tables uses the new one
-and warns with `GrelmicroConfigWarning`, naming the old one. A
+and warns with `SplitTablesWarning`, naming the old one. A
 `table_name=` passed to a store wins. It is never read from the
 environment, so set it in code or in `PostgresConfig`. See [the 0.46
 migration notes](../migration.md#0-46-table-prefix).

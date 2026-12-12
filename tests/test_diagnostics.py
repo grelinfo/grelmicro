@@ -18,6 +18,7 @@ from grelmicro.errors import (
     LeaderNotRunningWarning,
     RoutesNotDeclaredWarning,
     SentinelPasswordWarning,
+    SplitTablesWarning,
     UngatedCronWarning,
     UnknownEnvironmentWarning,
 )
@@ -31,6 +32,7 @@ _CATEGORIES: list[type[GrelmicroConfigWarning]] = [
     LeaderNotRunningWarning,
     RoutesNotDeclaredWarning,
     UngatedCronWarning,
+    SplitTablesWarning,
 ]
 
 _DOCS = Path(__file__).parent.parent / "docs" / "diagnostics.md"

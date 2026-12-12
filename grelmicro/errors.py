@@ -145,6 +145,16 @@ class UngatedCronWarning(GrelmicroConfigWarning):
     code: ClassVar[str] = "ungated-cron"
 
 
+class SplitTablesWarning(GrelmicroConfigWarning):
+    """A store left at its default table opens beside its table from before 0.46.0.
+
+    The store uses its new table, such as `grelmicro_locks`. A replica that
+    still uses the old one, such as `locks`, does not share its state.
+    """
+
+    code: ClassVar[str] = "split-tables"
+
+
 class GrelmicroFutureWarning(FutureWarning):
     """Warned when a default or a name changes in a coming minor release.
 

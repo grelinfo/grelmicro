@@ -307,6 +307,17 @@ def test_a_template_naming_an_unknown_parameter_is_refused() -> None:
             return user_id
 
 
+def test_an_unknown_conversion_in_a_key_template_is_refused() -> None:
+    """`{user_id!z}` fails on every call, so decorating it raises."""
+    limiter = RateLimiter.token_bucket("api", capacity=1, refill_rate=1)
+
+    with pytest.raises(ValueError, match=r"converts user_id with !z"):
+
+        @limiter(key_template="user:{user_id!z}")
+        async def work(user_id: int) -> int:
+            return user_id
+
+
 def test_a_sync_function_is_refused() -> None:
     """Consuming tokens needs the event loop."""
     limiter = RateLimiter.token_bucket("api", capacity=1, refill_rate=1)

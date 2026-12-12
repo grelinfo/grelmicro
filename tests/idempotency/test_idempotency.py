@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import timedelta
 from time import monotonic_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -95,6 +95,62 @@ class TestDecoratingWithTheInstance:
 
         with pytest.raises(TypeError, match="takes a key"):
             idem(len)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    @pytest.mark.parametrize("wrap", [classmethod, property])
+    def test_a_method_descriptor_is_refused(
+        self, cache: TTLCache, wrap: type[Any]
+    ) -> None:
+        """`@idem` above `@classmethod` or `@property` is refused, naming the method."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError) as caught:
+
+            class Service:
+                @idem
+                @wrap
+                async def charge(self) -> None:
+                    pass
+
+        message = str(caught.value)
+        assert "Idempotency('charge') takes a key" in message
+        assert "Service.charge" in message
+
+    @pytest.mark.parametrize("wrap", [classmethod, property])
+    def test_idempotent_refuses_a_method_descriptor(
+        self, cache: TTLCache, wrap: type[Any]
+    ) -> None:
+        """`@idempotent` above `@classmethod` or `@property` is refused, naming the fix."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError) as caught:
+
+            class Service:
+                @idempotent(idem, key=lambda *_args: "k")
+                @wrap
+                async def charge(self) -> None:
+                    pass
+
+        message = str(caught.value)
+        assert f"@idempotent does not wrap the {wrap.__name__}" in message
+        assert "Service.charge" in message
+        assert f"Put `@{wrap.__name__}` above `@idempotent`" in message
+
+    async def test_idempotent_below_classmethod_still_works(
+        self, cache: TTLCache
+    ) -> None:
+        """The documented order, `@classmethod` above `@idempotent`, runs once per key."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+        calls: list[int] = []
+
+        class Service:
+            @classmethod
+            @idempotent(idem, key=lambda _cls, amount: str(amount))
+            async def charge(cls, amount: int) -> int:
+                calls.append(amount)
+                return amount
+
+        assert await Service.charge(5) == await Service.charge(5) == 5  # noqa: PLR2004
+        assert calls == [5]
 
     async def test_the_block_form_with_a_key_is_unchanged(
         self, cache: TTLCache

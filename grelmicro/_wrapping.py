@@ -28,6 +28,7 @@ from grelmicro._markers import registration_of
 
 __all__ = [
     "is_generator",
+    "method_descriptor",
     "named",
     "refuse_generator",
     "refuse_registered",
@@ -36,6 +37,23 @@ __all__ = [
 
 _GENERATOR_FLAGS = CO_ASYNC_GENERATOR | CO_GENERATOR
 """Code flags of a function whose body runs while it is iterated."""
+
+
+_METHOD_DESCRIPTORS = (classmethod, staticmethod, property)
+"""The class-body wrappers a decorator can be handed in place of a function."""
+
+
+def method_descriptor(value: object) -> tuple[str, object] | None:
+    """Return the kind and the function of a method descriptor, or None.
+
+    A `classmethod`, `staticmethod` or `property` object is a decorator
+    applied below another one in a class body. The kind is its type name,
+    such as `classmethod`, and the function is the one it wraps.
+    """
+    if not isinstance(value, _METHOD_DESCRIPTORS):
+        return None
+    function = value.fget if isinstance(value, property) else value.__func__
+    return type(value).__name__, function
 
 
 def named(function: object) -> str:

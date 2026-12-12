@@ -6,8 +6,9 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from grelmicro._config import any_case
+from grelmicro._diagnostics import SPLIT_TABLES, diagnostic
 from grelmicro._unset import CallSite, DefaultTableName
-from grelmicro.errors import GrelmicroConfigWarning, SettingsValidationError
+from grelmicro.errors import SettingsValidationError, SplitTablesWarning
 from grelmicro.types import TableNames
 
 type _TableNamesField = Annotated[TableNames | None, any_case(TableNames)]
@@ -104,12 +105,15 @@ def check_default_table(
             adapter=adapter, old=old, new=str(table_name)
         )
         raise SettingsValidationError(msg)
-    warnings.warn_explicit(
+    message = (
         f"`{adapter}` opens `{new}`, its default from 0.46.0, while `{old}` "
         f"still exists. A replica that uses `{old}` does not share its state "
         "with this one. Give every replica the same `table_names=` on its "
-        "provider, then drop the table none of them uses.",
-        GrelmicroConfigWarning,
+        "provider, then drop the table none of them uses."
+    )
+    warnings.warn_explicit(
+        diagnostic(SPLIT_TABLES, message),
+        SplitTablesWarning,
         at.filename,
         at.lineno,
         module=at.module,

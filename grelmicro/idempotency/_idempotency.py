@@ -29,7 +29,7 @@ from grelmicro._environment import (
     record,
     required_scope,
 )
-from grelmicro._wrapping import named
+from grelmicro._wrapping import method_descriptor, named
 from grelmicro.cache._stampede import (
     IN_PROCESS_LOCK,
     AsyncStampedeGuard,
@@ -969,15 +969,18 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         `replayed`, `result()`, and `store(...)`.
 
         Raises:
-            TypeError: If `key` is a function, as when the instance
+            TypeError: If `key` is a function, or a `classmethod`,
+                `staticmethod` or `property` object, as when the instance
                 decorates one. `@idempotent(idem, key=...)` does that.
             IdempotencyStateError: If this `Idempotency` has a `backend=`.
                 Use `within` instead.
         """
-        if callable(key):
+        descriptor = method_descriptor(key)
+        if callable(key) or descriptor is not None:
+            function = key if descriptor is None else descriptor[1]
             msg = (
                 f"Idempotency({self._name!r}) takes a key, got the function "
-                f"{named(key)}. To make a function idempotent, decorate it "
+                f"{named(function)}. To make a function idempotent, decorate it "
                 "with `@idempotent(idem, key=...)`, where `key` derives the "
                 "idempotency key from the call's arguments."
             )

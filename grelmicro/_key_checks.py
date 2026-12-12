@@ -46,8 +46,15 @@ def check_key_choice(key: object, key_template: str | None) -> None:
         raise TypeError(msg)
 
 
+_CONVERSIONS = frozenset({"r", "s", "a"})
+"""The conversions `str.format` takes, as in `{user_id!r}`."""
+
+
 def template_fields(template: str, what: str) -> list[str]:
     """Return the parameter names a key template reads.
+
+    A format spec can hold fields of its own, as in `{user_id:{width}}`,
+    and those are read too.
 
     Args:
         template: The template, as in `"user:{user_id}"`.
@@ -55,26 +62,37 @@ def template_fields(template: str, what: str) -> list[str]:
             `"Rate limiter key template"`.
 
     Raises:
-        ValueError: If the template cannot be read, or reads a
-            positional field, which names no parameter.
+        ValueError: If the template cannot be read, reads a positional
+            field, which names no parameter, or converts a field with
+            anything but `!r`, `!s` or `!a`. The message quotes the whole
+            template.
     """
-    try:
-        parsed = list(Formatter().parse(template))
-    except ValueError as error:
-        msg = f"{what} {template!r} cannot be read: {error}."
-        raise ValueError(msg) from None
-    fields = []
-    for _, field, spec, _ in parsed:
-        if field is not None:
-            fields.append(field.split(".")[0].split("[")[0])
-        if spec:
-            fields.extend(template_fields(spec, what))
-    if any(name == "" or name.isdigit() for name in fields):
-        msg = (
-            f"{what} {template!r} reads a positional field. Name the "
-            'parameter instead, as in "user:{user_id}".'
-        )
-        raise ValueError(msg)
+    fields: list[str] = []
+    pending = [template]
+    while pending:
+        try:
+            parsed = list(Formatter().parse(pending.pop()))
+        except ValueError as error:
+            msg = f"{what} {template!r} cannot be read: {error}."
+            raise ValueError(msg) from None
+        for _, field, spec, conversion in parsed:
+            if field is not None:
+                name = field.split(".")[0].split("[")[0]
+                if name == "" or name.isdigit():
+                    msg = (
+                        f"{what} {template!r} reads a positional field. Name "
+                        'the parameter instead, as in "user:{user_id}".'
+                    )
+                    raise ValueError(msg)
+                if conversion is not None and conversion not in _CONVERSIONS:
+                    msg = (
+                        f"{what} {template!r} converts {name} with "
+                        f"!{conversion}. Use !r, !s or !a."
+                    )
+                    raise ValueError(msg)
+                fields.append(name)
+            if spec:
+                pending.append(spec)
     return fields
 
 

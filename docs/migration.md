@@ -138,7 +138,7 @@ raises](#0-42-raising).
 | `SettingsValidationError: ... requires='...'` names no scope | 0.46 | [Name a scope](#0-46-unknown-requires) |
 | `SettingsValidationError: ... is longer than the ... characters it takes` from a Postgres adapter | 0.46 | [Pass a shorter name](#0-46-long-table-name) |
 | `SettingsValidationError: ... defaults to grelmicro_locks from 0.46.0, but only locks exists`, or the same for `schedules` or `rwlocks` | 0.46 | [Pick the table names](#0-46-table-prefix) |
-| `GrelmicroConfigWarning: ... opens grelmicro_locks, its default from 0.46.0, while locks still exists` | 0.46 | [Pick the table names](#0-46-table-prefix) |
+| `SplitTablesWarning: ... opens grelmicro_locks, its default from 0.46.0, while locks still exists` | 0.46 | [Pick the table names](#0-46-table-prefix) |
 | An outbox handler for a parent model no longer receives the messages of a subclass, or of `Event[int]` | 0.46 | [Set the topic on the model](#0-46-outbox-subclass-topic) |
 | `422` or `413` from an idempotent route that used to replay or run | 0.46 | [Choose the body check](#0-46-fingerprint-body) |
 | A request retried across replicas on 0.45.3 and 0.46 ran twice | 0.46 | [Upgrade from 0.45.4 or later](#0-46-idempotency-records) |
@@ -148,7 +148,7 @@ raises](#0-42-raising).
 
 ### Changes that do not raise {#0-46-silent}
 
-- The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `GrelmicroConfigWarning`. [Pick the table names](#0-46-table-prefix).
+- The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `SplitTablesWarning`. [Pick the table names](#0-46-table-prefix).
 - An outbox payload model with no `__outbox_topic__` of its own takes its class name, not the topic of a parent. A parametrized generic model such as `Event[int]` takes `Event`. Its messages go to a new topic, and wait for a handler there. [Set the topic on the model](#0-46-outbox-subclass-topic).
 - `IdempotentRequests` and `IdempotencyMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
 - `Idempotency` stores one record per call. A replica still on 0.45.3 or earlier no longer replays what this version stored. [Upgrade from 0.45.4 or later](#0-46-idempotency-records).
@@ -165,6 +165,8 @@ raises](#0-42-raising).
 - A `requires=` value that names no scope, such as `requires="clustr"` or `requires=""`, raises `SettingsValidationError`. [Name a scope](#0-46-unknown-requires).
 - A Postgres table name too long for the names an adapter builds from it raises `SettingsValidationError`. [Pass a shorter name](#0-46-long-table-name).
 - A lock, schedule or read-write lock store left at its default table name refuses to open with `SettingsValidationError` when its database holds only the old table, such as `locks`. [Pick the table names](#0-46-table-prefix).
+- `@idempotent` or `@idem` on a `classmethod`, `staticmethod` or `property` object raises `TypeError` when decorating. Every call already failed. Put `@classmethod` above `@idempotent`.
+- A `@cached` or `RateLimiter` template that converts a field with anything but `!r`, `!s` or `!a`, such as `{user_id!z}`, raises `ValueError` when decorating. Every call already failed.
 
 ### A `requires=` that names no scope raises {#0-46-unknown-requires}
 
@@ -221,7 +223,7 @@ A store left at its default checks the database when it opens:
   `SettingsValidationError`. The message says to set `table_names="legacy"`
   or to rename the table.
 - Both tables exist: it uses the new one and warns with
-  `GrelmicroConfigWarning`, naming the old one.
+  `SplitTablesWarning`, naming the old one.
 - Only the new table exists, or neither does: it uses the new one.
 
 A provider with `table_names=` already set changes nothing. `"legacy"`

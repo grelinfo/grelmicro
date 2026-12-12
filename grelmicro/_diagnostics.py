@@ -78,6 +78,9 @@ LEADER_NOT_RUNNING: Final = "leader-not-running"
 UNGATED_CRON: Final = "ungated-cron"
 """A cron task with no `gate=` runs on every worker beside a schedule backend."""
 
+SPLIT_TABLES: Final = "split-tables"
+"""A store left at its default table opens beside its table from before 0.46.0."""
+
 GATE_BACKEND: Final = "gate-backend"
 """A gated task resolves no backend to claim through, so it runs nothing."""
 

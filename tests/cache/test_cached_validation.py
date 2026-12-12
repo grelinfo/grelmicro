@@ -130,6 +130,46 @@ def test_a_positional_template_field_is_refused(
 
 
 @pytest.mark.parametrize("where", ["key_template", "tags"])
+def test_an_unknown_conversion_is_refused(where: str) -> None:
+    """`{user_id!z}` fails on every call, so decorating it raises."""
+    template = "user:{user_id!z}"
+    key_template = template if where == "key_template" else None
+    tags = [template] if where == "tags" else ()
+
+    with pytest.raises(ValueError, match="converts") as caught:
+
+        @cached(ttl=_TTL, key_template=key_template, tags=tags)
+        async def fn(user_id: int) -> int:
+            return user_id
+
+    message = str(caught.value)
+    assert "'user:{user_id!z}' converts user_id with !z" in message
+    assert "Use !r, !s or !a." in message
+
+
+@pytest.mark.parametrize("conversion", ["r", "s", "a"])
+def test_a_known_conversion_is_taken(conversion: str) -> None:
+    """`!r`, `!s` and `!a` render, so they pass."""
+
+    @cached(ttl=_TTL, key_template=f"user:{{user_id!{conversion}}}")
+    async def fn(user_id: int) -> int:
+        return user_id
+
+    assert fn is not None
+
+
+def test_a_nested_positional_field_quotes_the_whole_template() -> None:
+    """The message quotes the template written, not the spec it nests in."""
+    with pytest.raises(ValueError, match="positional field") as caught:
+
+        @cached(ttl=_TTL, key_template="u:{user_id:{0}}")
+        async def fn(user_id: int) -> int:
+            return user_id
+
+    assert "'u:{user_id:{0}}' reads a positional field" in str(caught.value)
+
+
+@pytest.mark.parametrize("where", ["key_template", "tags"])
 def test_a_template_naming_an_unknown_parameter_is_refused(where: str) -> None:
     """The template is checked against the function it decorates."""
     template = "user:{nope}"

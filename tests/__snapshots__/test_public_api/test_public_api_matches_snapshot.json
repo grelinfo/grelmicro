@@ -65,6 +65,7 @@
     "SettingsValidationError": {
       "()": "(error) -> None"
     },
+    "SplitTablesWarning": null,
     "UngatedCronWarning": null,
     "UnknownEnvironmentWarning": null,
     "Usable": null
