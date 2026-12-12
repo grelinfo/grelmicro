@@ -26,9 +26,11 @@ from grelmicro.http._ratelimit import (
     bucket_of,
     check_route_limiters,
     is_caller_key,
+    key_name,
     spend,
     state_on,
 )
+from grelmicro.http._requirement import AUTHENTICATION_KEY
 from grelmicro.resilience.errors import RateLimitExceededError
 from grelmicro.resilience.ratelimiter import RateLimiter
 from grelmicro.security.clientip import TrustedProxies
@@ -122,10 +124,20 @@ def RateLimited(  # noqa: N802
         raise TypeError(msg)
     check_route_limiters(limiters, cost=cost)
     reported: list[bool] = []
+    outside: list[bool] = [] if is_caller_key(key) else [True]
 
     async def metered(request: _Request, response: _Response) -> None:
         """Spend this call's tokens, and state what is left."""
         scope = request.scope
+        if not outside and AUTHENTICATION_KEY not in scope:
+            outside.append(True)
+            _logger.error(
+                "RateLimited() on %s meters with key=%s outside "
+                "AuthenticatedRequests, so it meters every call by its "
+                "address. Register AuthenticatedRequests.",
+                scope.get("path", "the route"),
+                key_name(key),
+            )
         bucket = bucket_of(scope, key=key, trusted=trusted)
         if bucket.key is None:
             if not reported and (key is None or is_caller_key(key)):

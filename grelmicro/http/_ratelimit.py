@@ -49,7 +49,7 @@ from grelmicro.http._openapi import (
     error_format,
     operations_of,
 )
-from grelmicro.http._requirement import TOKEN_SCOPE_KEY
+from grelmicro.http._requirement import AUTHENTICATION_KEY, TOKEN_SCOPE_KEY
 from grelmicro.resilience._protocol import RateLimitResult
 from grelmicro.resilience.errors import RateLimitExceededError
 from grelmicro.resilience.ratelimiter import _config_limit, _validate_cost
@@ -538,6 +538,8 @@ class RateLimitMiddleware:
         self._trusted = trusted
         self._key = key
         self._reported = False
+        self._caller_keyed = is_caller_key(key)
+        self._said_outside = False
         # A middleware built by hand owns its cell and never sees a new
         # snapshot, so the two doors read exactly the same way.
         self._live = (
@@ -694,6 +696,19 @@ class RateLimitMiddleware:
 
     def _key_of(self, scope: Scope) -> str | None:
         """Return the bucket this request is metered under."""
+        if (
+            self._caller_keyed
+            and not self._said_outside
+            and AUTHENTICATION_KEY not in scope
+        ):
+            self._said_outside = True
+            logger.error(
+                "RateLimitMiddleware meters with key=%s outside "
+                "AuthenticatedRequests, so it meters every request by its "
+                "address. Register RateLimitedRequests, or add it after "
+                "AuthenticatedRequestsMiddleware.",
+                key_name(self._key),
+            )
         bucket = bucket_of(scope, key=self._key, trusted=self._trusted)
         if bucket.key is None and (
             self._key is None or is_caller_key(self._key)
@@ -1055,6 +1070,11 @@ def is_caller_key(key: object) -> bool:
     return key is by_caller or isinstance(key, _CallerKey)
 
 
+def key_name(key: object) -> str:
+    """Return `key` the way an app writes it, for a message."""
+    return "by_caller" if key is by_caller else repr(key)
+
+
 def is_rate_limit(middleware: object) -> bool:
     """Return whether `middleware` is `RateLimitMiddleware` or a subclass of it."""
     return isinstance(middleware, type) and issubclass(
@@ -1075,9 +1095,8 @@ def refuse_unverified(
     """
     if not is_caller_key(key):
         return
-    name = "by_caller" if key is by_caller else repr(key)
     msg = (
-        f"{where} meters with key={name}, and no AuthenticatedRequests "
+        f"{where} meters with key={key_name(key)}, and no AuthenticatedRequests "
         f"verifies a caller before it runs, so every request would be "
         f"metered by its address. Register AuthenticatedRequests so it runs "
         f"first, or drop key= to meter by address with trusted= alone."

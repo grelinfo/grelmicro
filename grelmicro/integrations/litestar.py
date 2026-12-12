@@ -731,8 +731,11 @@ def _refuse_unverified_callers(
         (component for component in wrapping if authenticates(component)),
         None,
     )
-    front = authentication is not None and not _already_wired(
-        app, authentication.asgi_middleware()[0]
+    # Read off what the app declares, never off what install wrapped, so
+    # the app's startup reads the layout install read.
+    front = authentication is not None and not any(
+        declared is authentication.asgi_middleware()[0]
+        for declared, _ in _routed_middleware(app)
     )
     behind = authentication is not None and _declared_by_app(
         app, authentication

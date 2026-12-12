@@ -6,9 +6,11 @@ import hashlib
 import logging
 import sys
 import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any
 
+import anyio
 import httpx
 import pytest
 from fastapi import APIRouter, Depends, FastAPI
@@ -20,6 +22,7 @@ from litestar.middleware import DefineMiddleware
 from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
@@ -48,7 +51,7 @@ from tests._logs import records_of
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, MutableMapping
+    from collections.abc import AsyncGenerator, Callable, MutableMapping
 
     Scope = MutableMapping[str, Any]
 
@@ -135,12 +138,41 @@ def verified(user: object) -> Scope:
     }
 
 
-def async_client(app: Any) -> httpx.AsyncClient:  # noqa: ANN401
-    """Return a client that drives `app` from `ADDRESS`."""
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app, client=ADDRESS),
-        base_url="http://testserver",
-    )
+@asynccontextmanager
+async def async_client(app: Any) -> AsyncGenerator[httpx.AsyncClient]:  # noqa: ANN401
+    """Start `app` through its lifespan, and yield a client calling it from `ADDRESS`.
+
+    The app's startup runs first, as a server runs it, so a check it makes
+    there fails the test.
+    """
+    sending, receiving = anyio.create_memory_object_stream[dict[str, Any]](4)
+    started = anyio.Event()
+    stopped = anyio.Event()
+    failed: list[str] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "lifespan.startup.failed":
+            failed.append(message.get("message", ""))
+        if message["type"].startswith("lifespan.startup"):
+            started.set()
+        if message["type"].startswith("lifespan.shutdown"):
+            stopped.set()
+
+    async with anyio.create_task_group() as group:
+        scope = {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}
+        group.start_soon(app, scope, receiving.receive, send)
+        await sending.send({"type": "lifespan.startup"})
+        await started.wait()
+        assert not failed, failed
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=ADDRESS),
+                base_url="http://testserver",
+            ) as client:
+                yield client
+        finally:
+            await sending.send({"type": "lifespan.shutdown"})
+            await stopped.wait()
 
 
 # --- The bucket ---
@@ -556,7 +588,12 @@ async def test_a_request_with_no_address_either_is_said_once(
 
     # Assert
     assert statuses == [HTTP_200_OK] * (LIMIT + 1)
-    assert len(records_of(caplog, LOGGER)) == 1
+    said = [
+        record
+        for record in records_of(caplog, LOGGER)
+        if "found no caller" in record.getMessage()
+    ]
+    assert len(said) == 1
 
 
 def test_a_route_with_no_address_either_is_said_once(
@@ -578,7 +615,11 @@ def test_a_route_with_no_address_either_is_said_once(
 
     # Assert
     assert statuses == [HTTP_200_OK] * (LIMIT + 1)
-    said = records_of(caplog, "grelmicro.integrations.fastapi")
+    said = [
+        record
+        for record in records_of(caplog, "grelmicro.integrations.fastapi")
+        if "found no caller" in record.getMessage()
+    ]
     assert len(said) == 1
 
 
@@ -1656,6 +1697,396 @@ def test_mounts_and_plain_routes_carry_no_route_limit() -> None:
             Mount("/asgi", app=_asgi_app),
         ]
     )
+
+    # Act and Assert
+    _no_authentication(lambda _scope: "tenant").install(app)
+
+
+# --- Every working layout starts, and meters each caller ---
+
+
+def _layout_registered_litestar() -> Litestar:
+    """Return a Litestar app registering both components."""
+    return _litestar(_uses())
+
+
+def _layout_handler_litestar() -> Litestar:
+    """Return a Litestar app whose handler declares the limiter."""
+    app = Litestar([_litestar_orders(middleware=[_declared_limiter()])])
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+    return app
+
+
+def _layout_app_litestar() -> Litestar:
+    """Return a Litestar app declaring the limiter in its own middleware."""
+    app = Litestar([_litestar_orders()], middleware=[_declared_limiter()])
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+    return app
+
+
+def _layout_registered_starlette() -> Starlette:
+    """Return a Starlette app registering both components."""
+    return _starlette(_uses())
+
+
+def _layout_own_starlette() -> Starlette:
+    """Return a Starlette app adding authentication, then the limiter."""
+
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = Starlette(
+        routes=[Route("/orders", orders)],
+        middleware=[
+            Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
+            Middleware(
+                RateLimitMiddleware,
+                limiters=[limiter()],
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            ),
+        ],
+    )
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+    return app
+
+
+def _layout_registered_fastapi() -> FastAPI:
+    """Return a FastAPI app registering both components."""
+    return _fastapi(_uses())
+
+
+def _layout_route_fastapi() -> FastAPI:
+    """Return a FastAPI app whose included route meters each caller."""
+    router = APIRouter()
+
+    @router.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    async def orders() -> list[str]:
+        return []
+
+    app = FastAPI()
+    app.include_router(router)
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+    return app
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _layout_registered_litestar,
+        _layout_handler_litestar,
+        _layout_app_litestar,
+        _layout_registered_starlette,
+        _layout_own_starlette,
+        _layout_registered_fastapi,
+        _layout_route_fastapi,
+    ],
+    ids=[
+        "litestar registered",
+        "litestar handler middleware",
+        "litestar app middleware",
+        "starlette registered",
+        "starlette app middleware",
+        "fastapi registered",
+        "fastapi included route",
+    ],
+)
+@pytest.mark.filterwarnings(
+    "ignore::grelmicro.errors.MiddlewarePlacementWarning"
+)
+async def test_a_working_layout_starts_and_meters_each_caller(
+    build: Callable[[], Any],
+) -> None:
+    """Install accepts it, the app's startup accepts it, and each caller has a budget."""
+    # Arrange
+    app = build()
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+# --- What the install cannot see is said when it runs ---
+
+
+def test_a_mount_middleware_metering_by_caller_without_authentication_is_refused() -> (
+    None
+):
+    """Middleware a mount declares is read too."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])  # pragma: no cover
+
+    app = Starlette(
+        routes=[
+            Mount(
+                "/v1",
+                routes=[Route("/orders", orders)],
+                middleware=[
+                    Middleware(
+                        RateLimitMiddleware,
+                        limiters=[limiter()],
+                        key=by_caller,
+                        trusted=TrustedProxies(PROXIES),
+                    )
+                ],
+            )
+        ]
+    )
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"mounted at /v1 meters with"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+def test_an_app_mounted_behind_a_wrapper_is_read() -> None:
+    """A mounted app wrapped in a middleware is reached through it."""
+    # Arrange
+    mounted = FastAPI()
+
+    @mounted.get(
+        "/orders", dependencies=[RateLimited(limiter(), key=by_caller)]
+    )
+    async def orders() -> list[str]:
+        return []  # pragma: no cover
+
+    app = Starlette(routes=[Mount("/v1", app=GZipMiddleware(mounted))])
+
+    # Act and Assert
+    with pytest.raises(RuntimeError, match=r"RateLimited\(\) on /v1/orders"):
+        Grelmicro(uses=[ErrorResponses()]).install(app)
+
+
+async def test_a_mount_middleware_behind_authentication_meters_each_caller() -> (
+    None
+):
+    """A mount's own limiter runs once the registered authentication passed it on."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = Starlette(
+        routes=[
+            Mount(
+                "/v1",
+                routes=[Route("/orders", orders)],
+                middleware=[
+                    Middleware(
+                        RateLimitMiddleware,
+                        limiters=[limiter()],
+                        key=by_caller,
+                        trusted=TrustedProxies(PROXIES),
+                    )
+                ],
+            )
+        ]
+    )
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, "/v1/orders")
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+def _outside_said(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the records saying a limiter runs outside authentication."""
+    return [
+        record
+        for record in records_of(caplog, LOGGER)
+        if "outside AuthenticatedRequests" in record.getMessage()
+    ]
+
+
+async def test_a_limiter_wrapped_around_the_app_says_it_runs_outside(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Wrapped by hand around an installed app, it meters by address, said once."""
+    # Arrange
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    app = RateLimitMiddleware(
+        _starlette(_uses()),
+        limiters=[limiter()],
+        key=by_caller,
+        trusted=TrustedProxies(PROXIES),
+    )
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == BY_ADDRESS
+    said = _outside_said(caplog)
+    assert len(said) == 1
+    assert said[0].levelno == logging.ERROR
+    assert SUBJECT not in said[0].getMessage()
+
+
+class FixedKey(RateLimitMiddleware):
+    """A rate limit that sets its own key, which no install can read."""
+
+    def __init__(self, app: Any) -> None:  # noqa: ANN401
+        """Meter each caller of `app`."""
+        super().__init__(
+            app,
+            limiters=[FIXED_LIMITER],
+            key=by_caller,
+            trusted=TrustedProxies(PROXIES),
+        )
+
+
+FIXED_LIMITER = limiter()
+"""The limiter `FixedKey` spends."""
+
+
+async def test_a_subclass_setting_its_own_key_says_it_runs_outside(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Install cannot read its key, so the first request says it once."""
+    # Arrange
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = Starlette(
+        routes=[Route("/orders", orders)], middleware=[Middleware(FixedKey)]
+    )
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app)
+
+    # Assert
+    assert (alice, bob) == BY_ADDRESS
+    assert len(_outside_said(caplog)) == 1
+
+
+async def test_a_route_limit_outside_authentication_says_so_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A route limit on an app never installed says it once, and still meters."""
+    # Arrange
+    caplog.set_level(logging.WARNING)
+    app = FastAPI()
+
+    @app.get(
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(limit=10),
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            )
+        ],
+    )
+    async def orders() -> list[str]:
+        return []
+
+    # Act
+    async with async_client(app) as client:
+        statuses = [
+            (await client.get("/orders", headers=bearer(token()))).status_code
+            for _ in range(2)
+        ]
+
+    # Assert
+    assert statuses == [HTTP_200_OK, HTTP_200_OK]
+    said = [
+        record
+        for record in records_of(caplog, "grelmicro.integrations.fastapi")
+        if "outside AuthenticatedRequests" in record.getMessage()
+    ]
+    assert len(said) == 1
+
+
+@APPS
+async def test_a_limiter_behind_authentication_says_nothing(
+    build: Callable[[list[Any]], Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A request authentication handled, verified or not, is never reported."""
+    # Arrange
+    caplog.set_level(logging.WARNING)
+    app = build(_uses())
+
+    # Act
+    async with async_client(app) as client:
+        await client.get("/orders", headers=bearer(token()))
+        await client.get("/catalog")
+
+    # Assert
+    assert not [
+        record
+        for record in caplog.records
+        if "outside AuthenticatedRequests" in record.getMessage()
+    ]
+
+
+async def test_a_mount_authenticating_before_its_limiter_meters_each_caller() -> (
+    None
+):
+    """A mount whose own middleware authenticates first needs no registered one."""
+
+    # Arrange
+    async def orders(_request: Request) -> JSONResponse:
+        return JSONResponse([])
+
+    app = Starlette(
+        routes=[
+            Mount(
+                "/v1",
+                routes=[Route("/orders", orders)],
+                middleware=[
+                    Middleware(
+                        AuthenticatedRequestsMiddleware, verifier=verifier()
+                    ),
+                    Middleware(
+                        RateLimitMiddleware,
+                        limiters=[limiter()],
+                        key=by_caller,
+                        trusted=TrustedProxies(PROXIES),
+                    ),
+                ],
+            )
+        ]
+    )
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    # Act
+    alice, bob = await alice_then_bob(app, "/v1/orders")
+
+    # Assert
+    assert (alice, bob) == PER_CALLER
+
+
+class _Loop:
+    """A wrapper that names itself as the app it wraps."""
+
+    def __init__(self) -> None:
+        """Wrap itself."""
+        self.app = self
+
+    async def __call__(self, scope: Scope, receive: Any, send: Any) -> None:  # noqa: ANN401
+        """Answer nothing."""  # pragma: no cover
+
+
+def test_a_wrapper_wrapping_itself_is_read_a_bounded_number_of_times() -> None:
+    """Install stops looking through layers that never end."""
+    # Arrange
+    app = Starlette(routes=[Mount("/loop", app=_Loop())])
 
     # Act and Assert
     _no_authentication(lambda _scope: "tenant").install(app)

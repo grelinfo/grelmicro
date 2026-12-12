@@ -185,9 +185,11 @@ authentication, since it would meter every request by its address:
   `RateLimitedRequests` beside an `AuthenticatedRequestsMiddleware` the app
   declares with arguments of its own.
 
-A rate limit on a mounted app, on an included router and on each route is
-read too. A middleware you build and run without `micro.install(app)` is
-never read, so place it behind `AuthenticatedRequestsMiddleware` yourself.
+A rate limit on a mounted app, in a mount's middleware, on an included
+router and on each route is read too. Install cannot read a middleware you
+wrap around the app yourself, nor a subclass that sets its own key. The
+first request such a limiter meters outside `AuthenticatedRequests` logs an
+error naming it, and it keeps metering by address.
 
 ## Metering one route
 

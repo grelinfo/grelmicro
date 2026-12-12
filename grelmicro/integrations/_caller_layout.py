@@ -18,6 +18,7 @@ from starlette.routing import Host, Mount, Router
 from grelmicro._component import authenticates
 from grelmicro.http._ratelimit import (
     METERED_BY,
+    RateLimitMiddleware,
     is_rate_limit,
     refuse_unverified,
     registered_keys,
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 __all__ = ["refuse_unverified_callers"]
+
+_MAX_LAYERS = 64
+"""How many wrapping layers a mount is looked through."""
 
 _AUTHENTICATION_MODULE = "grelmicro.http._authentication"
 """The module of `AuthenticatedRequestsMiddleware`, loaded once one is built."""
@@ -129,15 +133,15 @@ class _Layout:
             under = (
                 f"{prefix}{route.path}" if isinstance(route, Mount) else prefix
             )
-            inner = route.app
+            where = (
+                f"The RateLimitMiddleware of the app mounted at {under or '/'}"
+            )
+            inner, verified = self.wrapped(
+                route, verified=verified, where=where
+            )
             if isinstance(inner, Starlette):
                 verified = self.middleware(
-                    inner.user_middleware,
-                    verified=verified,
-                    where=(
-                        f"The RateLimitMiddleware of the app mounted at "
-                        f"{under or '/'}"
-                    ),
+                    inner.user_middleware, verified=verified, where=where
                 )
                 inner = inner.router
             if isinstance(inner, Router):
@@ -149,6 +153,36 @@ class _Layout:
         self.dependencies_of(
             route, f"{prefix}{getattr(route, 'path', '')}", verified=verified
         )
+
+    def wrapped(
+        self,
+        mount: Mount | Host,
+        *,
+        verified: bool,
+        where: str,
+    ) -> tuple[Any, bool]:
+        """Read the middleware a mount wraps its app in, and return the app.
+
+        Each layer that keeps the app it wraps as `app` is looked through,
+        the mount's own `middleware=` and a wrapper such as
+        `GZipMiddleware(app)` alike. Returns the app reached, and whether a
+        caller is verified once the layers ran.
+        """
+        node: Any = mount.app
+        for _ in range(_MAX_LAYERS):
+            if isinstance(node, Starlette | Router):
+                break
+            if self.authenticating is not None and isinstance(
+                node, self.authenticating
+            ):
+                verified = True
+            elif isinstance(node, RateLimitMiddleware) and not verified:
+                refuse_unverified(where, node._key)  # noqa: SLF001
+            inner = getattr(node, "app", None)
+            if inner is None:
+                break
+            node = inner
+        return node, verified
 
     def included(
         self,
