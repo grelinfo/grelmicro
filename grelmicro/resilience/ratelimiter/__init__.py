@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import logging
 import math
 from dataclasses import dataclass
@@ -17,7 +16,6 @@ from typing import (
     assert_never,
     overload,
 )
-from weakref import WeakKeyDictionary
 
 from typing_extensions import Doc
 
@@ -32,11 +30,11 @@ from grelmicro._config import (
 from grelmicro._guards import is_instance
 from grelmicro._key_checks import (
     KeyFunction,
+    KeyRenderer,
+    KeyTemplate,
     check_key_choice,
-    check_template_fields,
-    template_fields,
 )
-from grelmicro._wrapping import named, refuse_generator, refuse_registered
+from grelmicro._wrapping import refuse_generator, refuse_registered
 from grelmicro.clock import monotonic as clock_monotonic
 from grelmicro.clock import sleep as clock_sleep
 from grelmicro.errors import _AmbientMissError
@@ -890,15 +888,11 @@ class RateLimiterBinding:
     """
 
     __slots__ = (
-        "_bound_resolvers",
         "_cost",
-        "_fields",
         "_key_function",
         "_key_template",
         "_limiter",
         "_max_wait",
-        "_reads_signature",
-        "_resolvers",
     )
 
     def __init__(
@@ -963,24 +957,14 @@ class RateLimiterBinding:
             )
             raise ValueError(msg)
         self._limiter = limiter
-        self._key_template = key_template
-        self._fields = (
-            template_fields(key_template, _TEMPLATE)
-            if key_template is not None and "{" in key_template
-            else ()
+        self._key_template = (
+            KeyTemplate(key_template, _TEMPLATE)
+            if key_template is not None
+            else None
         )
-        self._reads_signature = bool(self._fields)
         self._key_function = key
         self._cost = cost
         self._max_wait = max_wait
-        self._resolvers: WeakKeyDictionary[
-            Callable[..., Any],
-            Callable[[tuple[Any, ...], dict[str, Any]], str],
-        ] = WeakKeyDictionary()
-        self._bound_resolvers: WeakKeyDictionary[
-            Callable[..., Any],
-            Callable[[tuple[Any, ...], dict[str, Any]], str],
-        ] = WeakKeyDictionary()
 
     @property
     def limiter(self) -> RateLimiter:
@@ -993,7 +977,7 @@ class RateLimiterBinding:
         if self._key_template is not None:
             return (
                 f"<RateLimiterBinding {name!r} "
-                f"key_template={self._key_template!r}>"
+                f"key_template={self._key_template.template!r}>"
             )
         key = _DEFAULT_KEY
         if self._key_function is not None:
@@ -1004,41 +988,8 @@ class RateLimiterBinding:
             )
         return f"<RateLimiterBinding {name!r} key={key!r}>"
 
-    def _resolver(
-        self, fn: Callable[..., Any]
-    ) -> Callable[[tuple[Any, ...], dict[str, Any]], str]:
+    def _resolver(self, fn: Callable[..., Any]) -> KeyRenderer:
         """Return the key resolver for one decorated function.
-
-        Only a template resolver is worth keeping: it is the one that
-        reads a signature, and the one that closes over the signature
-        rather than over the callable, so it can be held without
-        keeping that callable alive. Two callables that compare equal
-        share one safely, because it renders from the arguments and
-        never calls them. A callable that cannot be a weak key is
-        resolved fresh.
-
-        Raises:
-            ValueError: If the template names a parameter `fn` has not.
-        """
-        if not self._reads_signature:
-            return self._build_resolver(fn)
-        bound = inspect.ismethod(fn)
-        cache = self._bound_resolvers if bound else self._resolvers
-        cache_key = getattr(fn, "__func__", fn) if bound else fn
-        try:
-            cached = cache.get(cache_key)
-        except TypeError:
-            return self._build_resolver(fn)
-        if cached is not None:
-            return cached
-        resolver = self._build_resolver(fn)
-        cache[cache_key] = resolver
-        return resolver
-
-    def _build_resolver(
-        self, fn: Callable[..., Any]
-    ) -> Callable[[tuple[Any, ...], dict[str, Any]], str]:
-        """Build the key resolver for one decorated function.
 
         Raises:
             ValueError: If the template names a parameter `fn` has not.
@@ -1046,29 +997,9 @@ class RateLimiterBinding:
         key_function = self._key_function
         if key_function is not None:
             return lambda args, kwargs: key_function(fn, args, kwargs)
-        template = self._key_template
-        if template is None:
+        if self._key_template is None:
             return lambda _args, _kwargs: _DEFAULT_KEY
-        if not self._fields:
-            constant = template.format_map({}) if "{" in template else template
-            return lambda _args, _kwargs: constant
-        signature = inspect.signature(fn)
-        check_template_fields(
-            template, self._fields, signature.parameters, fn, _TEMPLATE
-        )
-
-        name = named(fn)
-
-        def render(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
-            try:
-                bound = signature.bind(*args, **kwargs)
-            except TypeError as error:
-                msg = f"{name}() {error}"
-                raise TypeError(msg) from None
-            bound.apply_defaults()
-            return template.format_map(bound.arguments)
-
-        return render
+        return self._key_template.renderer(fn)
 
     def _admitter(
         self, fn: Callable[..., Any]

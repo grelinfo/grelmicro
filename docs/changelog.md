@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+* ✨ `@idempotent` and `Shield` take `key_template="charge:{idempotency_key}"`, the key template `@cached` and `@limiter` take, rendered from the call's arguments and checked when decorating. ([#1523](https://github.com/grelinfo/grelmicro/pull/1523))
+
 ### Changed
 * ♻️ `FileConfigAdapter` raises `PermissionError` for a directory it can list but not enter, as documented. Before, it read the directory as empty, so a config key could win over a secret it never read. ([#1519](https://github.com/grelinfo/grelmicro/pull/1519))
 
