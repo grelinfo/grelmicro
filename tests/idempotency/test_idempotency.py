@@ -87,7 +87,7 @@ class TestDecoratingWithTheInstance:
         message = str(caught.value)
         assert "Idempotency('charge') takes a key" in message
         assert "charge" in message
-        assert "@idempotent(idem, key=" in message
+        assert "@idempotent(idem, key_template=" in message
 
     def test_a_callable_object_is_refused(self, cache: TTLCache) -> None:
         """Any callable in place of the key reads as a decorated function."""
@@ -581,6 +581,176 @@ class TestDecorator:
         await charge(amount=100, idempotency_key="k1")
         with pytest.raises(IdempotencyConflictError):
             await charge(amount=200, idempotency_key="k1")
+
+
+class TestDecoratorKeyTemplate:
+    """Test `key_template=` on the @idempotent decorator."""
+
+    async def test_key_template_renders_the_key(self, cache: TTLCache) -> None:
+        """The template renders the key from the call's arguments."""
+        # Arrange
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+        calls = 0
+
+        @idempotent(idem, key_template="charge:{idempotency_key}")
+        async def charge(amount: int, *, idempotency_key: str) -> dict:  # noqa: ARG001
+            nonlocal calls
+            calls += 1
+            return {"amount": amount}
+
+        # Act
+        first = await charge(100, idempotency_key="k1")
+        second = await charge(100, idempotency_key="k1")
+        stored = await idem.run("charge:k1", lambda: {"amount": 0})
+
+        # Assert
+        assert first == second == stored == {"amount": 100}
+        assert calls == 1
+
+    async def test_key_template_tells_keys_apart(self, cache: TTLCache) -> None:
+        """Two calls whose rendered keys differ both run."""
+        # Arrange
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+        calls = 0
+
+        @idempotent(idem, key_template="{order_id}")
+        async def charge(order_id: str) -> str:
+            nonlocal calls
+            calls += 1
+            return order_id
+
+        # Act
+        results = [await charge("a"), await charge("b"), await charge("a")]
+
+        # Assert
+        assert results == ["a", "b", "a"]
+        assert calls == EXPECTED_CALLS_2
+
+    async def test_key_template_reads_a_default_argument(
+        self, cache: TTLCache
+    ) -> None:
+        """A parameter the call leaves out renders with its default."""
+        # Arrange
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        @idempotent(idem, key_template="{order_id}:{currency}")
+        async def charge(order_id: str, currency: str = "chf") -> str:
+            return f"{order_id}-{currency}"
+
+        # Act
+        await charge("a")
+        stored = await idem.run("a:chf", lambda: "other")
+
+        # Assert
+        assert stored == "a-chf"
+
+    async def test_a_literal_key_template_is_the_key(
+        self, cache: TTLCache
+    ) -> None:
+        """A template with no placeholder keys every call the same."""
+        # Arrange
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+        calls = 0
+
+        @idempotent(idem, key_template="daily-report}")
+        async def report(day: str) -> str:
+            nonlocal calls
+            calls += 1
+            return day
+
+        # Act
+        results = [await report("mon"), await report("tue")]
+
+        # Assert
+        assert results == ["mon", "mon"]
+        assert calls == 1
+
+    async def test_key_template_keeps_the_fingerprint(
+        self, cache: TTLCache
+    ) -> None:
+        """A fingerprint still receives the call's own arguments."""
+        # Arrange
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        @idempotent(
+            idem,
+            key_template="{idempotency_key}",
+            fingerprint=lambda **kw: str(kw["amount"]),
+        )
+        async def charge(*, amount: int, idempotency_key: str) -> dict:  # noqa: ARG001
+            return {"amount": amount}
+
+        # Act
+        await charge(amount=100, idempotency_key="k1")
+
+        # Assert
+        with pytest.raises(IdempotencyConflictError):
+            await charge(amount=200, idempotency_key="k1")
+
+    def test_key_and_key_template_together_are_refused(
+        self, cache: TTLCache
+    ) -> None:
+        """Passing both is refused, as on `@cached`."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError, match="not both"):
+            idempotent(
+                idem,
+                key=lambda **kw: kw["idempotency_key"],
+                key_template="{idempotency_key}",
+            )
+
+    def test_a_key_string_is_refused_with_a_template_hint(
+        self, cache: TTLCache
+    ) -> None:
+        """A string `key=` points at `key_template=`."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError, match="use key_template="):
+            idempotent(idem, key="{idempotency_key}")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    def test_no_key_is_refused(self, cache: TTLCache) -> None:
+        """A call with no key at all names both ways to pass one."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(TypeError, match=r"key= or key_template="):
+            idempotent(idem)
+
+    @pytest.mark.parametrize("template", ["{}", "{0}"], ids=["auto", "index"])
+    def test_a_positional_template_field_is_refused(
+        self, cache: TTLCache, template: str
+    ) -> None:
+        """A positional field names no parameter, so every call would fail."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(ValueError, match="positional field"):
+            idempotent(idem, key_template=template)
+
+    def test_a_template_that_cannot_be_read_is_refused(
+        self, cache: TTLCache
+    ) -> None:
+        """An unclosed brace fails every render, so it is refused early."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+
+        with pytest.raises(ValueError, match="cannot be read"):
+            idempotent(idem, key_template="{idempotency_key")
+
+    def test_a_template_naming_an_unknown_parameter_is_refused(
+        self, cache: TTLCache
+    ) -> None:
+        """The template is checked against the function it decorates."""
+        idem = Idempotency("charge", ttl=3600, cache=cache)
+        decorate = idempotent(idem, key_template="{nope}")
+
+        async def charge(idempotency_key: str) -> str:
+            return idempotency_key
+
+        with pytest.raises(
+            ValueError,
+            match=r"@idempotent key template '\{nope\}' names nope, "
+            r"which .*charge does not take",
+        ):
+            decorate(charge)
 
 
 # ---------------------------------------------------------------------------

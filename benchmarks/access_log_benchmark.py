@@ -74,12 +74,17 @@ async def _measure(
     handler: Callable[..., Awaitable[None]],
     scope: Scope,
 ) -> float:
-    """Return nanoseconds per request, after a warmup."""
+    """Return nanoseconds per request, after a warmup.
+
+    Each request gets its own copy of `scope`, as each request does from a
+    server. The middleware marks a scope it has recorded, so a reused one
+    would pass straight through after the first request.
+    """
     for _ in range(WARMUP):
-        await handler(scope, _receive, _send)
+        await handler(dict(scope), _receive, _send)
     started = time.perf_counter()
     for _ in range(ROUNDS):
-        await handler(scope, _receive, _send)
+        await handler(dict(scope), _receive, _send)
     per_request = (time.perf_counter() - started) / ROUNDS * 1e9
     print(f"{label:<44} {per_request:8.0f} ns/request")  # noqa: T201
     return per_request

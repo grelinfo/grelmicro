@@ -35,6 +35,25 @@ under **Breaking** in the [changelog](changelog.md), with what to change in the
 A fix that would break code that works waits for the next minor. A removed or
 renamed name fails at import, so you see it right away.
 
+## Fixes land on the newest release
+
+Every release is cut from `main`. There are no maintenance branches. So a fix,
+a security fix included, ships in the next release and nowhere else. An older
+minor gets no new patch.
+
+If your pin takes the newest minor, the next patch brings the fix. Upgrade as
+usual.
+
+If you pin an older minor, you get a security fix only by moving to the minor
+that has it, and taking the breaks on the way:
+
+1. Read the advisory on the [security advisories](https://github.com/grelinfo/grelmicro/security/advisories)
+   page. It names the affected versions and the first version with the fix.
+2. Read the **Security** section of that release in the
+   [changelog](changelog.md). It lists the security fixes the release brings.
+3. Follow the section of the [migration guide](migration.md) for each minor
+   between yours and that one, run your tests, and move the pin.
+
 ## Changed defaults warn first
 
 A change you could miss, such as a new default or a value that now reads
@@ -77,4 +96,5 @@ The [capability matrix](capabilities.md) gives each feature a level. A level rep
 From `1.0`, nothing breaks before `2.0`, except a feature marked
 [🧪 Experimental](capabilities.md). A 🧪 feature can still break in a minor,
 and it always warns first. `1.0` does not need every feature to be ✅ Stable,
-only the core ones. `1.0` comes when the API has held still, not on a date.
+only the [core features](capabilities.md#core-features). `1.0` comes when the
+API has held still, not on a date.

@@ -10,7 +10,7 @@ from grelmicro.resilience import shield
     "prices",
     when=httpx.TimeoutException,
     cache=TTLCache(ttl=300),
-    cache_key=lambda symbol, *_: f"price:{symbol}",
+    key_template="price:{symbol}",
 )
-async def fetch_price(symbol: str) -> Decimal:
+async def fetch_price(symbol: str, currency: str = "USD") -> Decimal:
     return Decimal(0)

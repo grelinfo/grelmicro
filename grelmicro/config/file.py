@@ -123,7 +123,7 @@ class FileConfigAdapter(ConfigBackend):
             return {
                 entry.name: entry.read_text().rstrip("\n")
                 for entry in path.iterdir()
-                if not entry.name.startswith("..") and entry.is_file()
+                if not entry.name.startswith("..") and _is_regular_file(entry)
             }
         if not stat.S_ISREG(mode):
             return {}
@@ -135,6 +135,23 @@ class FileConfigAdapter(ConfigBackend):
         if suffix == ".toml":
             return _flatten_document(tomllib.loads(path.read_text()), path)
         return _parse_env(path.read_text())
+
+
+def _is_regular_file(entry: Path) -> bool:
+    """Return whether `entry` is a regular file, following a link.
+
+    A dangling link or an entry removed while listing answers no.
+
+    Raises:
+        PermissionError: The entry is listed but cannot be reached.
+    """
+    try:
+        mode = entry.stat().st_mode
+    except PermissionError:
+        raise
+    except OSError:
+        return False
+    return stat.S_ISREG(mode)
 
 
 def _yaml_load(text: str) -> object:

@@ -76,7 +76,7 @@ charges = Idempotency("charges")
 
 
 @outbox.handler(ChargeCard)
-@idempotent(charges, key=lambda message: message.id)
+@idempotent(charges, key_template="{message.id}")
 async def charge(message: Message[ChargeCard]) -> None:
     await payments.charge(message.data)
 ```
