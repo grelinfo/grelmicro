@@ -2,11 +2,13 @@
 
 import asyncio
 import threading
+import time
 import types
 from asyncio import sleep
+from collections.abc import Coroutine
 from datetime import datetime, timedelta
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 import pytest
 from pytest_mock import MockFixture
@@ -658,27 +660,100 @@ async def test_interval_task_built_claim_lock_refuses_a_shorter_hold(
     assert lock.config.min_hold_duration == timedelta(seconds=interval)
 
 
+VIRTUAL_STEP = 0.001
+"""How far the virtual clock moves per event loop turn, in seconds."""
+
+_virtual_clock = VirtualClock()
+"""The clock the virtual bodies and `_SlowLock` sleep on, replaced per test."""
+
+_virtual_body_seconds = 1.5
+"""How long `_virtual_long_body` sleeps, replaced per test."""
+
+
+async def _virtual_long_body() -> None:
+    """Sleep `_virtual_body_seconds` on `_virtual_clock`, then set e2e_event_1."""
+    await _virtual_clock.sleep(_virtual_body_seconds)
+    samples.e2e_event_1.set()
+
+
+def _run_on_virtual_time(
+    mocker: MockFixture, *, body_seconds: float = 1.5
+) -> VirtualClock:
+    """Run the task loop, claim extension, task lock and memory backend on a virtual clock.
+
+    Lease expiry, extension waits, retry deadlines and the interval sleep
+    then depend on the clock the test advances, never on how fast the
+    machine runs. `_virtual_long_body` sleeps `body_seconds` on it.
+    """
+    clock = VirtualClock()
+
+    async def sleep_or_stop(seconds: float, stop: asyncio.Event | None) -> bool:
+        if stop is None:
+            await clock.sleep(seconds)
+            return False
+        if stop.is_set():
+            return True
+        waits = {
+            asyncio.ensure_future(stop.wait()),
+            asyncio.ensure_future(clock.sleep(seconds)),
+        }
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+        return stop.is_set()
+
+    mocker.patch("grelmicro.task._interval.sleep_or_stop", sleep_or_stop)
+    mocker.patch(
+        "grelmicro.task._interval.time",
+        types.SimpleNamespace(monotonic=clock.monotonic, time=time.time),
+    )
+    mocker.patch("grelmicro.coordination.tasklock.monotonic", clock.monotonic)
+    mocker.patch("grelmicro.coordination.memory.monotonic", clock.monotonic)
+    mocker.patch(f"{__name__}._virtual_clock", clock)
+    mocker.patch(f"{__name__}._virtual_body_seconds", body_seconds)
+    return clock
+
+
+async def _advance(clock: VirtualClock, seconds: float) -> None:
+    """Move `clock` forward by `seconds`, one `VIRTUAL_STEP` per loop turn."""
+    end = clock.monotonic() + seconds
+    while clock.monotonic() < end:
+        await clock.advance(VIRTUAL_STEP)
+
+
+async def _run_virtually[T](
+    clock: VirtualClock, work: Coroutine[Any, Any, T]
+) -> T:
+    """Await `work` while moving `clock` forward one step per loop turn."""
+    run = asyncio.create_task(work)
+    while not run.done():
+        await clock.advance(VIRTUAL_STEP)
+    return await run
+
+
 async def test_interval_task_extension_stops_when_the_body_ends(
     mocker: MockFixture,
 ) -> None:
     """The claim is extended while the body runs, and never after it ends."""
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker, body_seconds=interval * 4)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = interval * 4
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     extend = mocker.spy(lock, "_extend_held")
 
-    await task._run_with_sync(task._sync_primitives)
+    await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
     extensions = extend.call_count
-    await sleep(interval * 2)
+    await _advance(clock, interval * 2)
 
     assert extensions >= 1
     assert extend.call_count == extensions
@@ -689,16 +764,16 @@ async def test_interval_task_lost_claim_warns_once_and_keeps_the_body(
 ) -> None:
     """A claim the backend no longer holds warns once, and the body finishes."""
     caplog.set_level("WARNING")
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker, body_seconds=interval * 4)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = interval * 4
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     extend = mocker.patch.object(
@@ -706,7 +781,7 @@ async def test_interval_task_lost_claim_warns_once_and_keeps_the_body(
     )
 
     with pytest.raises(LockNotOwnedError):
-        await task._run_with_sync(task._sync_primitives)
+        await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
 
     assert samples.e2e_event_1.is_set()
     assert extend.call_count == 1
@@ -719,16 +794,16 @@ async def test_interval_task_extension_retries_until_the_deadline(
 ) -> None:
     """An unreachable backend is retried, then given up at the deadline."""
     caplog.set_level("WARNING")
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker, body_seconds=interval * 6)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = interval * 6
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     extend = mocker.patch.object(
@@ -736,7 +811,7 @@ async def test_interval_task_extension_retries_until_the_deadline(
     )
 
     with pytest.raises(LockNotOwnedError):
-        await task._run_with_sync(task._sync_primitives)
+        await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
 
     assert extend.call_count >= RETRIES_BEFORE_DEADLINE
     lost = [r for r in caplog.records if "could not extend" in r.message]
@@ -748,16 +823,16 @@ async def test_interval_task_logs_a_claim_lost_before_release(
 ) -> None:
     """A claim lost while the body ran is logged, and the loop goes on."""
     caplog.set_level("WARNING")
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker, body_seconds=interval * 4)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = interval * 4
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     mocker.patch.object(
@@ -766,8 +841,9 @@ async def test_interval_task_logs_a_claim_lost_before_release(
 
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, task)
-        await samples.e2e_event_1.wait()
-        await sleep(interval)
+        while not samples.e2e_event_1.is_set():
+            await clock.advance(VIRTUAL_STEP)
+        await _advance(clock, interval)
         cancel_group(tg)
 
     assert any("no longer held" in r.message for r in caplog.records)
@@ -777,7 +853,8 @@ async def test_interval_task_cancel_survives_a_claim_lost_on_release(
     mocker: MockFixture,
 ) -> None:
     """Cancelling mid-body still stops the task when the release then fails."""
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
@@ -795,7 +872,7 @@ async def test_interval_task_cancel_survives_a_claim_lost_on_release(
     async with asyncio.TaskGroup() as tg:
         handle = await start_task(tg, task)
         await samples.e2e_event_1.wait()
-        await sleep(interval * 3)
+        await _advance(clock, interval * 3)
         cancel_group(tg)
 
     assert handle.cancelled()
@@ -855,12 +932,12 @@ class _SlowLock(LockPrimitive):
     """Resource lock that takes a while to enter, as a contended one does."""
 
     def __init__(self, delay: float) -> None:
-        """Wait `delay` seconds on every entry."""
+        """Wait `delay` seconds of `_virtual_clock` on every entry."""
         self._delay = delay
 
     async def __aenter__(self) -> Self:
         """Enter after the delay."""
-        await sleep(self._delay)
+        await _virtual_clock.sleep(self._delay)
         return self
 
     async def __aexit__(
@@ -872,9 +949,12 @@ class _SlowLock(LockPrimitive):
         """Exit at once."""
 
 
-async def test_interval_task_extends_the_claim_while_waiting_for_sync() -> None:
+async def test_interval_task_extends_the_claim_while_waiting_for_sync(
+    mocker: MockFixture,
+) -> None:
     """The claim is extended from the moment it is held, sync wait included."""
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 2),
@@ -887,7 +967,7 @@ async def test_interval_task_extends_the_claim_while_waiting_for_sync() -> None:
         sync=_SlowLock(interval * 4),
     )
 
-    await task._run_with_sync(task._sync_primitives)
+    await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
 
     assert task.last_fire is not None
     assert task.last_fire.outcome == FireOutcome.SUCCESS
@@ -897,16 +977,16 @@ async def test_interval_task_extension_follows_a_reconfigured_lease(
     mocker: MockFixture,
 ) -> None:
     """A lease shortened while the body runs is extended at its new pace."""
-    interval = 0.03
+    interval = 0.25
+    clock = _run_on_virtual_time(mocker, body_seconds=interval * 10)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=interval * 20),
         min_hold_duration=timedelta(seconds=interval),
     )
-    samples.long_body_seconds = interval * 10
     task = IntervalTask(
         interval=timedelta(seconds=interval),
-        function=samples.run_long_body,
+        function=_virtual_long_body,
         gate=lock,
     )
     extensions = mocker.spy(lock, "_extend_held")
@@ -915,47 +995,14 @@ async def test_interval_task_extension_follows_a_reconfigured_lease(
     )
 
     async def shorten() -> None:
-        await sleep(interval)
+        await clock.sleep(interval)
         await lock.reconfigure(shorter)
 
     async with asyncio.TaskGroup() as tg:
         tg.create_task(shorten())
-        await task._run_with_sync(task._sync_primitives)
+        await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
 
     assert extensions.call_count >= EXTENSIONS_AT_THE_NEW_PACE
-
-
-_virtual_clock = VirtualClock()
-"""The clock `_virtual_long_body` sleeps on, replaced per test."""
-
-
-async def _virtual_long_body() -> None:
-    """Sleep one and a half virtual seconds on `_virtual_clock`."""
-    await _virtual_clock.sleep(1.5)
-
-
-def _run_on_virtual_time(mocker: MockFixture) -> VirtualClock:
-    """Run the claim extension, task lock and memory backend on a virtual clock.
-
-    Lease expiry, extension waits and retry deadlines then depend on the
-    clock the test advances, never on how fast the machine runs.
-    """
-    clock = VirtualClock()
-
-    async def sleep_or_stop(seconds: float, stop: asyncio.Event) -> bool:
-        if not stop.is_set():
-            await clock.sleep(seconds)
-        return stop.is_set()
-
-    mocker.patch("grelmicro.task._interval.sleep_or_stop", sleep_or_stop)
-    mocker.patch(
-        "grelmicro.task._interval.time",
-        types.SimpleNamespace(monotonic=clock.monotonic),
-    )
-    mocker.patch("grelmicro.coordination.tasklock.monotonic", clock.monotonic)
-    mocker.patch("grelmicro.coordination.memory.monotonic", clock.monotonic)
-    mocker.patch(f"{__name__}._virtual_clock", clock)
-    return clock
 
 
 async def test_interval_task_extension_outlasts_a_short_backend_outage(
@@ -963,9 +1010,9 @@ async def test_interval_task_extension_outlasts_a_short_backend_outage(
 ) -> None:
     """Extending keeps retrying while the lease lasts, so a short outage passes."""
     caplog.set_level("WARNING")
-    clock = _run_on_virtual_time(mocker)
     interval = 0.25
     lease = interval * 4
+    clock = _run_on_virtual_time(mocker, body_seconds=lease * 1.5)
     lock = TaskLock(
         backend=MemoryLockAdapter(),
         lease_duration=timedelta(seconds=lease),
@@ -986,10 +1033,7 @@ async def test_interval_task_extension_outlasts_a_short_backend_outage(
 
     mocker.patch.object(lock, "_extend_held", side_effect=down_then_back)
 
-    run = asyncio.create_task(task._run_with_sync(task._sync_primitives))
-    while not run.done():
-        await clock.advance(lease / 1000)
-    await run
+    await _run_virtually(clock, task._run_with_sync(task._sync_primitives))
 
     assert not [
         r for r in records_of(caplog, "grelmicro") if r.levelname == "WARNING"
