@@ -35,7 +35,7 @@ from grelmicro.http._idempotency_transaction import (
     encode_record,
 )
 from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
-from tests.http_transaction.apps import FRAMEWORKS
+from tests.http_transaction.apps import FRAMEWORKS, SCHEMA
 from tests.http_transaction.test_servers import HOST, Server
 
 if TYPE_CHECKING:
@@ -609,6 +609,16 @@ def test_checker_catches_a_broken_invariant(
     assert any(broken in violation for violation in check(history, committed))
 
 
+async def _create_tables(dsn: str) -> None:
+    """Create the orders and idempotency tables the checker reads."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(SCHEMA)
+        await conn.execute(PostgresIdempotencyAdapter.create_table_sql(TABLE))
+    finally:
+        await conn.close()
+
+
 async def _commit_order(dsn: str, key: str, *, record: bool) -> int:
     """Commit an order for `key`, and its record when `record` is set."""
     conn = await asyncpg.connect(dsn)
@@ -664,6 +674,7 @@ async def test_checker_reads_a_commit_whole_or_not_at_all(
     """A request that commits while the checker reads breaks no invariant."""
     run = uuid.uuid4().hex[:12]
     key = f"{run}-0-0"
+    await _create_tables(dsn)
     connect = asyncpg.connect
 
     async def connecting(dsn: str) -> _CommitMidRead:
@@ -684,6 +695,7 @@ async def test_checker_reads_an_order_committed_without_its_record(
     """An order committed without its record is reported."""
     run = uuid.uuid4().hex[:12]
     key = f"{run}-0-0"
+    await _create_tables(dsn)
     order = await _commit_order(dsn, key, record=False)
     committed, _ = await _committed(dsn, run, {key})
     assert check([], committed) == [
