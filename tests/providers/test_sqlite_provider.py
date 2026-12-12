@@ -34,7 +34,6 @@ from grelmicro.resilience.circuitbreaker.sqlite import (
 )
 from grelmicro.resilience.ratelimiter.sqlite import SQLiteRateLimiterAdapter
 from grelmicro.task import Tasks
-from tests._future import DEFAULT_TABLE_NAMES
 
 BUSY_TIMEOUT_MS = 5000
 """Milliseconds a write waits for a file another process is writing."""
@@ -400,7 +399,6 @@ async def test_schema_init_waits_for_the_shared_connection(
         await adapter.__aexit__(None, None, None)
 
 
-@DEFAULT_TABLE_NAMES
 async def test_cache_and_coordination_share_one_file(tmp_path: Path) -> None:
     """An app wiring a bare provider and a `Coordination` on one file starts.
 

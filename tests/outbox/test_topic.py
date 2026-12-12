@@ -1,4 +1,4 @@
-"""Outbox topic tests: the topic a payload model takes, and its 0.46 switch."""
+"""Outbox topic tests: the topic a payload model takes."""
 
 from __future__ import annotations
 
@@ -7,10 +7,8 @@ import warnings
 from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
-from opentelemetry import trace
 from pydantic import BaseModel, Field
 
-from grelmicro.errors import Grelmicro046Warning
 from grelmicro.outbox import Message, Outbox, OutboxRouter
 from grelmicro.outbox.memory import MemoryOutboxAdapter
 
@@ -42,28 +40,6 @@ class Event[T](BaseModel):
     value: T
 
 
-@pytest.fixture
-def no_tracer_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave no global tracer provider while the test publishes.
-
-    An SDK `TracerProvider.get_tracer` calls `warnings.filterwarnings`, which
-    clears every warning registry, so a line that warned warns again. A
-    provider another test left global would reach it on the first publish.
-    """
-    monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
-
-
-def _inherited(name: str) -> str:
-    """Return the warning message for `name`, a subclass of `OrderPlaced`."""
-    return (
-        f"`{name}` takes its class name as its outbox topic from 0.46.0. "
-        "Until then it inherits `billing.order_placed` from `OrderPlaced`. "
-        'Set `__outbox_topic__ = "billing.order_placed"` on '
-        f"`{name}` to keep the current topic, or "
-        f'`__outbox_topic__ = "{name}"` to take its class name now.'
-    )
-
-
 def _topics(router: OutboxRouter) -> list[str]:
     """Return the topics of the handlers `router` holds."""
     return [entry.topic for entry in router._handlers]
@@ -79,44 +55,40 @@ def _assert_silent(register: Callable[[OutboxRouter], object]) -> OutboxRouter:
     return router
 
 
-def test_subclass_inheriting_a_topic_warns_at_the_handler_line() -> None:
-    """A handler on a subclass that inherits its topic warns at the caller."""
+def test_subclass_inheriting_a_topic_takes_its_class_name() -> None:
+    """A subclass with no `__outbox_topic__` of its own takes its class name."""
 
     # Arrange
     class OrderPlacedV2(OrderPlaced):
         coupon: str
 
-    router = OutboxRouter()
-
     # Act
-    with pytest.warns(Grelmicro046Warning) as caught:
-
+    def register(router: OutboxRouter) -> None:
         @router.handler(OrderPlacedV2)
         async def charge(message: Message[OrderPlacedV2]) -> None: ...
 
+    router = _assert_silent(register)
+
     # Assert
-    assert [str(warning.message) for warning in caught] == [
-        _inherited("OrderPlacedV2")
-    ]
-    assert caught[0].filename == __file__
-    assert _topics(router) == ["billing.order_placed"]
+    assert _topics(router) == ["OrderPlacedV2"]
 
 
-@pytest.mark.usefixtures("no_tracer_provider")
-async def test_published_subclass_warns_once_and_keeps_the_parent_topic() -> (
-    None
-):
-    """A published subclass warns once per caller line, and keeps the topic."""
+async def test_published_subclass_reaches_its_own_handler() -> None:
+    """A published subclass is stored under its class name, not the parent's."""
 
     # Arrange
     class OrderPlacedV2(OrderPlaced):
         coupon: str
 
     router = OutboxRouter()
-    received: asyncio.Queue[Message[OrderPlaced]] = asyncio.Queue()
+    received: asyncio.Queue[Message[OrderPlacedV2]] = asyncio.Queue()
 
     @router.handler(OrderPlaced)
     async def charge(message: Message[OrderPlaced]) -> None:
+        raise AssertionError(message)
+
+    @router.handler(OrderPlacedV2)
+    async def charge_v2(message: Message[OrderPlacedV2]) -> None:
         await received.put(message)
 
     outbox = Outbox(MemoryOutboxAdapter(), routers=[router])
@@ -124,33 +96,21 @@ async def test_published_subclass_warns_once_and_keeps_the_parent_topic() -> (
     # Act
     async with outbox:
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("default")
-            for order_id in (1, 2):
-                await outbox.publish(
-                    None, OrderPlacedV2(order_id=order_id, coupon="A")
-                )
-        first = await received.get()
-        second = await received.get()
+            warnings.simplefilter("always")
+            await outbox.publish(None, OrderPlacedV2(order_id=1, coupon="A"))
+        message = await received.get()
 
     # Assert
-    assert [str(warning.message) for warning in caught] == [
-        _inherited("OrderPlacedV2")
-    ]
-    assert caught[0].category is Grelmicro046Warning
-    assert caught[0].filename == __file__
-    assert {first.topic, second.topic} == {"billing.order_placed"}
-    assert sorted(
-        [first.data, second.data], key=lambda data: data.order_id if data else 0
-    ) == [OrderPlaced(order_id=1), OrderPlaced(order_id=2)]
+    assert [str(warning.message) for warning in caught] == []
+    assert message.topic == "OrderPlacedV2"
+    assert message.data == OrderPlacedV2(order_id=1, coupon="A")
 
 
-async def test_pending_subclass_row_reaches_the_parent_handler() -> None:
-    """A row stored under the parent's topic reaches its handler added later."""
-
+async def test_pending_row_under_the_parent_topic_reaches_the_parent_handler() -> (
+    None
+):
+    """A row stored under the parent's topic before 0.46 still reaches it."""
     # Arrange
-    class OrderPlacedV2(OrderPlaced):
-        coupon: str
-
     router = OutboxRouter()
     received: asyncio.Queue[Message[OrderPlaced]] = asyncio.Queue()
 
@@ -162,8 +122,9 @@ async def test_pending_subclass_row_reaches_the_parent_handler() -> None:
 
     # Act
     async with outbox:
-        with pytest.warns(Grelmicro046Warning):
-            await outbox.publish(None, OrderPlacedV2(order_id=7, coupon="A"))
+        await outbox.publish(
+            None, "billing.order_placed", {"order_id": 7, "coupon": "A"}
+        )
         outbox.include_router(router)
         message = await received.get()
 
@@ -248,23 +209,18 @@ def test_parametrized_generic_reads_its_origin_topic_silently() -> None:
     assert _topics(router) == ["events.generic"]
 
 
-def test_subclass_of_a_parametrized_generic_warns() -> None:
-    """A subclass of `Event[int]` inherits the topic of `Event` and warns."""
+def test_subclass_of_a_parametrized_generic_takes_its_class_name() -> None:
+    """A subclass of `Event[int]` inherits no topic, so it takes its name."""
 
     class IntEvent(Event[int]):
         pass
 
-    router = OutboxRouter()
-
-    with pytest.warns(
-        Grelmicro046Warning,
-        match="Until then it inherits `events.generic` from `Event`",
-    ):
-
+    def register(router: OutboxRouter) -> None:
         @router.handler(IntEvent)
         async def handle(message: Message[IntEvent]) -> None: ...
 
-    assert _topics(router) == ["events.generic"]
+    router = _assert_silent(register)
+    assert _topics(router) == ["IntEvent"]
 
 
 class _Topical(BaseModel):
@@ -279,26 +235,17 @@ class _Wrapped[T](_Topical):
     value: T
 
 
-def test_parametrized_generic_of_an_inheriting_origin_warns_for_the_origin() -> (
+def test_parametrized_generic_of_an_inheriting_origin_takes_the_origin_name() -> (
     None
 ):
-    """`Wrapped[int]` warns as `Wrapped`, the topic it takes from 0.46.0."""
-    router = OutboxRouter()
+    """`Wrapped[int]` takes `Wrapped`, the name of its generic origin."""
 
-    with pytest.warns(Grelmicro046Warning) as caught:
-
+    def register(router: OutboxRouter) -> None:
         @router.handler(_Wrapped[int])
         async def handle(message: Message[_Wrapped[int]]) -> None: ...
 
-    expected = (
-        "`_Wrapped` takes its class name as its outbox topic from 0.46.0. "
-        "Until then it inherits `base.topic` from `_Topical`. "
-        'Set `__outbox_topic__ = "base.topic"` on `_Wrapped` to keep the '
-        'current topic, or `__outbox_topic__ = "_Wrapped"` to take its class '
-        "name now."
-    )
-    assert [str(warning.message) for warning in caught] == [expected]
-    assert _topics(router) == ["base.topic"]
+    router = _assert_silent(register)
+    assert _topics(router) == ["_Wrapped"]
 
 
 class _BillingTopic:
@@ -307,39 +254,18 @@ class _BillingTopic:
     __outbox_topic__ = "billing"
 
 
-def test_topic_inherited_from_a_mixin_warns() -> None:
-    """A model that takes its topic from a non-model mixin warns too."""
+def test_topic_inherited_from_a_mixin_is_not_taken() -> None:
+    """A model that a non-model mixin names a topic for takes its own name."""
 
     class Invoice(_BillingTopic, BaseModel):
         number: int
 
-    router = OutboxRouter()
-
-    with pytest.warns(
-        Grelmicro046Warning,
-        match="Until then it inherits `billing` from `_BillingTopic`",
-    ):
-
+    def register(router: OutboxRouter) -> None:
         @router.handler(Invoice)
         async def handle(message: Message[Invoice]) -> None: ...
 
-    assert _topics(router) == ["billing"]
-
-
-def test_suppressed_warning_returns_at_the_next_resolution() -> None:
-    """A warning ignored once still warns where it is reached again."""
-
-    class OrderPlacedV2(OrderPlaced):
-        coupon: str
-
-    async def handle(message: Message[OrderPlacedV2]) -> None: ...
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        OutboxRouter().handler(OrderPlacedV2)(handle)
-
-    with pytest.warns(Grelmicro046Warning):
-        OutboxRouter().handler(OrderPlacedV2)(handle)
+    router = _assert_silent(register)
+    assert _topics(router) == ["Invoice"]
 
 
 @pytest.mark.parametrize(
@@ -383,42 +309,44 @@ class _Plain[T](BaseModel):
     value: T
 
 
-_PLAIN_INT = (
-    "`_Plain[int]` and every other parametrization of `_Plain` take the "
-    "outbox topic `_Plain` from 0.46.0. Until then the topic of "
-    "`_Plain[int]` is `_Plain[int]`. Set `__outbox_topic__` on `_Plain` to "
-    "pick one topic for all of them now, or "
-    '`__outbox_topic__ = "_Plain[int]"` on a subclass of `_Plain[int]` to '
-    "keep this topic."
-)
+def test_every_parametrization_of_a_generic_shares_the_origin_name() -> None:
+    """`Plain[int]` and `Plain[str]` both take the topic `Plain`."""
 
-
-def test_parametrized_generic_named_after_itself_warns() -> None:
-    """`Plain[int]` keeps the topic `Plain[int]` and warns that it changes."""
-    router = OutboxRouter()
-
-    with pytest.warns(Grelmicro046Warning) as caught:
-
+    def register(router: OutboxRouter) -> None:
         @router.handler(_Plain[int])
-        async def handle(message: Message[_Plain[int]]) -> None: ...
+        async def ints(message: Message[_Plain[int]]) -> None: ...
 
-    assert [str(warning.message) for warning in caught] == [_PLAIN_INT]
-    assert caught[0].filename == __file__
-    assert _topics(router) == ["_Plain[int]"]
+    router = _assert_silent(register)
+    assert _topics(router) == ["_Plain"]
+    assert _topics(
+        _assert_silent(lambda other: other.handler(_Plain[str])(_noop))
+    ) == ["_Plain"]
 
 
-@pytest.mark.usefixtures("no_tracer_provider")
-async def test_published_parametrized_generic_warns_once_per_line() -> None:
-    """A published `Plain[int]` warns once per caller line, at each line."""
-    async with Outbox(MemoryOutboxAdapter()) as outbox:
+async def _noop(message: Message[Any]) -> None:
+    """Handle nothing."""
+
+
+async def test_published_parametrized_generic_takes_the_origin_name() -> None:
+    """A published `Plain[int]` is stored under `Plain`, with no warning."""
+    # Arrange
+    router = OutboxRouter()
+    received: asyncio.Queue[Message[_Plain[int]]] = asyncio.Queue()
+
+    @router.handler(_Plain[int])
+    async def handle(message: Message[_Plain[int]]) -> None:
+        await received.put(message)
+
+    # Act
+    async with Outbox(MemoryOutboxAdapter(), routers=[router]) as outbox:
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("default")
-            for value in (1, 2):
-                await outbox.publish(None, _Plain[int](value=value))
-            await outbox.publish(None, _Plain[int](value=3))
+            warnings.simplefilter("always")
+            await outbox.publish(None, _Plain[int](value=1))
+        message = await received.get()
 
-    assert [str(warning.message) for warning in caught] == [_PLAIN_INT] * 2
-    assert {warning.filename for warning in caught} == {__file__}
+    # Assert
+    assert [str(warning.message) for warning in caught] == []
+    assert message.topic == "_Plain"
 
 
 def test_named_subclass_of_a_parametrized_generic_is_silent() -> None:
@@ -460,8 +388,8 @@ def test_topic_assigned_after_first_use_takes_effect() -> None:
     assert _topics(third) == ["Refund"]
 
 
-def test_parent_topic_assigned_after_first_use_takes_effect() -> None:
-    """A subclass reads the topic its parent holds at each registration."""
+def test_topic_set_on_a_subclass_after_first_use_takes_effect() -> None:
+    """A subclass reads its own `__outbox_topic__` at each registration."""
 
     class Base(BaseModel):
         __outbox_topic__ = "billing.first"
@@ -471,19 +399,12 @@ def test_parent_topic_assigned_after_first_use_takes_effect() -> None:
 
     async def handle(message: Message[Child]) -> None: ...
 
-    first = OutboxRouter()
-    second = OutboxRouter()
-    with pytest.warns(Grelmicro046Warning, match="inherits `billing.first`"):
-        first.handler(Child)(handle)
-    Base.__outbox_topic__ = "billing.second"
-    with pytest.warns(Grelmicro046Warning, match="inherits `billing.second`"):
-        second.handler(Child)(handle)
+    first = _assert_silent(lambda router: router.handler(Child)(handle))
     Child.__outbox_topic__ = "billing.second"
-    third = _assert_silent(lambda router: router.handler(Child)(handle))
+    second = _assert_silent(lambda router: router.handler(Child)(handle))
 
-    assert _topics(first) == ["billing.first"]
+    assert _topics(first) == ["Child"]
     assert _topics(second) == ["billing.second"]
-    assert _topics(third) == ["billing.second"]
 
 
 def test_parametrized_generic_with_its_own_topic_is_silent() -> None:

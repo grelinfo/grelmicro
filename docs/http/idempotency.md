@@ -10,7 +10,7 @@ The [quick start](../idempotency/index.md#quick-start) reads the key and opens a
 
 Handlers stay as they are. There is no key parameter to thread through and no block to open.
 
-`fingerprint_body=True` refuses a key reused with a different body. It becomes the default in 0.46.0. See [Conflicting payloads](#conflicting-payloads).
+A key reused with a different body is refused by default. See [Conflicting payloads](#conflicting-payloads).
 
 Register `IdempotentRequests()` and `micro.install(app)` adds the middleware and describes it in the OpenAPI schema. The bare form keeps a response for a day. `ttl=` says how long, and `namespace=` and `cache=` say where.
 
@@ -23,7 +23,6 @@ from grelmicro.idempotency import Idempotency
 app.add_middleware(
     IdempotencyMiddleware,
     idempotency=Idempotency("http", ttl=3600),
-    fingerprint_body=True,
 )
 ```
 
@@ -363,20 +362,20 @@ Every response the middleware writes itself follows the [error format](errors.md
 
 ## Conflicting payloads
 
-Pass `fingerprint_body=True` to hash the request body and store the hash with the response. A key reused with a different body then gets `422 Unprocessable Content` instead of a wrong replay, matching the [Idempotency-Key header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
-
-```python
-IdempotentRequests(fingerprint_body=True)
-```
+`IdempotentRequests` hashes the request body and stores the hash with the response. A key reused with a different body gets `422 Unprocessable Content` instead of a wrong replay, matching the [Idempotency-Key header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
 
 Fingerprinting buffers the request body before the handler runs. A request body over `max_body_size` is answered with `413`. Raise `max_body_size` for routes that take larger bodies, or leave them out with `exclude=`.
 
-Until 0.46.0, `fingerprint_body` defaults to `False`, and a reused key replays the first response whatever the body. Left out, `IdempotentRequests` and `IdempotencyMiddleware` warn with `Grelmicro046Warning`. From 0.46.0 it defaults to `True`. Pass `fingerprint_body=True` to adopt the check now, or `False` to keep the replay. The component also reads `GREL_IDEMPOTENT_REQUESTS_FINGERPRINT_BODY`. See the [migration note](../migration.md#0-45-fingerprint-body).
+Pass `fingerprint_body=False` to replay the first response whatever the body, as before 0.46.0. The component also reads `GREL_IDEMPOTENT_REQUESTS_FINGERPRINT_BODY`. See the [migration note](../migration.md#0-46-fingerprint-body).
+
+```python
+IdempotentRequests(fingerprint_body=False)
+```
 
 The draft says `422` here and Stripe answers `400`, so this is the one status the middleware lets you pick:
 
 ```python
-IdempotentRequests(fingerprint_body=True, reused_status=400)
+IdempotentRequests(reused_status=400)
 ```
 
 The body does not change, so a client branching on the `type` identifier reads the same thing either way, and the OpenAPI schema publishes whichever status you chose. The other two statuses are not configurable, because the draft, Stripe, and every implementation in between already agree on them: `400` for a missing or malformed key, `409` for a duplicate arriving while the first request is still running.
@@ -686,7 +685,7 @@ source covers answers `500`, logged at error level naming the route.
 | `key` | `None` | Build the stored key from the scope and the client key. Required for authenticated replay and multi-tenant isolation. |
 | `skip` | `None` | Predicate over the finished response. Return `True` to not store it. |
 | `require_key` | `False` | Answer `400` when a matched method arrives without the header. |
-| `fingerprint_body` | `False`, `True` from 0.46.0 | Hash the request body and answer `422` on a reused key with a different body. Left out, it warns until 0.46.0. |
+| `fingerprint_body` | `True` | Hash the request body and answer `422` on a reused key with a different body. |
 | `max_body_size` | `1048576` | Largest request body held in memory, in bytes. Caps the fingerprinted request. |
 | `max_response_size` | `None` | Largest response held in memory, in bytes. `None` is the same as `max_body_size`. |
 | `pool_timeout` | `5.0` | Seconds a request waits for a pool connection before `503`. Only with a source. Component only. |

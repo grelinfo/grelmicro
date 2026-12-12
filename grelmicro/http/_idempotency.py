@@ -43,7 +43,6 @@ from grelmicro._config import (
     env_prefixes,
     resolve_config,
 )
-from grelmicro._deprecation import default_fingerprint_body
 from grelmicro._environment import Binding, label, required_scope, unrecorded
 from grelmicro._guards import is_instance, type_name
 from grelmicro._key_checks import check_key_function
@@ -463,11 +462,12 @@ class IdempotentRequestsConfig(BaseModel, frozen=True, extra="forbid"):
         bool,
         Doc(
             "Hash the request body and store the hash with the response, "
-            "so a key reused with a different body is refused. Defaults to "
-            "`False`, and to `True` from 0.46.0. Left out, the component "
-            "warns with `Grelmicro046Warning`."
+            "so a key reused with a different body is refused. The body is "
+            "buffered before the handler runs, so one over `max_body_size` "
+            "is answered with `413`. `False` replays the first response "
+            "to a key reused with a different body."
         ),
-    ] = False
+    ] = True
     max_body_size: Annotated[
         PositiveInt,
         Doc("Largest body held in memory, in bytes."),
@@ -505,19 +505,6 @@ class IdempotentRequestsConfig(BaseModel, frozen=True, extra="forbid"):
         int,
         Doc("Status answering a key reused with a different payload."),
     ] = IDEMPOTENCY_KEY_REUSED.status
-
-
-def warn_default_fingerprint_body(
-    config: IdempotentRequestsConfig, *, owner: str
-) -> None:
-    """Warn while `config` leaves `fingerprint_body` at its default.
-
-    `owner` is the class that took the config. A value passed in, read from
-    the environment or validated from a file is set on `config`, and warns
-    nothing. The warning reports the first line outside grelmicro.
-    """
-    if "fingerprint_body" not in config.model_fields_set:
-        default_fingerprint_body(owner).warn(outside=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -713,8 +700,8 @@ class IdempotencyMiddleware:
                 handler runs, and answers `413` when it is over
                 `max_body_size`.
 
-                Left out, it is `False` and warns with
-                `Grelmicro046Warning`. It defaults to `True` from 0.46.0.
+                Left out, it is `True`. `False` replays the first response
+                to a key reused with a different body.
                 """
             ),
         ] = None,
@@ -828,7 +815,6 @@ class IdempotencyMiddleware:
             reused_status=reused_status,
             **fingerprint,
         )
-        warn_default_fingerprint_body(config, owner="IdempotencyMiddleware")
         self._live = Live(_state_of(config))
 
     async def __call__(  # noqa: PLR0911
@@ -1730,10 +1716,8 @@ class IdempotentRequests(
             Doc(
                 "Hash the request body and store the hash with the "
                 "response, so a key reused with a different body gets "
-                "`422` instead of a wrong replay. Defaults to `False`, and "
-                "to `True` from 0.46.0. Left out and unset in the "
-                "environment, it warns with `Grelmicro046Warning`. Always "
-                "on with a source, where `False` is refused."
+                "`422` instead of a wrong replay. Defaults to `True`. "
+                "Always on with a source, where `False` is refused."
             ),
         ] = None,
         max_body_size: Annotated[
@@ -1978,8 +1962,6 @@ class IdempotentRequests(
                 is set without one.
         """
         _refuse_settings(config, source=store is not None)
-        if store is None:
-            warn_default_fingerprint_body(config, owner="IdempotentRequests")
         self._store = store
         # The cache form's `Idempotency` reads `requires=` itself.
         self._requires: BackendScope = (

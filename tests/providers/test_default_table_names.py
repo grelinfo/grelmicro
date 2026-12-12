@@ -1,4 +1,4 @@
-"""A default table name that takes the `grelmicro_` prefix warns until 0.46.0."""
+"""A default table name takes the `grelmicro_` prefix from 0.46.0."""
 
 import gc
 import inspect
@@ -16,8 +16,6 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from grelmicro import Grelmicro
-from grelmicro.coordination import Coordination
-from grelmicro.coordination.memory import MemoryLockAdapter
 from grelmicro.coordination.postgres import (
     PostgresLockAdapter,
     PostgresScheduleAdapter,
@@ -28,7 +26,7 @@ from grelmicro.coordination.sqlite import (
     SQLiteScheduleAdapter,
 )
 from grelmicro.errors import (
-    Grelmicro046Warning,
+    GrelmicroConfigWarning,
     GrelmicroFutureWarning,
     SettingsValidationError,
 )
@@ -45,8 +43,7 @@ from grelmicro.resilience.ratelimiter.postgres import (
 )
 from grelmicro.resilience.ratelimiter.sqlite import SQLiteRateLimiterAdapter
 from grelmicro.types import TableNames
-from tests._future import DEFAULT_TABLE_NAME_ADAPTERS
-from tests._postgres import mock_pool
+from tests._postgres import executed_statements, mock_pool
 
 _URL = "postgresql://test:test@localhost:5432/test"
 """A Postgres URL the unit tests never connect to."""
@@ -55,14 +52,14 @@ _POSTGRES: list[tuple[type, str, str]] = [
     (PostgresLockAdapter, "locks", "grelmicro_locks"),
     (PostgresScheduleAdapter, "schedules", "grelmicro_schedules"),
 ]
-"""Each Postgres adapter, with its default table name and the 0.46.0 one."""
+"""Each Postgres adapter, with its default before 0.46.0 and its default now."""
 
 _SQLITE: list[tuple[type, str, str]] = [
     (SQLiteLockAdapter, "locks", "grelmicro_locks"),
     (SQLiteReadWriteLockAdapter, "rwlocks", "grelmicro_rwlocks"),
     (SQLiteScheduleAdapter, "schedules", "grelmicro_schedules"),
 ]
-"""Each SQLite adapter, with its default table name and the 0.46.0 one."""
+"""Each SQLite adapter, with its default before 0.46.0 and its default now."""
 
 
 def _params(
@@ -92,39 +89,20 @@ def _provider(adapter: type) -> Any:  # noqa: ANN401
     return SQLiteProvider(":memory:")
 
 
-def _default_message(adapter: type, old: str, new: str) -> str:
-    """Return the warning a default table name gives, word for word."""
-    provider = _provider(adapter)
-    assert old
-    return (
-        f"`{adapter.__name__}(table_name=)` defaults to `{new}` from 0.46.0. "
-        f'Pass `table_names="legacy"` to `{type(provider).__name__}` to keep '
-        'the current table names, or `table_names="prefixed"` to adopt the '
-        "new ones now. A `table_name=` passed to the store wins."
-    )
-
-
-def _split_message(adapter: type, old: str, new: str) -> str:
-    """Return the warning two default tables give, word for word."""
-    return (
-        f"`{adapter.__name__}` opens `{old}` while `{new}` exists, the table "
-        "it defaults to from 0.46.0. Replicas may be split across the two "
-        "tables, each seeing only its own state. Give every replica the same "
-        "`table_names=` on its provider."
-    )
-
-
 @contextmanager
-def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
-    """Record every future warning the body emits, and only those."""
+def _grelmicro_warnings() -> Generator[list[warnings.WarningMessage]]:
+    """Record every future and config warning the body emits, and only those."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", GrelmicroFutureWarning)
+        warnings.simplefilter("always", GrelmicroConfigWarning)
         found: list[warnings.WarningMessage] = []
         yield found
     found.extend(
         warning
         for warning in caught
-        if issubclass(warning.category, GrelmicroFutureWarning)
+        if issubclass(
+            warning.category, GrelmicroFutureWarning | GrelmicroConfigWarning
+        )
     )
 
 
@@ -133,180 +111,190 @@ def _build_default(adapter: type, **kwargs: object) -> Any:  # noqa: ANN401
     return adapter(provider=_provider(adapter), **kwargs)
 
 
-def test_every_adapter_with_a_changing_default_is_covered() -> None:
-    """The tests and the shared quiet filter list the same adapters."""
-    assert sorted(a.__name__ for a in _FACTORIES) == sorted(
-        DEFAULT_TABLE_NAME_ADAPTERS
-    )
+@pytest.mark.parametrize(
+    ("adapter", "old", "new"), _params(_POSTGRES + _SQLITE)
+)
+def test_the_default_value_is_the_prefixed_name(
+    adapter: type, old: str, new: str
+) -> None:
+    """The signature shows the new default, spelled as a plain name."""
+    default = inspect.signature(adapter).parameters["table_name"].default
+
+    assert default == new
+    assert default != old
+    assert repr(default) == repr(new)
 
 
 @pytest.mark.parametrize(
     ("adapter", "old", "new"), _params(_POSTGRES + _SQLITE)
 )
-def test_building_with_the_default_warns_nothing(
+def test_building_with_the_default_takes_the_prefixed_name(
     adapter: type, old: str, new: str
 ) -> None:
-    """A store warns when it opens, so building one is quiet."""
+    """A store and a provider factory both build on the new default, quietly."""
     # Act
-    with _future_warnings() as caught:
+    with _grelmicro_warnings() as caught:
         built = adapter(provider=_provider(adapter))
         made = getattr(_provider(adapter), _FACTORIES[adapter])()
 
     # Assert
     assert caught == []
-    assert built._table_name == old
-    assert made._table_name == old
-    assert new
+    assert built._table_name == new
+    assert made._table_name == new
+    assert old
 
 
-@pytest.mark.parametrize(
-    ("adapter", "old", "new"), _params(_POSTGRES + _SQLITE)
-)
-def test_the_default_value_is_unchanged(
-    adapter: type, old: str, new: str
+@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
+async def test_sqlite_opening_the_default_creates_the_prefixed_table_quietly(
+    tmp_path: Path, adapter: type, old: str, new: str
 ) -> None:
-    """The signature still shows the current default, not the 0.46.0 one."""
-    default = inspect.signature(adapter).parameters["table_name"].default
+    """With no table yet, a store creates its new default and warns nothing."""
+    # Arrange
+    async with SQLiteProvider(tmp_path / "app.db") as provider:
+        backend = adapter(provider=provider)
 
-    assert default == old
-    assert default != new
-    assert repr(default) == repr(old)
+        # Act
+        with _grelmicro_warnings() as caught:
+            async with backend:
+                pass
+
+        # Assert
+        assert caught == []
+        async with provider.client.execute(
+            "SELECT name FROM main.sqlite_master WHERE name IN (?, ?);",
+            (old, new),
+        ) as cursor:
+            assert [row[0] for row in await cursor.fetchall()] == [new]
+
+
+async def test_a_bare_provider_opens_every_store_quietly(
+    tmp_path: Path,
+) -> None:
+    """`uses=[provider]` no longer warns for the stores it opens."""
+    # Arrange
+    app = Grelmicro(uses=[SQLiteProvider(tmp_path / "app.db")])
+
+    # Act
+    with _grelmicro_warnings() as caught:
+        async with app:
+            pass
+
+    # Assert
+    assert caught == []
+
+
+async def _create_table(provider: SQLiteProvider, name: str) -> None:
+    """Create an empty table `name`, as an earlier release would."""
+    await provider.client.execute(f"CREATE TABLE {name} (name TEXT);")
+
+
+def _old_only_message(adapter: type, old: str, new: str) -> str:
+    """Return the start of the error a store opened on its old table alone gives."""
+    return (
+        f"`{adapter.__name__}` defaults to `{new}` from 0.46.0, "
+        f"but only `{old}` exists."
+    )
+
+
+@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
+async def test_sqlite_opening_the_default_over_the_old_table_alone_raises(
+    tmp_path: Path, adapter: type, old: str, new: str
+) -> None:
+    """Only the old table exists, so the store refuses to start."""
+    # Arrange
+    async with SQLiteProvider(tmp_path / "app.db") as provider:
+        await _create_table(provider, old)
+        backend = adapter(provider=provider)
+
+        # Act
+        with pytest.raises(SettingsValidationError) as caught:
+            async with backend:
+                pass
+
+        # Assert
+        message = str(caught.value)
+        assert _old_only_message(adapter, old, new) in message
+        assert 'table_names="legacy"' in message
+        assert f"rename `{old}` to `{new}`" in message
+        async with provider.client.execute(
+            "SELECT name FROM main.sqlite_master WHERE name = ?;", (new,)
+        ) as cursor:
+            assert await cursor.fetchall() == []
+
+
+def test_the_sqlite_read_write_lock_error_names_its_holders_table() -> None:
+    """The holders side table moves with the read-write lock table."""
+    from grelmicro.providers._table_names import (  # noqa: PLC0415
+        old_table_only_message,
+    )
+
+    message = old_table_only_message(
+        adapter="SQLiteReadWriteLockAdapter",
+        old="rwlocks",
+        new="grelmicro_rwlocks",
+    )
+
+    assert "and `rwlocks_holders` to `grelmicro_rwlocks_holders`" in message
+
+
+def _both_message(adapter: type, old: str, new: str) -> str:
+    """Return the warning a store opened beside its old table gives."""
+    return (
+        f"`{adapter.__name__}` opens `{new}`, its default from 0.46.0, while "
+        f"`{old}` still exists. A replica that uses `{old}` does not share "
+        f"its state with this one. Give every replica the same "
+        "`table_names=` on its provider, then drop the table none of them "
+        "uses."
+    )
+
+
+@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
+async def test_sqlite_opening_the_default_beside_the_old_table_warns(
+    tmp_path: Path, adapter: type, old: str, new: str
+) -> None:
+    """Both tables exist, so the store uses the new one and names the old."""
+    # Arrange
+    async with SQLiteProvider(tmp_path / "app.db") as provider:
+        await _create_table(provider, old)
+        async with adapter(provider=provider, table_name=new):
+            pass
+        backend = adapter(provider=provider)
+
+        # Act
+        with _grelmicro_warnings() as caught:
+            async with backend:
+                pass
+
+    # Assert
+    assert [str(warning.message) for warning in caught] == [
+        _both_message(adapter, old, new)
+    ]
+    assert caught[0].category is GrelmicroConfigWarning
+    assert caught[0].filename == __file__
+    assert backend._table_name == new
 
 
 @pytest.mark.parametrize("name", ["old", "new"])
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
-async def test_an_explicit_table_name_warns_nothing(
+async def test_an_explicit_table_name_beside_the_other_table_is_quiet(
     tmp_path: Path, adapter: type, old: str, new: str, name: str
 ) -> None:
-    """Passing either name, the old default spelled out included, is quiet."""
+    """A name passed in is the user's choice, so opening checks nothing."""
     # Arrange
     table_name = old if name == "old" else new
+    other = new if name == "old" else old
     async with SQLiteProvider(tmp_path / "app.db") as provider:
+        await _create_table(provider, other)
         backend = adapter(provider=provider, table_name=table_name)
 
         # Act
-        with _future_warnings() as caught:
+        with _grelmicro_warnings() as caught:
             async with backend:
                 pass
 
     # Assert
     assert caught == []
     assert backend._table_name == table_name
-
-
-async def test_a_bare_provider_warns_once_per_store_when_the_app_opens(
-    tmp_path: Path,
-) -> None:
-    """`uses=[provider]` builds quietly and warns for each store it opens."""
-    # Arrange
-    with _future_warnings() as built:
-        app = Grelmicro(uses=[SQLiteProvider(tmp_path / "app.db")])
-
-    # Act
-    with _future_warnings() as caught:
-        async with app:
-            pass
-
-    # Assert
-    assert built == []
-    assert sorted(str(warning.message) for warning in caught) == sorted(
-        _default_message(adapter, old, new) for adapter, old, new in _SQLITE
-    )
-
-
-async def test_a_replaced_store_never_opens_so_it_never_warns(
-    tmp_path: Path,
-) -> None:
-    """A lock backend passed beside the provider leaves its default quiet."""
-    # Arrange
-    provider = SQLiteProvider(tmp_path / "app.db")
-    coordination = Coordination(provider, lock=MemoryLockAdapter())
-
-    # Act
-    with _future_warnings() as caught:
-        async with provider, coordination:
-            pass
-
-    # Assert
-    assert sorted(str(warning.message) for warning in caught) == sorted(
-        _default_message(adapter, old, new)
-        for adapter, old, new in _SQLITE
-        if adapter in {SQLiteReadWriteLockAdapter, SQLiteScheduleAdapter}
-    )
-
-
-async def _create_table(provider: SQLiteProvider, name: str) -> None:
-    """Create an empty table `name`, as a 0.46 replica would."""
-    await provider.client.execute(f"CREATE TABLE {name} (name TEXT);")
-
-
-@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
-async def test_sqlite_opening_the_default_warns_once_at_the_caller(
-    tmp_path: Path, adapter: type, old: str, new: str
-) -> None:
-    """Opening a store on its default name warns once, word for word."""
-    # Arrange
-    async with SQLiteProvider(tmp_path / "app.db") as provider:
-        backend = adapter(provider=provider)
-
-        # Act
-        with _future_warnings() as caught:
-            async with backend:
-                pass
-
-        # Assert
-        assert [str(warning.message) for warning in caught] == [
-            _default_message(adapter, old, new)
-        ]
-        assert caught[0].category is Grelmicro046Warning
-        assert caught[0].filename == __file__
-        async with provider.client.execute(
-            "SELECT name FROM main.sqlite_master WHERE name IN (?, ?);",
-            (old, new),
-        ) as cursor:
-            assert [row[0] for row in await cursor.fetchall()] == [old]
-
-
-@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
-async def test_sqlite_opening_the_old_default_beside_the_new_table_warns(
-    tmp_path: Path, adapter: type, old: str, new: str
-) -> None:
-    """A rollback from 0.46 leaves both tables, and opening says so too."""
-    # Arrange
-    async with SQLiteProvider(tmp_path / "app.db") as provider:
-        await _create_table(provider, new)
-        backend = adapter(provider=provider)
-
-        # Act
-        with _future_warnings() as caught:
-            async with backend:
-                pass
-
-    # Assert
-    assert [str(warning.message) for warning in caught] == [
-        _default_message(adapter, old, new),
-        _split_message(adapter, old, new),
-    ]
-    assert {warning.filename for warning in caught} == {__file__}
-
-
-@pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
-async def test_sqlite_an_explicit_old_name_beside_the_new_table_is_quiet(
-    tmp_path: Path, adapter: type, old: str, new: str
-) -> None:
-    """A name passed in is the user's choice, so opening checks nothing."""
-    # Arrange
-    async with SQLiteProvider(tmp_path / "app.db") as provider:
-        await _create_table(provider, new)
-        backend = adapter(provider=provider, table_name=old)
-
-        # Act
-        with _future_warnings() as caught:
-            async with backend:
-                pass
-
-    # Assert
-    assert caught == []
 
 
 def _mocked(
@@ -323,15 +311,15 @@ def _mocked(
 
 
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_POSTGRES))
-async def test_postgres_setup_checks_both_names_in_its_transaction(
+async def test_postgres_setup_checks_both_names_before_it_creates(
     adapter: type, old: str, new: str
 ) -> None:
-    """Setup reports the schema-qualified names the catalog resolves."""
+    """Setup reads the catalog in its transaction, before the table exists."""
     # Arrange
-    backend, pool = _mocked(adapter, (f"app.{old}", f"app.{new}"))
+    backend, pool = _mocked(adapter, (None, None))
 
     # Act
-    with _future_warnings() as caught:
+    with _grelmicro_warnings() as caught:
         async with backend:
             pass
 
@@ -340,79 +328,66 @@ async def test_postgres_setup_checks_both_names_in_its_transaction(
     assert "to_regclass($1)" in query
     assert "to_regclass($2)" in query
     assert args == [old, new]
-    assert [str(warning.message) for warning in caught] == [
-        _default_message(adapter, old, new),
-        _split_message(adapter, f"app.{old}", f"app.{new}"),
-    ]
-    assert {warning.filename for warning in caught} == {__file__}
+    assert caught == []
+    statements = executed_statements(pool)
+    assert any(new in sql for sql in statements if "CREATE TABLE" in sql)
 
 
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_POSTGRES))
-async def test_postgres_opening_the_default_warns_once_at_the_caller(
+async def test_postgres_opening_the_default_over_the_old_table_alone_raises(
     adapter: type, old: str, new: str
 ) -> None:
-    """Only the old table resolves, so opening warns about the default only."""
+    """Only the old table resolves, so setup refuses and creates nothing."""
     # Arrange
-    backend, _ = _mocked(adapter, (f"public.{old}", None))
+    backend, pool = _mocked(adapter, (f"app.{old}", None))
 
     # Act
-    with _future_warnings() as caught:
+    with pytest.raises(SettingsValidationError) as caught:
+        async with backend:
+            pass
+
+    # Assert
+    assert _old_only_message(adapter, f"app.{old}", new) in str(caught.value)
+    assert not any("CREATE TABLE" in sql for sql in executed_statements(pool))
+
+
+@pytest.mark.parametrize(("adapter", "old", "new"), _params(_POSTGRES))
+async def test_postgres_opening_the_default_beside_the_old_table_warns(
+    adapter: type, old: str, new: str
+) -> None:
+    """Both tables resolve, so the warning names each with its schema."""
+    # Arrange
+    backend, _ = _mocked(adapter, (f"app.{old}", f"app.{new}"))
+
+    # Act
+    with _grelmicro_warnings() as caught:
         async with backend:
             pass
 
     # Assert
     assert [str(warning.message) for warning in caught] == [
-        _default_message(adapter, old, new)
+        _both_message(adapter, f"app.{old}", f"app.{new}")
     ]
     assert caught[0].filename == __file__
 
 
-_NO_MIGRATE = [
-    case
-    for case in _params(_POSTGRES + _SQLITE)
-    if "auto_migrate" in inspect.signature(case.values[0]).parameters
-]
-"""Each adapter that can skip creating its table."""
-
-
-@pytest.mark.parametrize(("adapter", "old", "new"), _NO_MIGRATE)
-async def test_opening_without_auto_migrate_still_warns(
-    tmp_path: Path, adapter: type, old: str, new: str
-) -> None:
-    """A store whose table the user creates still changes its name in 0.46."""
+async def test_postgres_names_the_new_table_as_passed_when_unresolved() -> None:
+    """A new table the catalog cannot resolve yet is named as the adapter calls it."""
     # Arrange
-    if adapter.__name__.startswith("Postgres"):
-        backend, _ = _mocked(adapter, (None, None), auto_migrate=False)
-    else:
-        backend = adapter(
-            provider=SQLiteProvider(tmp_path / "app.db"), auto_migrate=False
-        )
+    backend, _ = _mocked(PostgresLockAdapter, ("public.locks", None))
 
     # Act
-    with _future_warnings() as caught:
-        async with backend:
-            pass
-
-    # Assert
-    assert [str(warning.message) for warning in caught] == [
-        _default_message(adapter, old, new)
-    ]
-
-
-async def test_postgres_names_the_old_table_as_passed_when_unresolved() -> None:
-    """A table the catalog cannot resolve is named as the adapter calls it."""
-    # Arrange
-    backend, _ = _mocked(PostgresLockAdapter, (None, "public.grelmicro_locks"))
-
-    # Act
-    with _future_warnings() as caught:
+    with pytest.raises(SettingsValidationError) as caught:
         async with backend:
             pass
 
     # Assert
     assert re.search(
-        re.escape("opens `locks` while `public.grelmicro_locks` exists"),
-        str(caught[-1].message),
+        re.escape(
+            "defaults to `grelmicro_locks` from 0.46.0, but only "
+            "`public.locks` exists"
+        ),
+        str(caught.value),
     )
 
 
@@ -445,30 +420,27 @@ def test_the_provider_table_names_pick_each_default(
 
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_SQLITE))
 @pytest.mark.parametrize("table_names", ["legacy", "prefixed"])
-async def test_a_provider_with_table_names_opens_quietly(
+async def test_a_provider_with_table_names_opens_quietly_beside_the_other(
     tmp_path: Path, adapter: type, old: str, new: str, table_names: TableNames
 ) -> None:
-    """Either value silences the warning and creates only the picked table."""
+    """Either value is a choice, so opening checks nothing and uses it."""
     # Arrange
+    picked, other = (old, new) if table_names == "legacy" else (new, old)
     async with SQLiteProvider(
         tmp_path / "app.db", table_names=table_names
     ) as provider:
+        await _create_table(provider, other)
         backend = adapter(provider=provider)
 
         # Act
-        with _future_warnings() as caught:
+        with _grelmicro_warnings() as caught:
             async with backend:
                 pass
 
         # Assert
         assert caught == []
-        async with provider.client.execute(
-            "SELECT name FROM main.sqlite_master WHERE name IN (?, ?);",
-            (old, new),
-        ) as cursor:
-            assert [row[0] for row in await cursor.fetchall()] == [
-                old if table_names == "legacy" else new
-            ]
+        assert backend._table_name == picked
+        assert type(backend._table_name) is str
 
 
 @pytest.mark.parametrize(
@@ -550,7 +522,7 @@ async def test_a_prefixed_default_opens_quietly(
         assert isinstance(backend, adapter)
 
         # Act
-        with _future_warnings() as caught:
+        with _grelmicro_warnings() as caught:
             async with backend:
                 pass
 
@@ -578,7 +550,7 @@ def test_table_names_ignores_the_environment(
 
     # Assert
     assert provider.table_names is None
-    assert built._table_name == "locks"
+    assert built._table_name == "grelmicro_locks"
     assert built._provider.table_names is None
 
 
@@ -648,24 +620,23 @@ async def _reset(url: str, *tables: str) -> None:
 @pytest.mark.integration
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_POSTGRES))
-async def test_postgres_opening_the_old_default_beside_the_new_table_warns(
+async def test_postgres_opening_the_default_beside_the_old_table_names_both(
     postgres_url: str, adapter: type, old: str, new: str
 ) -> None:
-    """A rollback from 0.46 leaves both tables, and opening names both."""
+    """A store left on 0.45 tables beside the new one says so, with schemas."""
     # Arrange
-    await _reset(postgres_url, old, new)
+    await _reset(postgres_url, "unused", old, new)
     async with PostgresProvider(postgres_url) as provider:
         backend = adapter(provider=provider)
 
         # Act
-        with _future_warnings() as caught:
+        with _grelmicro_warnings() as caught:
             async with backend:
                 pass
 
     # Assert
     assert [str(warning.message) for warning in caught] == [
-        _default_message(adapter, old, new),
-        _split_message(adapter, f"public.{old}", f"public.{new}"),
+        _both_message(adapter, f"public.{old}", f"public.{new}")
     ]
     assert {warning.filename for warning in caught} == {__file__}
 
@@ -673,56 +644,80 @@ async def test_postgres_opening_the_old_default_beside_the_new_table_warns(
 @pytest.mark.integration
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(("adapter", "old", "new"), _params(_POSTGRES))
-async def test_postgres_opening_the_old_default_alone_warns_once(
+async def test_postgres_opening_the_default_over_the_old_table_alone_refuses(
     postgres_url: str, adapter: type, old: str, new: str
 ) -> None:
-    """Only the old table exists, so opening warns nothing more."""
+    """Only the old table exists, so the store refuses and creates nothing."""
     # Arrange
-    await _reset(postgres_url, old)
-    await _reset(postgres_url, new)
+    await _reset(postgres_url, new, old)
     async with PostgresProvider(postgres_url) as provider:
         backend = adapter(provider=provider)
 
         # Act
-        with _future_warnings() as caught:
+        with pytest.raises(SettingsValidationError) as caught:
             async with backend:
                 pass
 
         # Assert
-        assert [str(warning.message) for warning in caught] == [
-            _default_message(adapter, old, new)
-        ]
-        assert await provider.client.fetchval(
-            "SELECT to_regclass($1) IS NOT NULL", old
+        assert _old_only_message(adapter, f"public.{old}", new) in str(
+            caught.value
         )
         assert not await provider.client.fetchval(
             "SELECT to_regclass($1) IS NOT NULL", new
         )
+    await _reset(postgres_url, old)
 
 
-async def test_a_provider_filled_store_warns_at_the_line_that_listed_it(
+async def test_a_provider_filled_store_over_its_old_table_refuses_to_start(
     tmp_path: Path,
 ) -> None:
-    """Both warnings of a store opened at startup report the app's own line."""
+    """A store a bare provider builds refuses the app, with no warning first."""
     # Arrange
     database = tmp_path / "app.db"
     with closing(sqlite3.connect(database)) as conn:
-        conn.execute("CREATE TABLE grelmicro_locks (name TEXT)")
+        conn.execute("CREATE TABLE locks (name TEXT)")
+    micro = Grelmicro(uses=[SQLiteProvider(database)])
+
+    # Act
+    with (
+        _grelmicro_warnings() as caught,
+        pytest.raises(SettingsValidationError, match="only `locks`"),
+    ):
+        async with micro:
+            pass
+
+    # Assert
+    assert caught == []
+
+
+async def test_a_provider_filled_store_beside_its_old_table_warns_at_the_listing(
+    tmp_path: Path,
+) -> None:
+    """The both-tables warning reports the line that listed the provider."""
+    # Arrange
+    database = tmp_path / "app.db"
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("CREATE TABLE locks (name TEXT)")
+    async with (
+        SQLiteProvider(database, table_names="prefixed") as prefixed,
+        SQLiteLockAdapter(provider=prefixed),
+    ):
+        pass
     provider = SQLiteProvider(database)
-    with _future_warnings() as built:
-        micro = Grelmicro(uses=[provider])
+    micro = Grelmicro(uses=[provider])
     frame = inspect.currentframe()
     assert frame is not None
     listed = frame.f_lineno - 3
 
     # Act
-    with _future_warnings() as caught:
+    with _grelmicro_warnings() as caught:
         async with micro:
             pass
 
     # Assert
-    assert built == []
-    assert any("may be split" in str(warning.message) for warning in caught)
+    assert [str(warning.message) for warning in caught] == [
+        _both_message(SQLiteLockAdapter, "locks", "grelmicro_locks")
+    ]
     assert {(warning.filename, warning.lineno) for warning in caught} == {
         (__file__, listed)
     }

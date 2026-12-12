@@ -15,7 +15,6 @@ from grelmicro._duration import microseconds
 from grelmicro._unset import (
     DefaultTableName,
     default_name_site,
-    warn_default_table_name,
 )
 from grelmicro.coordination._protocol import (
     LeaderElectionBackend,
@@ -30,9 +29,9 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers._table_names import resolve_table_name
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _check_default_table,
+    _check_long_table_name,
     _longest_table_name,
-    _warn_long_table_name,
-    _warn_split_tables,
 )
 
 if TYPE_CHECKING:
@@ -187,13 +186,13 @@ class PostgresLockAdapter(LockBackend):
             str,
             Doc(
                 """
-                The table name to store the locks. Defaults to `locks`,
-                and to `grelmicro_locks` from 0.46.0. Left at its default,
-                opening it warns
-                with `Grelmicro046Warning`.
+                The table name to store the locks. Defaults to
+                `grelmicro_locks`, which was `locks` before 0.46.0. Left at
+                its default, opening refuses a database that holds only
+                `locks`.
                 """
             ),
-        ] = DefaultTableName("locks"),
+        ] = DefaultTableName("grelmicro_locks"),
     ) -> None:
         """Initialize the adapter."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
@@ -230,11 +229,6 @@ class PostgresLockAdapter(LockBackend):
 
     async def __aenter__(self) -> Self:
         """Open the adapter and its provider when owned."""
-        warn_default_table_name(
-            self._table_name,
-            adapter="PostgresLockAdapter",
-            at=self._default_site,
-        )
         if self._owns_provider:
             await self._provider.__aenter__()
         try:
@@ -269,16 +263,16 @@ class PostgresLockAdapter(LockBackend):
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
             )
-            await conn.execute(
-                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                    table_name=self._table_name
-                ),
-            )
-            await _warn_split_tables(
+            await _check_default_table(
                 conn,
                 self._table_name,
                 adapter="PostgresLockAdapter",
                 at=self._default_site,
+            )
+            await conn.execute(
+                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                    table_name=self._table_name
+                ),
             )
             try:
                 async with conn.transaction():
@@ -645,7 +639,7 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
             msg = f"Table name '{table_name}' is not a valid SQL identifier"
             raise SettingsValidationError(msg)
-        _warn_long_table_name(
+        _check_long_table_name(
             table_name,
             adapter="PostgresReadWriteLockAdapter",
             argument="table_name",
@@ -890,12 +884,12 @@ class PostgresScheduleAdapter(ScheduleBackend):
             Doc(
                 """
                 The table name to store the schedules. Defaults to
-                `schedules`, and to `grelmicro_schedules` from 0.46.0. Left
-                at its default, opening it warns
-                with `Grelmicro046Warning`.
+                `grelmicro_schedules`, which was `schedules` before 0.46.0.
+                Left at its default, opening refuses a database that holds
+                only `schedules`.
                 """
             ),
-        ] = DefaultTableName("schedules"),
+        ] = DefaultTableName("grelmicro_schedules"),
     ) -> None:
         """Initialize the adapter."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
@@ -930,11 +924,6 @@ class PostgresScheduleAdapter(ScheduleBackend):
 
     async def __aenter__(self) -> Self:
         """Open the adapter and its provider when owned."""
-        warn_default_table_name(
-            self._table_name,
-            adapter="PostgresScheduleAdapter",
-            at=self._default_site,
-        )
         if self._owns_provider:
             await self._provider.__aenter__()
         try:
@@ -962,16 +951,16 @@ class PostgresScheduleAdapter(ScheduleBackend):
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
             )
-            await conn.execute(
-                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                    table_name=self._table_name
-                ),
-            )
-            await _warn_split_tables(
+            await _check_default_table(
                 conn,
                 self._table_name,
                 adapter="PostgresScheduleAdapter",
                 at=self._default_site,
+            )
+            await conn.execute(
+                self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                    table_name=self._table_name
+                ),
             )
 
     async def __aexit__(
@@ -1213,7 +1202,7 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
             msg = f"Table name '{table_name}' is not a valid SQL identifier"
             raise SettingsValidationError(msg)
-        _warn_long_table_name(
+        _check_long_table_name(
             table_name,
             adapter="PostgresLeaderElectionAdapter",
             argument="table_name",

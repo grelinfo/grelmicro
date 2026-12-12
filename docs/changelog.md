@@ -2,14 +2,23 @@
 
 ## Unreleased
 
+### Breaking
+* 💥 A `requires=` value that names no scope, such as `requires="clustr"` or an empty one, raises `SettingsValidationError` on every component and on `@tasks.job`. The error names the value. Pass a scope, such as `requires="cluster"`. ([#1286](https://github.com/grelinfo/grelmicro/issues/1286))
+* 💥 A Postgres table name too long for the names an adapter builds from it raises `SettingsValidationError` on the cache, outbox, rate limiter, circuit breaker, read-write lock and leader election adapters. The error names the longest table name the adapter takes. Pass a shorter `table_name=`, or `table=` for the outbox. ([#1298](https://github.com/grelinfo/grelmicro/issues/1298))
+* 💥 The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. Left at its default, a store whose database holds only its old table refuses to open with `SettingsValidationError`. One that finds both tables uses the new one and warns with `GrelmicroConfigWarning`. Pass `table_names="legacy"` to the provider to keep the old names. ([#1152](https://github.com/grelinfo/grelmicro/issues/1152))
+* 💥 An outbox payload model with no `__outbox_topic__` of its own takes its class name as its topic, not the topic of a parent or a mixin. A parametrized generic model such as `Event[int]` takes the topic of `Event`, so every parametrization shares one. ([#1313](https://github.com/grelinfo/grelmicro/issues/1313))
+* 💥 `IdempotentRequests` and `IdempotencyMiddleware` default to `fingerprint_body=True`. A key reused with a different body gets `422` instead of the first response, and a request body over `max_body_size` gets `413`. Pass `fingerprint_body=False` to keep the replay. ([#1349](https://github.com/grelinfo/grelmicro/pull/1349))
+
 ### Added
 * ✨ `forget_observables()` in `grelmicro.testing` drops the observable instruments created between two runs, so a test's callbacks never run in the next test. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
 
 ### Deprecated
+* 🗑️ `Retry`, `@retry`, `Fallback` and `@fallback` warn with `Grelmicro047Warning` where they decorate a generator function, sync or async. So does `CircuitBreaker` on a sync generator function. They protect nothing around it, because its body runs while it is iterated. From 0.47.0 they raise `TypeError`. Wrap the function that consumes it, or the call inside the body. ([#1359](https://github.com/grelinfo/grelmicro/issues/1359))
 * 🗑️ A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name, such as `pod name`, `deployment/region`, an empty key or one over 63 characters, warns with `Grelmicro047Warning` when the election is built, on every backend. The Kubernetes backend fails every acquire on such a key, so the worker never leads there. From 0.47.0 it raises `SettingsValidationError`. ([#1455](https://github.com/grelinfo/grelmicro/issues/1455))
 * 🗑️ `Metrics` warns with `Grelmicro047Warning` when it starts over a meter provider of your own, or stops after one was installed while it ran. From 0.47.0 it leaves yours in place and OpenTelemetry refuses one installed later. ([#1502](https://github.com/grelinfo/grelmicro/pull/1502))
 
 ### Changed
+* ♻️ `Idempotency` writes one record per call, and no longer the two entries 0.45.3 reads, so the stored size per key halves. Records stored by 0.45.3 are still read. A replica still on 0.45.3 does not replay a response stored by this version. ([#1490](https://github.com/grelinfo/grelmicro/pull/1490))
 * ♻️ `FileConfigAdapter` raises `PermissionError` for a directory it can list but not enter, as documented. Before, it read the directory as empty, so a config key could win over a secret it never read. ([#1519](https://github.com/grelinfo/grelmicro/pull/1519))
 
 ### Fixed

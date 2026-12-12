@@ -49,16 +49,18 @@ inside your business transaction.
 
 ## Table names
 
-Pass `table_names` to pick the default table names of the lock and
-schedule stores this provider builds. `"legacy"` keeps the current names,
-such as `locks`. `"prefixed"` gives each the `grelmicro_` prefix, such as
-`grelmicro_locks`. The other stores already have the prefix and keep their
-names.
-Left unset, each store keeps its current name and warns when it opens,
-because the default becomes `"prefixed"` in 0.46.0. A `table_name=` passed
-to a store wins. It is never read from the environment, so set it in code
-or in `PostgresConfig`. See [the 0.45 migration
-notes](../migration.md#0-45-table-prefix).
+The lock and schedule stores this provider builds default to
+`grelmicro_locks` and `grelmicro_schedules`. Before 0.46.0 they were
+`locks` and `schedules`. Pass `table_names="legacy"` to keep those names.
+`"prefixed"` takes the new names and checks nothing. The other stores
+already have the prefix and keep their names.
+
+Left unset, a store that finds only its old table refuses to open with
+`SettingsValidationError`. A store that finds both tables uses the new one
+and warns with `GrelmicroConfigWarning`, naming the old one. A
+`table_name=` passed to a store wins. It is never read from the
+environment, so set it in code or in `PostgresConfig`. See [the 0.46
+migration notes](../migration.md#0-46-table-prefix).
 
 ```python
 postgres = PostgresProvider("postgresql://localhost/app", table_names="legacy")

@@ -187,7 +187,7 @@ async def test_one_yaml_document_retunes_every_http_component(
             ConditionalRequestsConfig().model_dump()
         )
         assert idempotent.config.model_dump() == (
-            IdempotentRequestsConfig().model_dump()
+            IdempotentRequestsConfig(fingerprint_body=False).model_dump()
         )
         assert rate.config.max_wait == MAX_WAIT
         assert rate.config.exclude == ("/livez", "/readyz")

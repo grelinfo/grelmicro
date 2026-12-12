@@ -23,9 +23,16 @@ from inspect import (
 )
 from types import FunctionType
 
+from grelmicro._async import is_async_callable
 from grelmicro._markers import registration_of
 
-__all__ = ["is_generator", "named", "refuse_generator", "refuse_registered"]
+__all__ = [
+    "is_generator",
+    "named",
+    "refuse_generator",
+    "refuse_registered",
+    "warn_generator",
+]
 
 _GENERATOR_FLAGS = CO_ASYNC_GENERATOR | CO_GENERATOR
 """Code flags of a function whose body runs while it is iterated."""
@@ -97,6 +104,32 @@ def refuse_generator(function: object, by: str, *, sync: bool = True) -> None:
     """
     if is_generator(function, sync=sync):
         raise TypeError(generator_message(function, by))
+
+
+def warn_generator(
+    function: object, by: str, *, sync_only: bool = False
+) -> None:
+    """Warn that a generator `function` is refused from 0.47.0.
+
+    For a decorator that still wraps a generator function until then. The
+    warning is a `Grelmicro047Warning` at the first line outside grelmicro,
+    which is the line that applied the decorator. A generator marked as a
+    coroutine function is async, so it warns nothing.
+
+    Args:
+        function: The function about to be wrapped.
+        by: What is wrapping it, as it reads in the message, for
+            example `"Retry 'db'"` or `"@fallback"`.
+        sync_only: Whether only a sync generator function warns, for a
+            decorator that already refuses an async one.
+    """
+    if not is_generator(function) or is_async_callable(function):
+        return
+    if sync_only and is_generator(function, sync=False):
+        return
+    from grelmicro._deprecation import generator_function  # noqa: PLC0415
+
+    generator_function(function, by).warn(outside=True)
 
 
 def refuse_registered(function: object, by: str) -> None:

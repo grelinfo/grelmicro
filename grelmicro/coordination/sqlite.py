@@ -18,7 +18,6 @@ from grelmicro._duration import MILLISECOND, round_up
 from grelmicro._unset import (
     DefaultTableName,
     default_name_site,
-    warn_default_table_name,
 )
 from grelmicro.coordination._protocol import (
     LeaderElectionBackend,
@@ -31,7 +30,7 @@ from grelmicro.coordination._protocol import (
 )
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers._table_names import resolve_table_name
-from grelmicro.providers.sqlite import SQLiteProvider, _warn_split_tables
+from grelmicro.providers.sqlite import SQLiteProvider, _check_default_table
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -214,13 +213,13 @@ class SQLiteLockAdapter(LockBackend):
             str,
             Doc(
                 """
-                The table name to store the locks. Defaults to `locks`,
-                and to `grelmicro_locks` from 0.46.0. Left at its default,
-                opening it warns
-                with `Grelmicro046Warning`.
+                The table name to store the locks. Defaults to
+                `grelmicro_locks`, which was `locks` before 0.46.0. Left at
+                its default, opening refuses a database that holds only
+                `locks`.
                 """
             ),
-        ] = DefaultTableName("locks"),
+        ] = DefaultTableName("grelmicro_locks"),
     ) -> None:
         """Initialize the lock backend."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
@@ -260,24 +259,21 @@ class SQLiteLockAdapter(LockBackend):
 
     async def __aenter__(self) -> Self:
         """Open the adapter and its provider when owned."""
-        warn_default_table_name(
-            self._table_name, adapter="SQLiteLockAdapter", at=self._default_site
-        )
         if self._owns_provider:
             await self._provider.__aenter__()
         try:
             self._loop = asyncio.get_running_loop()
             async with self._provider.connection_lock:
-                await self._provider.client.execute(
-                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                        table_name=self._table_name
-                    ),
-                )
-                await _warn_split_tables(
+                await _check_default_table(
                     self._provider.client,
                     self._table_name,
                     adapter="SQLiteLockAdapter",
                     at=self._default_site,
+                )
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                        table_name=self._table_name
+                    ),
                 )
         except BaseException as error:
             if self._owns_provider:
@@ -490,12 +486,12 @@ class SQLiteReadWriteLockAdapter(ReadWriteLockBackend):
                 """
                 The table name to store the read-write locks. Its holders
                 live in a side table named `{table_name}_holders`. Defaults
-                to `rwlocks`, and to `grelmicro_rwlocks` from 0.46.0. Left at
-                its default, opening it warns
-                with `Grelmicro046Warning`.
+                to `grelmicro_rwlocks`, which was `rwlocks` before 0.46.0.
+                Left at its default, opening refuses a database that holds
+                only `rwlocks`.
                 """
             ),
-        ] = DefaultTableName("rwlocks"),
+        ] = DefaultTableName("grelmicro_rwlocks"),
     ) -> None:
         """Initialize the read-write lock backend."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
@@ -541,26 +537,21 @@ class SQLiteReadWriteLockAdapter(ReadWriteLockBackend):
 
     async def __aenter__(self) -> Self:
         """Open the adapter and its provider when owned."""
-        warn_default_table_name(
-            self._table_name,
-            adapter="SQLiteReadWriteLockAdapter",
-            at=self._default_site,
-        )
         if self._owns_provider:
             await self._provider.__aenter__()
         try:
             self._loop = asyncio.get_running_loop()
             async with self._provider.connection_lock:
-                for sql in self._SQL_CREATE_TABLES:
-                    await self._provider.client.execute(
-                        sql.format(table_name=self._table_name)
-                    )
-                await _warn_split_tables(
+                await _check_default_table(
                     self._provider.client,
                     self._table_name,
                     adapter="SQLiteReadWriteLockAdapter",
                     at=self._default_site,
                 )
+                for sql in self._SQL_CREATE_TABLES:
+                    await self._provider.client.execute(
+                        sql.format(table_name=self._table_name)
+                    )
         except BaseException as error:
             if self._owns_provider:
                 await self._provider.__aexit__(
@@ -798,12 +789,12 @@ class SQLiteScheduleAdapter(ScheduleBackend):
             Doc(
                 """
                 The table name to store the schedules. Defaults to
-                `schedules`, and to `grelmicro_schedules` from 0.46.0. Left
-                at its default, opening it warns
-                with `Grelmicro046Warning`.
+                `grelmicro_schedules`, which was `schedules` before 0.46.0.
+                Left at its default, opening refuses a database that holds
+                only `schedules`.
                 """
             ),
-        ] = DefaultTableName("schedules"),
+        ] = DefaultTableName("grelmicro_schedules"),
     ) -> None:
         """Initialize the schedule backend."""
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
@@ -838,26 +829,21 @@ class SQLiteScheduleAdapter(ScheduleBackend):
 
     async def __aenter__(self) -> Self:
         """Open the adapter and its provider when owned."""
-        warn_default_table_name(
-            self._table_name,
-            adapter="SQLiteScheduleAdapter",
-            at=self._default_site,
-        )
         if self._owns_provider:
             await self._provider.__aenter__()
         try:
             self._loop = asyncio.get_running_loop()
             async with self._provider.connection_lock:
-                await self._provider.client.execute(
-                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
-                        table_name=self._table_name
-                    ),
-                )
-                await _warn_split_tables(
+                await _check_default_table(
                     self._provider.client,
                     self._table_name,
                     adapter="SQLiteScheduleAdapter",
                     at=self._default_site,
+                )
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
+                        table_name=self._table_name
+                    ),
                 )
         except BaseException as error:
             if self._owns_provider:

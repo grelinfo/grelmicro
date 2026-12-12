@@ -135,12 +135,233 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `SettingsValidationError: ... requires='...'` names no scope | 0.46 | [Name a scope](#0-46-unknown-requires) |
+| `SettingsValidationError: ... is longer than the ... characters it takes` from a Postgres adapter | 0.46 | [Pass a shorter name](#0-46-long-table-name) |
+| `SettingsValidationError: ... defaults to grelmicro_locks from 0.46.0, but only locks exists`, or the same for `schedules` or `rwlocks` | 0.46 | [Pick the table names](#0-46-table-prefix) |
+| `GrelmicroConfigWarning: ... opens grelmicro_locks, its default from 0.46.0, while locks still exists` | 0.46 | [Pick the table names](#0-46-table-prefix) |
+| An outbox handler for a parent model no longer receives the messages of a subclass, or of `Event[int]` | 0.46 | [Set the topic on the model](#0-46-outbox-subclass-topic) |
+| `422` or `413` from an idempotent route that used to replay or run | 0.46 | [Choose the body check](#0-46-fingerprint-body) |
+| A request retried across replicas on 0.45.3 and 0.46 ran twice | 0.46 | [Upgrade from 0.45.4 or later](#0-46-idempotency-records) |
+| `Grelmicro047Warning` from `Retry`, `@retry`, `Fallback` or `@fallback` on a generator function, or from `CircuitBreaker` on a sync one | 0.46 | [Wrap the consumer](#0-46-generator-functions) |
 
 ## 0.46
 
 ### Changes that do not raise {#0-46-silent}
 
+- The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `GrelmicroConfigWarning`. [Pick the table names](#0-46-table-prefix).
+- An outbox payload model with no `__outbox_topic__` of its own takes its class name, not the topic of a parent. A parametrized generic model such as `Event[int]` takes `Event`. Its messages go to a new topic, and wait for a handler there. [Set the topic on the model](#0-46-outbox-subclass-topic).
+- `IdempotentRequests` and `IdempotencyMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
+- `Idempotency` stores one record per call. A replica still on 0.45.3 or earlier no longer replays what this version stored. [Upgrade from 0.45.4 or later](#0-46-idempotency-records).
+- `Retry`, `@retry`, `Fallback` and `@fallback` on a generator function, and `CircuitBreaker` on a sync one, still wrap it and protect nothing, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `TypeError`. [Wrap the consumer](#0-46-generator-functions).
 - A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name still works on every backend but Kubernetes, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename the key](#0-46-metadata-keys).
+- With a meter provider of your own installed before the app starts, `Metrics` still sets its own provider in its place while the app runs, and now warns with `Grelmicro047Warning`. From 0.47.0 it leaves yours in place. [Choose where metrics go](#0-46-meter-provider).
+- A meter provider installed while the app runs is still dropped when the app stops, and now warns with `Grelmicro047Warning`. From 0.47.0 OpenTelemetry refuses it. [Install it before the app starts](#0-46-meter-provider).
+- `micro.metrics.meter()` returns a grelmicro meter, not the SDK one, and two `create_counter("x")` calls on it return two objects. [Compare values, not objects](#0-46-metrics-meter).
+- From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider, not an SDK `MeterProvider`. Nothing warns. [Read `micro.metrics.provider`](#0-46-meter-provider).
+- From 0.47.0, OpenTelemetry refuses a meter provider installed between two runs of the app. Nothing warns. [Install it before the app starts](#0-46-meter-provider).
+
+### Changes that raise {#0-46-raising}
+
+- A `requires=` value that names no scope, such as `requires="clustr"` or `requires=""`, raises `SettingsValidationError`. [Name a scope](#0-46-unknown-requires).
+- A Postgres table name too long for the names an adapter builds from it raises `SettingsValidationError`. [Pass a shorter name](#0-46-long-table-name).
+- A lock, schedule or read-write lock store left at its default table name refuses to open with `SettingsValidationError` when its database holds only the old table, such as `locks`. [Pick the table names](#0-46-table-prefix).
+
+### A `requires=` that names no scope raises {#0-46-unknown-requires}
+
+`requires=` takes `"process"`, `"host"` or `"cluster"`, in any case. Any
+other value raises `SettingsValidationError` at the line that built the
+component, and the error names the value. 0.45 warned with
+`Grelmicro046Warning` and passed over it. An empty value raises too, where
+0.45 read it as the default.
+
+```python
+from grelmicro.coordination import Coordination
+
+# Before: warned in 0.45, raises now
+Coordination(redis, requires="clustr")
+
+# After
+Coordination(redis, requires="cluster")
+```
+
+### A Postgres table name too long for the names built from it raises {#0-46-long-table-name}
+
+A Postgres adapter builds names from its table name, such as its indexes
+and functions, and Postgres cuts each one at 63 bytes. A table name that
+cuts one now raises `SettingsValidationError` where the adapter is built,
+and the error names the longest table name it takes. The limits are in
+[the 0.45 note](#0-45-long-table-name).
+
+```python
+from grelmicro.cache.postgres import PostgresCacheAdapter
+
+# Before: warned in 0.45, raises now
+PostgresCacheAdapter(table_name="orders_service_cache_entries_for_the_eu_region_v2")
+
+# After
+PostgresCacheAdapter(table_name="orders_cache_eu_v2")
+```
+
+A table already created under a long name keeps its data. Rename it in your
+own migration, and drop the functions left under the old name.
+
+### Default table names take the `grelmicro_` prefix {#0-46-table-prefix}
+
+| Store | Default before 0.46.0 | Default now |
+| --- | --- | --- |
+| `PostgresLockAdapter`, `SQLiteLockAdapter` | `locks` | `grelmicro_locks` |
+| `SQLiteReadWriteLockAdapter` | `rwlocks` | `grelmicro_rwlocks` |
+| `PostgresScheduleAdapter`, `SQLiteScheduleAdapter` | `schedules` | `grelmicro_schedules` |
+
+The SQLite read-write lock keeps its holders in `grelmicro_rwlocks_holders`.
+
+A store left at its default checks the database when it opens:
+
+- Only the old table exists: it refuses to open with
+  `SettingsValidationError`. The message says to set `table_names="legacy"`
+  or to rename the table.
+- Both tables exist: it uses the new one and warns with
+  `GrelmicroConfigWarning`, naming the old one.
+- Only the new table exists, or neither does: it uses the new one.
+
+A provider with `table_names=` already set changes nothing. `"legacy"`
+keeps the old names, and `"prefixed"` the new ones, with no check.
+
+```python
+from grelmicro import Grelmicro
+from grelmicro.providers.postgres import PostgresProvider
+
+# Before: refuses to open while only the old tables exist
+micro = Grelmicro(uses=[PostgresProvider(url)])
+
+# After: keeps the old tables
+micro = Grelmicro(uses=[PostgresProvider(url, table_names="legacy")])
+```
+
+To move to the new names with your data, rename the tables in your own
+migration, then leave `table_names` unset or set it to `"prefixed"`. On
+SQLite, rename `rwlocks_holders` too.
+
+During a rolling deploy, a replica still on 0.45 with no `table_names`
+uses the old tables while the new replicas refuse to start. Set
+`table_names="legacy"` on 0.45 before you upgrade, or rename the tables
+once no 0.45 replica runs.
+
+### An outbox payload model takes its own topic {#0-46-outbox-subclass-topic}
+
+A payload model takes the `__outbox_topic__` set on itself, otherwise its
+class name. A subclass no longer takes the topic of its parent or of a
+mixin. A parametrized generic model such as `Event[int]` reads `Event`,
+so with no topic on `Event` it takes `Event`, shared by every
+parametrization.
+
+```python
+from pydantic import BaseModel
+
+
+class OrderPlaced(BaseModel):
+    __outbox_topic__ = "billing.order_placed"
+
+    order_id: int
+
+
+# Before: took "billing.order_placed" in 0.45, takes "OrderPlacedV2" now
+class OrderPlacedV2(OrderPlaced):
+    coupon: str
+
+
+# After: keeps the parent's topic
+class OrderPlacedV2(OrderPlaced):
+    __outbox_topic__ = "billing.order_placed"
+
+    coupon: str
+```
+
+For a parametrized generic model, publish a subclass that sets the topic
+to keep one topic for each parametrization:
+
+```python
+from pydantic import BaseModel
+
+
+class Event[T](BaseModel):
+    value: T
+
+
+# Before: Event[int] took "Event[int]" in 0.45, takes "Event" now
+# After: keeps "Event[int]"
+class IntEvent(Event[int]):
+    __outbox_topic__ = "Event[int]"
+```
+
+Messages stored before the upgrade keep their topic, so they still reach
+the handler of that topic. A message published under a new topic stays
+pending until a handler for it runs, so deploy the handler first.
+
+### A reused key with a different body is refused {#0-46-fingerprint-body}
+
+`fingerprint_body` defaults to `True`. A key reused with a different body
+gets `422`, as the
+[Idempotency-Key header draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)
+asks, and a covered request with a body over `max_body_size` gets `413`.
+A response stored before the upgrade carries no hash, so a reused key
+replays it until it expires.
+
+```python
+from grelmicro import Grelmicro
+from grelmicro.http import IdempotentRequests
+
+# Before: replayed the first response to any body in 0.45
+micro = Grelmicro(uses=[IdempotentRequests()])
+
+# After: keeps the replay
+micro = Grelmicro(uses=[IdempotentRequests(fingerprint_body=False)])
+```
+
+`IdempotentRequestsConfig(fingerprint_body=False)` and
+`GREL_IDEMPOTENT_REQUESTS_FINGERPRINT_BODY=false` keep it too. To keep large
+bodies running, raise `max_body_size`, or leave the route out with
+`exclude=`.
+
+### An idempotency record is written once {#0-46-idempotency-records}
+
+Since 0.45.4, `Idempotency` stores a response and its fingerprint as one
+record, and also wrote the two entries 0.45.3 reads. It now writes the
+record alone, so the stored size per key halves. Entries stored by 0.45.3
+are still read until they expire. Nothing changes in your code.
+
+A replica still on 0.45.3 or earlier does not replay a response stored by
+0.46, and runs the work again. Upgrade every replica to 0.45.4 or later
+first, then to 0.46.
+
+### A generator function warns in `Retry`, `Fallback` and `CircuitBreaker` {#0-46-generator-functions}
+
+A generator function runs its body while it is iterated, not when it is
+called. A pattern around the call wraps building the generator and
+protects nothing. `Bulkhead`, `Timeout`, `RateLimiter`, `Shield` and
+`Stack` already refuse one, and `CircuitBreaker` an async one.
+
+`Retry`, `@retry`, `Fallback` and `@fallback` on a generator function, sync
+or async, and `CircuitBreaker` on a sync one, now warn with
+`Grelmicro047Warning` at the decorator. From 0.47.0 they raise `TypeError`.
+Wrap the function that consumes the generator, or the call inside its body.
+
+```python
+from grelmicro.resilience import retry
+
+
+# Before: warns, protects nothing, and raises TypeError from 0.47.0
+@retry(when=ConnectionError)
+async def rows():
+    async for row in fetch_rows():
+        yield row
+
+
+# After: the retry wraps the work that can fail
+@retry(when=ConnectionError)
+async def load_rows() -> list[dict]:
+    return [row async for row in fetch_rows()]
+```
 
 ### A leader election metadata key outside the annotation rule warns {#0-46-metadata-keys}
 
@@ -163,12 +384,6 @@ LeaderElection("worker", metadata={"pod name": "web-1"})
 # After: checked, and the same in 0.47.0
 LeaderElection("worker", metadata={"pod_name": "web-1"})
 ```
-
-- With a meter provider of your own installed before the app starts, `Metrics` still sets its own provider in its place while the app runs, and now warns with `Grelmicro047Warning`. From 0.47.0 it leaves yours in place. [Choose where metrics go](#0-46-meter-provider).
-- A meter provider installed while the app runs is still dropped when the app stops, and now warns with `Grelmicro047Warning`. From 0.47.0 OpenTelemetry refuses it. [Install it before the app starts](#0-46-meter-provider).
-- `micro.metrics.meter()` returns a grelmicro meter, not the SDK one, and two `create_counter("x")` calls on it return two objects. [Compare values, not objects](#0-46-metrics-meter).
-- From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider, not an SDK `MeterProvider`. Nothing warns. [Read `micro.metrics.provider`](#0-46-meter-provider).
-- From 0.47.0, OpenTelemetry refuses a meter provider installed between two runs of the app. Nothing warns. [Install it before the app starts](#0-46-meter-provider).
 
 ### A meter provider of your own stays in place in 0.47.0 {#0-46-meter-provider}
 

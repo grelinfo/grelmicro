@@ -16,8 +16,8 @@ from grelmicro.coordination._base import jittered_interval
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _check_long_table_name,
     _longest_table_name,
-    _warn_long_table_name,
 )
 from grelmicro.resilience._protocol import (
     CircuitBreakerBackend,
@@ -560,7 +560,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
             msg = f"Table name '{table_name}' is not a valid SQL identifier"
             raise SettingsValidationError(msg)
-        _warn_long_table_name(
+        _check_long_table_name(
             table_name,
             adapter="PostgresCircuitBreakerAdapter",
             argument="table_name",

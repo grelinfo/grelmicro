@@ -19,27 +19,28 @@ UNSET: Final = Unset()
 """The one instance of `Unset`."""
 
 
-_NEW_DEFAULT_TABLE_NAMES: Final = {
-    "locks": "grelmicro_locks",
-    "rwlocks": "grelmicro_rwlocks",
-    "schedules": "grelmicro_schedules",
+_OLD_DEFAULT_TABLE_NAMES: Final = {
+    "grelmicro_locks": "locks",
+    "grelmicro_rwlocks": "rwlocks",
+    "grelmicro_schedules": "schedules",
 }
-"""The default table name from 0.46.0, by the default it replaces."""
+"""The default table name before 0.46.0, by the default that replaced it."""
 
 
 class DefaultTableName(str):
-    """A table name left at its default, which changes in 0.46.0.
+    """A table name left at its default, which took the prefix in 0.46.0.
 
-    It equals the default, so the adapter uses it as before. Its type tells
-    it apart from the same name passed in, which keeps the name it gives.
+    It equals the default, so the adapter uses it. Its type tells it apart
+    from the same name passed in, so only a default is checked against the
+    table it replaced when the adapter opens.
     """
 
     __slots__ = ()
 
     @property
-    def becomes(self) -> str:
-        """The default table name from 0.46.0."""
-        return _NEW_DEFAULT_TABLE_NAMES[self]
+    def was(self) -> str:
+        """The default table name before 0.46.0."""
+        return _OLD_DEFAULT_TABLE_NAMES[self]
 
 
 _PACKAGE_DIR: Final = f"{Path(__file__).parent}{os.sep}"
@@ -86,19 +87,3 @@ def default_name_site(table_name: str) -> CallSite | None:
     if not isinstance(table_name, DefaultTableName):
         return None
     return call_site()
-
-
-def warn_default_table_name(
-    table_name: str, *, adapter: str, at: CallSite | None
-) -> None:
-    """Warn while `table_name` is left at a default that changes in 0.46.0.
-
-    `adapter` is the class that took `table_name`. The warning reports the
-    line `at`, which `default_name_site` kept when the adapter was built.
-    A name passed in warns nothing.
-    """
-    if not isinstance(table_name, DefaultTableName) or at is None:
-        return
-    from grelmicro._deprecation import default_table_name  # noqa: PLC0415
-
-    default_table_name(adapter=adapter, new=table_name.becomes).warn_at(at)
