@@ -69,7 +69,7 @@ serializers write differently.
 
 ## JWT verification
 
-A JWT signature check in the compiled core is about four times faster than in a pure-Python library. [JWT verification](architecture/jwt.md#why-a-compiled-core) lists the libraries measured and the conditions, on CPython 3.12. [`benchmarks/jwt_benchmark.py`](https://github.com/grelinfo/grelmicro/blob/main/benchmarks/jwt_benchmark.py) measures the verifier's own cost per algorithm and its cache hit.
+A JWT signature check in the compiled core is about four times faster than in a pure-Python library. [JWT verification](architecture/jwt.md#why-a-compiled-core) lists the historical cross-library measurements and their original conditions. [`benchmarks/jwt_benchmark.py`](https://github.com/grelinfo/grelmicro/blob/main/benchmarks/jwt_benchmark.py) measures the verifier's own cost per algorithm and its cache hit. Its current results, on CPython 3.14.10, are on the JWT verification page.
 
 ## Memory
 
