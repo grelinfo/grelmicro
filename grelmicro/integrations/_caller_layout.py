@@ -146,7 +146,7 @@ class _Layout:
         if fastapi.is_included(route):
             self.included(route, prefix, verified=verified, top=True)
             return
-        self.dependant(
+        self.dependencies_of(
             route, f"{prefix}{getattr(route, 'path', '')}", verified=verified
         )
 
@@ -167,19 +167,19 @@ class _Layout:
                     copy, prefix, verified=verified, ancestry=frozenset()
                 )
             else:
-                self.dependant(
+                self.dependencies_of(
                     candidate,
                     f"{prefix}{fastapi.path_of(candidate)}",
                     verified=verified,
                 )
 
     @staticmethod
-    def dependant(owner: Any, path: str, *, verified: bool) -> None:  # noqa: ANN401
+    def dependencies_of(owner: Any, path: str, *, verified: bool) -> None:  # noqa: ANN401
         """Refuse a route rate limit by caller among the dependencies `owner` runs."""
         if verified:
             return
-        dependant = getattr(owner, "dependant", None)
-        pending = list(getattr(dependant, "dependencies", ()))
+        tree = getattr(owner, "dependant", None)  # codespell:ignore
+        pending = list(getattr(tree, "dependencies", ()))
         while pending:
             dependency = pending.pop()
             call = dependency.call
