@@ -82,7 +82,7 @@ from grelmicro.http._openapi import (
     operations_of,
 )
 from grelmicro.http._ratelimit import bucket_of
-from grelmicro.http._requirement import TOKEN_SCOPE_KEY
+from grelmicro.http._requirement import AUTHENTICATION_KEY, TOKEN_SCOPE_KEY
 from grelmicro.http._routes import (
     DeclaredRoutes,
     RouteDeclaration,
@@ -956,6 +956,7 @@ class AuthenticatedRequestsMiddleware:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+        scope[AUTHENTICATION_KEY] = True
         metadata = self._metadata
         if metadata is not None:
             if scope["type"] == "http" and route_path(scope) in metadata.paths:
@@ -972,7 +973,7 @@ class AuthenticatedRequestsMiddleware:
             self._record(scope, error)
             await _refuse(scope, receive, send, error)
             return
-        verified = _verified_token(token, _expiry_of(caller))
+        verified = _verified_token(token, _expiry_of(caller), caller)
         check = self._check
         if check is not None:
             try:

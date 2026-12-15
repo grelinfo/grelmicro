@@ -395,6 +395,12 @@
     "TransactionUnavailableError": {
       "()": "(*, timeout, retry_after=1.0) -> None"
     },
+    "by_caller": {
+      "()": "(scope) -> 'str | None'"
+    },
+    "by_claim": {
+      "()": "(name) -> 'Callable[[Scope], str | None]'"
+    },
     "caller_scoped": {
       "()": "(scope, key) -> 'str'"
     },
