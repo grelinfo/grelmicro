@@ -3,9 +3,12 @@
 ## Unreleased
 
 ### Changed
+* ♻️ A pattern, a component that takes `reconfigure` and a `TTLCache` return themselves from `copy.copy` and `copy.deepcopy`. A copy shares their state and follows their live reconfiguration. Before, a copy split the state, or raised `TypeError` on a backend that holds a lock. Build a new instance to get an independent one. ([#1539](https://github.com/grelinfo/grelmicro/pull/1539))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.6, built with PyO3 0.30.1, aws-lc-rs 1.20.0 and serde_json 1.0.157. serde_json 1.0.157 clears three advisories that a dependency scanner reports on the wheel. None of them is reachable from grelmicro. ([#1540](https://github.com/grelinfo/grelmicro/pull/1540))
 
 ### Fixed
+* 🐛 On Litestar, a `RateLimitMiddleware` declared on a router builds and meters the limiter it was given. Before, the app failed to build with `cannot pickle '_thread.lock' object`. ([#1539](https://github.com/grelinfo/grelmicro/pull/1539))
+* 🐛 On Litestar, a `CachedResponsesMiddleware` declared on a router, or on a handler or controller under one, stores in the cache it was given. Before, it stored in a copy, so clearing that cache left the router serving what it held. ([#1539](https://github.com/grelinfo/grelmicro/pull/1539))
 * 🐛 Without orjson, the cache, the outbox, the health endpoints and the error bodies write a NaN or infinite float as `null`, as they did with orjson. Before, they wrote `NaN`, which is not JSON, so a Postgres outbox refused the payload. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 * 🐛 A JSON config file, a JSON value in the environment and a fallback default refuse `NaN` and `Infinity`, which JSON does not define. Before, without orjson, they read them as floats. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 

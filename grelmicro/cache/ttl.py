@@ -193,6 +193,14 @@ class TTLCache(Generic[T]):
             catches it.
     """
 
+    def __copy__(self) -> Self:
+        """Return this cache, which a copy shares its store with."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        """Return this cache, which a deep copy shares its store with."""
+        return self
+
     def __init__(
         self,
         maxsize: Annotated[
