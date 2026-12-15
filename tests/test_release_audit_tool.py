@@ -903,6 +903,14 @@ def test_first_warned_is_unknown_without_a_dated_section() -> None:
         ),
         ("(a=',') -> None", "(a=',', *, b=')') -> None", "added"),
         ("(a='\\'') -> None", "(a='\\'', *, b=1) -> None", "added"),
+        ("(job, *, key) -> None", "(job, *, key=None) -> None", "added"),
+        (
+            "(idempotency, *, key, fingerprint=None) -> Any",
+            "(idempotency, *, key=None, key_template=None, fingerprint=None) -> Any",
+            "added",
+        ),
+        ("(job, key) -> None", "(job, key=None) -> None", "changed"),
+        ("(job, *, key=1) -> None", "(job, *, key) -> None", "changed"),
         ("(a) -> None", "not a signature", "changed"),
         ("(a) -> None", "(a) None", "changed"),
         ("(a", "(a) -> None", "changed"),
@@ -911,7 +919,7 @@ def test_first_warned_is_unknown_without_a_dated_section() -> None:
 def test_signature_change_compares_parameters(
     old: str, new: str, expected: str
 ) -> None:
-    """Only a new optional keyword-only parameter is an addition."""
+    """A new optional keyword-only parameter, or one gaining a default, is an addition."""
     assert release_audit.signature_change(old, new) == expected
 
 

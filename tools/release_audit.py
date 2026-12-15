@@ -454,10 +454,11 @@ def parse_signature(signature: str) -> Signature | None:
 def signature_change(old: str, new: str) -> SignatureChange:
     """Return how the signature string `old` became `new`.
 
-    `added` when the only new parameters are keyword-only with a default.
-    `annotated` when every parameter keeps its name, kind, position and
-    default, but an annotation differs. `changed` otherwise, and whenever a
-    string does not parse.
+    `added` when the only new parameters are keyword-only with a default,
+    and when a required keyword-only parameter gained a default, since no
+    call breaks either way. `annotated` when every parameter keeps its name,
+    kind, position and default, but an annotation differs. `changed`
+    otherwise, and whenever a string does not parse.
     """
     before, after = parse_signature(old), parse_signature(new)
     if before is None or after is None:
@@ -468,16 +469,25 @@ def signature_change(old: str, new: str) -> SignatureChange:
         return "changed"
     kept = [p for p in after.parameters if p.name in names]
 
-    def shape(parameters: Iterable[Parameter]) -> list[tuple[str, str, Any]]:
-        return [(p.name, p.kind, p.default) for p in parameters]
+    def shape(parameters: Iterable[Parameter]) -> list[tuple[str, str]]:
+        return [(p.name, p.kind) for p in parameters]
 
     if shape(kept) != shape(before.parameters):
         return "changed"
-    if (
-        added
-        and kept == list(before.parameters)
-        and after.returns == before.returns
-    ):
+    relaxed = False
+    for was, now in zip(before.parameters, kept, strict=True):
+        if now.default == was.default:
+            continue
+        if now.kind == "keyword" and was.default is None:
+            relaxed = True
+            continue
+        return "changed"
+    unchanged = all(
+        (now.annotation, now.default) == (was.annotation, was.default)
+        or (relaxed and now.annotation == was.annotation)
+        for was, now in zip(before.parameters, kept, strict=True)
+    )
+    if (added or relaxed) and unchanged and after.returns == before.returns:
         return "added"
     return "annotated"
 
