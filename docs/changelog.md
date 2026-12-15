@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.45.6 - 2026-12-15
 
 ### Added
 * ✨ `@idempotent` and `Shield` take `key_template="charge:{idempotency_key}"`, the key template `@cached` and `@limiter` take, rendered from the call's arguments and checked when decorating. ([#1523](https://github.com/grelinfo/grelmicro/pull/1523))
