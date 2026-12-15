@@ -1,6 +1,6 @@
 # Capability matrix
 
-Find your feature and read its level. Levels are as of 2026-11-26. Nothing is Stable yet.
+Find your feature and read its level. Levels are as of 2026-12-17. Nothing is Stable yet.
 
 | Level | What it means | How it gets there |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ A feature is only as mature as what it runs on. A level reports the past and pro
 | Pattern | Memory | Redis | Redis Sentinel | Redis Cluster | Valkey | Postgres | SQLite | Kubernetes |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `Lock` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> |
-| `ReadWriteLock` | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> |
+| `ReadWriteLock` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> |
 | `TaskLock` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> |
 | `LeaderElection` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> |
 | `@tasks.cron` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Does not apply" aria-label="Does not apply">➖</span> |
@@ -38,7 +38,7 @@ A feature is only as mature as what it runs on. A level reports the past and pro
 | `RateLimiter` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Does not apply" aria-label="Does not apply">➖</span> |
 | `CircuitBreaker` | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Experimental" aria-label="Experimental">🧪</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Preview" aria-label="Preview">🔍</span> | <span role="img" title="Does not apply" aria-label="Does not apply">➖</span> |
 
-➖ does not apply. Most 🧪 cells mean CI does not run it on that backend yet. There are three exceptions. `ReadWriteLock` is new, `Job` is new, and `LeaderElection` on SQLite is new. Valkey's Sentinel and Cluster modes are 🧪.
+➖ does not apply. Most 🧪 cells mean CI does not run it on that backend yet. There are two exceptions. `Job` is new, and `LeaderElection` on SQLite is new. Valkey's Sentinel and Cluster modes are 🧪.
 
 A level does not say whether replicas share state. See [the backend check](deployment.md#the-backend-check).
 
@@ -57,31 +57,31 @@ A level does not say whether replicas share state. See [the backend check](deplo
 <tr><td><code>Fallback</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>Timeout</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>Shield</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
-<tr><td><code>Stack</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
+<tr><td><code>Stack</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><th colspan="2">Observability</th></tr>
 <tr><td><code>Log</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>Trace</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>Metrics</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>HealthChecks</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
-<tr><td><code>AccessLog</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
-<tr><td><code>OpsServer</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
+<tr><td><code>AccessLog</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
+<tr><td><code>OpsServer</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><th colspan="2">Security</th></tr>
 <tr><td><code>ClientAddress</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
-<tr><td><code>JWTVerifier</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
-<tr><td><code>ClientBans</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
+<tr><td><code>JWTVerifier</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
+<tr><td><code>ClientBans</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td><code>OAuthClient</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
 <tr><th colspan="2">HTTP</th></tr>
 <tr><td><code>AuthenticatedRequests</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
 <tr><td><code>IdempotentRequests</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
-<tr><td><code>CachedResponses</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
-<tr><td><code>ConditionalRequests</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
-<tr><td><code>RateLimitedRequests</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
-<tr><td><code>ErrorResponses</code></td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
+<tr><td><code>CachedResponses</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
+<tr><td><code>ConditionalRequests</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
+<tr><td><code>RateLimitedRequests</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
+<tr><td><code>ErrorResponses</code></td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><th colspan="2">Frameworks</th></tr>
 <tr><td>FastAPI</td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td>Starlette</td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 <tr><td>FastStream</td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
-<tr><td>Litestar</td><td style="text-align:center"><span role="img" title="Experimental" aria-label="Experimental">🧪</span></td></tr>
+<tr><td>Litestar</td><td style="text-align:center"><span role="img" title="Preview" aria-label="Preview">🔍</span></td></tr>
 </tbody>
 </table>
 
@@ -94,40 +94,40 @@ A level does not say whether replicas share state. See [the backend check](deplo
     | Feature | Last break | Last serious fix | Announced |
     | --- | --- | --- | --- |
     | Whole library | 0.45.0 | None | A misspelled `requires=` or a too-long Postgres table name raises in 0.46.0 |
-    | `Lock` | 0.42.0 | 0.44.1 | SQL default table name changes in 0.46.0 |
-    | `ReadWriteLock` | 0.42.0 | 0.44.2 | SQLite default table name changes in 0.46.0 |
-    | `TaskLock` | 0.45.0 | 0.42.5 | |
+    | `Lock` | 0.42.0 | 0.45.2 | SQL default table name changes in 0.46.0 |
+    | `ReadWriteLock` | 0.42.0 | 0.45.2 | SQLite default table name changes in 0.46.0 |
+    | `TaskLock` | 0.45.0 | 0.45.2 | |
     | `LeaderElection` | 0.45.0 | 0.42.0 | |
-    | `@tasks.cron` | 0.45.0 | 0.45.0 | SQL default table name changes in 0.46.0 |
-    | `Job` | None | 0.45.1 | |
-    | `TTLCache` | 0.42.0 | 0.42.0 | |
-    | `Idempotency` | 0.42.0 | 0.44.2 | |
-    | `Outbox` | 0.42.0 | 0.42.5 | A payload subclass takes its class name as its topic in 0.46.0 |
-    | `RateLimiter` | 0.42.0 | 0.42.0 | |
-    | `CircuitBreaker` | 0.42.0 | 0.42.0 | |
-    | `Grelmicro` setup and `install` | 0.44.0 | 0.42.5 | |
-    | `@tasks.every` | 0.45.0 | 0.45.0 | SQL default table name changes in 0.46.0 |
-    | `Retry` | 0.41.0 | 0.41.0 | |
-    | `Bulkhead` | 0.42.0 | 0.41.0 | |
+    | `@tasks.cron` | 0.45.0 | 0.45.2 | SQL default table name changes in 0.46.0 |
+    | `Job` | None | 0.45.3 | |
+    | `TTLCache` | 0.42.0 | 0.45.2 | |
+    | `Idempotency` | 0.42.0 | 0.45.4 | |
+    | `Outbox` | 0.42.0 | 0.45.2 | A payload subclass takes its class name as its topic in 0.46.0 |
+    | `RateLimiter` | 0.42.0 | 0.45.2 | |
+    | `CircuitBreaker` | 0.42.0 | 0.45.5 | |
+    | `Grelmicro` setup and `install` | 0.44.0 | 0.45.2 | |
+    | `@tasks.every` | 0.45.0 | 0.45.2 | SQL default table name changes in 0.46.0 |
+    | `Retry` | 0.41.0 | 0.45.2 | |
+    | `Bulkhead` | 0.42.0 | 0.45.2 | |
     | `Fallback` | 0.41.0 | 0.41.0 | |
     | `Timeout` | 0.41.0 | None | |
-    | `Shield` | 0.42.0 | 0.40.0 | |
+    | `Shield` | 0.42.0 | 0.45.2 | |
     | `Stack` | 0.41.0 | None | |
-    | `Log` | 0.45.0 | 0.42.0 | |
+    | `Log` | 0.45.0 | 0.45.2 | |
     | `AccessLog` | 0.42.0 | 0.42.0 | |
-    | `Trace` | 0.44.0 | 0.45.0 | |
-    | `Metrics` | 0.44.0 | 0.41.0 | |
-    | `HealthChecks` | 0.45.0 | 0.38.1 | |
+    | `Trace` | 0.44.0 | 0.45.3 | |
+    | `Metrics` | 0.44.0 | 0.45.5 | |
+    | `HealthChecks` | 0.45.0 | 0.45.2 | |
     | `OpsServer` | None | None | |
-    | `ExternalConfig` | 0.40.0 | 0.40.0 | |
-    | `ClientAddress` | 0.40.0 | 0.38.1 | |
-    | `JWTVerifier` | 0.45.0 | 0.42.0 | |
+    | `ExternalConfig` | 0.40.0 | 0.45.2 | |
+    | `ClientAddress` | 0.40.0 | 0.45.2 | |
+    | `JWTVerifier` | 0.45.0 | 0.45.3 | |
     | `ClientBans` | 0.45.0 | 0.42.0 | |
-    | `OAuthClient` | None | None | |
+    | `OAuthClient` | None | 0.45.3 | |
     | `AuthenticatedRequests` | None | None | |
     | `IdempotentRequests` | 0.42.0 | 0.44.2 | `fingerprint_body` defaults to `True` in 0.46.0 |
-    | `CachedResponses` | 0.42.0 | 0.45.0 | |
-    | `ConditionalRequests` | 0.42.0 | 0.42.0 | |
+    | `CachedResponses` | 0.42.0 | 0.45.2 | |
+    | `ConditionalRequests` | 0.42.0 | 0.45.2 | |
     | `RateLimitedRequests` | 0.42.0 | None | |
     | `ErrorResponses` | 0.42.0 | 0.41.0 | |
     | FastAPI | 0.45.0 | 0.45.0 | |
@@ -138,6 +138,24 @@ A level does not say whether replicas share state. See [the backend check](deplo
     `0.44.0` reads `GREL_*` variables by default, which affects every feature. `0.42.6` fixed `database is locked` between SQLite providers, which affects every SQLite cell. `0.44.2` fixed URL redaction that could let a credential through, and it does not count for every feature.
 
     The [changelog](changelog.md) has the date of each version.
+
+## Core features
+
+`1.0` ships when every core feature is ✅ Stable. The other features can be at
+any level. A core Pattern counts on Memory, Redis, Valkey, Postgres and SQLite.
+
+- `Grelmicro` setup and `install`
+- `Lock`
+- `@tasks.every` and `@tasks.cron`
+- `TTLCache`
+- `RateLimiter`
+- `CircuitBreaker`, `Retry` and `Timeout`
+- `HealthChecks`
+- `Log`, `Trace` and `Metrics`
+- FastAPI, Starlette, Litestar and FastStream
+
+A feature that is not core and still 🧪 at `1.0` can break in a minor after
+it, and it always warns first, as [Versions and upgrades](versioning.md#after-10) says.
 
 ## Pick a backend
 

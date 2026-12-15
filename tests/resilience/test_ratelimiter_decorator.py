@@ -463,7 +463,7 @@ async def test_rate_limiter_key_function_resolver_is_not_kept() -> None:
     gc.collect()
 
     assert reference() is None
-    assert len(binding._resolvers) == 0
+    assert binding._key_template is None
 
 
 async def test_rate_limiter_key_function_stack_does_not_grow_per_call() -> None:
@@ -483,7 +483,7 @@ async def test_rate_limiter_key_function_stack_does_not_grow_per_call() -> None:
             await stack.run(functools.partial(base), value)
 
         gc.collect()
-        assert len(binding._resolvers) == 0
+        assert binding._key_template is None
 
 
 async def test_a_template_of_escaped_braces_reads_no_parameter() -> None:
@@ -502,7 +502,8 @@ async def test_a_template_of_escaped_braces_reads_no_parameter() -> None:
         assert await work(USER) == USER
         with pytest.raises(RateLimitExceededError):
             await work(OTHER_USER)
-        assert binding._reads_signature is False
+        assert binding._key_template is not None
+        assert binding._key_template._fields == []
 
 
 async def test_a_mis_called_function_is_named_in_the_error() -> None:
@@ -537,7 +538,8 @@ async def test_a_bound_method_reuses_one_resolver() -> None:
 
         assert await stack.run(service.fetch, USER) == USER
         assert await stack.run(service.fetch, OTHER_USER) == OTHER_USER
-        assert len(binding._bound_resolvers) == 1
+        assert binding._key_template is not None
+        assert len(binding._key_template._bound) == 1
 
 
 async def test_a_bound_method_and_its_function_keep_separate_resolvers() -> (

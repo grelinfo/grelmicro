@@ -11,10 +11,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any, ClassVar, Self
 
-from pydantic import BaseModel, PositiveFloat, model_validator
+from pydantic import BaseModel, PositiveFloat, field_validator, model_validator
 from typing_extensions import Doc
 
+from grelmicro._key_checks import KeyTemplate, check_key_choice
 from grelmicro.resilience._when import OutcomeFilter
+
+KEY_TEMPLATE = "Shield key template"
+"""What a key template refusal calls the template."""
 
 __all__ = ["_BaseShieldConfig"]
 
@@ -101,7 +105,24 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
             "Receives the same `(*args, **kwargs)` as the wrapped "
             "function. Defaults to "
             '`f"{name}:{module}.{qualname}:{stable_hash(args, kwargs)}"`, '
-            "where `module` and `qualname` name the function."
+            "where `module` and `qualname` name the function. Use it for "
+            "the fully dynamic case. For a key rendered from the "
+            "arguments, pass `key_template` instead. Passing both raises "
+            "`TypeError`."
+        ),
+    ] = None
+
+    key_template: Annotated[
+        str | None,
+        Doc(
+            "Optional cache key template rendered from the call's "
+            'arguments, so `key_template="user:{user_id}"` keys the copy '
+            "under `user:42` for a call with `user_id=42`. A literal "
+            "template with no placeholders keys every call under the "
+            "same string. Set in code only, never from the environment "
+            "or a live reload, because a new template moves every stored "
+            "copy. Passing both `cache_key` and `key_template` raises "
+            "`TypeError`."
         ),
     ] = None
 
@@ -115,6 +136,20 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
             "exception. May be sync or async."
         ),
     ] = None
+
+    @field_validator("key_template")
+    @classmethod
+    def _check_key_template(cls, value: Any) -> Any:  # noqa: ANN401
+        """Refuse a key template that no call can render."""
+        if value is not None:
+            KeyTemplate(value, KEY_TEMPLATE)
+        return value
+
+    @model_validator(mode="after")
+    def _check_key_choice(self) -> Self:
+        """Refuse both `cache_key` and `key_template`."""
+        check_key_choice(self.cache_key, self.key_template, "cache_key")
+        return self
 
     @model_validator(mode="after")
     def _check_max_rate(self) -> Self:

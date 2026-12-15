@@ -2,9 +2,10 @@
 
 import asyncio
 import math
+import types
 from asyncio import Event, sleep
 from contextlib import suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -12,6 +13,8 @@ from pytest_mock import MockerFixture
 
 import grelmicro.coordination._base as base_module
 import grelmicro.coordination.leaderelection as le_module
+import grelmicro.coordination.memory as memory_module
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination._protocol import LeaderElectionBackend
 from grelmicro.coordination.leaderelection import (
     LeaderElection,
@@ -21,7 +24,14 @@ from grelmicro.coordination.memory import MemoryLeaderElectionAdapter
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.errors import WouldBlockError as WouldBlock
 from tests._logs import records_of
-from tests.task._helpers import cancel_group, start_task
+from tests.task._helpers import (
+    VIRTUAL_STEP,
+    advance,
+    cancel_group,
+    run_virtually,
+    sleep_or_stop_on,
+    start_task,
+)
 
 LEADER_NAME = "test_leader_election"
 BACKEND_LOCK_NAME = f"leader:{LEADER_NAME}"
@@ -35,17 +45,37 @@ WORKER_2 = 1
 # tripped it on Python 3.14 in the release matrix, where the whole module runs
 # about twice as slow as on 3.12 and the runner is oversubscribed by `-n auto`.
 TEST_TIMEOUT = 15
-# Lease and renew deadline are sized for CPU-oversubscribed CI. `is_leader()`
-# lapses once `monotonic() - last_confirmation >= renew_deadline`, and the OS can
-# preempt the whole process (so the renew loop cannot renew) between a
-# `wait_for_leader()` return and the next `is_leader()` read. A 15 ms deadline
-# lapsed under that preemption and flaked; ~70 ms gives ample wall-clock slack
-# while the renew loop still runs every 5 ms and lapse-style tests still resolve
-# fast (well under the timeout).
+# The renew-loop tests run on the `clock` fixture, so a preempted or
+# oversubscribed machine never lets the renew deadline lapse between a
+# `wait_for_leader()` return and the next `is_leader()` read.
 LEASE_DURATION = timedelta(milliseconds=100)
 RENEW_DEADLINE = timedelta(milliseconds=70)
 
 pytestmark = [pytest.mark.timeout(TEST_TIMEOUT)]
+
+EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+"""The wall-clock instant the virtual clock starts at, for the memory backend."""
+
+
+@pytest.fixture
+def clock(mocker: MockerFixture) -> VirtualClock:
+    """Run the renew loop and the memory backend on a virtual clock.
+
+    Renew waits, the renew deadline and lease expiry then depend on the
+    clock the test advances, never on how fast the machine runs.
+    """
+    clock = VirtualClock()
+
+    def now(tz: object = None) -> datetime:
+        del tz
+        return EPOCH + timedelta(seconds=clock.monotonic())
+
+    mocker.patch.object(le_module, "monotonic", clock.monotonic)
+    mocker.patch.object(le_module, "sleep_or_stop", sleep_or_stop_on(clock))
+    mocker.patch.object(
+        memory_module, "datetime", types.SimpleNamespace(now=now)
+    )
+    return clock
 
 
 @pytest.fixture
@@ -181,13 +211,15 @@ def test_leader_election_config_validation_errors() -> None:
 
 
 async def test_leader_key_prefix(
-    backend: LeaderElectionBackend, leader_election: LeaderElection
+    backend: LeaderElectionBackend,
+    leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """Test LeaderElection uses prefixed key on the backend."""
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
 
         # Assert - backend record should be stored under the prefixed key
         assert await backend.get(name=BACKEND_LOCK_NAME) is not None
@@ -210,11 +242,12 @@ async def test_last_confirmation_age_before_start(
 
 async def test_last_confirmation_age_after_start(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """`last_confirmation_age()` is small and `is_leader_confirmed_within` holds."""
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
 
         age = leader_election.last_confirmation_age()
         assert age is not None
@@ -228,6 +261,7 @@ async def test_last_confirmation_age_after_start(
 
 async def test_is_leader_confirmed_within_rejects_stale_age(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """A `max_age` smaller than the confirmation gap fails the check."""
     # Drive state directly to avoid racing with the renew loop.
@@ -235,7 +269,7 @@ async def test_is_leader_confirmed_within_rejects_stale_age(
         is_leader=True, reason_if_no_more_leader=""
     )
     assert leader_election.is_leader_confirmed_within(10.0) is True
-    await sleep(0.05)
+    await advance(clock, 0.05)
     assert leader_election.is_leader_confirmed_within(0.001) is False
 
 
@@ -337,7 +371,10 @@ async def test_last_confirmation_age_resets_on_confirmed_loss(
     assert leader_election.is_leader_confirmed_within(10.0) is False
 
 
-async def test_lifecycle(leader_election: LeaderElection) -> None:
+async def test_lifecycle(
+    leader_election: LeaderElection,
+    clock: VirtualClock,
+) -> None:
     """Test leader election on worker complete lifecycle."""
     # Act
     is_leader_before_start = leader_election.is_leader()
@@ -345,11 +382,11 @@ async def test_lifecycle(leader_election: LeaderElection) -> None:
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
         is_running_after_start = leader_election.is_running()
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         is_leader_after_start = leader_election.is_leader()
         cancel_group(tg)
     is_running_after_cancel = leader_election.is_running()
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
     is_leader_after_cancel = leader_election.is_leader()
 
     # Assert
@@ -364,6 +401,7 @@ async def test_lifecycle(leader_election: LeaderElection) -> None:
 
 async def test_leader_election_context_manager(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election on worker using context manager."""
     # Act
@@ -374,7 +412,7 @@ async def test_leader_election_context_manager(
             is_leader_inside_context = leader_election.is_leader()
         is_leader_after_context = leader_election.is_leader()
         cancel_group(tg)
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
     is_leader_after_cancel = leader_election.is_leader()
 
     # Assert
@@ -386,6 +424,7 @@ async def test_leader_election_context_manager(
 
 async def test_leader_election_single_worker(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election on single worker."""
     # Act
@@ -394,7 +433,7 @@ async def test_leader_election_single_worker(
         await start_task(tg, leader_election)
         is_leader_inside_context = leader_election.is_leader()
         cancel_group(tg)
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
     is_leader_after_cancel = leader_election.is_leader()
 
     # Assert
@@ -406,6 +445,7 @@ async def test_leader_election_single_worker(
 async def test_leadership_abandon_on_renew_deadline_reached(
     leader_election: LeaderElection,
     mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election abandons leadership when renew deadline is reached."""
     # Arrange: stop the renew loop after leadership is acquired so the
@@ -418,14 +458,14 @@ async def test_leadership_abandon_on_renew_deadline_reached(
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         is_leader_after_start = leader_election.is_leader()
         mocker.patch.object(
             leader_election,
             "_try_acquire_or_renew",
             side_effect=_block_forever,
         )
-        await leader_election.wait_lose_leader()
+        await run_virtually(clock, leader_election.wait_lose_leader())
         is_leader_after_not_renewed = leader_election.is_leader()
         cancel_group(tg)
 
@@ -439,6 +479,7 @@ async def test_leadership_abandon_on_backend_error(
     leader_election: LeaderElection,
     caplog: pytest.LogCaptureFixture,
     mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election abandons leadership when backend is unreachable."""
     # Arrange
@@ -448,19 +489,19 @@ async def test_leadership_abandon_on_backend_error(
     is_leader_before_start = leader_election.is_leader()
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         is_leader_after_start = leader_election.is_leader()
         mocker.patch.object(
             leader_election.backend,
             "acquire_or_renew",
             side_effect=Exception("Backend Unreachable"),
         )
-        await leader_election.wait_lose_leader()
+        await run_virtually(clock, leader_election.wait_lose_leader())
         is_leader_after_not_renewed = leader_election.is_leader()
         # The next failed attempt records the loss and logs it.
         async with asyncio.timeout(1):
-            while leader_election._is_leader:  # noqa: ASYNC110
-                await sleep(0.001)
+            while leader_election._is_leader:
+                await clock.advance(VIRTUAL_STEP)
         cancel_group(tg)
 
     # Assert
@@ -474,7 +515,9 @@ async def test_leadership_abandon_on_backend_error(
 
 
 async def test_unepexpected_stop(
-    leader_election: LeaderElection, mocker: MockerFixture
+    leader_election: LeaderElection,
+    mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election worker abandons leadership on unexpected stop."""
 
@@ -482,13 +525,13 @@ async def test_unepexpected_stop(
     async def leader_election_unexpected_exception() -> None:
         async with asyncio.TaskGroup() as tg:
             await start_task(tg, leader_election)
-            await leader_election.wait_for_leader()
+            await run_virtually(clock, leader_election.wait_for_leader())
             mocker.patch.object(
                 leader_election,
                 "_try_acquire_or_renew",
                 side_effect=Exception("Unexpected Exception"),
             )
-            await leader_election.wait_lose_leader()
+            await run_virtually(clock, leader_election.wait_lose_leader())
 
     # Act / Assert
     with pytest.raises(ExceptionGroup):
@@ -499,6 +542,7 @@ async def test_release_on_cancel(
     backend: LeaderElectionBackend,
     leader_election: LeaderElection,
     mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election on worker that releases the lock on cancel."""
     # Arrange
@@ -507,9 +551,9 @@ async def test_release_on_cancel(
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         cancel_group(tg)
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
 
     # Assert
     spy_release.assert_called_once()
@@ -519,6 +563,7 @@ async def test_release_error_ignored(
     backend: LeaderElectionBackend,
     leader_election: LeaderElection,
     mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Test leader election on worker that ignores release error."""
     # Arrange
@@ -529,12 +574,15 @@ async def test_release_error_ignored(
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         cancel_group(tg)
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
 
 
-async def test_only_one_leader(leader_elections: list[LeaderElection]) -> None:
+async def test_only_one_leader(
+    leader_elections: list[LeaderElection],
+    clock: VirtualClock,
+) -> None:
     """Test leader election on multiple workers ensuring only one leader is elected."""
     # Act
     leaders_before_start = [
@@ -543,7 +591,7 @@ async def test_only_one_leader(leader_elections: list[LeaderElection]) -> None:
     async with asyncio.TaskGroup() as tg:
         for leader_election in leader_elections:
             await start_task(tg, leader_election)
-        await wait_first_leader(leader_elections)
+        await run_virtually(clock, wait_first_leader(leader_elections))
         # Count confirmed leaders, not the advisory `is_leader()`. During a
         # lease handoff a just-demoted worker still reports `is_leader()` True
         # until its renew deadline elapses, so two could appear at once. A
@@ -557,7 +605,7 @@ async def test_only_one_leader(leader_elections: list[LeaderElection]) -> None:
         ]
         cancel_group(tg)
     for leader_election in leader_elections:
-        await leader_election.wait_lose_leader()
+        await run_virtually(clock, leader_election.wait_lose_leader())
     leaders_after_cancel = [
         leader_election.is_leader() for leader_election in leader_elections
     ]
@@ -570,6 +618,7 @@ async def test_only_one_leader(leader_elections: list[LeaderElection]) -> None:
 
 async def test_leader_transition(
     leader_elections: list[LeaderElection],
+    clock: VirtualClock,
 ) -> None:
     """Test leader election leader transition to another worker."""
     # Arrange
@@ -584,7 +633,9 @@ async def test_leader_transition(
     async with asyncio.TaskGroup() as workers_tg:
         async with asyncio.TaskGroup() as worker1_tg:
             await start_task(worker1_tg, leader_elections[WORKER_1])
-            await leader_elections[WORKER_1].wait_for_leader()
+            await run_virtually(
+                clock, leader_elections[WORKER_1].wait_for_leader()
+            )
             leaders_after_leader_election1_start = [
                 leader_election.is_leader()
                 for leader_election in leader_elections
@@ -598,16 +649,18 @@ async def test_leader_transition(
             ]
             cancel_group(worker1_tg)
 
-        await leader_elections[WORKER_1].wait_lose_leader()
+        await run_virtually(
+            clock, leader_elections[WORKER_1].wait_lose_leader()
+        )
 
-        await wait_first_leader(leader_elections)
+        await run_virtually(clock, wait_first_leader(leader_elections))
         leaders_after_leader_election1_down = [
             leader_election.is_leader() for leader_election in leader_elections
         ]
         cancel_group(workers_tg)
 
     for leader_election in leader_elections[WORKER_2:]:
-        await leader_election.wait_lose_leader()
+        await run_virtually(clock, leader_election.wait_lose_leader())
     leaders_after_all_down = [
         leader_election.is_leader() for leader_election in leader_elections
     ]
@@ -748,6 +801,7 @@ async def test_guard_raises_would_block_when_not_leader(
 
 async def test_guard_succeeds_when_leader(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """Test guard succeeds when the worker is the leader."""
     # Arrange
@@ -757,7 +811,7 @@ async def test_guard_succeeds_when_leader(
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         async with guard:
             entered = True
         cancel_group(tg)
@@ -768,6 +822,7 @@ async def test_guard_succeeds_when_leader(
 
 async def test_guard_raises_would_block_after_losing_leadership(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """Test guard raises WouldBlock after leadership is lost."""
     # Arrange
@@ -776,10 +831,10 @@ async def test_guard_raises_would_block_after_losing_leadership(
     # Act
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         cancel_group(tg)
 
-    await leader_election.wait_lose_leader()
+    await run_virtually(clock, leader_election.wait_lose_leader())
 
     # Assert
     with pytest.raises(WouldBlock):
@@ -831,12 +886,13 @@ async def test_leader_reconfigure_rejects_worker_change(
 
 async def test_leader_reconfigure_takes_effect_on_next_iteration(
     leader_election: LeaderElection,
+    clock: VirtualClock,
 ) -> None:
     """A swap during the renew loop is observed on the next read."""
     new_error_interval = 0.5
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, leader_election)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
 
         new_config = leader_election.config.model_copy(
             update={"error_interval": new_error_interval},
@@ -851,12 +907,13 @@ async def test_leader_reconfigure_takes_effect_on_next_iteration(
 async def test_leader_election_stops_gracefully_on_stop_event(
     leader_election: LeaderElection,
     backend: LeaderElectionBackend,
+    clock: VirtualClock,
 ) -> None:
     """Setting the stop event breaks the loop and releases leadership."""
     stop = Event()
     async with asyncio.TaskGroup() as tg:
         handle = await start_task(tg, leader_election, stop=stop)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         assert leader_election.is_leader() is True
         stop.set()  # request graceful shutdown
     # The loop broke on its own, without a cancellation.
@@ -871,7 +928,9 @@ async def test_leader_election_stops_gracefully_on_stop_event(
     assert record.holder == "other"
 
 
-async def test_graceful_stop_releases_app_resolved_backend() -> None:
+async def test_graceful_stop_releases_app_resolved_backend(
+    clock: VirtualClock,
+) -> None:
     """Graceful stop releases the backend resolved from a Coordination app.
 
     With no `backend=`, the election resolves through the registered
@@ -899,7 +958,7 @@ async def test_graceful_stop_releases_app_resolved_backend() -> None:
     async with micro:
         async with asyncio.TaskGroup() as tg:
             handle = await start_task(tg, leader_election, stop=stop)
-            await leader_election.wait_for_leader()
+            await run_virtually(clock, leader_election.wait_for_leader())
             assert leader_election.is_leader() is True
             stop.set()  # request graceful shutdown
         # The loop broke on its own, without a cancellation.
@@ -946,6 +1005,7 @@ async def test_release_out_of_context_still_gives_up_local_leadership() -> None:
 async def test_graceful_stop_awaits_release_before_returning(
     backend: LeaderElectionBackend,
     mocker: MockerFixture,
+    clock: VirtualClock,
 ) -> None:
     """Graceful stop blocks on `_release()` until the backend release returns."""
     # Arrange: a generous backend_timeout so the gated release, not the
@@ -978,7 +1038,7 @@ async def test_graceful_stop_awaits_release_before_returning(
     stop = Event()
     async with asyncio.TaskGroup() as tg:
         handle = await start_task(tg, leader_election, stop=stop)
-        await leader_election.wait_for_leader()
+        await run_virtually(clock, leader_election.wait_for_leader())
         stop.set()  # request graceful shutdown
 
         # The loop must reach `_release` and wait for it: the call started
@@ -996,6 +1056,7 @@ async def test_graceful_stop_awaits_release_before_returning(
 
 async def test_leader_election_without_jitter(
     backend: LeaderElectionBackend,
+    clock: VirtualClock,
 ) -> None:
     """A zero `retry_jitter` renews on the fixed interval."""
     # Arrange
@@ -1015,7 +1076,7 @@ async def test_leader_election_without_jitter(
         await start_task(tg, election)
         is_leader_inside = election.is_leader()
         cancel_group(tg)
-    await election.wait_lose_leader()
+    await run_virtually(clock, election.wait_lose_leader())
 
     # Assert
     assert is_leader_inside is True

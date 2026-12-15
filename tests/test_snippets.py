@@ -48,6 +48,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from litestar.testing import TestClient as LitestarTestClient
 
 import grelmicro
 from grelmicro.integrations.fastapi import route_declarations
@@ -493,6 +494,51 @@ def test_fastapi_snippet_routes_answer(
                 f"{response.text}"
             )
     assert not connections, f"{rel} reached the network: {connections}"
+
+
+def _litestar_and_starlette_snippets() -> list[str]:
+    return [
+        rel
+        for rel in _RUNNABLE
+        if rel not in _NEEDS_SERVICE
+        and "FastAPI(" not in _source(rel)
+        and ("Litestar(" in _source(rel) or "Starlette(" in _source(rel))
+    ]
+
+
+@pytest.mark.parametrize("rel", _litestar_and_starlette_snippets())
+def test_litestar_and_starlette_snippets_start(
+    rel: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Litestar or Starlette snippet's app starts, its startup checks included.
+
+    Its lifespan runs, as a server runs it, under `micro.fake()` and with
+    the network refused, so a check the app's startup makes fails here.
+    """
+
+    def _no_connection(_socket: object, address: object) -> NoReturn:
+        raise ConnectionRefusedError(address)
+
+    monkeypatch.setattr(socket.socket, "connect", _no_connection)
+    for key, value in _ENV.get(rel, {}).items():
+        monkeypatch.setenv(key, value)
+    module = _import_snippet(rel)
+    app = getattr(module, "app", None)
+    if app is None:
+        pytest.skip(f"{rel} builds no app")
+    micro = getattr(module, "micro", None)
+    fake = (
+        micro.fake()
+        if isinstance(micro, grelmicro.Grelmicro)
+        else contextlib.nullcontext()
+    )
+    client = (
+        LitestarTestClient(app)
+        if "Litestar(" in _source(rel)
+        else TestClient(app)
+    )
+    with fake, client:
+        pass
 
 
 def _needs_a_function(body: str) -> bool:

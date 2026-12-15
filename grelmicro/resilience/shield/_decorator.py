@@ -50,6 +50,7 @@ def _build_profile_decorator(
         max_rate: PositiveFloat | None = None,
         cache: Any = None,  # noqa: ANN401
         cache_key: Callable[..., str] | None = None,
+        key_template: str | None = None,
         fallback: Callable[[BaseException], Any]
         | Callable[[BaseException], Awaitable[Any]]
         | None = None,
@@ -81,6 +82,7 @@ def _build_profile_decorator(
                 max_rate=max_rate,
                 cache=cache,
                 cache_key=cache_key,
+                key_template=key_template,
                 fallback=fallback,
             )
             wrapped = instance(fn)

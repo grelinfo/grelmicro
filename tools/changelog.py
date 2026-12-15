@@ -32,26 +32,176 @@ HEADING = re.compile(
     r"^## (?P<version>\S+)(?: - (?P<date>\d{4}-\d{2}-\d{2}))?\s*$"
 )
 
+VERSION = re.compile(r"\d+\.\d+\.\d+")
+"""A release version, matched against the whole string with `fullmatch`.
 
-def sections(text: str) -> dict[str, tuple[str | None, str]]:
-    """Return `{version: (date, body)}` for every section in the changelog."""
-    found: dict[str, tuple[str | None, str]] = {}
+Tags here are bare `X.Y.Z`. `v0.40.0`, `0.40.0a1` and `0.40.0banana` are
+refused at every command, so nothing the cut writes is refused later by
+`check` or the release audit.
+"""
+
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+"""The opening or closing line of a fenced code block."""
+
+INDENTED_BULLET = re.compile(r"^\s+[*+-] ")
+"""A bullet that starts indented."""
+
+type Sections = dict[str, tuple[str | None, str]]
+"""`{version: (date, body)}` for every section of the changelog."""
+
+
+def is_version(version: str) -> bool:
+    """Return whether `version` is a bare `X.Y.Z`."""
+    return VERSION.fullmatch(version) is not None
+
+
+def _fenced(lines: list[str]) -> list[bool]:
+    """Return, for each line, whether it belongs to a fenced code block.
+
+    The opening and closing fences belong to the block.
+    """
+    flags: list[bool] = []
+    fence: str | None = None
+    for line in lines:
+        match = FENCE.match(line)
+        if fence is None:
+            fence = match[1] if match else None
+            flags.append(fence is not None)
+            continue
+        flags.append(True)
+        stripped = line.strip()
+        if (
+            match
+            and stripped[0] == fence[0]
+            and set(stripped) == {fence[0]}
+            and len(stripped) >= len(fence)
+        ):
+            fence = None
+    return flags
+
+
+def _structure(text: str) -> list[tuple[str, bool]]:
+    """Return each line of `text` and whether it is structure.
+
+    A line inside a fenced code block is content, never structure.
+    """
+    lines = text.splitlines()
+    return [
+        (line, not fenced)
+        for line, fenced in zip(lines, _fenced(lines), strict=True)
+    ]
+
+
+def _heading(line: str) -> tuple[str, str | None, str | None]:
+    """Return the name, date and problem of a `## ` line.
+
+    The problem is None for `## Unreleased` and `## X.Y.Z - YYYY-MM-DD`.
+    An undated `## X.Y.Z`, which the cut dates, has no problem either.
+    """
+    match = HEADING.match(line)
+    name = match["version"] if match else line[3:].strip()
+    date = match["date"] if match else None
+    if match and (is_version(name) or (name == "Unreleased" and not date)):
+        return name, date, None
+    problem = (
+        f"`{line.strip()}` is not `## Unreleased` or `## X.Y.Z - YYYY-MM-DD`"
+    )
+    return name, date, problem
+
+
+def _bullet_error(
+    line: str, version: str | None, heading: str | None, *, in_entry: bool
+) -> str | None:
+    """Return why a bullet line breaks the entry rules, or None."""
+    if line.startswith("* "):
+        if version is None:
+            return f"an entry above the first section: `{line}`"
+        if heading is None:
+            return f"an entry outside a `###` heading in {version}: `{line}`"
+        return None
+    if line.startswith(("- ", "+ ")):
+        return f"a bullet not written `* ` in {version}: `{line}`"
+    if INDENTED_BULLET.match(line) and not in_entry:
+        return (
+            f"an indented bullet with no entry above it in {version}: `{line}`"
+        )
+    return None
+
+
+def _continues_entry(line: str, *, in_entry: bool) -> bool:
+    """Return whether an entry is open after `line`.
+
+    A `* ` line opens one, and a line of text at the start closes it.
+    """
+    if line.startswith("* "):
+        return True
+    return in_entry and not (line.strip() and not line[0].isspace())
+
+
+def parse(text: str) -> tuple[Sections, list[str]]:
+    """Return every section of the changelog and every rule the text breaks.
+
+    A section heading is `## Unreleased` or `## X.Y.Z - YYYY-MM-DD`, and no
+    name appears twice. An entry is a `* ` bullet at the start of a line
+    under a `###` heading. A bullet indented under an entry belongs to it.
+    A `- ` bullet, or one indented under no entry, is refused. A line inside
+    a fenced code block is content, never structure. With a duplicate
+    name, the first section is kept.
+    """
+    found: Sections = {}
+    errors: list[str] = []
     version: str | None = None
     date: str | None = None
+    heading: str | None = None
     body: list[str] = []
-    for line in text.splitlines():
-        match = HEADING.match(line)
-        if match:
-            if version is not None:
-                found[version] = (date, "\n".join(body).strip())
-            version = match["version"]
-            date = match["date"]
-            body = []
+    in_entry = False
+
+    def close() -> None:
+        if version is not None and version not in found:
+            found[version] = (date, "\n".join(body).strip())
+
+    for line, structure in _structure(text):
+        if structure and line.startswith("## "):
+            close()
+            version, date, problem = _heading(line)
+            errors += [problem] if problem else []
+            errors += [f"duplicate section `{version}`"] * (version in found)
+            heading, body, in_entry = None, [], False
             continue
         if version is not None:
             body.append(line)
-    if version is not None:
-        found[version] = (date, "\n".join(body).strip())
+        if not structure:
+            continue
+        if line.startswith("### "):
+            heading, in_entry = line.strip(), False
+            continue
+        problem = _bullet_error(line, version, heading, in_entry=in_entry)
+        errors += [problem] if problem else []
+        in_entry = _continues_entry(line, in_entry=in_entry)
+    close()
+    return found, errors
+
+
+def sections(text: str) -> Sections:
+    """Return `{version: (date, body)}` for every section in the changelog."""
+    return parse(text)[0]
+
+
+def entries(body: str) -> list[tuple[str | None, str]]:
+    """Return `(heading, line)` for each entry of a section `body`.
+
+    An entry is a `* ` bullet at the start of a line, outside a fenced code
+    block. `heading` is the `###` line above it, or None.
+    """
+    found: list[tuple[str | None, str]] = []
+    heading: str | None = None
+    for line, structure in _structure(body):
+        if not structure:
+            continue
+        if line.startswith("### "):
+            heading = line.strip()
+        elif line.startswith("* "):
+            found.append((heading, line))
     return found
 
 
@@ -61,14 +211,11 @@ BREAKING_HEADINGS = frozenset({"### Breaking", "### Breaking Changes"})
 
 def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
     """Return `(heading, line)` for each `💥` entry of `body` outside a breaking heading."""
-    found: list[tuple[str | None, str]] = []
-    heading: str | None = None
-    for line in body.splitlines():
-        if line.startswith("### "):
-            heading = line.strip()
-        elif line.startswith("* 💥") and heading not in BREAKING_HEADINGS:
-            found.append((heading, line))
-    return found
+    return [
+        (heading, line)
+        for heading, line in entries(body)
+        if line.startswith("* 💥") and heading not in BREAKING_HEADINGS
+    ]
 
 
 def misfiled_breaking(text: str) -> list[str]:
@@ -123,9 +270,32 @@ def _date_problem(
     return None
 
 
+def _read(version: str) -> tuple[str, Sections] | None:
+    """Return the changelog text and its sections, or None after a refusal.
+
+    Refuses a `version` that is not `X.Y.Z` and a changelog that breaks a
+    rule of `parse`, naming each problem.
+    """
+    if not is_version(version):
+        print(
+            f"{version!r} is not a release version. Tags here are bare "
+            f"X.Y.Z, so write 0.40.0 rather than v0.40.0 or 0.40.0a1.",
+            file=sys.stderr,
+        )
+        return None
+    text = CHANGELOG.read_text(encoding="utf-8")
+    found, errors = parse(text)
+    for error in errors:
+        print(f"changelog: {error}", file=sys.stderr)
+    return None if errors else (text, found)
+
+
 def check(version: str, today: str) -> int:
     """Report whether `version` is ready to tag. Returns an exit code."""
-    found = sections(CHANGELOG.read_text(encoding="utf-8"))
+    read = _read(version)
+    if read is None:
+        return 1
+    found = read[1]
     if version not in found:
         print(f"changelog has no section for {version}", file=sys.stderr)
         released = [v for v, (d, _) in found.items() if d]
@@ -147,20 +317,11 @@ def check(version: str, today: str) -> int:
             f"section for {version} is dated {date}, {problem}", file=sys.stderr
         )
         return 1
-    if not body:
-        print(f"section for {version} is empty", file=sys.stderr)
+    if not has_entries(body):
+        print(f"section for {version} holds no entries", file=sys.stderr)
         return 1
     print(f"changelog ready: {version} dated {date}")
     return 0
-
-
-VERSION = re.compile(r"^\d+\.\d+\.\d+(?:[abrc]\w*|\.dev\d+|\.post\d+)?$")
-"""A bare release version, matching how this project's tags are written.
-
-`v0.40.0` is a natural thing to type and every tag here is bare, so the
-prefix is refused rather than written into a heading that `check` would
-then accept.
-"""
 
 
 def _git_tags(pattern: str = "") -> str | None:
@@ -189,19 +350,19 @@ def is_tagged(version: str) -> bool:
     Fails closed. A shallow clone carries no tags, so asking whether one
     exists answers "no" for a version that shipped months ago, and the
     guard protecting a released section would quietly disappear exactly
-    where nobody is watching. When the repository has no tags at all, the
-    question is unanswerable rather than answered "no", so a released
+    where nobody is watching. A failed query and a repository with no tags
+    at all are unanswerable rather than answered "no", so a released
     section is treated as released.
     """
     matching = _git_tags(version)
-    if matching:
+    if matching or matching is None:
         return True
     return not _git_tags()
 
 
 def has_entries(body: str) -> bool:
     """Return whether a section holds an entry, not just sub-headings."""
-    return any(line.lstrip().startswith("* ") for line in body.splitlines())
+    return bool(entries(body))
 
 
 def _warn_if_entries_accumulated(
@@ -228,7 +389,10 @@ def _recut(
     today: str,
 ) -> int:
     """Handle a version whose section already exists. Returns an exit code."""
-    date = found[version][0]
+    date, body = found[version]
+    if not has_entries(body):
+        print(f"section for {version} holds no entries", file=sys.stderr)
+        return 1
     if date != today and is_tagged(version):
         print(
             f"{version} is already tagged, and a tagged section describes "
@@ -269,15 +433,10 @@ def release(version: str, today: str) -> int:
     on a later day, changes nothing. Refuses a tagged version on a later
     day, since its section describes what shipped.
     """
-    if not VERSION.match(version):
-        print(
-            f"{version!r} is not a release version. Tags here are bare, so "
-            f"write 0.40.0 rather than v0.40.0.",
-            file=sys.stderr,
-        )
+    read = _read(version)
+    if read is None:
         return 1
-    text = CHANGELOG.read_text(encoding="utf-8")
-    found = sections(text)
+    text, found = read
     if version in found:
         return _recut(text, found, version, today)
     if "Unreleased" not in found:
@@ -313,7 +472,10 @@ def release(version: str, today: str) -> int:
 
 def notes(version: str) -> int:
     """Print the body of `version`'s section. Returns an exit code."""
-    found = sections(CHANGELOG.read_text(encoding="utf-8"))
+    read = _read(version)
+    if read is None:
+        return 1
+    found = read[1]
     if version not in found:
         print(f"changelog has no section for {version}", file=sys.stderr)
         return 1

@@ -13,7 +13,7 @@ import pytest
 from fastapi import APIRouter, FastAPI, Response
 from fastapi import Request as FastAPIRequest
 from fastapi.testclient import TestClient
-from litestar import Litestar, asgi, post
+from litestar import Litestar, asgi, head, post
 from litestar import Request as LitestarRequest
 from litestar import Response as LitestarResponse
 from litestar import Router as LitestarRouter
@@ -905,6 +905,34 @@ def test_litestar_replays_a_repeated_key() -> None:
 
     # Assert
     assert first.json() == second.json()
+    assert second.headers["idempotent-replayed"] == "true"
+
+
+def test_litestar_head_replay_keeps_the_length_the_handler_stated() -> None:
+    """A HEAD handler sends no body, so its stated length is the one replayed."""
+
+    # Arrange
+    @head("/report")
+    async def report() -> LitestarResponse[None]:
+        return LitestarResponse(content=None, headers={"Content-Length": "42"})
+
+    micro = Grelmicro(
+        uses=[
+            MemoryProvider(),
+            IdempotentRequests(methods=("HEAD",), fingerprint_body=False),
+        ]
+    )
+    app = Litestar(route_handlers=[report])
+    micro.install(app)
+
+    # Act
+    with LitestarTestClient(app=app) as client:
+        first = client.head("/report", headers={HEADER: "abc"})
+        second = client.head("/report", headers={HEADER: "abc"})
+
+    # Assert
+    assert first.headers["content-length"] == "42"
+    assert second.headers["content-length"] == "42"
     assert second.headers["idempotent-replayed"] == "true"
 
 
