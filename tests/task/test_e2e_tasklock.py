@@ -9,21 +9,51 @@ from datetime import timedelta
 from itertools import pairwise
 
 import pytest
+from pytest_mock import MockFixture
 
 from grelmicro import Grelmicro
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination import Coordination
 from grelmicro.coordination._protocol import LockBackend
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.task._interval import IntervalTask
 from tests._logs import records_of
 from tests.task import samples
-from tests.task._helpers import cancel_group, start_task
+from tests.task._helpers import (
+    advance,
+    cancel_group,
+    run_on_virtual_time,
+    run_virtually,
+    start_task,
+)
 from tests.task.conftest import TaskFactory
 
 pytestmark = [pytest.mark.timeout(10)]
 
 INTERVAL = 0.1
 WORKERS = 3
+
+_virtual_clock = VirtualClock()
+"""The clock the virtual bodies read and sleep on, replaced per test."""
+
+
+async def _virtual_long_body() -> None:
+    """Count the run, sleep `long_body_seconds` on `_virtual_clock`, then set e2e_event_1."""
+    samples.execution_count += 1
+    await _virtual_clock.sleep(samples.long_body_seconds)
+    samples.e2e_event_1.set()
+
+
+async def _record_virtual_start() -> None:
+    """Record the `_virtual_clock` instant the body started."""
+    samples.run_starts.append(_virtual_clock.monotonic())
+
+
+def _virtual_time(mocker: MockFixture) -> VirtualClock:
+    """Run the task, its lock and the memory backend on a fresh virtual clock."""
+    clock = run_on_virtual_time(mocker)
+    mocker.patch(f"{__name__}._virtual_clock", clock)
+    return clock
 
 
 async def test_tasklock_basic_execution(
@@ -122,9 +152,10 @@ async def test_tasklock_min_hold_duration(
 
 
 async def test_tasklock_lease_renewed_while_the_body_runs(
-    backend: LockBackend, task_factory: TaskFactory
+    backend: LockBackend, task_factory: TaskFactory, mocker: MockFixture
 ) -> None:
     """A body running past lease_duration keeps its claim, so the peer waits."""
+    clock = _virtual_time(mocker)
     max_lock = 0.2
     task_1 = task_factory(
         interval=timedelta(seconds=INTERVAL),
@@ -147,9 +178,9 @@ async def test_tasklock_lease_renewed_while_the_body_runs(
 
     async with asyncio.TaskGroup() as tg:
         await start_task(tg, task_1)
-        await samples.e2e_event_1.wait()
+        await run_virtually(clock, samples.e2e_event_1.wait())
         await start_task(tg, task_2)
-        await asyncio.sleep(max_lock * 3)
+        await advance(clock, max_lock * 3)
         worker_2_ran = samples.e2e_event_2.is_set()
         cancel_group(tg)
 
@@ -255,18 +286,19 @@ async def test_tasklock_sequential_executions(
 
 
 async def test_claim_runs_each_interval_once_across_offset_workers(
-    backend: LockBackend,
+    backend: LockBackend, mocker: MockFixture
 ) -> None:
     """Workers whose timers are offset never both run the same interval.
 
     Each worker starts half an interval after the previous one, so a claim
     released when the body ends would let every worker win its own tick.
     """
+    clock = _virtual_time(mocker)
     interval = 0.2
     workers = [
         IntervalTask(
             interval=timedelta(seconds=interval),
-            function=samples.record_start,
+            function=_record_virtual_start,
             name="claimed",
             gate="claim",
         )
@@ -278,8 +310,8 @@ async def test_claim_runs_each_interval_once_across_offset_workers(
     ):
         for worker in workers:
             await start_task(tg, worker)
-            await asyncio.sleep(interval / 2)
-        await asyncio.sleep(interval * 5)
+            await advance(clock, interval / 2)
+        await advance(clock, interval * 5)
         cancel_group(tg)
 
     starts = samples.run_starts
@@ -313,15 +345,16 @@ async def test_gate_lock_extends_from_the_body(
 
 
 async def test_claim_renews_while_a_long_body_runs(
-    backend: LockBackend, caplog: pytest.LogCaptureFixture
+    backend: LockBackend, caplog: pytest.LogCaptureFixture, mocker: MockFixture
 ) -> None:
     """A body longer than the lease keeps its claim, so no peer runs it too."""
     caplog.set_level("WARNING")
+    clock = _virtual_time(mocker)
     samples.long_body_seconds = INTERVAL * 6
     workers = [
         IntervalTask(
             interval=timedelta(seconds=INTERVAL),
-            function=samples.run_long_body,
+            function=_virtual_long_body,
             name="long",
             gate="claim",
         )
@@ -332,9 +365,9 @@ async def test_claim_renews_while_a_long_body_runs(
         asyncio.TaskGroup() as tg,
     ):
         await start_task(tg, workers[0])
-        await asyncio.sleep(INTERVAL / 2)
+        await advance(clock, INTERVAL / 2)
         await start_task(tg, workers[1])
-        await samples.e2e_event_1.wait()
+        await run_virtually(clock, samples.e2e_event_1.wait())
         cancel_group(tg)
 
     assert samples.execution_count == 1

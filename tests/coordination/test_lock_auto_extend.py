@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import types
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination._hold import Hold
 from grelmicro.coordination.errors import (
     LockExtendError,
@@ -16,6 +19,7 @@ from grelmicro.coordination.errors import (
 from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.memory import MemoryLockAdapter
 from grelmicro.errors import WouldBlockError
+from tests.task._helpers import VIRTUAL_WAIT, advance, sleep_or_stop_on
 
 if TYPE_CHECKING:
     import logging
@@ -39,6 +43,63 @@ RENEWALS = 2
 
 RETRIES = 3
 """Tries a failing backend gets at least before the lease is given up."""
+
+
+class _VirtualAsyncio:
+    """`asyncio` as the lock module sees it, with its time on a virtual clock.
+
+    The loop time, `sleep` and `timeout_at` follow `clock`. Every other name
+    is the real `asyncio` one.
+    """
+
+    def __init__(self, clock: VirtualClock) -> None:
+        """Read and wait on `clock`."""
+        self._clock = clock
+        self._loop = types.SimpleNamespace(time=clock.monotonic)
+
+    def __getattr__(self, name: str) -> object:
+        """Return the real `asyncio` attribute `name`."""
+        return getattr(asyncio, name)
+
+    def get_running_loop(self) -> types.SimpleNamespace:
+        """Return a loop whose `time()` is the virtual clock."""
+        return self._loop
+
+    async def sleep(self, seconds: float) -> None:
+        """Sleep `seconds` on the virtual clock."""
+        await self._clock.sleep(seconds)
+
+    @contextlib.asynccontextmanager
+    async def timeout_at(self, when: float) -> AsyncGenerator[None]:
+        """Raise `TimeoutError` once the virtual clock reaches `when`."""
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(None) as scope:
+
+            async def expire() -> None:
+                await self._clock.sleep(when - self._clock.monotonic())
+                scope.reschedule(loop.time())
+
+            expiry = asyncio.create_task(expire())
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+
+@pytest.fixture
+def clock(mocker: MockerFixture) -> VirtualClock:
+    """Run the lock renewer and the memory backend on a virtual clock.
+
+    Renewal waits, extension deadlines and lease expiry then depend on the
+    clock the test advances, never on how fast the machine runs.
+    """
+    clock = VirtualClock()
+    mocker.patch("grelmicro.coordination.lock.asyncio", _VirtualAsyncio(clock))
+    mocker.patch(
+        "grelmicro.coordination.lock.sleep_or_stop", sleep_or_stop_on(clock)
+    )
+    mocker.patch("grelmicro.coordination.memory.monotonic", clock.monotonic)
+    return clock
 
 
 @pytest.fixture
@@ -83,12 +144,16 @@ def _current() -> asyncio.Task[object]:
 
 
 def _other_tasks() -> set[asyncio.Task[object]]:
-    """Return every task on the loop but the running one."""
-    return asyncio.all_tasks() - {_current()}
+    """Return every task on the loop but the running one and virtual clock waits."""
+    return {
+        task
+        for task in asyncio.all_tasks() - {_current()}
+        if task.get_name() != VIRTUAL_WAIT
+    }
 
 
 async def test_auto_extend_keeps_the_lock_past_several_leases(
-    backend: MemoryLockAdapter,
+    backend: MemoryLockAdapter, clock: VirtualClock
 ) -> None:
     """The body outlives four leases and the lock is never free for another worker."""
     # Arrange
@@ -97,7 +162,7 @@ async def test_auto_extend_keeps_the_lock_past_several_leases(
 
     # Act
     async with lock.hold(timeout=WAIT, auto_extend=True) as held:
-        await asyncio.sleep(STEADY * 4)
+        await advance(clock, STEADY * 4)
         with pytest.raises(WouldBlockError):
             await other.acquire_nowait()
         owned = await backend.owned(name="lock:orders", token=held.token)
@@ -108,7 +173,7 @@ async def test_auto_extend_keeps_the_lock_past_several_leases(
 
 
 async def test_auto_extend_keeps_the_fencing_token(
-    backend: MemoryLockAdapter, mocker: MockerFixture
+    backend: MemoryLockAdapter, mocker: MockerFixture, clock: VirtualClock
 ) -> None:
     """Each renewal keeps the fencing token the hold returned."""
     # Arrange
@@ -117,7 +182,7 @@ async def test_auto_extend_keeps_the_fencing_token(
 
     # Act
     async with lock.hold(timeout=WAIT, auto_extend=True) as held:
-        await asyncio.sleep(STEADY * 2)
+        await advance(clock, STEADY * 2)
 
     # Assert
     assert extend.call_count >= RENEWALS
@@ -126,7 +191,7 @@ async def test_auto_extend_keeps_the_fencing_token(
 
 
 async def test_auto_extend_stops_renewing_once_the_body_ends(
-    backend: MemoryLockAdapter, mocker: MockerFixture
+    backend: MemoryLockAdapter, mocker: MockerFixture, clock: VirtualClock
 ) -> None:
     """Leaving the body stops the renewer, leaves no task behind, and releases."""
     # Arrange
@@ -136,10 +201,10 @@ async def test_auto_extend_stops_renewing_once_the_body_ends(
 
     # Act
     async with lock.hold(timeout=WAIT, auto_extend=True):
-        await asyncio.sleep(STEADY)
+        await advance(clock, STEADY)
         renewing = _other_tasks() - before
     calls = extend.call_count
-    await asyncio.sleep(STEADY)
+    await advance(clock, STEADY)
 
     # Assert
     assert len(renewing) == 1
@@ -231,7 +296,7 @@ async def test_auto_extend_lease_taken_again_after_another_holder_cancels_the_bo
 
 
 async def test_auto_extend_hold_reused_keeps_renewing_in_the_second_block(
-    backend: MemoryLockAdapter,
+    backend: MemoryLockAdapter, clock: VirtualClock
 ) -> None:
     """One hold entered twice renews the lease in both blocks."""
     # Arrange
@@ -242,7 +307,7 @@ async def test_auto_extend_hold_reused_keeps_renewing_in_the_second_block(
     # Act
     for _ in range(2):
         async with hold as held:
-            await asyncio.sleep(STEADY * 2)
+            await advance(clock, STEADY * 2)
             owned.append(
                 await backend.owned(name="lock:orders", token=held.token)
             )
@@ -253,7 +318,7 @@ async def test_auto_extend_hold_reused_keeps_renewing_in_the_second_block(
 
 
 async def test_auto_extend_keeps_the_lock_when_the_lease_is_raised_mid_wait(
-    backend: MemoryLockAdapter,
+    backend: MemoryLockAdapter, clock: VirtualClock
 ) -> None:
     """A lease raised while a renewal waits is the one the next renewal asks for."""
     # Arrange
@@ -264,9 +329,9 @@ async def test_auto_extend_keeps_the_lock_when_the_lease_is_raised_mid_wait(
 
     # Act
     async with lock.hold(timeout=WAIT, auto_extend=True) as held:
-        await asyncio.sleep(0.05)
+        await advance(clock, 0.05)
         await lock.reconfigure(raised)
-        await asyncio.sleep(0.6)
+        await advance(clock, 0.6)
         owned = await backend.owned(name="lock:orders", token=held.token)
 
     # Assert
@@ -303,6 +368,7 @@ async def test_auto_extend_gives_up_before_the_lease_runs_out(
     mocker: MockerFixture,
     caplog: pytest.LogCaptureFixture,
     failure: str,
+    clock: VirtualClock,
 ) -> None:
     """A backend that keeps failing is retried, then the body is cancelled in time."""
     # Arrange
@@ -319,17 +385,16 @@ async def test_auto_extend_gives_up_before_the_lease_runs_out(
         raise LockExtendError(name="orders")
 
     _extend_with(lock, mocker, fail)
-    loop = asyncio.get_running_loop()
     entered_at = cancelled_at = 0.0
 
     # Act
     with pytest.raises(LockNotOwnedError):  # noqa: PT012
         async with lock.hold(timeout=WAIT, auto_extend=True):
-            entered_at = loop.time()
+            entered_at = clock.monotonic()
             try:
-                await asyncio.sleep(lease * 10)
+                await advance(clock, lease * 10)
             finally:
-                cancelled_at = loop.time()
+                cancelled_at = clock.monotonic()
 
     # Assert
     assert cancelled_at - entered_at < lease
@@ -380,6 +445,7 @@ async def test_auto_extend_transient_error_keeps_the_lock(
     backend: MemoryLockAdapter,
     mocker: MockerFixture,
     caplog: pytest.LogCaptureFixture,
+    clock: VirtualClock,
 ) -> None:
     """A renewal that fails once and then works keeps the body running."""
     # Arrange
@@ -400,7 +466,7 @@ async def test_auto_extend_transient_error_keeps_the_lock(
 
     # Act
     async with lock.hold(timeout=WAIT, auto_extend=True):
-        await asyncio.sleep(STEADY * 3)
+        await advance(clock, STEADY * 3)
         with pytest.raises(WouldBlockError):
             await other.acquire_nowait()
 
