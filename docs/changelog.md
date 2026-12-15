@@ -8,6 +8,7 @@
 ### Fixed
 * 🐛 Without orjson, the cache, the outbox, the health endpoints and the error bodies write a NaN or infinite float as `null`, as they did with orjson. Before, they wrote `NaN`, which is not JSON, so a Postgres outbox refused the payload. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 * 🐛 A JSON config file, a JSON value in the environment and a fallback default refuse `NaN` and `Infinity`, which JSON does not define. Before, without orjson, they read them as floats. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
+* 🐛 A rejection raised at a route of a mounted FastAPI or Starlette app, such as a `RateLimited` refusal or a failed `check_precondition`, answers its status in the registered format, as on the app it is mounted in. Before, it answered `500`. ([#1538](https://github.com/grelinfo/grelmicro/pull/1538))
 
 ### Security
 * 🔒 grelmicro no longer uses orjson, which has [unpatched advisories](https://github.com/advisories?query=orjson): heap overflows in `dumps()` and a key mix-up in `loads()`. The cache `JsonSerializer`, the outbox and the other JSON helpers use the standard library `json` module. `GREL_LOG_JSON_SERIALIZER=auto` uses it too, and orjson writes logs only when you set `orjson`. The `standard` and `structlog` extras no longer install orjson. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
