@@ -231,7 +231,8 @@ fn decoding_key(algorithm: Algorithm, key: &[u8], format: &str) -> PyResult<Deco
     }
     let built = match algorithm {
         Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
-            return Ok(DecodingKey::from_secret(key))
+            return DecodingKey::from_secret(key)
+                .map_err(|error| PyValueError::new_err(format!("invalid key: {error}")))
         }
         Algorithm::RS256
         | Algorithm::RS384

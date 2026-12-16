@@ -54,6 +54,9 @@ OTHER = Signer()
 
 JWKS_URL = "https://auth.grel.info/.well-known/jwks.json"
 
+EXTENSION = "https://example.com/ext"
+"""A JWS header extension no verifier understands."""
+
 FACTORIES = [
     pytest.param(
         lambda **settings: JWTVerifier.keys(
@@ -769,6 +772,114 @@ class TestUnverifiedHeader:
             unverified_header("nonsense")
 
         assert caught.value.reason == "malformed"
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            pytest.param({"crit": ["exp"]}, id="crit-registered"),
+            pytest.param(
+                {"crit": [EXTENSION], EXTENSION: 1}, id="crit-extension"
+            ),
+            pytest.param({"b64": False}, id="b64-false"),
+            pytest.param({"b64": "yes"}, id="b64-string"),
+        ],
+    )
+    def test_a_critical_header_is_not_checked(
+        self, header: dict[str, Any]
+    ) -> None:
+        """Only the verifier checks `crit` and `b64`, so the routing fields still read."""
+        # Arrange
+        token = issue(header={"kid": "current", **header})
+
+        # Act
+        read = unverified_header(token)
+
+        # Assert
+        assert read == {"alg": "RS256", "kid": "current"}
+
+    def test_a_crit_that_is_not_a_list_is_rejected(self) -> None:
+        """RFC 7515 defines `crit` as an array, so a string is no JWS header."""
+        # Arrange
+        token = issue(header={"crit": "b64", "b64": True})
+
+        # Act
+        with pytest.raises(TokenRejectedError) as caught:
+            unverified_header(token)
+
+        # Assert
+        assert caught.value.reason == "malformed"
+
+
+class TestCriticalHeader:
+    """A signed token whose JWS header carries `crit` or `b64`."""
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            pytest.param({"crit": ["exp"]}, id="registered"),
+            pytest.param({"crit": [EXTENSION], EXTENSION: 1}, id="extension"),
+            pytest.param({"crit": []}, id="empty"),
+            pytest.param({"crit": ["b64"]}, id="b64-absent"),
+            pytest.param({"crit": ["b64", "b64"], "b64": True}, id="duplicate"),
+        ],
+    )
+    def test_an_unknown_critical_header_is_rejected(
+        self, header: dict[str, Any]
+    ) -> None:
+        """RFC 7515 refuses a token whose `crit` lists an extension not understood."""
+        # Arrange
+        token = issue(header=header)
+
+        # Act
+        with pytest.raises(TokenRejectedError) as caught:
+            build().verify(token)
+
+        # Assert
+        assert caught.value.reason == "malformed"
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            pytest.param({"b64": False}, id="false"),
+            pytest.param({"b64": "yes"}, id="string"),
+            pytest.param({"crit": ["b64"], "b64": False}, id="critical-false"),
+        ],
+    )
+    def test_a_b64_that_is_not_true_is_rejected(
+        self, header: dict[str, Any]
+    ) -> None:
+        """An unencoded payload (RFC 7797) is not verified, and `b64` must be a boolean."""
+        # Arrange
+        token = issue(header=header)
+
+        # Act
+        with pytest.raises(TokenRejectedError) as caught:
+            build().verify(token)
+
+        # Assert
+        assert caught.value.reason == "malformed"
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            pytest.param({"b64": True}, id="b64-true"),
+            pytest.param(
+                {"crit": ["b64"], "b64": True}, id="critical-b64-true"
+            ),
+        ],
+    )
+    def test_a_b64_that_is_true_is_accepted(
+        self, header: dict[str, Any]
+    ) -> None:
+        """`b64: true` is the standard encoding, so `crit` naming it is understood."""
+        # Arrange
+        token = issue(header=header)
+
+        # Act
+        verified = build().verify(token)
+
+        # Assert
+        assert verified.subject == "user-1"
 
 
 class TestCache:

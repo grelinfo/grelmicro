@@ -2113,6 +2113,8 @@ def unverified_header(
 
     Nothing it returns is trustworthy. It routes a token to the right
     verifier, it never decides whether a token is valid, and it reads no key.
+    It does not check the `crit` and `b64` header parameters, so it reads a
+    token that `JWTVerifier` refuses as `malformed`.
 
     Raises:
         TokenRejectedError: If `token` is not a well-formed JWS.
