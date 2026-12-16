@@ -102,6 +102,21 @@ backend adapter subclasses the protocol it implements. The adapters that
 `from_thread` returns are sync views of a primitive, not backends, and
 implement no protocol.
 
+## A pattern is the same object after a copy
+
+A pattern, a component that takes `reconfigure` and a `TTLCache` hold state
+every holder shares: a budget, a store, a circuit, a live configuration.
+`copy.copy` and `copy.deepcopy` return the object itself, so a framework that
+copies what a route holds still uses the one the app was given:
+
+```python
+limiter = RateLimiter.sliding_window("search", limit=10, window=60)
+assert copy.deepcopy(limiter) is limiter
+```
+
+A new instance is the way to get an independent one. A provider and
+`Coordination` copy as usual.
+
 ## Settings that name stored data stay in code
 
 A setting that names where a store keeps its data is set in code or in a

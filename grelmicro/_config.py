@@ -41,6 +41,7 @@ from typing import (
     Any,
     ClassVar,
     Final,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -934,6 +935,14 @@ class Live[StateT]:
 
     __slots__ = ("state",)
 
+    def __copy__(self) -> Self:
+        """Return this cell, which a copy shares the snapshots a reconfigure publishes with."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        """Return this cell, which a deep copy shares the snapshots a reconfigure publishes with."""
+        return self
+
     def __init__(self, state: StateT) -> None:
         """Hold the first snapshot."""
         self.state = state
@@ -962,6 +971,14 @@ class Reconfigurable[ConfigT: BaseModel]:
     these fields, so a co-located mutable change in the same mapping still
     applies instead of being dropped when the whole instance is rejected.
     """
+
+    def __copy__(self) -> Self:
+        """Return this object itself, which shares its state and configuration."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        """Return this object itself, which shares its state and configuration."""
+        return self
 
     @property
     def config(self) -> ConfigT:

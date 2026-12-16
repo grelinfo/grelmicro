@@ -286,6 +286,10 @@ RateLimitedRequests(burst, trusted=..., max_wait=0.5)
 A budget that runs out is still a refusal: the caller is answered `429` with
 the same headers, not an error.
 
+On Litestar, a `RateLimitMiddleware` can also be declared in the
+`middleware=` of a router, a controller or a handler. It spends the budget of
+the limiter it was given, so two routers given one limiter share its budget.
+
 ## Where it sits
 
 Register it before `CachedResponses()` and `IdempotentRequests()`. Registration
