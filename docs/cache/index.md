@@ -157,9 +157,9 @@ await cache.set("blob", b"\x00\x01")
 rate = await cache.get("rate")  # 1.25
 ```
 
-A JSON value is `None`, `bool`, `int`, `float`, `str`, or a `list`, `tuple`, or `dict` with `str` keys holding those. It reads back as JSON gives it: an `int` stays an `int`, a `float` stays a `float`, and a tuple comes back as a list. `bytes` reach the backend unchanged and come back as `bytes`. Any other value, such as a `datetime` or a Pydantic model, raises `TypeError` on `set`.
+A JSON value is `None`, `bool`, `int`, `float`, `str`, or a `list`, `tuple`, or `dict` with `str` keys holding those. It reads back as JSON gives it: an `int` stays an `int`, a `float` stays a `float`, and a tuple comes back as a list. A NaN or infinite float is written as `null`, and a dict key that is a number, a bool or `None` is written as a string. `bytes` reach the backend unchanged and come back as `bytes`. Any other value, such as a `datetime` or a Pydantic model, raises `TypeError` on `set`.
 
-JSON goes through orjson when it is installed, which is several times faster than the standard library. Install `grelmicro[standard]` to get it.
+JSON goes through the standard library `json` module. grelmicro stopped using orjson in 0.45.7, because of its [unpatched orjson advisories](https://github.com/advisories?query=orjson).
 
 To cache other types, name the type or pass a serializer:
 
@@ -194,7 +194,7 @@ To cache other types, name the type or pass a serializer:
 
 === "JSON"
 
-    Stores every value as JSON, using orjson when available. A `datetime`
+    Stores every value as JSON, with the standard library. A `datetime`
     is written as an ISO 8601 string and reads back as a string:
 
     ```python title="fragment"

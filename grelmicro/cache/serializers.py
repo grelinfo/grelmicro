@@ -14,7 +14,7 @@ Example::
     # No serializer: bytes stay raw, other JSON values are stored as JSON
     cache = TTLCache(ttl=300)
 
-    # JSON (orjson when available)
+    # JSON
     cache = TTLCache(ttl=300, serializer=JsonSerializer())
 
     # Pydantic model (TypeAdapter, fastest, inferred from `TTLCache[User]`)
@@ -105,13 +105,12 @@ class PickleSerializer(Generic[T]):
 class JsonSerializer:
     """Serialize values as JSON bytes.
 
-    Uses ``orjson`` when available (roughly 7x faster than stdlib),
-    otherwise falls back to the standard library ``json`` module.
+    Uses the standard library ``json`` module.
 
     Suitable for dicts, lists, and other JSON-native types.
     ``datetime`` objects are serialized to ISO 8601 strings but
     deserialized back as strings (not ``datetime``). A NaN or infinite
-    float reads back as ``None`` when ``orjson`` is installed. Use
+    float is written as ``null`` and reads back as ``None``. Use
     ``PickleSerializer`` for a value that holds one.
     """
 

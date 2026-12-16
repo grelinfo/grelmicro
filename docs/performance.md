@@ -23,10 +23,7 @@ Every number on this page came from those conditions: CPython 3.12, Apple Silico
 pip install "grelmicro[standard]"
 ```
 
-That brings two things:
-
-- **orjson**, picked up automatically wherever grelmicro serializes JSON.
-- **uvloop**, a faster event loop. Nothing activates it for you. Start your app with `uvloop.run(main())`.
+That brings **uvloop**, a faster event loop. Nothing activates it for you. Start your app with `uvloop.run(main())`.
 
 [Installation](installation.md) lists the platforms uvloop covers.
 
@@ -37,7 +34,7 @@ The serializer runs on every cache read and write, so it is the single biggest l
 | Serializer | Use it for | Relative speed |
 |---|---|---|
 | `PydanticSerializer` | `BaseModel`, dataclasses, `TypedDict` | Fastest, roughly 2x faster than pickle |
-| `JsonSerializer` | dicts, lists, JSON-native types | Fast, roughly 7x faster than stdlib json when orjson is installed |
+| `JsonSerializer` | dicts, lists, JSON-native types | The standard library's speed |
 | `PickleSerializer` | arbitrary Python objects | Slowest, and the least portable |
 
 Annotate the type and grelmicro picks the matching serializer for you:
@@ -50,7 +47,7 @@ See [Cache](reference/cache.md) for the full list.
 
 ## Pick a fast logging backend
 
-Logging runs on every request, and the serializer already follows the standard extra: `GREL_LOG_JSON_SERIALIZER` defaults to `auto`, which uses orjson when it is installed. So the lever here is the backend:
+Logging runs on every request. `GREL_LOG_JSON_SERIALIZER` defaults to `auto`, which uses the standard library. So the lever here is the backend:
 
 ```bash
 export GREL_LOG_BACKEND=structlog
@@ -58,7 +55,7 @@ export GREL_LOG_BACKEND=structlog
 
 --8<-- "env_gate.md"
 
-structlog with orjson reaches roughly 283,000 records per second against 137,000 for loguru with stdlib json, a 2.1x spread. [Benchmarks](benchmarks.md#logging) has the full table, and [Logging](logging/index.md#which-serializer-you-get) covers the values the two serializers write differently.
+structlog with stdlib json reaches roughly 193,000 records per second against 127,000 for loguru, a 1.5x spread. [Benchmarks](benchmarks.md#logging) has the full table, and [Logging](logging/index.md#which-serializer-you-get) covers the values the two serializers write differently.
 
 ## Fold cache misses at the right level
 

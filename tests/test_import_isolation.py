@@ -49,13 +49,10 @@ _PUBLIC_MODULES = sorted(
 )
 """The public modules, without the framework and vendor entry points."""
 
-_EVERYWHERE = frozenset({"orjson"})
-"""Optional dependencies every module loads at import when they are installed.
+_EVERYWHERE: frozenset[str] = frozenset()
+"""Optional dependencies every module loads at import when they are installed."""
 
-orjson, from the `standard` extra, handles the JSON grelmicro reads and writes.
-"""
-
-_USES = {"grelmicro.log": frozenset({"opentelemetry"})}
+_USES = {"grelmicro.log": frozenset({"opentelemetry", "orjson"})}
 """Optional dependencies one module loads at import when they are installed.
 
 `grelmicro.log` loads OpenTelemetry to add the trace and span ids to each record.

@@ -61,9 +61,9 @@ The logging backends are measured separately, over 50,000 iterations:
 | stdlib | stdlib | 159,015 | 56.9% |
 | loguru | stdlib | 126,845 | 45.4% |
 
-For a high-throughput service, run the `structlog` or `stdlib` backend with
-orjson installed. The serializer defaults to `auto`, so
-[`grelmicro[standard]`](installation.md) is all it takes.
+For a high-throughput service, run the `structlog` backend. The serializer
+defaults to `auto`, which uses the standard library. orjson is faster, but it
+carries [unpatched orjson advisories](https://github.com/advisories?query=orjson), so grelmicro uses it only when you name it.
 [Logging](logging/index.md#which-serializer-you-get) covers the values the two
 serializers write differently.
 

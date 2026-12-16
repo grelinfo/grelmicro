@@ -1,13 +1,12 @@
-"""Internal JSON helpers: use orjson when available, else stdlib json.
-
-Resolved once at import to avoid per-call branching.
-"""
+"""Internal JSON helpers, on the standard library `json` module."""
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, TypeAlias
+from typing import Any, NoReturn, TypeAlias
 
 # Recursive aliases stay on `TypeAlias`, not PEP 695 `type`: the `type`
 # keyword breaks recursive expansion in `ty`.
@@ -39,62 +38,65 @@ def json_default(obj: object) -> str:
     raise TypeError(msg)
 
 
-try:
-    import orjson
+def _finite(obj: object) -> object:
+    """Return `obj` with every non-finite float replaced by `None`.
 
-    def json_dumps_bytes(obj: JSONEncodable) -> bytes:
-        """Serialize object to JSON bytes using orjson."""
-        return orjson.dumps(obj)
+    Lists, tuples and dicts are rebuilt, and every other value is kept.
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {key: _finite(value) for key, value in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_finite(value) for value in obj]
+    return obj
 
-    _PLAIN_OPTIONS = (
-        orjson.OPT_PASSTHROUGH_DATETIME | orjson.OPT_PASSTHROUGH_DATACLASS
-    )
 
-    def json_dumps_plain_bytes(obj: object) -> bytes:
-        """Serialize JSON types to bytes using orjson.
+def _dumps(obj: object, **options: Any) -> str:  # noqa: ANN401
+    """Serialize to compact JSON, writing a non-finite float as `null`.
 
-        A `datetime` or a dataclass raises `TypeError` instead of turning
-        into a string or a dict.
-        """
-        return orjson.dumps(obj, option=_PLAIN_OPTIONS)
-
-    def json_dumps_str(obj: JSONEncodable) -> str:
-        """Serialize object to JSON string using orjson."""
-        return orjson.dumps(obj).decode("utf-8")
-
-    def json_loads(data: bytes | str) -> JSONDecodable:
-        """Deserialize JSON bytes or string using orjson."""
-        return orjson.loads(data)
-
-    _HAS_ORJSON = True
-except ImportError:
-    import json
-
-    def json_dumps_bytes(obj: JSONEncodable) -> bytes:
-        """Serialize object to JSON bytes using stdlib json."""
+    JSON has no NaN or infinity, so the value is rewritten only when the
+    first attempt finds one.
+    """
+    try:
         return json.dumps(
-            obj, separators=(",", ":"), default=json_default
-        ).encode("utf-8")
-
-    def json_dumps_plain_bytes(obj: object) -> bytes:
-        """Serialize JSON types to bytes using stdlib json.
-
-        A `datetime` or a dataclass raises `TypeError` instead of turning
-        into a string or a dict.
-        """
-        return json.dumps(obj, separators=(",", ":")).encode("utf-8")
-
-    def json_dumps_str(obj: JSONEncodable) -> str:
-        """Serialize object to JSON string using stdlib json."""
-        return json.dumps(obj, separators=(",", ":"), default=json_default)
-
-    def json_loads(data: bytes | str) -> JSONDecodable:
-        """Deserialize JSON bytes or string using stdlib json."""
-        return json.loads(data)
-
-    _HAS_ORJSON = False
+            obj, separators=(",", ":"), allow_nan=False, **options
+        )
+    except ValueError:
+        return json.dumps(
+            _finite(obj), separators=(",", ":"), allow_nan=False, **options
+        )
 
 
-def has_orjson() -> bool:
-    """Check if orjson is available."""
-    return _HAS_ORJSON
+def _refuse_constant(name: str) -> NoReturn:
+    """Refuse `NaN`, `Infinity` and `-Infinity`, which JSON does not define."""
+    msg = f"Invalid JSON constant: {name}"
+    raise ValueError(msg)
+
+
+def json_dumps_bytes(obj: JSONEncodable) -> bytes:
+    """Serialize object to compact JSON bytes."""
+    return _dumps(obj, default=json_default).encode("utf-8")
+
+
+def json_dumps_plain_bytes(obj: object) -> bytes:
+    """Serialize JSON types to compact JSON bytes.
+
+    A `datetime` or a dataclass raises `TypeError` instead of turning
+    into a string or a dict.
+    """
+    return _dumps(obj).encode("utf-8")
+
+
+def json_dumps_str(obj: JSONEncodable) -> str:
+    """Serialize object to a compact JSON string."""
+    return _dumps(obj, default=json_default)
+
+
+def json_loads(data: bytes | str) -> JSONDecodable:
+    """Deserialize JSON bytes or string.
+
+    Raises:
+        ValueError: The document is not JSON, or holds `NaN` or `Infinity`.
+    """
+    return json.loads(data, parse_constant=_refuse_constant)

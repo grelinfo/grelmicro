@@ -27,12 +27,14 @@ try:
 except ImportError:  # pragma: no cover
     trace: Any = None  # type: ignore[no-redef]
 
-from grelmicro._json import has_orjson
-
 try:
-    from orjson import OPT_NON_STR_KEYS as _OPT_NON_STR_KEYS
-    from orjson import dumps as _orjson_dumps
-except ImportError:  # pragma: no cover
+    from orjson import (  # ty: ignore[import-not-found]
+        OPT_NON_STR_KEYS as _OPT_NON_STR_KEYS,
+    )
+    from orjson import (  # pragma: no cover  # ty: ignore[import-not-found]
+        dumps as _orjson_dumps,
+    )
+except ImportError:
     _orjson_dumps: Any = None  # type: ignore[no-redef]
     _OPT_NON_STR_KEYS = 0
 
@@ -576,23 +578,21 @@ def _resolve_format(
 def resolve_serializer(
     json_serializer: LogSerializer,
 ) -> LogSerializer:
-    """Resolve AUTO to orjson when it is installed, else to the stdlib.
+    """Resolve AUTO to the standard library.
 
-    AUTO never writes less than the standard library would, which is what
-    makes it safe to default: anything orjson declines falls back. They do
-    not render every value the same way: orjson writes a
-    `UUID`, an `Enum`, and a dataclass natively, writes non-ASCII as UTF-8,
-    and writes a non-finite float as `null`, where the standard library
-    falls back to `repr`, escapes, and writes `NaN`. Name a serializer to
-    pin the exact bytes.
+    `orjson` is used only when named. It does not render every value the
+    way the standard library does: it writes a `UUID`, an `Enum`, and a
+    dataclass natively, writes non-ASCII as UTF-8, and writes a non-finite
+    float as `null`, where the standard library falls back to `repr`,
+    escapes, and writes `NaN`.
 
     Raises:
         DependencyNotFoundError: `orjson` was asked for and is not installed.
     """
-    if json_serializer == "orjson" and not has_orjson():
+    if json_serializer == "orjson" and _orjson_dumps is None:
         raise DependencyNotFoundError(module="orjson")
     if json_serializer == "auto":
-        return "orjson" if has_orjson() else "stdlib"
+        return "stdlib"
     return json_serializer
 
 

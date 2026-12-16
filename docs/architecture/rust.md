@@ -132,7 +132,7 @@ Measured and rejected:
 | Rate limiter, over Redis | 243,059 ns | Network bound |
 | Address parsing | 680 to 1,269 ns | The cost is the Python object, not the parse |
 | Redis, Postgres, HTTP clients | | Not ours, and the library is 5.6% of the cost |
-| JSON | | `orjson` exists and is already the optional path |
+| JSON | | The standard library serves it, and every Rust JSON library is a dependency to vet |
 
 Anything else comes with a measurement first. Most of grelmicro does too little
 work per call to pay for the boundary, which is the useful result rather than a

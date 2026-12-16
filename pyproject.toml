@@ -130,7 +130,6 @@ valkey = "grelmicro.trace._valkey:ValkeyInstrumentor"
 
 [project.optional-dependencies]
 standard = [
-    "orjson>=3.11.1",
     "uvloop>=0.23.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
 ]
 fastapi = [
@@ -178,7 +177,6 @@ jwt = [
 ]
 structlog = [
     "structlog>=24.1.0",
-    "orjson>=3.11.1",
 ]
 valkey = [
     "valkey>=6",
@@ -215,7 +213,6 @@ dev = [
     "ty>=0.0.77",
     "mypy>=2.4.0",
     "loguru>=0.7.3",
-    "orjson>=3.11.1",
     "asyncpg>=0.31.0",
     "redis>=6.0.0",
     "valkey>=6",
