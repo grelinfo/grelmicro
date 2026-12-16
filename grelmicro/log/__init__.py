@@ -57,7 +57,9 @@ def configure(  # noqa: PLR0913
     json_serializer: Annotated[
         LogSerializer | None,
         Doc(
-            "JSON serializer. Default: `auto`, which uses the standard library."
+            "JSON serializer. Default: `auto`, which writes a record the "
+            "way orjson wrote it. `stdlib` writes what the standard "
+            "library writes. `orjson` warns `OrjsonSerializerWarning`."
         ),
     ] = None,
     caller_enabled: Annotated[

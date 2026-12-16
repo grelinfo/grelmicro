@@ -54,9 +54,11 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
         any_case(LogSerializer),
         Field(validate_default=True),
         Doc(
-            "JSON serializer used for structured output. `auto` uses "
-            "the standard library. `orjson` requires it and raises when "
-            "it is missing."
+            "JSON serializer used for structured output, always the "
+            "standard library. `auto` writes a record the way orjson "
+            "wrote it. `stdlib` writes what the standard library writes "
+            "on its own. `orjson` warns `OrjsonSerializerWarning` and "
+            "writes as `auto`."
         ),
     ] = "auto"
     caller_enabled: Annotated[

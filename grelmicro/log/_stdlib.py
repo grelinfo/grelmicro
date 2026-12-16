@@ -325,7 +325,7 @@ def formatter(
             follow `GREL_ENV_LOAD`. Pass True or False to override.
 
     Raises:
-        DependencyNotFoundError: If orjson or OpenTelemetry is enabled but not installed.
+        DependencyNotFoundError: If OpenTelemetry is enabled but not installed.
         SettingsValidationError: If configuration is invalid.
     """
     settings, timezone, resolved_format, json_dumps, colors = load_settings(
@@ -373,7 +373,7 @@ def handler(
             follow `GREL_ENV_LOAD`. Pass True or False to override.
 
     Raises:
-        DependencyNotFoundError: If orjson or OpenTelemetry is enabled but not installed.
+        DependencyNotFoundError: If OpenTelemetry is enabled but not installed.
         SettingsValidationError: If configuration is invalid.
     """
     settings = load_settings(as_log_config(config), env_load=env_load).settings

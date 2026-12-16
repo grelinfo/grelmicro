@@ -154,15 +154,9 @@ def main() -> None:
 
     configs = [
         ("stdlib", "stdlib"),
-        ("stdlib", "orjson"),
         ("loguru", "stdlib"),
-        ("loguru", "orjson"),
         ("structlog", "stdlib"),
-        ("structlog", "orjson"),
     ]
-    if importlib.util.find_spec("orjson") is None:
-        print("\norjson is not installed, skipping the orjson rows.")  # noqa: T201
-        configs = [config for config in configs if config[1] != "orjson"]
 
     print(f"\nRunning {iterations:,} iterations per configuration...\n")  # noqa: T201
 

@@ -10,13 +10,13 @@ from grelmicro.errors import DependencyNotFoundError
 from grelmicro.log._queue import get_stream
 from grelmicro.log._shared import (
     _log_json_default,
+    compatible_record_dumps,
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
-    orjson_record_dumps_str,
     render_pretty_lines,
     render_text_line,
-    resolve_serializer,
+    stdlib_record_dumps,
 )
 from grelmicro.log._stdlib import build_formatter, install_root
 from grelmicro.log.config import (
@@ -245,20 +245,15 @@ def configure(config: LogConfig | None = None) -> None:
 
     if resolved_format == "json":
         processors.append(_build_flat_record)
-        if resolve_serializer(settings.json_serializer) == "orjson":
-            # Decoded and written as text, not to the byte stream under
-            # stdout. Writing bytes there skips the text buffer, so a log
-            # line lands out of order against anything else on stdout, and
-            # a replaced stdout stops capturing entirely.
-            processors.append(
-                structlog.processors.JSONRenderer(
-                    serializer=orjson_record_dumps_str
-                )
+        processors.append(
+            structlog.processors.JSONRenderer(
+                serializer=stdlib_record_dumps, default=_log_json_default
             )
-        else:
-            processors.append(
-                structlog.processors.JSONRenderer(default=_log_json_default)
+            if settings.json_serializer == "stdlib"
+            else structlog.processors.JSONRenderer(
+                serializer=compatible_record_dumps
             )
+        )
         logger_factory: structlog.PrintLoggerFactory = (
             structlog.PrintLoggerFactory(file=get_stream())
         )

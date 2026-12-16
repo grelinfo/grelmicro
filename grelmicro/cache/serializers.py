@@ -108,8 +108,9 @@ class JsonSerializer:
     Uses the standard library ``json`` module.
 
     Suitable for dicts, lists, and other JSON-native types.
-    ``datetime`` objects are serialized to ISO 8601 strings but
-    deserialized back as strings (not ``datetime``). A NaN or infinite
+    A ``datetime``, ``date`` or ``time``, a ``UUID``, an ``Enum`` and a
+    dataclass are written as JSON and read back as the JSON written: a
+    string, a value or a dict. A NaN or infinite
     float is written as ``null`` and reads back as ``None``. Use
     ``PickleSerializer`` for a value that holds one.
     """
@@ -165,7 +166,8 @@ _TAGS: Final = (_JSON_TAG, _BYTES_TAG)
 _NO_SERIALIZER = (
     "Cannot store {name} without a serializer. A TTLCache with no "
     "serializer stores bytes and JSON values (None, bool, int, float, str, "
-    "list, tuple, and dict with str keys). Pass serializer= for other "
+    "list, tuple, and dict with str keys), a UUID as its text and an Enum "
+    "as its value. Pass serializer= for other "
     "types, such as serializer=User for a Pydantic model."
 )
 

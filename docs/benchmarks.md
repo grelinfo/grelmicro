@@ -50,22 +50,20 @@ The lock has no row. A release runs to completion in a task of its own, so each 
 
 ## Logging
 
-The logging backends are measured separately, over 50,000 iterations:
+The logging backends are measured separately, over 50,000 iterations, with
+the standard library writing JSON:
 
-| Backend | Serializer | Ops/sec | vs Best |
-|---------|------------|---------|---------|
-| structlog | orjson | 279,428 | 100.0% |
-| stdlib | orjson | 216,737 | 77.6% |
-| structlog | stdlib | 193,333 | 69.2% |
-| loguru | orjson | 164,178 | 58.8% |
-| stdlib | stdlib | 159,015 | 56.9% |
-| loguru | stdlib | 126,845 | 45.4% |
+| Backend | Ops/sec | vs Best |
+|---------|---------|---------|
+| structlog | 193,333 | 100.0% |
+| stdlib | 159,015 | 82.2% |
+| loguru | 126,845 | 65.6% |
 
-For a high-throughput service, run the `structlog` backend. The serializer
-defaults to `auto`, which uses the standard library. orjson is faster, but it
-carries [unpatched orjson advisories](https://github.com/advisories?query=orjson), so grelmicro uses it only when you name it.
-[Logging](logging/index.md#which-serializer-you-get) covers the values the two
-serializers write differently.
+For a high-throughput service, run the `structlog` backend. grelmicro writes
+JSON logs with the standard library. It stopped using orjson in 0.45.7, because
+orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
+[Logging](logging/index.md#which-serializer-you-get) covers what each
+serializer setting writes.
 
 ## JWT verification
 

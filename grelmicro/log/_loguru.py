@@ -61,7 +61,7 @@ def _build_loguru_record(
             if k not in _LOGURU_INTERNAL_KEYS
         }
     )
-    # combine() converts loguru's datetime subclass to stdlib datetime (orjson compat)
+    # combine() converts loguru's datetime subclass to stdlib datetime
     ldt = record["time"]
     log_record["time"] = datetime.combine(
         ldt.date(), ldt.time(), tzinfo=ldt.tzinfo

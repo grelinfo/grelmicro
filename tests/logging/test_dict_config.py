@@ -198,8 +198,8 @@ def test_an_invalid_configuration_is_refused_when_it_is_built(
 ) -> None:
     """The document raises where it is written, not inside the server."""
     monkeypatch.setenv("GREL_ENV_LOAD", "1")
-    monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", "orjson")
-    monkeypatch.setattr("grelmicro.log._shared._orjson_dumps", None)
+    monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "true")
+    monkeypatch.setattr("grelmicro.log._shared.trace", None)
 
     with pytest.raises(DependencyNotFoundError):
         dict_config()

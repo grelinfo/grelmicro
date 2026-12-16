@@ -324,7 +324,7 @@ environment:
 | `GREL_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` | `INFO` |
 | `GREL_LOG_FORMAT` | `auto`, `json`, `logfmt`, `text`, `pretty` | `auto` |
 | `GREL_LOG_TIMEZONE` | IANA timezone (e.g., `UTC`, `Europe/Zurich`) | `UTC` |
-| `GREL_LOG_JSON_SERIALIZER` | `auto`, `stdlib`, `orjson` | `auto` |
+| `GREL_LOG_JSON_SERIALIZER` | `auto`, `stdlib`, `orjson` (warns, writes as `auto`) | `auto` |
 | `GREL_LOG_CALLER_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_OTEL_ENABLED` | `true`, `false` | auto-detected |
 | `GREL_LOG_UVICORN_ENABLED` | `true`, `false` | `true` |
@@ -363,30 +363,25 @@ timestamps on UTC under a service that schedules on local time.
 
 ### Which serializer you get
 
-The default is `auto`, which uses the standard library. An object JSON has no encoding for is rendered as text rather than raising, and a dict keyed by numbers is written with string keys.
+grelmicro writes JSON logs with the standard library. It stopped using orjson in 0.45.7, because orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
 
-`orjson` is used only when you name it. It is faster, see the [benchmarks](../benchmarks.md#logging), but it carries [unpatched advisories](https://github.com/advisories?query=orjson). Before 0.45.7, `auto` picked orjson when it was installed. Anything orjson declines falls back to the standard library, so it cannot cost you a record.
+The default, `auto`, writes a record the way orjson wrote it, so a deployment that logged through orjson sees the same lines. `stdlib` writes what the standard library writes on its own. Pin it when a downstream parser matches on the exact bytes:
 
-Going the other way is not symmetric. `stdlib` refuses a dict key that is not a string, number, boolean, or `None`, where orjson writes a `datetime`, `UUID`, or `Enum` key. Pinning `stdlib` is the narrower choice.
-
-They do not write every value the same way:
-
-| Value in `extra={...}` | `stdlib` | `orjson` |
+| Value in `extra={...}` | `auto` | `stdlib` |
 |---|---|---|
-| `float("nan")`, `float("inf")` | `NaN`, `Infinity` | `null` |
-| `"Zürich"` | `"Z\u00fcrich"` | `"Zürich"` |
-| `UUID(...)` | `"UUID('0d8e...')"` | `"0d8e..."` |
-| `Enum`, dataclass | `repr` of the object | the value, the fields |
-
-orjson renders more types natively and writes UTF-8. The standard library escapes non-ASCII and falls back to `repr`. The text of a field changed for a deployment that had orjson installed and upgrades to 0.45.7. Note the first row goes the other way: bare `NaN` is not valid JSON, so a strict reader rejects the standard library's line where it accepts orjson's `null`.
-
-So pin the serializer when the exact bytes matter, for example when a downstream parser matches on a field:
+| `float("nan")`, `float("inf")` | `null` | `NaN`, `Infinity` |
+| `"Zürich"` | `"Zürich"` | `"Z\u00fcrich"` |
+| `UUID(...)` | `"0d8e..."` | `"UUID('0d8e...')"` |
+| `date(...)`, `time(...)` | ISO 8601 | `repr` of the object |
+| a plain `Enum`, a dataclass | the value, the fields | `repr` of the object |
 
 ```bash
-export GREL_LOG_JSON_SERIALIZER=stdlib   # or orjson
+export GREL_LOG_JSON_SERIALIZER=stdlib
 ```
 
-`orjson` raises `DependencyNotFoundError` at startup when it is not installed, so a deployment that depends on it fails loudly rather than quietly getting the slower serializer.
+Bare `NaN` is not valid JSON, so a strict reader rejects the `stdlib` line where it accepts the `null` of `auto`. With either setting, any other value JSON has no form for is written as its `repr`, and a dict key JSON has no key for, such as a `UUID`, is written as text. No record is lost to a value or a key.
+
+`orjson` is still accepted, so a deployment that sets it keeps starting. It warns `OrjsonSerializerWarning` and writes the way `auto` does. Remove the setting.
 
 ## JSON Record Structure
 

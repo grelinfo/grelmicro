@@ -5,13 +5,16 @@ identically for the public API.
 """
 
 import importlib
-import io
+import json
 import logging
+import re
 import subprocess
 import sys
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from enum import Enum
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID
 
 import pytest
 import pytest_mock
@@ -19,25 +22,25 @@ import structlog
 from loguru import logger as loguru_logger
 
 from grelmicro._json import json_default
-from grelmicro.errors import DependencyNotFoundError, SettingsValidationError
+from grelmicro.errors import (
+    DependencyNotFoundError,
+    OrjsonSerializerWarning,
+    SettingsValidationError,
+)
 from grelmicro.log import configure
 from grelmicro.log._shared import (
     _logfmt_format_value,
-    _orjson_log_dumps,
-    _stdlib_json_dumps,
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
-    orjson_record_dumps,
     render_pretty_lines,
     render_text_line,
-    resolve_serializer,
     should_colorize,
+    stdlib_record_dumps,
 )
 from grelmicro.log._structlog import _add_caller_info
 from tests.logging.conftest import (
     BACKENDS,
-    FakeOrjson,
     log_message,
     parse_json_log,
 )
@@ -413,6 +416,15 @@ class TestConfigureLoggingText:
         assert "info" in output.lower()
 
 
+class _Level(Enum):
+    HIGH = 3
+
+
+@dataclass
+class _Spot:
+    x: int
+
+
 class TestConfigureLoggingJSONSerializer:
     """Test JSON serializer configuration across backends."""
 
@@ -443,16 +455,98 @@ class TestConfigureLoggingJSONSerializer:
         parsed = datetime.fromisoformat(log_record["time"])
         assert parsed.tzinfo is not None
 
+    def test_every_key_json_has_none_for_is_written_as_text(self) -> None:
+        """A date, an Enum and a nested odd key are written as orjson writes them."""
+        # Arrange
+        record = {
+            "by_day": {date(2026, 12, 16): 1},
+            "by_level": {_Level.HIGH: 2},
+            "items": [{UUID(int=1): 3}],
+        }
+
+        # Act
+        written = stdlib_record_dumps(record, separators=(",", ":"))
+
+        # Assert
+        assert json.loads(written) == {
+            "by_day": {"2026-12-16": 1},
+            "by_level": {"3": 2},
+            "items": [{"00000000-0000-0000-0000-000000000001": 3}],
+        }
+
+    @pytest.mark.parametrize(
+        ("serializer", "expected"),
+        [
+            pytest.param(
+                "auto",
+                {
+                    "city": '"Zürich"',
+                    "ratio": "null",
+                    "id": '"00000000-0000-0000-0000-000000000001"',
+                    "day": '"2026-12-16"',
+                    "rank": "3",
+                    "spot": '{"x":1}',
+                },
+                id="auto-writes-as-orjson-did",
+            ),
+            pytest.param(
+                "stdlib",
+                {
+                    "city": '"Z\\u00fcrich"',
+                    "ratio": "NaN",
+                    "id": "\"UUID('00000000-0000-0000-0000-000000000001')\"",
+                    "day": '"datetime.date(2026, 12, 16)"',
+                    "rank": '"<_Level.HIGH: 3>"',
+                    "spot": '"_Spot(x=1)"',
+                },
+                id="stdlib-writes-as-before",
+            ),
+        ],
+    )
     @pytest.mark.parametrize("backend", BACKENDS)
-    def test_orjson_serializer(
+    def test_each_serializer_writes_its_documented_format(
+        self,
+        backend: str,
+        serializer: str,
+        expected: dict[str, str],
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """`auto` writes a record the way orjson did, `stdlib` the way it always has."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", backend)
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", serializer)
+
+        # Act
+        configure()
+        log_message(
+            backend,
+            "Formats",
+            city="Zürich",
+            ratio=float("nan"),
+            id=UUID(int=1),
+            day=date(2026, 12, 16),
+            rank=_Level.HIGH,
+            spot=_Spot(1),
+        )
+
+        # Assert
+        out = capsys.readouterr().out
+        for field, written in expected.items():
+            assert re.search(rf'"{field}": ?{re.escape(written)}', out), field
+
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_orjson_warns_and_writes_with_the_standard_library(
         self,
         backend: str,
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
-        fake_orjson: FakeOrjson,
         reset_backend: None,  # noqa: ARG002
     ) -> None:
-        """Test the orjson serializer writes the record through orjson."""
+        """`orjson` is no longer used: the setting warns and the record is still written."""
         # Arrange
         monkeypatch.setenv("GREL_LOG_BACKEND", backend)
         monkeypatch.setenv("GREL_LOG_FORMAT", "json")
@@ -460,72 +554,43 @@ class TestConfigureLoggingJSONSerializer:
         monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", "orjson")
 
         # Act
-        configure()
-        log_message(backend, "Orjson serializer test", count=_COUNT)
+        with pytest.warns(OrjsonSerializerWarning, match="orjson-serializer"):
+            configure()
+        log_message(backend, "Still written", city="Zürich")
 
         # Assert
-        log_record = parse_json_log(capsys.readouterr().out)
-        assert log_record["msg"] == "Orjson serializer test"
-        assert log_record["count"] == _COUNT
-        # Verify time is valid ISO 8601 string
-        parsed = datetime.fromisoformat(log_record["time"])
-        assert parsed.tzinfo is not None
-        assert fake_orjson.calls == 1
+        out = capsys.readouterr().out
+        assert '"Zürich"' in out
+        assert parse_json_log(out)["city"] == "Zürich"
 
+    @pytest.mark.parametrize("serializer", ["auto", "stdlib"])
     @pytest.mark.parametrize("backend", BACKENDS)
-    def test_orjson_serializer_not_installed(
+    def test_a_record_keyed_by_a_uuid_is_written(
         self,
         backend: str,
-        mocker: pytest_mock.MockerFixture,
+        serializer: str,
+        capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
         reset_backend: None,  # noqa: ARG002
     ) -> None:
-        """Test error when orjson serializer is configured but not installed."""
+        """A dict keyed by a value JSON has no key for is written with text keys."""
         # Arrange
+        key = UUID("0d8e5c3a-1f2b-4c5d-8e9f-0a1b2c3d4e5f")
         monkeypatch.setenv("GREL_LOG_BACKEND", backend)
-        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", "orjson")
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", serializer)
 
-        mocker.patch("grelmicro.log._shared._orjson_dumps", None)
+        # Act
+        configure()
+        log_message(backend, "Keyed by a UUID", counts={key: 1})
 
-        # Act / Assert
-        with pytest.raises(DependencyNotFoundError, match="orjson"):
-            configure()
-
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_auto_uses_the_standard_library_with_orjson_installed(
-        self,
-    ) -> None:
-        """`auto` never picks orjson, even when it is importable."""
-        assert resolve_serializer("auto") == "stdlib"
-
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_explicit_choice_is_left_alone(self) -> None:
-        """An explicit choice resolves to itself."""
-        assert resolve_serializer("stdlib") == "stdlib"
-        assert resolve_serializer("orjson") == "orjson"
-
-    @pytest.mark.parametrize(
-        "record",
-        [
-            pytest.param(
-                {"msg": "hit", "counts": {1: "a", 2: "b"}}, id="non-string-key"
-            ),
-            pytest.param({"msg": "hit", "n": 3, "ok": True}, id="plain"),
-            pytest.param({"msg": "hit", "at": _AWARE_MOMENT}, id="datetime"),
-        ],
-    )
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_serializers_agree(self, record: dict[str, object]) -> None:
-        """Neither serializer refuses a record the other one writes.
-
-        orjson rejects a non-string dict key by default, where the stdlib
-        writes it as a string. `_orjson_log_dumps` retries with
-        `OPT_NON_STR_KEYS` so the record survives either way.
-        """
-        assert _orjson_log_dumps(record) == _stdlib_json_dumps(record)
+        # Assert
+        log_record = parse_json_log(capsys.readouterr().out)
+        assert log_record["counts"] == {str(key): 1}
 
     @pytest.mark.parametrize("backend", BACKENDS)
-    @pytest.mark.parametrize("serializer", ["auto", "orjson", "stdlib"])
+    @pytest.mark.parametrize("serializer", ["auto", "stdlib"])
     @pytest.mark.parametrize(
         ("field", "value"),
         [
@@ -533,7 +598,6 @@ class TestConfigureLoggingJSONSerializer:
             pytest.param("obj", object(), id="unserializable-object"),
         ],
     )
-    @pytest.mark.usefixtures("fake_orjson")
     def test_no_backend_loses_a_record(
         self,
         backend: str,
@@ -548,7 +612,7 @@ class TestConfigureLoggingJSONSerializer:
 
         Every combination has to write the line. structlog builds its own
         renderer rather than going through `_shared`, so it needs its own
-        coverage: it raised on a non-string key under orjson and on an
+        coverage: it raised on a non-string key and on an
         unserializable object under the stdlib.
         """
         # Arrange
@@ -565,101 +629,6 @@ class TestConfigureLoggingJSONSerializer:
         log_record = parse_json_log(capsys.readouterr().out)
         assert log_record["msg"] == "awkward value"
         assert field in log_record
-
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_orjson_falls_back_to_the_stdlib(self) -> None:
-        """Orjson never writes less than the standard library would.
-
-        `orjson.JSONEncodeError` subclasses `TypeError`, so the retry sees
-        every way orjson declines a record, not only a non-string key. An
-        integer wider than 64 bits is one the standard library writes and
-        orjson refuses, and `uuid4().int` in `extra=` is enough to hit it.
-        """
-        record = {"msg": "hi", "request": uuid4().int}
-
-        assert _orjson_log_dumps(record) == _stdlib_json_dumps(record)
-
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_orjson_fallback_keeps_the_caller_default(self) -> None:
-        """One field taking the fallback does not re-render the others.
-
-        The fallback hands the record to the standard library, which uses
-        whatever `default` it is given. Dropping the caller's would change
-        how every other field in that record renders, so a single wide
-        integer would quietly restyle the whole line.
-        """
-
-        def render(obj: object) -> object:
-            return {"rendered": type(obj).__name__}
-
-        record = {"msg": "hi", "payload": object(), "size": uuid4().int}
-
-        written = orjson_record_dumps(record, default=render).decode()
-
-        assert '"payload":{"rendered":"object"}' in written
-
-    def test_orjson_retry_keeps_a_caller_option(
-        self, fake_orjson: FakeOrjson
-    ) -> None:
-        """The retry merges the caller's `option` rather than replacing it.
-
-        Passing a fresh `option` on retry would raise a second `TypeError`
-        about a duplicate keyword, hiding the one the retry exists to fix.
-        """
-        record = {"m": {2: "b", 1: "a"}}
-
-        assert (
-            orjson_record_dumps(record, option=fake_orjson.OPT_SORT_KEYS)
-            == b'{"m":{"1":"a","2":"b"}}'
-        )
-
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_structlog_orjson_without_a_stdout_buffer(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        reset_backend: None,  # noqa: ARG002
-    ) -> None:
-        """Structlog with orjson configures on a stdout that has no buffer.
-
-        orjson writes bytes, so the byte stream under stdout is the direct
-        route. A replaced stdout has no `buffer`, and reaching for it there
-        used to fail the whole `configure()` call.
-        """
-        # Arrange
-        replaced = io.StringIO()
-        monkeypatch.setattr(sys, "stdout", replaced)
-        monkeypatch.setenv("GREL_LOG_BACKEND", "structlog")
-        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
-        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
-        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", "orjson")
-
-        # Act
-        configure()
-        structlog.get_logger().info("no buffer here", count=_COUNT)
-
-        # Assert
-        log_record = parse_json_log(replaced.getvalue())
-        assert log_record["msg"] == "no buffer here"
-        assert log_record["count"] == _COUNT
-
-    @pytest.mark.parametrize(
-        "record",
-        [
-            pytest.param({"msg": "Zürich"}, id="non-ascii"),
-            pytest.param({"v": float("inf")}, id="non-finite-float"),
-        ],
-    )
-    @pytest.mark.usefixtures("fake_orjson")
-    def test_serializers_differ_on_documented_values(
-        self, record: dict[str, object]
-    ) -> None:
-        """These are the values the two write differently, and the docs say so.
-
-        orjson writes non-ASCII as UTF-8 and a non-finite float as `null`.
-        The stdlib escapes and writes `Infinity`. Neither loses the record.
-        Pin `stdlib` or `orjson` when the exact bytes matter.
-        """
-        assert _orjson_log_dumps(record) != _stdlib_json_dumps(record)
 
 
 class TestLoadSettings:
