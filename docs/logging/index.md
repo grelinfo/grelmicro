@@ -363,9 +363,9 @@ timestamps on UTC under a service that schedules on local time.
 
 ### Which serializer you get
 
-The default is `auto`: orjson when it is installed, the standard library when it is not. Install [`grelmicro[standard]`](../installation.md) and your logs get faster with no further setting. See the [benchmarks](../benchmarks.md#logging) for what that buys.
+The default is `auto`, which uses the standard library. An object JSON has no encoding for is rendered as text rather than raising, and a dict keyed by numbers is written with string keys.
 
-`auto` never writes less than the standard library would. An object JSON has no encoding for is rendered as text rather than raising, a dict keyed by numbers is written with string keys, and anything orjson declines falls back to the standard library, so switching orjson on cannot cost you a record.
+`orjson` is used only when you name it. It is faster, see the [benchmarks](../benchmarks.md#logging), but it carries [unpatched advisories](https://github.com/advisories?query=orjson). Before 0.45.7, `auto` picked orjson when it was installed. Anything orjson declines falls back to the standard library, so it cannot cost you a record.
 
 Going the other way is not symmetric. `stdlib` refuses a dict key that is not a string, number, boolean, or `None`, where orjson writes a `datetime`, `UUID`, or `Enum` key. Pinning `stdlib` is the narrower choice.
 
@@ -378,7 +378,7 @@ They do not write every value the same way:
 | `UUID(...)` | `"UUID('0d8e...')"` | `"0d8e..."` |
 | `Enum`, dataclass | `repr` of the object | the value, the fields |
 
-orjson renders more types natively and writes UTF-8. The standard library escapes non-ASCII and falls back to `repr`. The text of a field can change when a deployment gains orjson. Note the first row goes the other way: bare `NaN` is not valid JSON, so a strict reader rejects the standard library's line where it accepts orjson's `null`.
+orjson renders more types natively and writes UTF-8. The standard library escapes non-ASCII and falls back to `repr`. The text of a field changed for a deployment that had orjson installed and upgrades to 0.45.7. Note the first row goes the other way: bare `NaN` is not valid JSON, so a strict reader rejects the standard library's line where it accepts orjson's `null`.
 
 So pin the serializer when the exact bytes matter, for example when a downstream parser matches on a field:
 
@@ -386,7 +386,7 @@ So pin the serializer when the exact bytes matter, for example when a downstream
 export GREL_LOG_JSON_SERIALIZER=stdlib   # or orjson
 ```
 
-`orjson` raises `DependencyNotFoundError` at startup when it is not installed, so a deployment that depends on it fails loudly rather than quietly getting the slower serializer. `auto` never raises for a missing dependency, it just takes what is there.
+`orjson` raises `DependencyNotFoundError` at startup when it is not installed, so a deployment that depends on it fails loudly rather than quietly getting the slower serializer.
 
 ## JSON Record Structure
 

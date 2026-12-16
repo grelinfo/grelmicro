@@ -39,7 +39,7 @@ grelmicro is modular. Install only the extras you need.
 
 | Extra | Pulls in | Platforms |
 |---|---|---|
-| `standard` | `orjson` for fast JSON serialization. `uvloop` for a faster event loop. Activate with `uvloop.run(main())`. | `orjson` everywhere. `uvloop` only on Linux/macOS CPython (skipped on Windows and PyPy). |
+| `standard` | `uvloop` for a faster event loop. Activate with `uvloop.run(main())`. | Linux/macOS CPython only (skipped on Windows and PyPy). |
 | `redis` | `redis-py` for the Redis backends. | All platforms. |
 | `valkey` | `valkey-py` for the Valkey backends. | All platforms. |
 | `postgres` | `asyncpg` for the PostgreSQL backends. | All platforms. |

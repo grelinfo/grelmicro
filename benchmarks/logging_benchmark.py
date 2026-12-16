@@ -6,6 +6,7 @@ Run with: python benchmarks/logging_benchmark.py
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import io
 import logging
 import os
@@ -159,6 +160,9 @@ def main() -> None:
         ("structlog", "stdlib"),
         ("structlog", "orjson"),
     ]
+    if importlib.util.find_spec("orjson") is None:
+        print("\norjson is not installed, skipping the orjson rows.")  # noqa: T201
+        configs = [config for config in configs if config[1] != "orjson"]
 
     print(f"\nRunning {iterations:,} iterations per configuration...\n")  # noqa: T201
 

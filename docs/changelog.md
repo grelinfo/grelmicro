@@ -5,6 +5,14 @@
 ### Changed
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.6, built with PyO3 0.30.1, aws-lc-rs 1.20.0 and serde_json 1.0.157. serde_json 1.0.157 clears three advisories that a dependency scanner reports on the wheel. None of them is reachable from grelmicro. ([#1540](https://github.com/grelinfo/grelmicro/pull/1540))
 
+### Fixed
+* 🐛 Without orjson, the cache, the outbox, the health endpoints and the error bodies write a NaN or infinite float as `null`, as they did with orjson. Before, they wrote `NaN`, which is not JSON, so a Postgres outbox refused the payload. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
+* 🐛 A JSON config file, a JSON value in the environment and a fallback default refuse `NaN` and `Infinity`, which JSON does not define. Before, without orjson, they read them as floats. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
+
+### Security
+* 🔒 grelmicro no longer uses orjson, which has [unpatched advisories](https://github.com/advisories?query=orjson): heap overflows in `dumps()` and a key mix-up in `loads()`. The cache `JsonSerializer`, the outbox and the other JSON helpers use the standard library `json` module. `GREL_LOG_JSON_SERIALIZER=auto` uses it too, and orjson writes logs only when you set `orjson`. The `standard` and `structlog` extras no longer install orjson. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
+* 🔒 With orjson installed, a JSON log line now writes non-ASCII text escaped, a `UUID`, an `Enum` or a dataclass as its `repr`, and a non-finite float as `NaN`. Set `GREL_LOG_JSON_SERIALIZER=orjson` to keep the old log text. A cached value or an outbox payload keyed by a number is stored with a string key instead of raising `TypeError`. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
+
 ## 0.45.6 - 2026-12-15
 
 ### Added

@@ -55,9 +55,8 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
         Field(validate_default=True),
         Doc(
             "JSON serializer used for structured output. `auto` uses "
-            "orjson when it is installed and the standard library "
-            "otherwise. `orjson` requires it and raises when it is "
-            "missing."
+            "the standard library. `orjson` requires it and raises when "
+            "it is missing."
         ),
     ] = "auto"
     caller_enabled: Annotated[
