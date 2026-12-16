@@ -179,7 +179,9 @@ def _wire(app: Starlette, micro: Grelmicro, *, ambient: bool) -> None:
         _check_binding_outermost(app)
         _refuse_unverified_callers(app, micro.components)
         _check_request_transactions(app, micro.components)
+        _answer_in_mounted_apps(app)
         async with previous(app) as state, micro:
+            _answer_in_mounted_apps(app)
             yield state
 
     app.router.lifespan_context = lifespan
@@ -583,6 +585,25 @@ def install_middleware(
             )
 
             answer_for(app, handled())
+
+
+HANDLED_STATE: Final = "grelmicro_handled"
+"""The `app.state` attribute naming the rejections grelmicro answers on an app."""
+
+
+def _answer_in_mounted_apps(app: Starlette) -> None:
+    """Answer in every app mounted under `app` the rejections it answers.
+
+    The lifespan calls it when the app starts, and again once the app's
+    own lifespan ran, for a mount added since `install`. An app that
+    answers no rejection has nothing to hand down.
+    """
+    if getattr(app.state, HANDLED_STATE, None):
+        from grelmicro.integrations._starlette_errors import (  # noqa: PLC0415
+            answer_in_mounted_apps,
+        )
+
+        answer_in_mounted_apps(app)
 
 
 _ACCESSOR_MODULE: Final = "grelmicro.integrations._fastapi_transaction"

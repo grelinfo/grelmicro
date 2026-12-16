@@ -6,23 +6,37 @@ its errors through grelmicro, and when `error_response` is first read.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
+from starlette.applications import Starlette
+from starlette.middleware.exceptions import ExceptionMiddleware
+from starlette.routing import Host, Mount, Router
 from typing_extensions import Doc
 
 from grelmicro.http import ErrorResponses, merge_headers
 from grelmicro.http._kinds import BODYLESS_STATUSES, HANDLED
+from grelmicro.integrations import _fastapi_internals as fastapi
+from grelmicro.integrations.starlette import (
+    HANDLED_STATE as _HANDLED,
+)
 from grelmicro.integrations.starlette import HTTP_422_UNPROCESSABLE_CONTENT
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
-    from starlette.applications import Starlette
     from starlette.exceptions import HTTPException
     from starlette.requests import Request
     from starlette.responses import Response
 
-__all__ = ["answer_for", "error_response", "wire_error_responses"]
+__all__ = [
+    "answer_for",
+    "answer_in_mounted_apps",
+    "error_response",
+    "wire_error_responses",
+]
+
+_HANDED: Final = "grelmicro_handed"
+"""The `app.state` attribute naming the rejections an app above handed down."""
 
 
 def wire_error_responses(app: Starlette, errors: ErrorResponses) -> None:
@@ -101,6 +115,8 @@ def wire_error_responses(app: Starlette, errors: ErrorResponses) -> None:
         # from an app that upgrades, without saying so.
         if klass not in app.exception_handlers:
             app.add_exception_handler(klass, handler)
+    _record_handled(app, HANDLED)
+    answer_in_mounted_apps(app)
 
 
 def answer_for(app: Starlette, handled: Iterable[type[Exception]]) -> None:
@@ -125,7 +141,7 @@ def answer_for(app: Starlette, handled: Iterable[type[Exception]]) -> None:
         from starlette.responses import Response  # noqa: PLC0415
 
         errors = (
-            getattr(request.app.state, "grelmicro_error_responses", None)
+            getattr(app.state, "grelmicro_error_responses", None)
             or ErrorResponses()
         )
         rendered = errors.render(exc, instance=request.url.path)
@@ -138,9 +154,137 @@ def answer_for(app: Starlette, handled: Iterable[type[Exception]]) -> None:
             headers=merge_headers(rendered, getattr(exc, "headers", None)),
         )
 
+    handled = tuple(handled)
     for klass in handled:
         if klass not in app.exception_handlers:
             app.add_exception_handler(klass, handler)
+    _record_handled(app, handled)
+    answer_in_mounted_apps(app)
+
+
+def _record_handled(app: Starlette, handled: Iterable[type[Exception]]) -> None:
+    """Add `handled` to the rejections grelmicro answers on `app`."""
+    recorded: set[type[Exception]] = getattr(app.state, _HANDLED, set())
+    setattr(app.state, _HANDLED, recorded | set(handled))
+
+
+def answer_in_mounted_apps(app: Starlette) -> None:
+    """Answer in every app mounted under `app` the rejections grelmicro answers on `app`.
+
+    A mounted app answers an error its route raised with its own handlers,
+    and with a `500` when it has none, before the error reaches `app`. Each
+    Starlette or FastAPI app mounted under `app` takes the handler `app`
+    answers each grelmicro rejection with, whoever registered it, and the
+    format `app` registered. An app further down takes them from the
+    mounted app above it, so an app installed with a format of its own
+    hands that one down.
+
+    A handler the mounted app registered itself for a rejection, or for a
+    base class of it, is left alone.
+    """
+    _hand_down(app, {id(app), id(app.router)})
+
+
+def _hand_down(app: Starlette, seen: set[int]) -> None:
+    """Hand the rejections `app` answers to each app mounted right under it, then below."""
+    handled: set[type[Exception]] = getattr(app.state, _HANDLED, set())
+    errors = getattr(app.state, "grelmicro_error_responses", None)
+    for mounted in _mounted_apps(app.router, seen):
+        handed: set[type[Exception]] = getattr(mounted.state, _HANDED, set())
+        own = set(mounted.exception_handlers) - handed
+        for klass, handler in list(app.exception_handlers.items()):
+            if not _is_rejection(klass, handled) or _answers_itself(klass, own):
+                continue
+            mounted.exception_handlers[klass] = handler
+            _add_to_built(mounted, klass, handler)
+            handed = handed | {klass}
+        setattr(mounted.state, _HANDED, handed)
+        _record_handled(mounted, handed)
+        if errors is not None and not hasattr(
+            mounted.state, "grelmicro_error_responses"
+        ):
+            mounted.state.grelmicro_error_responses = errors
+        _hand_down(mounted, seen)
+
+
+def _is_rejection(klass: Any, handled: set[type[Exception]]) -> bool:  # noqa: ANN401
+    """Return whether `klass` is a rejection grelmicro answers, or a narrower one."""
+    return isinstance(klass, type) and issubclass(klass, tuple(handled))
+
+
+def _answers_itself(klass: type[Exception], own: set[type[Exception]]) -> bool:
+    """Return whether an app answers `klass` with a handler of its own.
+
+    Its own handler for `klass` or a base class of it, `Exception` aside,
+    which Starlette answers as a server error.
+    """
+    return any(
+        base in own
+        for base in klass.__mro__
+        if base not in (Exception, BaseException, object)
+    )
+
+
+def _add_to_built(app: Starlette, klass: type[Exception], handler: Any) -> None:  # noqa: ANN401
+    """Add a handler to the error middleware of an app that already served.
+
+    An app builds its middleware once, with the handlers it held then.
+    """
+    node: Any = app.middleware_stack
+    passed: set[int] = set()
+    while (
+        not isinstance(node, ExceptionMiddleware | None)
+        and id(node) not in passed
+    ):
+        passed.add(id(node))
+        node = getattr(node, "app", None)
+    if isinstance(node, ExceptionMiddleware):
+        node.add_exception_handler(klass, handler)
+
+
+def _mounted_apps(router: Any, seen: set[int]) -> Iterator[Starlette]:  # noqa: ANN401
+    """Yield each Starlette app mounted right under `router`, each once.
+
+    A mount's middleware is looked through, and so are the mounts a
+    mounted router and a router FastAPI included hold. The apps a mounted
+    app holds are its own to hand down to.
+    """
+    for route in _routes_of(router):
+        if not isinstance(route, Mount | Host):
+            continue
+        node: Any = route.app
+        passed: set[int] = set()
+        while not isinstance(node, Starlette | Router | None) and (
+            id(node) not in passed
+        ):
+            passed.add(id(node))
+            node = getattr(node, "app", None)
+        if not isinstance(node, Starlette | Router) or id(node) in seen:
+            continue
+        if isinstance(node, Starlette):
+            seen.update((id(node), id(node.router)))
+            yield node
+        else:
+            seen.add(id(node))
+            yield from _mounted_apps(node, seen)
+
+
+def _routes_of(router: Any) -> Iterator[Any]:  # noqa: ANN401
+    """Yield the routes of `router`, the copies a FastAPI include runs included."""
+    for route in getattr(router, "routes", ()):
+        if fastapi.is_included(route):
+            yield from _included_routes(route, top=True)
+        else:
+            yield route
+
+
+def _included_routes(included: Any, *, top: bool) -> Iterator[Any]:  # noqa: ANN401
+    """Yield the route copies FastAPI dispatches to through an include."""
+    for candidate in fastapi.candidates(included, top=top):
+        if fastapi.is_included(candidate):
+            yield from _included_routes(candidate, top=False)
+        elif (copy := fastapi.copy_of(candidate)) is not None:
+            yield copy
 
 
 def error_response(
