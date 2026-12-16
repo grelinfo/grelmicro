@@ -316,7 +316,7 @@ def _probe_instrumentation() -> _Probe:
         from opentelemetry.instrumentation.dependencies import (  # noqa: PLC0415
             DependencyConflictError,
         )
-        from opentelemetry.instrumentation.instrumentor import (  # type: ignore[attr-defined]  # noqa: PLC0415
+        from opentelemetry.instrumentation.instrumentor import (  # noqa: PLC0415
             BaseInstrumentor,
         )
     except ModuleNotFoundError as error:

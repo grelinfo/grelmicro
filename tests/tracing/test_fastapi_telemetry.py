@@ -7,6 +7,7 @@ event to the server span.
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 import pytest
@@ -20,7 +21,6 @@ from fastapi import (
 from fastapi.telemetry import _runtime
 from fastapi.testclient import TestClient
 from opentelemetry import metrics, trace
-from opentelemetry._logs import _internal as logs_internal
 from opentelemetry.metrics import _internal as metrics_internal
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -33,6 +33,11 @@ from grelmicro import Grelmicro
 from grelmicro.metrics import Metrics
 from grelmicro.metrics._endpoints import render_prometheus
 from grelmicro.trace import Trace
+
+try:
+    logs_internal = import_module("opentelemetry.logs._internal")
+except ModuleNotFoundError:
+    logs_internal = import_module("opentelemetry._logs._internal")
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator

@@ -33,6 +33,7 @@ from opentelemetry.propagators.textmap import (
     TextMapPropagator,
     default_getter,
 )
+from opentelemetry.sdk.trace import Tracer as SdkTracer
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -1549,19 +1550,16 @@ def _litestar_raw_spans(
     return _server_spans(exporter.get_finished_spans())
 
 
-class _FailingOnStart(SimpleSpanProcessor):
-    """A span processor that raises as a span starts."""
+def test_request_telemetry_failing_span_start_leaves_no_request_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request whose span fails to start is no longer counted as active."""
 
-    def on_start(self, span: Any, parent_context: Any = None) -> None:  # noqa: ANN401, ARG002
-        msg = "processor failed"
+    # Arrange
+    def failing_start(*_: object, **__: object) -> None:
+        msg = "span failed to start"
         raise RuntimeError(msg)
 
-
-def test_request_telemetry_failing_span_start_leaves_no_request_active() -> (
-    None
-):
-    """A request whose span fails to start is no longer counted as active."""
-    # Arrange
     micro = Grelmicro(uses=[_trace(), _metrics()])
     app = _starlette_items()
     micro.install(app)
@@ -1577,9 +1575,7 @@ def test_request_telemetry_failing_span_start_leaves_no_request_active() -> (
 
     async def run() -> None:
         async with micro:
-            micro.trace.provider.add_span_processor(
-                _FailingOnStart(InMemorySpanExporter())
-            )
+            monkeypatch.setattr(SdkTracer, "start_span", failing_start)
             with contextlib.suppress(RuntimeError):
                 await app(_scope(), receive, send)
             active.append(_active_requests(micro))

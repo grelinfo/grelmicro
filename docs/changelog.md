@@ -13,6 +13,9 @@
 * 🔒 grelmicro no longer uses orjson, which has [unpatched advisories](https://github.com/advisories?query=orjson): heap overflows in `dumps()` and a key mix-up in `loads()`. The cache `JsonSerializer`, the outbox and the other JSON helpers use the standard library `json` module. `GREL_LOG_JSON_SERIALIZER=auto` uses it too, and orjson writes logs only when you set `orjson`. The `standard` and `structlog` extras no longer install orjson. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 * 🔒 With orjson installed, a JSON log line now writes non-ASCII text escaped, a `UUID`, an `Enum` or a dataclass as its `repr`, and a non-finite float as `NaN`. Set `GREL_LOG_JSON_SERIALIZER=orjson` to keep the old log text. A cached value or an outbox payload keyed by a number is stored with a string key instead of raising `TypeError`. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 
+### Internal
+* ⬆️ The type checks and tests run on OpenTelemetry 1.46 and its new `opentelemetry.logs` module, with FastAPI 0.165.2 and the other development dependencies updated. ([#1542](https://github.com/grelinfo/grelmicro/pull/1542))
+
 ## 0.45.6 - 2026-12-15
 
 ### Added
