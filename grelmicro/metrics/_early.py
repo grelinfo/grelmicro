@@ -9,7 +9,7 @@ provider and releases them on stop.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Never
 
 from opentelemetry.metrics import (
     Meter,
@@ -49,6 +49,7 @@ class _IdleMeterProvider(NoOpMeterProvider):
         version: str | None = None,
         schema_url: str | None = None,
         attributes: Any = None,  # noqa: ANN401, ARG002
+        **_kwargs: Never,
     ) -> Meter:
         """Return an idle meter."""
         return _IdleMeter(name, version=version, schema_url=schema_url)
@@ -126,6 +127,7 @@ class _TolerantMeterProvider(MeterProvider):
         version: str | None = None,
         schema_url: str | None = None,
         attributes: Any = None,  # noqa: ANN401
+        **kwargs: Never,
     ) -> Meter:
         """Return a tolerant meter of the SDK provider.
 
@@ -134,7 +136,9 @@ class _TolerantMeterProvider(MeterProvider):
         if not name:
             return NoOpMeter(name, version=version, schema_url=schema_url)
         return _TolerantMeter(
-            self._provider.get_meter(name, version, schema_url, attributes)
+            self._provider.get_meter(
+                name, version, schema_url, attributes, **kwargs
+            )
         )
 
 
