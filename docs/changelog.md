@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+* ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.6, built with PyO3 0.30.1, aws-lc-rs 1.20.0 and serde_json 1.0.157. serde_json 1.0.157 clears three advisories that a dependency scanner reports on the wheel. None of them is reachable from grelmicro. ([#1540](https://github.com/grelinfo/grelmicro/pull/1540))
+
 ## 0.45.6 - 2026-12-15
 
 ### Added
