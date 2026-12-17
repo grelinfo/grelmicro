@@ -414,6 +414,12 @@ class CronTask(Task):
             if misfire_grace is not None
             else None
         )
+        if chosen is not None:
+            from grelmicro.coordination.lock import (  # noqa: PLC0415
+                warn_colliding_name,
+            )
+
+            warn_colliding_name(self._name, kind="cron task")
         self._backend = backend
         if backend is not None:
             record_coordination(self, backend, "schedule")

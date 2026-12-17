@@ -7,6 +7,9 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ A `Lock`, `ReadWriteLock`, `TaskLock` or gated cron task name that reaches the Redis key of another lock warns with `Grelmicro047Warning` when it is built: a name ending in `:r` or `:i`, or starting with `fence:` or `le_us:`. Such a name can share state with another lock on Redis. From 0.47.0 it raises `SettingsValidationError`, and every other key stays where it is. Rename the lock or task. ([#1454](https://github.com/grelinfo/grelmicro/issues/1454))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added

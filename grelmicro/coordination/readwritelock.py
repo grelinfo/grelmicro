@@ -53,7 +53,11 @@ from grelmicro.coordination.errors import (
     LockReleaseError,
     LockUpgradeError,
 )
-from grelmicro.coordination.lock import LockConfig, validate_lock_name
+from grelmicro.coordination.lock import (
+    LockConfig,
+    validate_lock_name,
+    warn_colliding_name,
+)
 from grelmicro.errors import (
     LockTimeoutError,
     WouldBlockError,
@@ -280,6 +284,7 @@ class ReadWriteLock(Reconfigurable[ReadWriteLockConfig]):
     ) -> None:
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
+        warn_colliding_name(name, kind="ReadWriteLock")
         self._name = name
         self._config = config
         self._reconfigure_lock = asyncio.Lock()

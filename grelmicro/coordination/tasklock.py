@@ -61,7 +61,10 @@ from grelmicro.coordination.errors import (
     LockReentrantError,
     LockReleaseError,
 )
-from grelmicro.coordination.lock import validate_lock_name
+from grelmicro.coordination.lock import (
+    validate_lock_name,
+    warn_colliding_name,
+)
 from grelmicro.errors import (
     SettingsValidationError,
     WouldBlockError,
@@ -369,6 +372,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             SettingsValidationError: If `name` is not a valid lock name.
         """
         validate_lock_name(name)
+        warn_colliding_name(name, kind="TaskLock")
         self._name = name
         self._metrics = LockMetrics(name, "task")
 

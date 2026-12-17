@@ -136,6 +136,52 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A `Lock`, `ReadWriteLock`, `TaskLock` or gated cron task name that reaches the Redis key of another lock still works as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename the lock or task](#0-46-colliding-names).
+
+### A name that reaches another lock's Redis key warns {#0-46-colliding-names}
+
+On Redis, a read-write lock keeps its state under its name, plus `:r` for
+its readers and `:i` for its intents. A lock keeps its fence counter under
+`fence:` plus its name. A leader election keeps its record under `le_us:`
+plus its name. So these names reach the key of another lock:
+
+| Name | Reaches |
+| --- | --- |
+| `orders:r`, `orders:i` | The readers or intents of `ReadWriteLock("orders")` |
+| `fence:orders` | The fence counter of `Lock("orders")` |
+| `le_us:orders` | The record of `LeaderElection("orders")` |
+
+A lock's own fence counter is reached with any prefix. The other keys are
+reached when the provider has no `prefix`, so every kind shares one
+keyspace. Two locks on one key break each other, for example with a
+`WRONGTYPE` error from Redis.
+
+Such a name now warns with `Grelmicro047Warning` at the line that built the
+`Lock`, `ReadWriteLock`, `TaskLock` or cron task with a gate, on every
+backend. The warning names the key it reaches. An interval task warns when
+its lock takes the task name. Other names do not warn. From 0.47.0 the same
+line raises `SettingsValidationError`. Every other key stays where it is.
+
+Rename the lock, or the task. A renamed lock takes another key, so a
+replica on the old name and one on the new name each hold their own lock.
+Stop every replica on the old name before one on the new name starts.
+
+```python
+from grelmicro.coordination import Lock
+
+# Before: warns, and shares the readers key of ReadWriteLock("orders")
+Lock("orders:r")
+
+# After: reaches no other lock's key, and the same in 0.47.0
+Lock("orders-reader")
+```
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}
