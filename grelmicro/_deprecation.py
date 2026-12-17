@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,52 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+GENERATOR_FUNCTION = FutureChange(
+    change="`Retry` and `Fallback` on a generator function, and "
+    "`CircuitBreaker` on a sync one, raise `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="Retry(...)(consumer)",
+    remedy="Wrap the function that consumes the generator, or the call "
+    "inside its body.",
+)
+"""A generator function passed to `Retry` or `Fallback` is refused.
+
+So is a sync one passed to `CircuitBreaker`.
+"""
+
+_UNGUARDED: dict[str, str] = {
+    "retry": "An error raised there escapes with no retry.",
+    "fallback": "An error raised there escapes with no fallback value.",
+    "circuit": "A stream that fails there is counted as a success.",
+}
+"""What each pattern misses in the body of a generator, by pattern."""
+
+
+def generator_function(
+    *,
+    function: str,
+    by: str,
+    pattern: Literal["retry", "fallback", "circuit"],
+) -> FutureChange:
+    """Return `GENERATOR_FUNCTION` worded for `function` and the decorator `by`.
+
+    `function` is the generator function as the message names it, and `by`
+    the decorator as it reads in the message, such as `"Retry 'db'"` or
+    `"@fallback"`. `pattern` picks what the message says `by` misses in the
+    body today.
+    """
+    return replace(
+        GENERATOR_FUNCTION,
+        change=f"{by} refuses the generator function {function} with "
+        "`TypeError`",
+        remedy=f"Until then {by} wraps only the call that builds the "
+        "generator, and the body runs later, while the generator is "
+        f"iterated. {_UNGUARDED[pattern]} Wrap the function that consumes "
+        "the generator, or the call inside its body.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +527,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    GENERATOR_FUNCTION,
 )
 """Every behavior change, rename and removal that currently warns."""

@@ -136,6 +136,59 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- `Retry`, `@retry`, `Fallback` and `@fallback` on a sync or async generator function, and `CircuitBreaker` on a sync one, still wrap it as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `TypeError`. [Wrap the consumer](#0-46-generator-functions).
+
+### A generator function warns in Retry, Fallback and CircuitBreaker {#0-46-generator-functions}
+
+A generator function runs its body while it is iterated, not when it is
+called. A pattern around the call wraps only the call that builds the
+generator. An error raised in the body escapes `Retry` with no retry, and
+`Fallback` with no fallback value. `CircuitBreaker` counts a stream that fails
+as a success.
+
+Such a decorator now warns with `Grelmicro047Warning` once, at the line that
+applies it. From 0.47.0 the same line raises `TypeError`. `Bulkhead`,
+`Timeout`, `RateLimiter`, `Shield` and `Stack` already raise it, and so does
+`CircuitBreaker` on an async generator function.
+
+Wrap the function that consumes the generator, or the call inside its body:
+
+```python
+from collections.abc import AsyncIterator
+
+from grelmicro.resilience import retry
+
+
+async def fetch_page(page: int) -> list[str]:
+    return [f"row {page}"]
+
+
+# Before: warns, and a failing page is never retried
+@retry(when=ConnectionError)
+async def rows_before() -> AsyncIterator[str]:
+    for page in range(3):
+        for row in await fetch_page(page):
+            yield row
+
+
+# After: each page is retried, the same in 0.47.0
+@retry(when=ConnectionError)
+async def fetch_page_with_retry(page: int) -> list[str]:
+    return await fetch_page(page)
+
+
+async def rows_after() -> AsyncIterator[str]:
+    for page in range(3):
+        for row in await fetch_page_with_retry(page):
+            yield row
+```
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}

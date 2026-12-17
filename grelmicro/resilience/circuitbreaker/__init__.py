@@ -31,7 +31,11 @@ from grelmicro._config import (
     resolve_config,
 )
 from grelmicro._guards import is_subclass
-from grelmicro._wrapping import refuse_generator, refuse_registered
+from grelmicro._wrapping import (
+    refuse_generator,
+    refuse_registered,
+    warn_generator,
+)
 from grelmicro.clock import monotonic
 from grelmicro.errors import _AmbientMissError
 from grelmicro.metrics import _emit
@@ -659,6 +663,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
     ) -> Callable[..., Any] | Self:
         """Return a decorator that protects a function with the circuit breaker.
 
+        A sync generator function warns with `Grelmicro047Warning`, and
+        raises `TypeError` from 0.47.0.
+
         Raises:
             TypeError: If `func` is an async generator function, or a
                 registrar already holds it, so this would wrap direct
@@ -682,6 +689,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             return async_wrapper
 
         refuse_generator(func, f"CircuitBreaker {self._name!r}", sync=False)
+        warn_generator(func, f"CircuitBreaker {self._name!r}", "circuit")
 
         @functools.wraps(func)
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
