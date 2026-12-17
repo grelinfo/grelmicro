@@ -363,9 +363,22 @@ timestamps on UTC under a service that schedules on local time.
 
 ### Which serializer you get
 
-grelmicro writes JSON logs with the standard library. It stopped using orjson in 0.45.7, because orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
+grelmicro writes JSON logs with [pydantic_core](https://pydantic.dev/docs/validation/latest/api/pydantic-core/pydantic_core/), the serializer pydantic uses. It stopped using orjson in 0.45.7, because orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
 
-The default, `auto`, writes a record the way orjson wrote it, so a deployment that logged through orjson sees the same lines. `stdlib` writes what the standard library writes on its own. Pin it when a downstream parser matches on the exact bytes:
+The default, `auto`, writes each line byte for byte as 0.45.7 wrote it. A small flat record takes about a third less time to write. A record that holds a long list of dicts takes longer, about 40% more with 20 dicts. A record with a value that warns takes about twice as long until 0.48.0. A value that pydantic_core writes differently keeps its old form and warns `Grelmicro047Warning`, once per kind of value. The warning names the kind, never the value. A log call never loses its line, so a filter that turns the warning into an error does not catch it, and the line is written as before. With the default filter, it prints once per kind. In a test run that uses the error filter, see it with `-W default::grelmicro.Grelmicro047Warning`. From 0.47.0, these values take the pydantic_core form:
+
+| Value in `extra={...}` | Until 0.47.0 | From 0.47.0 |
+|---|---|---|
+| `{1, 2}` or a `frozenset` | `"{1, 2}"` | `[1,2]` |
+| `deque([1, 2])`, with pydantic 2.14 or later | `"deque([1, 2])"` | `[1,2]` |
+| `b"abc"` or a `bytearray` | `"b'abc'"` | `"abc"` |
+| a pydantic model | its `repr` | its fields, with a `SecretStr` masked |
+| a `None` dict key | `"null"` | `"None"` |
+| a `Decimal`, a `Path`, a `timedelta` or an IP address | its `repr` | its text, such as `"1.5"` or `"PT1S"` |
+| a `SecretStr`, a `SecretBytes`, a pydantic URL such as `AnyUrl`, or a `complex` | its `repr` | its text, such as `"**********"`, `"https://a.example/x"` or `"1+2j"` |
+| any other type `pydantic_core` writes natively | its `repr` | as `pydantic_core` writes it |
+
+`stdlib` is the opt-out. It writes what the standard library writes on its own, and warns nothing. Pin it when a downstream parser matches on the exact bytes:
 
 | Value in `extra={...}` | `auto` | `stdlib` |
 |---|---|---|
@@ -380,6 +393,8 @@ export GREL_LOG_JSON_SERIALIZER=stdlib
 ```
 
 Bare `NaN` is not valid JSON, so a strict reader rejects the `stdlib` line where it accepts the `null` of `auto`. With either setting, any other value JSON has no form for is written as its `repr`, and a dict key JSON has no key for, such as a `UUID`, is written as text. No record is lost to a value or a key.
+
+`auto` writes a dataclass as its public fields, leaving out a field named with a leading `_`, as 0.45.7 did. A record that holds itself is written with the repeat as `{...}` for a dict and `[...]` for a list, with either setting. `auto` writes a repeated dataclass as its class name and `(...)`. An iterator is written as its `repr`, and the log call leaves it unread.
 
 `orjson` is still accepted, so a deployment that sets it keeps starting. It warns `OrjsonSerializerWarning` and writes the way `auto` does. Remove the setting.
 

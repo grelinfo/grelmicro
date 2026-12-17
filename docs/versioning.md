@@ -78,6 +78,15 @@ your tests start the app, open its providers and load its configuration. Do not
 ignore this warning class anywhere else. A misspelled class name stops pytest
 with an error, so a passing run means the filter is active.
 
+A JSON log line is the one exception. A log call must never lose its line, so
+a warning that a log line raises, such as `Grelmicro047Warning` for a value
+written differently from 0.47.0, cannot be turned into an error. The line is
+written as before and the error filter does not catch it. With the default
+filter, the warning still prints once per kind of value. To see it in a test
+run that turns the class into an error, run that once with
+`-W default::grelmicro.Grelmicro047Warning`, or wrap the first log call of that
+kind in `pytest.warns(Grelmicro047Warning)`.
+
 ## Python versions
 
 grelmicro supports up to three Python versions at once, counted back from the

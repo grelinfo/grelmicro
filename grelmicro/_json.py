@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 import math
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Final, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast
 from uuid import UUID
 
 from pydantic_core import from_json
@@ -83,25 +84,55 @@ def json_default(obj: object) -> object:
     return finite(_plain_default(obj))
 
 
+_FROZENDICT: Final[type | None] = getattr(builtins, "frozendict", None)
+"""The builtin `frozendict`, or None on a Python that has none."""
+
+DICTS: Final[tuple[type, ...]] = (
+    (dict,) if _FROZENDICT is None else (dict, _FROZENDICT)
+)
+"""The mappings written as a dict: `dict`, and `frozendict` where Python has it."""
+
+
+def is_dict(obj: object) -> bool:
+    """Return whether `obj` is written as a dict.
+
+    A `frozendict` is found by its real type, never its `__class__`.
+    """
+    return isinstance(obj, dict) or issubclass(type(obj), DICTS)
+
+
 def finite(obj: object, _seen: frozenset[int] = frozenset()) -> object:
     """Return `obj` with every non-finite float replaced by `None`.
 
-    Lists, tuples and dicts are rebuilt, and every other value is kept.
+    Lists, tuples, dicts and frozendicts are rebuilt, and every other value
+    is kept.
 
     Raises:
         TypeError: `obj` holds itself, which JSON cannot write.
     """
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict | list | tuple):
+    if is_dict(obj) or isinstance(obj, list | tuple):
         if id(obj) in _seen:
             msg = f"{_CIRCULAR} detected"
             raise TypeError(msg)
         seen = _seen | {id(obj)}
-        if isinstance(obj, dict):
-            return {key: finite(value, seen) for key, value in obj.items()}
-        return [finite(value, seen) for value in obj]
+        if is_dict(obj):
+            items = list(cast("Mapping[object, object]", obj).items())
+            return {key: finite(value, seen) for key, value in items}
+        return [
+            finite(value, seen)
+            for value in cast("list[object] | tuple[object, ...]", obj)
+        ]
     return obj
+
+
+def elided(obj: object) -> str:
+    """Return the text `repr` writes for a container met again inside itself.
+
+    `{...}` for a dict or a `frozendict` and `[...]` for a list or a tuple.
+    """
+    return "{...}" if is_dict(obj) else "[...]"
 
 
 def _dumps(obj: object, **options: Any) -> str:  # noqa: ANN401

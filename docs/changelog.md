@@ -2,10 +2,15 @@
 
 ## Unreleased
 
+### Changed
+* ⚡️ JSON log lines are written with `pydantic_core` on every backend, and each line stays the one 0.45.7 wrote. A small flat record takes about a third less time to write. A record that holds a long list of dicts takes longer than before. `GREL_LOG_JSON_SERIALIZER=stdlib` keeps the standard library. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+
 ### Deprecated
 * 🗑️ A key in an `ExternalConfig` source that sets a field passed as a keyword argument still replaces it once the app opens, and now warns with `Grelmicro047Warning` once per component and field, at the line that built the component. From 0.47.0 the keyword argument wins, as the configuration page says. Remove the key or the keyword argument. ([#1568](https://github.com/grelinfo/grelmicro/issues/1568))
 * 🗑️ A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as the text it holds, and now warns with `Grelmicro047Warning` once when JSON reads it as another value. From 0.47.0 the key is read as JSON, as the variable is: `false` applies as the bool and `[1, 2]` as a list. Text that is not JSON applies as text in both. ([#1568](https://github.com/grelinfo/grelmicro/issues/1568))
 * 🗑️ A Postgres or SQLite job store adds an `end_order` column to its job table on its first job call. The column is nullable, so adding it rewrites no row. On Postgres the store also creates a sequence for it, and on SQLite the partial index `<table>_end_order_idx`. With `auto_migrate=False`, a table without the column warns once with `Grelmicro047Warning` when the store opens, or at its first job call when it opens before its provider, and the warning gives the SQL to run. On Postgres, so does a missing sequence, or an app role without `USAGE` on it or without `SELECT` and `UPDATE` on the column, with `auto_migrate` on or off. The store then keeps the jobs with the latest end time, as 0.45 did. From 0.47.0 it raises `SettingsValidationError`. See the [migration guide](migration.md#0-46-job-end-order). ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+* 🗑️ A value in a JSON log record that `pydantic_core` writes differently, such as a `set`, `bytes`, a pydantic model, a `SecretStr`, a pydantic URL or a `None` dict key, is still written as before and warns with `Grelmicro047Warning` once per kind. From 0.47.0 it takes the `pydantic_core` form, such as a JSON array for a `set`. `GREL_LOG_JSON_SERIALIZER=stdlib` keeps the standard library's text. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+* 🗑️ `GREL_LOG_JSON_SERIALIZER=orjson` warns with `OrjsonSerializerFutureWarning`, both a `Grelmicro047Warning` and an `OrjsonSerializerWarning`, so a filter on either matches it. From 0.47.0 the value raises `SettingsValidationError`. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
 
 ### Fixed
 * 🐛 Past a `max_kept_succeeded` or `max_kept_failed` cap, a Postgres or SQLite job store keeps the jobs that ended last, as the memory and Redis stores do. Before, it kept the job submitted last among jobs that ended in the same clock tick. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
