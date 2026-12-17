@@ -65,6 +65,15 @@ def default_name_site(table_name: str) -> CallSite | None:
     """
     if not isinstance(table_name, DefaultTableName):
         return None
+    return caller_site()
+
+
+def caller_site() -> CallSite:
+    """Return the first line outside grelmicro on the current stack.
+
+    A store calls it while it is built, so a warning it gives when it opens
+    reports the line that built it.
+    """
     frame: FrameType = sys._getframe(1)  # noqa: SLF001
     while frame.f_back is not None and frame.f_code.co_filename.startswith(
         _PACKAGE_DIR

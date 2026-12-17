@@ -40,7 +40,14 @@ from grelmicro.resilience.circuitbreaker import memory as cb_memory_module
 from grelmicro.resilience.circuitbreaker.memory import (
     MemoryCircuitBreakerAdapter,
 )
-from tests.resilience._rounds import ROUND_SCENARIOS, Scenario, start_call
+from tests.resilience._rounds import (
+    ROUND_SCENARIOS,
+    Scenario,
+    each_half_open_round_stores_a_larger_number,
+    rounds_never_repeat_across_a_close,
+    start_call,
+    transitions_keep_the_round,
+)
 
 
 class SentinelError(Exception):
@@ -1907,6 +1914,61 @@ async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
 
     async with MemoryCircuitBreakerAdapter() as backend:
         await scenario(backend, reset_timeout, wait_out)
+
+
+async def test_each_half_open_round_stores_a_larger_number(
+    clock: VirtualClock,
+) -> None:
+    """Every half-open round of a memory circuit stores a larger number."""
+    reset_timeout = timedelta(seconds=30)
+
+    async def wait_out() -> None:
+        await clock.advance(reset_timeout.total_seconds())
+
+    async with MemoryCircuitBreakerAdapter() as backend:
+
+        async def read_round(name: str) -> int:
+            return backend._states[name].ho_round
+
+        await each_half_open_round_stores_a_larger_number(
+            backend, reset_timeout, wait_out, read_round
+        )
+
+
+@pytest.mark.parametrize("step", [0.0, -3600.0], ids=["frozen", "back"])
+async def test_memory_rounds_never_repeat_across_a_close(
+    clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
+    step: float,
+) -> None:
+    """A memory circuit never repeats a round, with a frozen or a backward clock."""
+    now = clock.monotonic()
+    monkeypatch.setattr(
+        "grelmicro.resilience.circuitbreaker.memory.monotonic", lambda: now
+    )
+
+    async def step_clock() -> None:
+        nonlocal now
+        now += step
+
+    async with MemoryCircuitBreakerAdapter() as backend:
+
+        async def read_round(name: str) -> int:
+            return backend._states[name].ho_round
+
+        await rounds_never_repeat_across_a_close(
+            backend, read_round, step_clock
+        )
+
+
+async def test_memory_transitions_keep_the_round() -> None:
+    """A memory circuit keeps its round through every other transition."""
+    async with MemoryCircuitBreakerAdapter() as backend:
+
+        async def read_round(name: str) -> int:
+            return backend._states[name].ho_round
+
+        await transitions_keep_the_round(backend, read_round)
 
 
 async def test_a_thread_call_counts_only_in_the_round_that_admitted_it(

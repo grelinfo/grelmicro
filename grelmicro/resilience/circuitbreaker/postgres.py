@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
+import textwrap
 from contextlib import suppress
 from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
@@ -11,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
+from grelmicro._unset import caller_site
 from grelmicro.clock._seam import sleep
 from grelmicro.coordination._base import jittered_interval
 from grelmicro.errors import SettingsValidationError
@@ -27,6 +30,7 @@ from grelmicro.resilience._protocol import (
     _RoundAwareStrategy,
 )
 from grelmicro.resilience.circuitbreaker import (
+    _ROUND_COUNTER,
     _STATE_TTL,
     _STATE_TTL_RESET_FACTOR,
     CircuitBreakerState,
@@ -109,6 +113,24 @@ _TABLE_NAME_MAX = _longest_table_name(
 )
 """The longest table name that keeps every name built from it whole."""
 
+_IDENTIFIER_BYTES = 63
+"""Postgres cuts a longer identifier to this many bytes."""
+
+
+def _round_function(table_name: str, function: str) -> str:
+    """Return the name of the `_v3` function `function` for `table_name`.
+
+    It is `{table_name}_cb_{function}_v3` when that fits in 63 bytes. A
+    longer one would be cut to the same name as its `_v2` function, so it
+    takes a fixed prefix and a hash of the table name instead. That name is
+    shorter than 63 bytes, so it never equals a name Postgres has cut.
+    """
+    name = f"{table_name}_cb_{function}_v3"
+    if len(name.encode()) <= _IDENTIFIER_BYTES:
+        return name
+    digest = hashlib.sha256(table_name.encode()).hexdigest()[:16]
+    return f"grelmicro_cb_{function}_v3_{digest}"
+
 
 class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
     """Postgres circuit breaker adapter.
@@ -161,11 +183,14 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             cerr INT NOT NULL DEFAULT 0,
             csucc INT NOT NULL DEFAULT 0,
             ho_admit INT NOT NULL DEFAULT 0,
-            updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+            updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+            ho_round BIGINT NOT NULL DEFAULT 0
         );
         ALTER TABLE {table_name}
             ADD COLUMN IF NOT EXISTS updated_at DOUBLE PRECISION
             NOT NULL DEFAULT 0;
+        ALTER TABLE {table_name}
+            ADD COLUMN IF NOT EXISTS ho_round BIGINT NOT NULL DEFAULT 0;
         CREATE INDEX IF NOT EXISTS {table_name}_updated_at_idx
             ON {table_name} (updated_at);
     """
@@ -437,6 +462,97 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
 
     _SQL_CLEANUP = "SELECT {table_name}_cb_cleanup_v2($1::bigint, $2);"
 
+    _SQL_TAKE_ROUND = (
+        "\n"
+        "                INSERT INTO {table_name} (name, state, ho_round)\n"
+        "                    VALUES ('{round_counter}', 'FORCED_CLOSED', {now_us})\n"
+        "                    ON CONFLICT (name) DO UPDATE\n"
+        "                        SET ho_round = GREATEST(\n"
+        "                            {table_name}.ho_round + 1, EXCLUDED.ho_round\n"
+        "                        )\n"
+        "                    RETURNING ho_round INTO v_round;\n"
+        "                UPDATE {table_name} SET ho_round = v_round\n"
+        "                    WHERE name = p_name;\n"
+    )
+    """Give out the next half-open round number and store it on `p_name`.
+
+    The last number lives in its own row, which a close leaves alone, so a
+    number is never given out twice. The clock is read here, after the
+    breaker's lock is held.
+    """
+
+    _SQL_CREATE_FN_TRY_ACQUIRE_ROUND = """
+        CREATE OR REPLACE FUNCTION {try_acquire_round}(
+            p_name TEXT,
+            p_capacity INT
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_before TEXT;
+            v_admitted BOOLEAN;
+            v_round BIGINT;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
+            SELECT state INTO v_before FROM {table_name} WHERE name = p_name;
+            v_admitted := {table_name}_cb_try_acquire_v2(p_name, p_capacity);
+            IF v_before = 'OPEN' AND EXISTS (
+                SELECT 1 FROM {table_name}
+                    WHERE name = p_name AND state = 'HALF_OPEN'
+            ) THEN{take_round}            END IF;
+            RETURN v_admitted;
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+    """Admit as `_cb_try_acquire_v2` does, and number a new half-open round.
+
+    `_v2` stays as it is, so a replica of an earlier release that installs
+    it again changes nothing here.
+    """
+
+    _SQL_CREATE_FN_TRANSITION_ROUND = """
+        CREATE OR REPLACE FUNCTION {transition_round}(
+            p_name TEXT,
+            p_desired TEXT,
+            p_cool_down_us BIGINT
+        ) RETURNS VOID AS $$
+        DECLARE
+            v_round BIGINT;
+        BEGIN
+            PERFORM {table_name}_cb_transition_v2(
+                p_name, p_desired, p_cool_down_us
+            );
+            IF p_desired = 'HALF_OPEN' THEN{take_round}            END IF;
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+    """Transition as `_cb_transition_v2` does, and number a half-open round."""
+
+    _SQL_HAS_ROUND = """
+        SELECT
+            to_regclass($1) IS NOT NULL,
+            EXISTS (
+                SELECT 1 FROM pg_attribute
+                WHERE attrelid = to_regclass($1)
+                  AND attname = 'ho_round'
+                  AND NOT attisdropped
+            ),
+            to_regprocedure($2) IS NOT NULL
+                AND to_regprocedure($3) IS NOT NULL;
+    """
+    """Whether the table exists, has `ho_round`, and has the `_v3` functions."""
+
+    _SQL_ROUND_FUNCTIONS = (
+        _SQL_CREATE_FN_TRY_ACQUIRE_ROUND,
+        _SQL_CREATE_FN_TRANSITION_ROUND,
+    )
+    """The functions that write `ho_round`, after the column exists."""
+
+    _SQL_ADD_HO_ROUND = (
+        "ALTER TABLE {table_name} "
+        "ADD COLUMN IF NOT EXISTS ho_round BIGINT NOT NULL DEFAULT 0;"
+    )
+
     _SQL_CREATE_FN_GET_STATE = """
         CREATE OR REPLACE FUNCTION {table_name}_cb_get_state_v2(p_name TEXT)
         RETURNS TABLE(
@@ -582,6 +698,8 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         self._cleanup_sql = self._SQL_CLEANUP.format(table_name=table_name)
         self._janitor_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._site = caller_site()
+        self._schema = _Schema()
 
     @property
     def provider(self) -> PostgresProvider:
@@ -596,22 +714,25 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
     async def __aenter__(self) -> Self:
         """Open the adapter and install the schema when `auto_migrate=True`.
 
-        A setup that fails closes the provider again when the adapter owns
-        it.
+        With `auto_migrate=False`, a table without the `ho_round` column
+        warns with `Grelmicro047Warning`. A setup that fails closes the
+        provider again when the adapter owns it.
         """
         if self._owns_provider:
             await self._provider.__aenter__()
         self._loop = asyncio.get_running_loop()
-        if self._auto_migrate:  # pragma: no branch
-            try:
+        try:
+            if self._auto_migrate:
                 await self._migrate()
-            except BaseException as error:
-                self._loop = None
-                if self._owns_provider:
-                    await self._provider.__aexit__(
-                        type(error), error, error.__traceback__
-                    )
-                raise
+            else:
+                await self._check_schema()
+        except BaseException as error:
+            self._loop = None
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         if self._cleanup_interval is not None:
             self._janitor_task = asyncio.create_task(self._janitor_loop())
         return self
@@ -640,15 +761,64 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
                 self._SQL_CREATE_FN_TRANSITION,
                 self._SQL_CREATE_FN_CLEANUP,
                 self._SQL_CREATE_FN_GET_STATE,
+                *self._SQL_ROUND_FUNCTIONS,
             ):
-                await conn.execute(
-                    sql.format(
-                        table_name=self._table_name,
-                        lock_namespace=_CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
-                        remaining=self._SQL_REMAINING.format(**_SQL_TIME),
-                        **_SQL_TIME,
-                    )
-                )
+                await conn.execute(self._format(sql))
+        self._schema.has_round = True
+
+    def _format(self, sql: str) -> str:
+        """Return `sql` formatted for this adapter's table."""
+        return sql.format(
+            table_name=self._table_name,
+            lock_namespace=_CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+            remaining=self._SQL_REMAINING.format(**_SQL_TIME),
+            try_acquire_round=_round_function(self._table_name, "try_acquire"),
+            transition_round=_round_function(self._table_name, "transition"),
+            take_round=self._SQL_TAKE_ROUND.format(
+                table_name=self._table_name,
+                round_counter=_ROUND_COUNTER,
+                **_SQL_TIME,
+            ),
+            **_SQL_TIME,
+        )
+
+    async def _check_schema(self) -> None:
+        """Warn once when a schema the app manages misses the round.
+
+        The round needs the `ho_round` column and the `_v3` functions.
+        Without both, the adapter calls the `_v2` functions and writes no
+        round. A missing table warns nothing.
+        """
+        table = self._table_name
+        (
+            exists,
+            has_column,
+            has_functions,
+        ) = await self._provider.client.fetchrow(
+            self._SQL_HAS_ROUND,
+            table,
+            f"{_round_function(table, 'try_acquire')}(text, integer)",
+            f"{_round_function(table, 'transition')}(text, text, bigint)",
+        )
+        self._schema.has_round = bool(has_column and has_functions)
+        if exists and not self._schema.has_round:
+            from grelmicro._deprecation import (  # noqa: PLC0415
+                circuit_breaker_round,
+            )
+
+            statements = [
+                self._SQL_ADD_HO_ROUND.format(table_name=table),
+                *(
+                    textwrap.dedent(self._format(sql)).strip()
+                    for sql in self._SQL_ROUND_FUNCTIONS
+                ),
+            ]
+            circuit_breaker_round(
+                adapter=type(self).__name__,
+                table=table,
+                missing="the `ho_round` column and the functions that write it",
+                sql="\n".join(statements),
+            ).warn_at(self._site)
 
     async def __aexit__(
         self,
@@ -704,6 +874,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
                 name=f"{self._key_prefix}{name}",
                 table_name=self._table_name,
                 config=config,
+                schema=self._schema,
             )
         msg = f"Unsupported circuit breaker algorithm: {config.kind!r}"
         raise NotImplementedError(msg)
@@ -727,7 +898,7 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
     _SQL_ADMIT = """
         SELECT a.admitted, s.r_state
             FROM (
-                SELECT {table_name}_cb_try_acquire_v2($1, $2) AS admitted,
+                SELECT {function}($1, $2) AS admitted,
                     $1::text AS name
                 OFFSET 0
             ) a
@@ -777,9 +948,7 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
                 updated_at = EXTRACT(EPOCH FROM clock_timestamp())
             WHERE name = $1 AND state = 'HALF_OPEN' AND ho_admit > 0;
     """
-    _SQL_TRANSITION = (
-        "SELECT {table_name}_cb_transition_v2($1, $2, $3::bigint);"
-    )
+    _SQL_TRANSITION = "SELECT {function}($1, $2, $3::bigint);"
     _SQL_GET_STATE = "SELECT * FROM {table_name}_cb_get_state_v2($1);"
 
     def __init__(
@@ -789,10 +958,13 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
         name: str,
         table_name: str,
         config: ConsecutiveCountConfig,
+        schema: _Schema,
     ) -> None:
         """Bind the strategy to the breaker's name and config.
 
         The cool-down is passed to the functions in whole microseconds.
+        `schema` tells whether the `_v3` functions can run, once the adapter
+        opened.
         """
         self._pool = pool
         self._name = name
@@ -807,11 +979,22 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
             table_name=table_name
         )
         self._abandon_sql = self._SQL_ABANDON.format(table_name=table_name)
-        self._transition_sql = self._SQL_TRANSITION.format(
-            table_name=table_name
+        self._schema = schema
+        self._transition_sql, self._transition_round_sql = (
+            self._SQL_TRANSITION.format(function=function)
+            for function in (
+                f"{table_name}_cb_transition_v2",
+                _round_function(table_name, "transition"),
+            )
         )
         self._get_state_sql = self._SQL_GET_STATE.format(table_name=table_name)
-        self._admit_sql = self._SQL_ADMIT.format(table_name=table_name)
+        self._admit_sql, self._admit_round_sql = (
+            self._SQL_ADMIT.format(table_name=table_name, function=function)
+            for function in (
+                f"{table_name}_cb_try_acquire_v2",
+                _round_function(table_name, "try_acquire"),
+            )
+        )
         self._success_in_round_sql, self._error_in_round_sql = (
             self._SQL_RECORD_IN_ROUND.format(
                 table_name=table_name,
@@ -828,7 +1011,9 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
     async def _admit(self) -> _Admission:
         """Atomic admission via a PL/pgSQL function."""
         row = await self._pool.fetchrow(
-            self._admit_sql,
+            self._admit_round_sql
+            if self._schema.has_round
+            else self._admit_sql,
             self._name,
             self._half_open_capacity,
         )
@@ -888,7 +1073,9 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
     ) -> None:
         """Manual transition. Last-write-wins."""
         await self._pool.execute(
-            self._transition_sql,
+            self._transition_round_sql
+            if self._schema.has_round
+            else self._transition_sql,
             self._name,
             desired.value,
             microseconds(cool_down)
@@ -910,3 +1097,13 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
             consecutive_success_count=int(row["r_csucc"]),
             retry_after=float(row["r_retry_after"]),
         )
+
+
+class _Schema:
+    """What an adapter found in its database when it opened."""
+
+    __slots__ = ("has_round",)
+
+    def __init__(self) -> None:
+        self.has_round = False
+        """Whether the table has `ho_round` and the `_v3` functions exist."""

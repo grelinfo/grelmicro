@@ -18,6 +18,8 @@ from grelmicro._duration import (
     microseconds_to_seconds,
     seconds_to_microseconds,
 )
+from grelmicro._unset import caller_site
+from grelmicro.clock import monotonic
 from grelmicro.clock._seam import sleep
 from grelmicro.coordination._base import jittered_interval
 from grelmicro.errors import SettingsValidationError
@@ -32,9 +34,11 @@ from grelmicro.resilience._protocol import (
 )
 from grelmicro.resilience._sqlite import write_transaction
 from grelmicro.resilience.circuitbreaker import (
+    _ROUND_COUNTER,
     _STATE_TTL,
     _STATE_TTL_RESET_FACTOR,
     CircuitBreakerState,
+    _next_round,
     _resolve_state_ttl,
 )
 
@@ -112,18 +116,26 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
             cerr INTEGER NOT NULL DEFAULT 0,
             csucc INTEGER NOT NULL DEFAULT 0,
             ho_admit INTEGER NOT NULL DEFAULT 0,
-            updated_at REAL NOT NULL DEFAULT 0
+            updated_at REAL NOT NULL DEFAULT 0,
+            ho_round INTEGER NOT NULL DEFAULT 0
         );
     """
 
-    _SQL_HAS_UPDATED_AT = """
-        SELECT count(*) FROM pragma_table_info('{table_name}')
-            WHERE name = 'updated_at';
+    _SQL_COLUMNS = """
+        SELECT count(*), coalesce(sum(name = 'updated_at'), 0),
+            coalesce(sum(name = 'ho_round'), 0)
+            FROM pragma_table_info('{table_name}');
     """
+    """Whether the table exists, has `updated_at`, and has `ho_round`."""
 
     _SQL_ADD_UPDATED_AT = """
         ALTER TABLE {table_name} ADD COLUMN updated_at REAL NOT NULL DEFAULT 0;
     """
+
+    _SQL_ADD_HO_ROUND = (
+        "ALTER TABLE {table_name} "
+        "ADD COLUMN ho_round INTEGER NOT NULL DEFAULT 0;"
+    )
 
     _SQL_CREATE_INDEX = """
         CREATE INDEX IF NOT EXISTS {table_name}_updated_at_idx
@@ -234,6 +246,8 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
         self._cleanup_sql = self._SQL_CLEANUP.format(table_name=table_name)
         self._janitor_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._site = caller_site()
+        self._schema = _Schema(table_name)
 
     @property
     def provider(self) -> SQLiteProvider:
@@ -248,22 +262,26 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
     async def __aenter__(self) -> Self:
         """Open the adapter and install the schema when `auto_migrate=True`.
 
-        A setup that fails closes the provider again when the adapter owns
-        it.
+        With `auto_migrate=False`, a table without the `ho_round` column
+        warns with `Grelmicro047Warning`, and the adapter leaves the column
+        out. A setup that fails closes the provider again when the adapter
+        owns it.
         """
         if self._owns_provider:
             await self._provider.__aenter__()
         self._loop = asyncio.get_running_loop()
-        if self._auto_migrate:  # pragma: no branch
-            try:
+        try:
+            if self._auto_migrate:
                 await self._migrate()
-            except BaseException as error:
-                self._loop = None
-                if self._owns_provider:
-                    await self._provider.__aexit__(
-                        type(error), error, error.__traceback__
-                    )
-                raise
+            else:
+                await self._check_schema()
+        except BaseException as error:
+            self._loop = None
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
         if self._cleanup_interval is not None:
             self._janitor_task = asyncio.create_task(self._janitor_loop())
         return self
@@ -281,18 +299,41 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
                 self._SQL_CREATE_TABLE.format(table_name=self._table_name)
             )
             # SQLite has no ADD COLUMN IF NOT EXISTS, so an existing
-            # table is widened only when the column is really missing.
-            async with client.execute(
-                self._SQL_HAS_UPDATED_AT.format(table_name=self._table_name)
-            ) as cursor:
-                present = await cursor.fetchone()
-            if not present or not present[0]:
+            # table is widened only when a column is really missing.
+            _, has_updated_at, has_round = await self._schema.columns(client)
+            if not has_updated_at:
                 await client.execute(
                     self._SQL_ADD_UPDATED_AT.format(table_name=self._table_name)
+                )
+            if not has_round:
+                await client.execute(
+                    self._SQL_ADD_HO_ROUND.format(table_name=self._table_name)
                 )
             await client.execute(
                 self._SQL_CREATE_INDEX.format(table_name=self._table_name)
             )
+        self._schema.has_round = True
+
+    async def _check_schema(self) -> None:
+        """Read whether a table the app manages has `ho_round`.
+
+        A table without it warns with `Grelmicro047Warning`. A missing table
+        warns nothing.
+        """
+        async with self._provider.connection_lock:
+            exists = await self._schema.check(self._provider.client)
+        if not exists or self._schema.has_round:
+            return
+        from grelmicro._deprecation import (  # noqa: PLC0415
+            circuit_breaker_round,
+        )
+
+        circuit_breaker_round(
+            adapter=type(self).__name__,
+            table=self._table_name,
+            missing="the `ho_round` column",
+            sql=self._SQL_ADD_HO_ROUND.format(table_name=self._table_name),
+        ).warn_at(self._site)
 
     async def __aexit__(
         self,
@@ -359,6 +400,7 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
                 name=f"{self._key_prefix}{name}",
                 table_name=self._table_name,
                 config=config,
+                schema=self._schema,
             )
         msg = f"Unsupported circuit breaker algorithm: {config.kind!r}"
         raise NotImplementedError(msg)
@@ -376,15 +418,23 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
 
     _SQL_DELETE = "DELETE FROM {table_name} WHERE name = ?;"
 
+    _SQL_ROUND = "SELECT ho_round FROM {table_name} WHERE name = ?;"
+    _SQL_TAKE_ROUND = """
+        INSERT INTO {table_name} (name, state, ho_round)
+        VALUES (?, 'FORCED_CLOSED', ?)
+        ON CONFLICT (name) DO UPDATE SET ho_round = excluded.ho_round;
+    """
+    """Store the last half-open round number in its own row."""
+
     _SQL_SELECT = (
         "SELECT state, opened_at, cool_down, cerr, csucc, ho_admit, "
-        "updated_at FROM {table_name} WHERE name = ?;"
+        "updated_at{round} FROM {table_name} WHERE name = ?;"
     )
     _SQL_UPSERT = """
         INSERT INTO {table_name}
             (name, state, opened_at, cool_down, cerr, csucc, ho_admit,
-             updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             updated_at{round})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?{round_value})
         ON CONFLICT (name) DO UPDATE SET
             state = excluded.state,
             opened_at = excluded.opened_at,
@@ -392,8 +442,9 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
             cerr = excluded.cerr,
             csucc = excluded.csucc,
             ho_admit = excluded.ho_admit,
-            updated_at = excluded.updated_at;
+            updated_at = excluded.updated_at{round_update};
     """
+    """Write a row, with `ho_round` only when the table has it."""
 
     def __init__(
         self,
@@ -403,10 +454,12 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
         name: str,
         table_name: str,
         config: ConsecutiveCountConfig,
+        schema: _Schema,
     ) -> None:
         """Bind the strategy to the breaker's name and config.
 
-        The cool-down is kept in whole microseconds.
+        The cool-down is kept in whole microseconds. `schema` tells whether
+        the table has `ho_round`, once the adapter opened.
         """
         self._conn = conn
         self._lock = lock
@@ -415,13 +468,33 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
         self._success_threshold = config.success_threshold
         self._reset_timeout_us = microseconds(config.reset_timeout)
         self._half_open_capacity = config.half_open_capacity
-        self._select_sql = self._SQL_SELECT.format(table_name=table_name)
-        self._upsert_sql = self._SQL_UPSERT.format(table_name=table_name)
+        self._schema = schema
+        self._select_sql, self._select_round_sql = (
+            self._SQL_SELECT.format(table_name=table_name, round=column)
+            for column in ("", ", ho_round")
+        )
+        self._upsert_sql = self._SQL_UPSERT.format(
+            table_name=table_name, round="", round_value="", round_update=""
+        )
+        self._upsert_round_sql = self._SQL_UPSERT.format(
+            table_name=table_name,
+            round=", ho_round",
+            round_value=", ?",
+            round_update=",\n            ho_round = excluded.ho_round",
+        )
         self._delete_sql = self._SQL_DELETE.format(table_name=table_name)
+        self._round_sql = self._SQL_ROUND.format(table_name=table_name)
+        self._take_round_sql = self._SQL_TAKE_ROUND.format(
+            table_name=table_name
+        )
 
     async def _read(self) -> _Row:
+        await self._schema.refresh(self._conn)
         async with self._conn.execute(
-            self._select_sql, (self._name,)
+            self._select_round_sql
+            if self._schema.has_round
+            else self._select_sql,
+            (self._name,),
         ) as cursor:
             row = await cursor.fetchone()
         if row is None:
@@ -446,26 +519,44 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
             cerr=int(row[3]),
             csucc=int(row[4]),
             ho_admit=int(row[5]),
+            ho_round=int(row[7]) if self._schema.has_round else 0,
         )
+
+    async def _take_round(self) -> int:
+        """Give out the next half-open round number, in the transaction.
+
+        The last number lives in its own row, which a close leaves alone,
+        so a number is never given out twice.
+        """
+        async with self._conn.execute(
+            self._round_sql, (_ROUND_COUNTER,)
+        ) as cursor:
+            last = await cursor.fetchone()
+        number = _next_round(int(last[0]) if last else 0, clock_microseconds())
+        await self._conn.execute(self._take_round_sql, (_ROUND_COUNTER, number))
+        return number
 
     async def _delete(self) -> None:
         """Drop the row, which every reader already treats as CLOSED."""
         await self._conn.execute(self._delete_sql, (self._name,))
 
     async def _write(self, row: _Row) -> None:
-        await self._conn.execute(
-            self._upsert_sql,
-            (
-                self._name,
-                row.state.value,
-                microseconds_to_seconds(row.opened_at_us),
-                microseconds_to_seconds(row.cool_down_us),
-                row.cerr,
-                row.csucc,
-                row.ho_admit,
-                microseconds_to_seconds(clock_microseconds_up()),
-            ),
+        values = (
+            self._name,
+            row.state.value,
+            microseconds_to_seconds(row.opened_at_us),
+            microseconds_to_seconds(row.cool_down_us),
+            row.cerr,
+            row.csucc,
+            row.ho_admit,
+            microseconds_to_seconds(clock_microseconds_up()),
         )
+        if self._schema.has_round:
+            await self._conn.execute(
+                self._upsert_round_sql, (*values, row.ho_round)
+            )
+        else:
+            await self._conn.execute(self._upsert_sql, values)
 
     async def _admit(self) -> _Admission:
         """Atomic admission inside a write transaction."""
@@ -489,6 +580,8 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
                 row.cerr = 0
                 row.csucc = 0
                 row.ho_admit = 0
+                if self._schema.has_round:
+                    row.ho_round = await self._take_round()
                 await self._write(row)
             else:
                 return _Admission.REFUSED
@@ -571,7 +664,12 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
             if desired == CircuitBreakerState.CLOSED:
                 await self._delete()
                 return
-            row = _Row(state=desired)
+            row = _Row(state=desired, ho_round=(await self._read()).ho_round)
+            if (
+                desired == CircuitBreakerState.HALF_OPEN
+                and self._schema.has_round
+            ):
+                row.ho_round = await self._take_round()
             if desired == CircuitBreakerState.OPEN:
                 row.opened_at_us = clock_microseconds_up()
                 row.cool_down_us = (
@@ -615,6 +713,7 @@ class _Row:
         "cool_down_us",
         "csucc",
         "ho_admit",
+        "ho_round",
         "opened_at_us",
         "state",
     )
@@ -628,6 +727,7 @@ class _Row:
         cerr: int = 0,
         csucc: int = 0,
         ho_admit: int = 0,
+        ho_round: int = 0,
     ) -> None:
         self.state = state
         self.opened_at_us = opened_at_us
@@ -635,6 +735,62 @@ class _Row:
         self.cerr = cerr
         self.csucc = csucc
         self.ho_admit = ho_admit
+        self.ho_round = ho_round
+
+
+_NO_TABLE = (0, 0, 0)
+"""What reading the columns of a missing table returns."""
+
+
+_SCHEMA_RECHECK = 60.0
+"""Seconds between two reads of a table that has no `ho_round` yet."""
+
+
+class _Schema:
+    """Whether an adapter's table has `ho_round`, read again until it does.
+
+    A table without the column, or with no table at all, is read again at
+    most once per `_SCHEMA_RECHECK`, so a column or a table added while the
+    adapter runs is taken up.
+    """
+
+    __slots__ = ("_checked_at", "_table_name", "has_round")
+
+    def __init__(self, table_name: str) -> None:
+        self._table_name = table_name
+        self._checked_at = 0.0
+        self.has_round = False
+        """Whether the table has the `ho_round` column."""
+
+    async def columns(self, conn: aiosqlite.Connection) -> tuple[int, int, int]:
+        """Return the table's column count, then whether it has each new one."""
+        async with conn.execute(
+            SQLiteCircuitBreakerAdapter._SQL_COLUMNS.format(  # noqa: SLF001
+                table_name=self._table_name
+            )
+        ) as cursor:
+            row = await cursor.fetchone() or _NO_TABLE
+        return row[0], row[1], row[2]
+
+    async def check(self, conn: aiosqlite.Connection) -> bool:
+        """Read whether the table has `ho_round`, and return whether it exists.
+
+        It never warns, so a call that reads the table again never fails
+        under a warning filter.
+        """
+        self._checked_at = monotonic()
+        columns, _, has_round = await self.columns(conn)
+        self.has_round = bool(has_round)
+        return bool(columns)
+
+    async def refresh(self, conn: aiosqlite.Connection) -> None:
+        """Read the table again when it lacks `ho_round` and the wait is over.
+
+        A table that appears without the column warns at the next start.
+        """
+        if self.has_round or monotonic() < self._checked_at + _SCHEMA_RECHECK:
+            return
+        await self.check(conn)
 
 
 def _snapshot_of(row: _Row) -> CircuitBreakerSnapshot:

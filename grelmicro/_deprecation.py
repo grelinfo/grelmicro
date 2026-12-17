@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,37 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+CIRCUIT_BREAKER_ROUND = FutureChange(
+    change="A SQL circuit breaker store built with `auto_migrate=False` "
+    "raises `SettingsValidationError` at start on a schema without the "
+    "half-open round",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="auto_migrate=True",
+    remedy="Run the SQL the warning gives, or set `auto_migrate=True`.",
+)
+"""A circuit breaker schema without the half-open round is refused."""
+
+
+def circuit_breaker_round(
+    *, adapter: str, table: str, missing: str, sql: str
+) -> FutureChange:
+    """Return `CIRCUIT_BREAKER_ROUND` worded for `adapter` on `table`.
+
+    `missing` names what the schema lacks, and `sql` holds the statements
+    that add it, in order.
+    """
+    return replace(
+        CIRCUIT_BREAKER_ROUND,
+        change=f"`{adapter}(auto_migrate=False)` raises "
+        f"`SettingsValidationError` at start on the table '{table}' without "
+        f"{missing}",
+        remedy="Until then a half-open probe counts in any half-open round, "
+        "as before. Run this SQL, or set `auto_migrate=True`:\n"
+        f"{sql}",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +512,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    CIRCUIT_BREAKER_ROUND,
 )
 """Every behavior change, rename and removal that currently warns."""

@@ -74,7 +74,7 @@ An outcome counts only in the state that admitted the call. A call that started 
 
 A probe that ends after the circuit has closed is ignored too, so its error no longer reopens the circuit.
 
-Each state is told apart, not each round of it. A probe admitted in one half-open round that ends in a later one, after the circuit reopened, still counts in that later round and frees a slot there. Telling rounds apart needs a round number stored with the circuit, planned for 0.46.
+Each state is told apart, not each round of it. A probe admitted in one half-open round that ends in a later one, after the circuit reopened, still counts in that later round and frees a slot there. Every backend now stores a number for each half-open round. From 0.47.0, a probe counts only in the round that admitted it. A Postgres or SQLite table you manage with `auto_migrate=False` needs a new column first. See the [migration guide](../migration.md#0-46-circuit-breaker-round).
 
 An ignored outcome still counts in `calls` with result `success` or `error`, and in the per-replica totals. A custom `CircuitBreakerStrategy` keeps counting every outcome where it ends.
 

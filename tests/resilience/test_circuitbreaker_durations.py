@@ -21,6 +21,7 @@ from grelmicro.resilience import (
 from grelmicro.resilience._protocol import _Admission
 from grelmicro.resilience.circuitbreaker.postgres import (
     _PostgresConsecutiveCountStrategy,
+    _Schema,
 )
 from grelmicro.resilience.circuitbreaker.redis import (
     _RedisConsecutiveCountStrategy,
@@ -283,6 +284,7 @@ def _postgres_strategy(
         name="cb:cart",
         table_name="grelmicro_circuit_breaker",
         config=ConsecutiveCountConfig(reset_timeout=reset_timeout),
+        schema=_Schema(),
     )
     return strategy, pool
 

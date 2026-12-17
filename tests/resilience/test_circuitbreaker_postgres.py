@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import warnings
 from collections.abc import AsyncGenerator, Generator
 from datetime import timedelta
 
@@ -11,7 +12,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro._duration import microseconds, seconds_to_microseconds
 from grelmicro.clock import VirtualClock
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import Grelmicro047Warning, SettingsValidationError
 from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.resilience import (
     CircuitBreaker,
@@ -21,10 +22,18 @@ from grelmicro.resilience import (
 )
 from grelmicro.resilience.circuitbreaker.postgres import (
     PostgresCircuitBreakerAdapter,
+    _round_function,
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
-from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
+from tests.resilience._rounds import (
+    ROUND_SCENARIOS,
+    ReadRound,
+    Scenario,
+    each_half_open_round_stores_a_larger_number,
+    rounds_never_repeat_across_a_close,
+    transitions_keep_the_round,
+)
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -359,8 +368,10 @@ SWEEP_SURVIVORS = 6
 
 
 async def _row_count(backend: PostgresCircuitBreakerAdapter) -> int:
+    """Count the breaker rows, leaving out the half-open round counter."""
     return await backend.provider.client.fetchval(
-        "SELECT count(*) FROM grelmicro_circuit_breaker;"
+        "SELECT count(*) FROM grelmicro_circuit_breaker"
+        " WHERE name <> 'grelmicro:round';"
     )
 
 
@@ -878,3 +889,408 @@ async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
         await asyncio.sleep(0.5)
 
     await scenario(backend, reset_timeout, wait_out)
+
+
+_TABLE_0_45 = """
+    CREATE TABLE {table} (
+        name TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'CLOSED',
+        opened_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cool_down DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cerr INT NOT NULL DEFAULT 0,
+        csucc INT NOT NULL DEFAULT 0,
+        ho_admit INT NOT NULL DEFAULT 0,
+        updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    );
+"""
+"""The table as 0.45 created it, before the half-open round column."""
+
+_HAS_ROUND = """
+    SELECT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass($1) AND attname = 'ho_round'
+          AND NOT attisdropped
+    );
+"""
+
+
+def _adapter_on(
+    provider: PostgresProvider, table: str, *, auto_migrate: bool = True
+) -> PostgresCircuitBreakerAdapter:
+    return PostgresCircuitBreakerAdapter(
+        provider=provider,
+        cleanup_interval=None,
+        table_name=table,
+        auto_migrate=auto_migrate,
+    )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_each_half_open_round_stores_a_larger_number(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """Every half-open round of a Postgres circuit stores a larger number."""
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async def read_round(name: str) -> int:
+        return await backend.provider.client.fetchval(
+            "SELECT ho_round FROM grelmicro_circuit_breaker WHERE name = $1;",
+            f"{backend._key_prefix}{name}",
+        )
+
+    await each_half_open_round_stores_a_larger_number(
+        backend, reset_timeout, wait_out, read_round
+    )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_auto_migrate_adds_the_round_column_to_a_0_45_table(
+    container: PostgresContainer,
+) -> None:
+    """A 0.45 table gains the round column on start, once."""
+    # Arrange
+    port = container.get_exposed_port(5432)
+    provider = PostgresProvider(f"postgresql://test:test@localhost:{port}/test")
+    table = "grelmicro_cb_round_migrate"
+    async with provider:
+        await provider.client.execute(f"DROP TABLE IF EXISTS {table};")
+        await provider.client.execute(_TABLE_0_45.format(table=table))
+
+        # Act
+        for _ in range(2):
+            async with _adapter_on(provider, table):
+                pass
+
+        # Assert
+        assert await provider.client.fetchval(_HAS_ROUND, table)
+
+
+_FUNCTIONS_0_45 = (
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_TRY_ACQUIRE,
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_RECORD_ERROR,
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_RECORD_SUCCESS,
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_TRANSITION,
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_CLEANUP,
+    PostgresCircuitBreakerAdapter._SQL_CREATE_FN_GET_STATE,
+)
+"""The `_v2` functions, whose bodies are the ones 0.45 installs."""
+
+
+async def _install_0_45(provider: PostgresProvider, table: str) -> None:
+    """Build the schema a 0.45 start leaves: its table and its functions."""
+    await provider.client.execute(f"DROP TABLE IF EXISTS {table} CASCADE;")
+    for version in ("v2", "v3"):
+        for function in ("try_acquire", "transition"):
+            await provider.client.execute(
+                f"DROP FUNCTION IF EXISTS {table}_cb_{function}_{version} "
+                "CASCADE;"
+            )
+    await provider.client.execute(_TABLE_0_45.format(table=table))
+    await _reinstall_0_45_functions(provider, table)
+
+
+async def _reinstall_0_45_functions(
+    provider: PostgresProvider, table: str
+) -> None:
+    """Install the `_v2` functions as a 0.45 start does."""
+    adapter = _adapter_on(provider, table)
+    for sql in _FUNCTIONS_0_45:
+        await provider.client.execute(adapter._format(sql))
+
+
+def _round_reader(
+    adapter: PostgresCircuitBreakerAdapter, table: str
+) -> ReadRound:
+    """Return a reader of the round `adapter` stores in `table`."""
+    sql = f"SELECT ho_round FROM {table} WHERE name = $1;"  # noqa: S608
+
+    async def read_round(name: str) -> int:
+        return await adapter.provider.client.fetchval(
+            sql, f"{adapter._key_prefix}{name}"
+        )
+
+    return read_round
+
+
+def _round_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    return [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, Grelmicro047Warning)
+    ]
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+@pytest.mark.parametrize(
+    "partial",
+    [
+        pytest.param("", id="0.45 schema"),
+        pytest.param("column", id="column only"),
+        pytest.param("functions", id="functions only"),
+    ],
+)
+async def test_a_schema_without_the_round_warns_once_and_still_works(
+    container: PostgresContainer,
+    partial: str,
+) -> None:
+    """A schema that misses the column or a `_v3` function runs on `_v2`."""
+    # Arrange
+    port = container.get_exposed_port(5432)
+    provider = PostgresProvider(f"postgresql://test:test@localhost:{port}/test")
+    table = "grelmicro_cb_round_manual"
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async with provider:
+        await _install_0_45(provider, table)
+        adapter = _adapter_on(provider, table, auto_migrate=False)
+        if partial == "column":
+            await provider.client.execute(
+                adapter._SQL_ADD_HO_ROUND.format(table_name=table)
+            )
+        if partial == "functions":
+            for sql in adapter._SQL_ROUND_FUNCTIONS:
+                await provider.client.execute(adapter._format(sql))
+
+        # Act
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            async with adapter:
+                for scenario in ROUND_SCENARIOS:
+                    await scenario(adapter, reset_timeout, wait_out)
+
+    # Assert
+    messages = _round_warnings(caught)
+    assert len(messages) == 1
+    add_column = messages[0].index(
+        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS ho_round"
+    )
+    assert add_column < messages[0].index(f"{table}_cb_try_acquire_v3")
+    assert add_column < messages[0].index(f"{table}_cb_transition_v3")
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_the_sql_in_the_warning_turns_the_round_on(
+    container: PostgresContainer,
+) -> None:
+    """Running the SQL the warning gives lets the next start write rounds."""
+    # Arrange
+    port = container.get_exposed_port(5432)
+    provider = PostgresProvider(f"postgresql://test:test@localhost:{port}/test")
+    table = "grelmicro_cb_round_sql"
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async with provider:
+        await _install_0_45(provider, table)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            async with _adapter_on(provider, table, auto_migrate=False):
+                pass
+        message = _round_warnings(caught)[0]
+        await provider.client.execute(message[message.index("ALTER") :])
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Grelmicro047Warning)
+            async with _adapter_on(
+                provider, table, auto_migrate=False
+            ) as adapter:
+                read_round = _round_reader(adapter, table)
+
+                # Assert
+                await each_half_open_round_stores_a_larger_number(
+                    adapter, reset_timeout, wait_out, read_round
+                )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_a_0_45_restart_leaves_the_round_written(
+    container: PostgresContainer,
+) -> None:
+    """A 0.45 replica that installs its functions again stops no round."""
+    # Arrange
+    port = container.get_exposed_port(5432)
+    provider = PostgresProvider(f"postgresql://test:test@localhost:{port}/test")
+    table = "grelmicro_cb_round_rolling"
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async with provider:
+        await _install_0_45(provider, table)
+        async with _adapter_on(provider, table) as adapter:
+            # Act
+            await _reinstall_0_45_functions(provider, table)
+
+            read_round = _round_reader(adapter, table)
+
+            # Assert
+            await each_half_open_round_stores_a_larger_number(
+                adapter, reset_timeout, wait_out, read_round
+            )
+
+
+@pytest.mark.parametrize(
+    ("schema", "has_round"),
+    [
+        pytest.param((True, False, False), False, id="0.45 schema"),
+        pytest.param((True, True, False), False, id="column only"),
+        pytest.param((True, False, True), False, id="functions only"),
+        pytest.param((True, True, True), True, id="complete"),
+        pytest.param((False, False, False), False, id="no table"),
+    ],
+)
+async def test_start_without_auto_migrate_checks_the_column_and_the_functions(
+    mocker: MockerFixture,
+    schema: tuple[bool, bool, bool],
+    *,
+    has_round: bool,
+) -> None:
+    """Only a table with the column and both `_v3` functions writes rounds.
+
+    A table that misses one warns once, column first in the SQL.
+    """
+    # Arrange
+    provider = PostgresProvider(URL)
+    client = mocker.Mock(fetchrow=mocker.AsyncMock(return_value=schema))
+    mocker.patch.object(
+        PostgresProvider, "client", new=mocker.PropertyMock(return_value=client)
+    )
+    adapter = _adapter_on(
+        provider, "grelmicro_circuit_breaker", auto_migrate=False
+    )
+    adapter._owns_provider = False
+
+    # Act
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with adapter:
+            pass
+
+    # Assert
+    messages = _round_warnings(caught)
+    assert adapter._schema.has_round is has_round
+    assert len(messages) == int(schema[0] and not has_round)
+    for message in messages:
+        add_column = message.index(
+            "ALTER TABLE grelmicro_circuit_breaker ADD COLUMN IF NOT EXISTS "
+            "ho_round BIGINT NOT NULL DEFAULT 0;"
+        )
+        assert add_column < message.index(
+            "CREATE OR REPLACE FUNCTION "
+            "grelmicro_circuit_breaker_cb_try_acquire_v3("
+        )
+        assert add_column < message.index(
+            "CREATE OR REPLACE FUNCTION "
+            "grelmicro_circuit_breaker_cb_transition_v3("
+        )
+
+
+_V2_SUFFIXES = (
+    "_updated_at_idx",
+    "_cb_try_acquire_v2",
+    "_cb_record_error_v2",
+    "_cb_record_success_v2",
+    "_cb_transition_v2",
+    "_cb_cleanup_v2",
+    "_cb_get_state_v2",
+)
+"""The names 0.45 builds from a table name."""
+
+
+@pytest.mark.parametrize("length", range(1, 64))
+def test_round_function_names_never_collide_once_cut(length: int) -> None:
+    """The `_v3` names fit 63 bytes and differ from every 0.45 name once cut."""
+    # Arrange
+    table = "t" * length
+    cut = {(table + suffix)[:63] for suffix in _V2_SUFFIXES}
+
+    # Act
+    names = {
+        _round_function(table, function)
+        for function in ("try_acquire", "transition")
+    }
+
+    # Assert
+    assert len(names) == 2  # noqa: PLR2004
+    assert all(len(name.encode()) <= 63 for name in names)  # noqa: PLR2004
+    assert names.isdisjoint(cut)
+    assert names == {
+        _round_function(table, function)
+        for function in ("try_acquire", "transition")
+    }
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_a_57_character_table_name_still_writes_rounds(
+    container: PostgresContainer,
+) -> None:
+    """A table name the 0.45 names are cut at still runs and writes rounds.
+
+    57 characters is the longest name whose cut 0.45 functions stay apart.
+    From 58, two of them share a cut name and 0.45 fails to start.
+    """
+    # Arrange
+    port = container.get_exposed_port(5432)
+    provider = PostgresProvider(f"postgresql://test:test@localhost:{port}/test")
+    table = "grelmicro_cb_" + "x" * 44
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async with provider:
+        await provider.client.execute(f"DROP TABLE IF EXISTS {table} CASCADE;")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            adapter = _adapter_on(provider, table)
+        async with adapter:
+            # Act and assert
+            for scenario in ROUND_SCENARIOS:
+                await scenario(adapter, reset_timeout, wait_out)
+            await each_half_open_round_stores_a_larger_number(
+                adapter, reset_timeout, wait_out, _round_reader(adapter, table)
+            )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_rounds_never_repeat_across_a_close(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A Postgres circuit never repeats a round, a close between."""
+
+    async def step_clock() -> None:
+        pass
+
+    await rounds_never_repeat_across_a_close(
+        backend,
+        _round_reader(backend, "grelmicro_circuit_breaker"),
+        step_clock,
+    )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_transitions_keep_the_round(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A Postgres circuit keeps its round through every other transition."""
+    await transitions_keep_the_round(
+        backend, _round_reader(backend, "grelmicro_circuit_breaker")
+    )

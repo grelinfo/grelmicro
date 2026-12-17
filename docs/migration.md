@@ -135,6 +135,107 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| A `Grelmicro047Warning` on startup says a circuit breaker store raises `SettingsValidationError` without the `ho_round` column | 0.46 | [Add the column](#0-46-circuit-breaker-round) |
+
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A Postgres or SQLite circuit breaker adds a `ho_round` column to its table on start. With `auto_migrate=False`, a table without it warns with `Grelmicro047Warning`, and from 0.47.0 the store raises `SettingsValidationError` at start. [Add the column](#0-46-circuit-breaker-round).
+
+### Circuit breaker tables take a `ho_round` column {#0-46-circuit-breaker-round}
+
+A circuit breaker stores a number for each half-open round. It changes
+nothing yet: a probe still counts in the half-open round where it ends. From
+0.47.0 a probe counts only in the round that admitted it, which needs the
+number on every replica.
+
+The numbers only grow, even across a close or a clock that steps back. With
+`auto_migrate` on, the default, a Postgres or SQLite adapter adds the column
+on start. The last number given out sits in a row named `grelmicro:round`,
+which no sweep deletes. Redis and Valkey store a `ho_round` field in the
+circuit's hash, and keep it alone in the hash once the circuit closes. The
+memory backend keeps it in the process.
+
+With `auto_migrate=False`, a store whose schema misses part of the change
+warns once on start with `Grelmicro047Warning`, at the line that built it, and
+runs as before. From 0.47.0 the same store raises `SettingsValidationError`
+at start. The warning holds the SQL for your table. On Postgres, the store
+needs the column and two new stored functions, which write the number. Run
+the statements in this order. For the default table:
+
+```sql
+ALTER TABLE grelmicro_circuit_breaker ADD COLUMN IF NOT EXISTS ho_round BIGINT NOT NULL DEFAULT 0;
+CREATE OR REPLACE FUNCTION grelmicro_circuit_breaker_cb_try_acquire_v3(
+    p_name TEXT,
+    p_capacity INT
+) RETURNS BOOLEAN AS $$
+DECLARE
+    v_before TEXT;
+    v_admitted BOOLEAN;
+    v_round BIGINT;
+BEGIN
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended(p_name, 7454129606571026802)
+    );
+    SELECT state INTO v_before FROM grelmicro_circuit_breaker WHERE name = p_name;
+    v_admitted := grelmicro_circuit_breaker_cb_try_acquire_v2(p_name, p_capacity);
+    IF v_before = 'OPEN' AND EXISTS (
+        SELECT 1 FROM grelmicro_circuit_breaker
+            WHERE name = p_name AND state = 'HALF_OPEN'
+    ) THEN
+        INSERT INTO grelmicro_circuit_breaker (name, state, ho_round)
+            VALUES ('grelmicro:round', 'FORCED_CLOSED', (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint)
+            ON CONFLICT (name) DO UPDATE
+                SET ho_round = GREATEST(
+                    grelmicro_circuit_breaker.ho_round + 1, EXCLUDED.ho_round
+                )
+            RETURNING ho_round INTO v_round;
+        UPDATE grelmicro_circuit_breaker SET ho_round = v_round
+            WHERE name = p_name;
+    END IF;
+    RETURN v_admitted;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE FUNCTION grelmicro_circuit_breaker_cb_transition_v3(
+    p_name TEXT,
+    p_desired TEXT,
+    p_cool_down_us BIGINT
+) RETURNS VOID AS $$
+DECLARE
+    v_round BIGINT;
+BEGIN
+    PERFORM grelmicro_circuit_breaker_cb_transition_v2(
+        p_name, p_desired, p_cool_down_us
+    );
+    IF p_desired = 'HALF_OPEN' THEN
+        INSERT INTO grelmicro_circuit_breaker (name, state, ho_round)
+            VALUES ('grelmicro:round', 'FORCED_CLOSED', (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::bigint)
+            ON CONFLICT (name) DO UPDATE
+                SET ho_round = GREATEST(
+                    grelmicro_circuit_breaker.ho_round + 1, EXCLUDED.ho_round
+                )
+            RETURNING ho_round INTO v_round;
+        UPDATE grelmicro_circuit_breaker SET ho_round = v_round
+            WHERE name = p_name;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+```
+
+The functions 0.45 uses stay as they are. On SQLite:
+
+```sql
+ALTER TABLE grelmicro_circuit_breaker ADD COLUMN ho_round INTEGER NOT NULL DEFAULT 0;
+```
+
+A SQLite store takes up the column within a minute, with no restart. A
+Postgres store takes up the change on its next start.
+
+A 0.45 replica beside 0.46 ones keeps working. It leaves the number as it
+is. Move every replica to 0.46 before any moves to 0.47.0.
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
 ## 0.45
 
