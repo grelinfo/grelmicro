@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,36 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+COLLIDING_COORDINATION_NAME = FutureChange(
+    change="A coordination name that reaches the Redis key of another lock "
+    "raises `SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Rename the lock or task.",
+)
+"""A coordination name that reaches another lock's Redis key is refused."""
+
+
+def colliding_coordination_name(
+    name: str, *, kind: str, reached: str
+) -> FutureChange:
+    """Return `COLLIDING_COORDINATION_NAME` worded for `name`.
+
+    `kind` names what took `name`, such as `Lock` or `cron task`, and
+    `reached` is the key of the other lock it reaches, as the message names
+    it.
+    """
+    renamed = "task" if kind == "cron task" else "lock"
+    return replace(
+        COLLIDING_COORDINATION_NAME,
+        change=f"The {kind} name {name!r} reaches {reached} on Redis, and "
+        "raises `SettingsValidationError`",
+        remedy="Until then both can take the same Redis key and break each "
+        f"other. Rename the {renamed}.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +511,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    COLLIDING_COORDINATION_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

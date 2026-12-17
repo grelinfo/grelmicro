@@ -98,6 +98,56 @@ def validate_lock_name(name: str) -> None:
         raise SettingsValidationError(msg)
 
 
+_REACHED_BY_PREFIX: Final = (
+    ("fence:", "the fence counter of `Lock({name!r})`"),
+    ("le_us:", "the record of `LeaderElection({name!r})`"),
+)
+"""Each name start that reaches another lock's Redis key, and that key."""
+
+_REACHED_BY_SUFFIX: Final = (
+    (":r", "the readers key of `ReadWriteLock({name!r})`"),
+    (":i", "the intents key of `ReadWriteLock({name!r})`"),
+)
+"""Each name end that reaches another lock's Redis key, and that key."""
+
+
+def redis_key_reached(name: str) -> str | None:
+    """Return the Redis key of another lock that `name` reaches, or None.
+
+    A lock, a read-write lock and a schedule keep their state under their
+    name. A read-write lock adds keys with `:r` and `:i` after its name, a
+    lock keeps its fence counter under `fence:` and its name, and a leader
+    election keeps its record under `le_us:` and its name. A name built
+    that way, around another valid lock name, reaches that lock's key.
+    """
+    for start, reached in _REACHED_BY_PREFIX:
+        other = name.removeprefix(start)
+        if other != name and _NAME_PATTERN.fullmatch(other):
+            return reached.format(name=other)
+    for end, reached in _REACHED_BY_SUFFIX:
+        other = name.removesuffix(end)
+        if other != name and _NAME_PATTERN.fullmatch(other):
+            return reached.format(name=other)
+    return None
+
+
+def warn_colliding_name(name: str, *, kind: str) -> None:
+    """Warn when `name` reaches the Redis key of another lock.
+
+    `kind` names what took `name`, such as `Lock` or `cron task`. The
+    warning reports the first line outside grelmicro.
+    """
+    reached = redis_key_reached(name)
+    if reached is not None:
+        from grelmicro._deprecation import (  # noqa: PLC0415
+            colliding_coordination_name,
+        )
+
+        colliding_coordination_name(name, kind=kind, reached=reached).warn(
+            outside=True
+        )
+
+
 _NO_BACKEND: Final = (
     "Lock({name!r}) resolved no backend.",
     (
@@ -368,6 +418,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
     ) -> None:
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
+        warn_colliding_name(name, kind="Lock")
         self._name = name
         self._config = config
         self._reconfigure_lock = asyncio.Lock()
