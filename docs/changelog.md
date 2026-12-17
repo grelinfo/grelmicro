@@ -7,6 +7,9 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Internal
+* 👷 The nightly and release runs install the newly released `grelmicro-core` right away, where the three-day waiting period for new packages refused it. ([#1567](https://github.com/grelinfo/grelmicro/pull/1567))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added
