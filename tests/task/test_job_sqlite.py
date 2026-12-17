@@ -1387,3 +1387,18 @@ async def test_job_sqlite_migration_error_with_no_table_raises(
 
     # Assert
     assert backend._migrated is False
+
+
+async def test_job_sqlite_stores_the_context_in_ascii(
+    provider: SQLiteProvider,
+) -> None:
+    """Text outside ASCII is stored as an escape, as 0.45.7 stored it."""
+    async with provider.job_backend() as backend:
+        # Act
+        await backend.submit(**_submit_args("j", context={"trace": "Zoë"}))
+
+        # Assert
+        rows = await provider.client.execute_fetchall(
+            "SELECT context FROM grelmicro_jobs;"
+        )
+    assert [row[0] for row in rows] == ['{"trace":"Zo\\u00eb"}']

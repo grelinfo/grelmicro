@@ -6,6 +6,7 @@ import contextvars
 import gc
 import json
 import logging
+import math
 import subprocess
 import sys
 import threading
@@ -999,6 +1000,8 @@ async def _report(_progress: Progress, result: str) -> object:
         pytest.param(object(), id="object"),
         pytest.param({1, 2}, id="set"),
         pytest.param({"at": timedelta(seconds=1)}, id="nested-timedelta"),
+        pytest.param(math.nan, id="nan"),
+        pytest.param({"rates": [1.5, math.inf]}, id="nested-infinity"),
     ],
 )
 async def test_job_return_fails_the_job_on_a_non_json_result(
