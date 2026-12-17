@@ -132,6 +132,15 @@ def _running(row: _Row | None) -> _Row | None:
     return row if row is not None and row.status is JobStatus.RUNNING else None
 
 
+def _kept(row: _Row | None) -> _Row | None:
+    """Return `row` until its retention ends, else `None`."""
+    if row is None or (
+        row.expires_at is not None and row.expires_at <= monotonic()
+    ):
+        return None
+    return row
+
+
 def _seq(row: _Row) -> int:
     """Return the submission order of `row`."""
     return row.seq
@@ -294,11 +303,15 @@ class MemoryJobAdapter(JobBackend):
     ) -> builtins.list[BeatReply]:
         """Extend each held job's lease, write its progress, read its flag."""
         replies: builtins.list[BeatReply] = []
+        rows = {
+            beat.job_id: _kept(self._rows.get(beat.job_id)) for beat in beats
+        }
+        for found in sorted(filter(None, rows.values()), key=_seq):
+            self._catch_up(found)
         for beat in beats:
-            running = _running(self._rows.get(beat.job_id))
             row = self._held(beat.name, beat.job_id, runner)
             if row is None:
-                stored = self._rows.get(beat.job_id) or running
+                stored = self._rows.get(beat.job_id) or rows[beat.job_id]
                 replies.append(
                     BeatReply(
                         beat.name,

@@ -2,8 +2,11 @@
 
 import asyncio
 import secrets
+import sqlite3
 import time
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -13,6 +16,7 @@ from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
 from grelmicro.clock import VirtualClock
+from grelmicro.errors import Grelmicro047Warning
 from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.providers.redis import RedisProvider
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -31,6 +35,7 @@ from grelmicro.task._protocol import (
     Listed,
     ProgressUpdate,
     Settled,
+    kept_trims,
     scan_limit,
 )
 from grelmicro.task.memory import MemoryJobAdapter
@@ -226,6 +231,10 @@ def postgres_url() -> Generator[str]:
     params=[
         "memory",
         "sqlite",
+        "sqlite-row",
+        "sqlite-dict",
+        "sqlite-old-row",
+        "sqlite-old-dict",
         pytest.param("postgres", marks=[pytest.mark.integration]),
         pytest.param("redis", marks=[pytest.mark.integration]),
         pytest.param("valkey", marks=[pytest.mark.integration]),
@@ -271,31 +280,83 @@ async def store(request: pytest.FixtureRequest) -> AsyncGenerator[_Store]:
             await postgres.client.execute(f"DROP TABLE IF EXISTS {table_name}")
             await postgres.client.execute(f"DROP TABLE IF EXISTS {clock_table}")
         return
-    if request.param == "sqlite":
-        path = request.getfixturevalue("tmp_path") / "jobs.db"
-        sqlite = SQLiteProvider(path)
-        other = SQLiteProvider(path)
-        clock = VirtualClock()
-        started = round(time.time() * 1000)
-
-        async def _now(_conn: object) -> int:
-            return started + round(clock.monotonic() * 1000)
-
-        request.getfixturevalue("monkeypatch").setattr(
-            "grelmicro.task.sqlite._now", _now
-        )
-        async with (
-            sqlite,
-            other,
-            sqlite.job_backend() as adapter,
-            other.job_backend() as twin,
-        ):
-            yield _Store(adapter, clock.advance, twin=twin)
+    if request.param.startswith("sqlite"):
+        async with _sqlite_store(request) as sqlite_store:
+            yield sqlite_store
         return
     backend = MemoryJobAdapter()
     clock = VirtualClock()
     async with clock, backend:
         yield _Store(backend, clock.advance, twin=_memory_twin(backend))
+
+
+_NEEDS_END_ORDER = {
+    "test_job_backend_max_kept_keeps_the_run_that_ended_last",
+    "test_job_backend_max_kept_applies_each_cap_in_end_order",
+}
+"""The tests whose ends share a time, ranked by `end_order` only."""
+
+
+@asynccontextmanager
+async def _sqlite_store(
+    request: pytest.FixtureRequest,
+) -> AsyncGenerator[_Store]:
+    """Provide a SQLite job backend, open, for a `sqlite*` param of `store`.
+
+    `-row` and `-dict` set a row factory on the connection. `-old` runs on a
+    table without `end_order`, in the order 0.45 kept.
+    """
+    old = "-old" in request.param
+    if old and request.node.originalname in _NEEDS_END_ORDER:
+        pytest.skip("Without end_order, ends that share a time rank by seq.")
+    path = request.getfixturevalue("tmp_path") / "jobs.db"
+    sqlite = SQLiteProvider(path)
+    other = SQLiteProvider(path)
+    clock = VirtualClock()
+    started = round(time.time() * 1000)
+
+    async def _now(_conn: object) -> int:
+        return started + round(clock.monotonic() * 1000)
+
+    request.getfixturevalue("monkeypatch").setattr(
+        "grelmicro.task.sqlite._now", _now
+    )
+    async with sqlite, other, AsyncExitStack() as stack:
+        if old:
+            await _sqlite_table_before_end_order(sqlite)
+        for provider in (sqlite, other):
+            if request.param.endswith("-row"):
+                provider.client.row_factory = sqlite3.Row
+            elif request.param.endswith("-dict"):
+                provider.client.row_factory = _dict_row  # ty: ignore[invalid-assignment]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Grelmicro047Warning)
+            adapter = await stack.enter_async_context(
+                sqlite.job_backend(auto_migrate=not old)
+            )
+            twin = await stack.enter_async_context(
+                other.job_backend(auto_migrate=not old)
+            )
+        assert adapter._ordered is not old
+        yield _Store(adapter, clock.advance, twin=twin)
+
+
+def _dict_row(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
+    """Return a SQLite row as a dict of its column names."""
+    return {
+        column[0]: value
+        for column, value in zip(cursor.description, row, strict=True)
+    }
+
+
+async def _sqlite_table_before_end_order(sqlite: SQLiteProvider) -> None:
+    """Create the job table of `sqlite` as it was before `end_order`, empty."""
+    async with sqlite.job_backend() as adapter:
+        await adapter.purge(limit=1)
+    await sqlite.client.executescript(
+        "DROP INDEX grelmicro_jobs_end_order_idx;"
+        "ALTER TABLE grelmicro_jobs DROP COLUMN end_order;"
+    )
 
 
 def _memory_twin(backend: MemoryJobAdapter) -> MemoryJobAdapter:
@@ -1298,6 +1359,23 @@ async def test_job_backend_beat_past_max_run_lets_the_job_go(
     assert (await _read(store, record.id)).error == JOB_TIMED_OUT
 
 
+async def test_job_backend_beat_past_max_run_with_keep_zero_says_why(
+    store: _Store,
+) -> None:
+    """A beat that ends a job past `max_run` says why, though none is kept."""
+    # Arrange
+    record = await store.submit(
+        start_as="r", max_run=store.ticks(MAX_RUN_TICKS), keep=store.ticks(0)
+    )
+    await store.elapse(MAX_RUN_TICKS + MARGIN)
+
+    # Act
+    reply = await _beat(store, record.id)
+
+    # Assert
+    assert (reply.held, reply.error) == (False, JOB_TIMED_OUT)
+
+
 async def test_job_backend_beat_reports_an_end_a_read_made(
     store: _Store,
 ) -> None:
@@ -1314,6 +1392,40 @@ async def test_job_backend_beat_reports_an_end_a_read_made(
 
     # Assert
     assert (reply.held, reply.error) == (False, JOB_TIMED_OUT)
+
+
+async def test_job_backend_beat_reports_an_end_a_later_cap_forgets(
+    store: _Store,
+) -> None:
+    """A beat says why a job ended, though a later end in it forgets the job.
+
+    The cap of the job the beat ends forgets the one a read ended before.
+    """
+    # Arrange
+    max_run = store.ticks(MAX_RUN_TICKS)
+    ended = await store.submit(start_as="r", max_run=max_run, max_kept_failed=1)
+    await store.elapse(MAX_RUN_TICKS + MARGIN)
+    await _read(store, ended.id)
+    overdue = await store.submit(
+        start_as="r", max_run=max_run, max_kept_failed=1
+    )
+    await store.elapse(MAX_RUN_TICKS + MARGIN)
+
+    # Act
+    replies = await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, ended.id), Beat(NAME, overdue.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert [(reply.held, reply.error) for reply in replies] == [
+        (False, JOB_TIMED_OUT),
+        (False, JOB_TIMED_OUT),
+    ]
+    assert (
+        await store.backend.get(name=NAME, job_id=ended.id, owner=OWNER) is None
+    )
 
 
 async def test_job_backend_beat_past_the_lease_says_the_job_was_lost(
@@ -2343,6 +2455,30 @@ async def test_job_backend_max_kept_applies_when_the_store_ends_a_job(
     assert (await _read(store, late.id)).error == JOB_NOT_STARTED
 
 
+async def test_job_backend_beat_ends_overdue_jobs_in_submission_order(
+    store: _Store,
+) -> None:
+    """A beat that ends several jobs ends them in the order they were submitted.
+
+    The cap keeps the job submitted last, whatever the order of the beats.
+    """
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_failed": 1}
+    first = await store.submit(max_wait=store.ticks(10), **caps)
+    last = await store.submit(max_wait=store.ticks(10), **caps)
+    await store.elapse(10 + MARGIN)
+
+    # Act
+    await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, last.id), Beat(NAME, first.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert await _kept(store, [first.id, last.id]) == [False, True]
+
+
 @pytest.mark.parametrize("read", ["get", "cancel"])
 async def test_job_backend_max_kept_zero_read_that_ends_a_job_finds_nothing(
     store: _Store, read: str
@@ -2576,6 +2712,78 @@ async def test_job_backend_max_kept_takes_the_largest_cap(
 
     # Assert
     assert await _kept(store, ended) == [True, True]
+
+
+async def test_job_backend_max_kept_keeps_the_run_that_ended_last(
+    store: _Store,
+) -> None:
+    """Past the cap, the run that ended last stays, even in one clock tick."""
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_succeeded": 1}
+    older = await store.submit(start_as="r", **caps)
+    newer = await store.submit(start_as="r", **caps)
+    await _settle(store, newer.id)
+
+    # Act
+    await _settle(store, older.id)
+
+    # Assert
+    assert await _kept(store, [older.id, newer.id]) == [True, False]
+
+
+async def test_job_backend_max_kept_applies_each_cap_in_end_order(
+    store: _Store,
+) -> None:
+    """Jobs the store ends at once apply their caps one by one, oldest first.
+
+    The older job's cap of zero forgets it, and the newer job ends after it
+    under its own cap.
+    """
+    # Arrange
+    older = await store.submit(start_as="r", max_kept_failed=0)
+    await store.elapse(1)
+    newer = await store.submit(start_as="r", max_kept_failed=10)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    await store.backend.reap(limit=10)
+
+    # Assert
+    assert await _kept(store, [older.id, newer.id]) == [False, True]
+    assert (await _read(store, newer.id)).error == JOB_LOST
+
+
+def test_kept_trims_applies_caps_in_end_order() -> None:
+    """Trims come per name and kind, in end order, then submission order."""
+    # Arrange
+    ended = [
+        ("b", True, 1, 7, 2),
+        ("a", True, 3, 8, 1),
+        ("a", True, 0, 7, 9),
+        ("a", False, None, 7, 3),
+    ]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [
+        ("a", True, 0, 7, 9),
+        ("a", True, 3, 8, 1),
+        ("b", True, 1, 7, 2),
+    ]
+
+
+def test_kept_trims_leaves_out_a_cap_a_later_end_covers() -> None:
+    """An earlier cap no smaller than a later one of its kind is left out."""
+    # Arrange
+    ended = [("a", True, 5, 7, 1), ("a", True, 2, 7, 2), ("a", True, 2, 8, 3)]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [("a", True, 2, 8, 3)]
 
 
 async def test_job_backend_max_kept_forgotten_run_is_not_listed(

@@ -135,6 +135,126 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `Grelmicro047Warning: ... on the job table '...' with no column 'end_order'` on startup or on the first job call, `with no sequence` or `with no USAGE on sequence` | 0.46 | [Add the column](#0-46-job-end-order) |
+
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- On Redis, a heartbeat that finds several jobs past their deadline ends them in the order they were submitted. A job a 0.45 replica submitted carries no such order, so during a rolling deploy it ends before the jobs 0.46 replicas submitted.
+- A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
+
+### Job tables take an `end_order` column {#0-46-job-end-order}
+
+A Postgres or SQLite job store records the order jobs end in, and its
+`max_kept_*` caps keep the jobs that ended last. With `auto_migrate` on, the
+default, the store adds the column on its first job call. The column is
+nullable with no default, so adding it rewrites no row and the table lock
+stays short. On Postgres, the store also creates the sequence that numbers
+the ends. On SQLite, it also creates the partial index
+`<table>_end_order_idx`, which holds only the jobs ended since the upgrade.
+Nothing else changes.
+
+On Postgres, a table that already has the column, its sequence and every
+index takes no table lock. Otherwise the migration waits at most 100
+milliseconds for the table lock. While it waits, other reads and writes of
+the table wait behind it, so they can be held up for that long. When the
+lock is not granted, or a statement runs past the server's
+`statement_timeout` or the provider's `command_timeout`, it tries twice more
+after a short pause. After three tries, the store logs a warning and tries
+again on a later job call. The wait starts at 5 seconds and doubles each
+time, up to 10 minutes. Until then the store numbers its ends when another
+replica already added the column. Otherwise it keeps the jobs with the
+latest end time, as 0.45 did. No job call fails. A missing index is built
+under a lock that holds up writes until the build ends.
+
+On Postgres, the sequence has the same owner as the table. The role the
+app connects as needs `USAGE` on that sequence, and `SELECT` and `UPDATE` on
+the `end_order` column. The owner of the table and the members of that role
+have them. Without it, the first job call warns with
+`Grelmicro047Warning`, and the store keeps the jobs with the latest end
+time, as 0.45 did. The warning gives the `GRANT` to run.
+
+When the migration fails for another reason, for example a role that may not
+change the table, the store logs the error and warns with
+`Grelmicro047Warning`, with the SQL to run. It keeps the jobs with the
+latest end time, as 0.45 did, and tries again on its next start. When the
+migration stops for any other error, for example a connection that drops, the
+store logs it the same way and tries again on a later job call, after a wait
+that starts at 5 seconds and doubles up to 10 minutes. No job call fails.
+When only an index fails, the store keeps the jobs that ended last
+and logs the SQL that builds the index. When the store cannot even read the
+table's schema, for example a role that may not read the catalog, it logs
+the error and the SQL, keeps the jobs with the latest end time and tries
+again later. That SQL names the table alone and first moves to the table's
+schema, so run it on a connection that finds the table. With
+`auto_migrate=False`, a read that fails is logged the same way, and the
+store keeps the jobs with the latest end time. A job call reads the schema
+again after about 5 seconds, then after a wait that doubles up to about 10
+minutes, until a read succeeds. The store then takes the order the table
+allows. On SQLite,
+the migration runs in a transaction of its own, before the job call's. One
+that fails on an existing table, for example under an authorizer that denies
+`ALTER TABLE`, is rolled back. The store logs the error with the SQL to run,
+warns with `Grelmicro047Warning` and keeps the jobs with the latest end
+time. No job call fails. The logged SQL can run more than once. On SQLite it
+adds the column only when the table lacks it.
+
+With `auto_migrate=False`, a store on a table without the column warns once
+with `Grelmicro047Warning` when it opens. A store entered before its
+provider warns at its first job call instead. The warning reports the line
+that built the store. Under a filter that turns it into an error, the open
+fails, or that first job call does and the next ones run. The store then runs as before: its caps keep the jobs with
+the latest end time, as 0.45 did. From 0.47.0 the store raises
+`SettingsValidationError` on such a table. On Postgres the store also needs
+the sequence, `USAGE` on it and `SELECT` and `UPDATE` on the column for
+the role the app connects as. A store
+without either warns the same way.
+
+The warning holds the SQL for your table and the role the app connects as. Run it as one transaction, as written, so a replica never ends a job before the sequence is moved past the stored ends.
+The SQL names the table in its schema, so the sequence goes where the table
+is. For the default table in the `public` schema on Postgres, with
+`app_role` for that role:
+
+```sql
+BEGIN;
+ALTER TABLE public.grelmicro_jobs ADD COLUMN IF NOT EXISTS end_order BIGINT;
+CREATE SEQUENCE IF NOT EXISTS public.grelmicro_jobs__end_order_seq;
+DO $m$ BEGIN EXECUTE format('ALTER SEQUENCE %s OWNER TO %I',
+    'public.grelmicro_jobs__end_order_seq', (SELECT pg_get_userbyid(relowner)
+    FROM pg_class WHERE oid = 'public.grelmicro_jobs'::regclass)); END $m$;
+ALTER SEQUENCE public.grelmicro_jobs__end_order_seq
+    OWNED BY public.grelmicro_jobs.end_order;
+SELECT setval('public.grelmicro_jobs__end_order_seq', max(end_order))
+    FROM public.grelmicro_jobs HAVING max(end_order) >=
+    (SELECT last_value FROM public.grelmicro_jobs__end_order_seq);
+GRANT SELECT (end_order), UPDATE (end_order) ON public.grelmicro_jobs
+    TO app_role;
+GRANT USAGE ON SEQUENCE public.grelmicro_jobs__end_order_seq TO app_role;
+COMMIT;
+```
+
+On SQLite:
+
+```sql
+ALTER TABLE grelmicro_jobs ADD COLUMN end_order INTEGER;
+CREATE INDEX IF NOT EXISTS grelmicro_jobs_end_order_idx
+    ON grelmicro_jobs (end_order) WHERE end_order IS NOT NULL;
+```
+
+No other index changes. A cap reads the ended jobs of one name and kind from
+the index the table already has, and sorts those few by end order.
+
+A store that runs without the column takes it up on its next start.
+
+A job that ended before the upgrade, or on a replica still on 0.45 during a
+rolling deploy, has no `end_order`. A cap counts it as older than every job
+with one, and orders such jobs by their end time, as 0.45 did. So during a
+rolling deploy, a cap may forget a job a 0.45 replica ended before an older
+job a 0.46 replica ended. Move every
+replica to 0.46, with the column, before any moves to 0.47.0.
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
 ## 0.45
 

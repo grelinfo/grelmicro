@@ -34,7 +34,9 @@ Each job keeps the caps it was submitted with, as it keeps its `keep`. A cap
 counts only the ended jobs of the name that were submitted with a cap of that
 kind and are still inside their own `keep`, so a job submitted with no cap is
 never forgotten by one. When those jobs carry different caps, the cap of the
-job that just ended decides how many of them stay.
+job that just ended decides how many of them stay. The newest are the ones
+that ended last. Jobs ended by one move end oldest submitted first, and each
+applies its own cap as it ends.
 
 A job past both its lease and its `max_run` ends with the error of the one
 that passed first. The store's own clock decides every lease and deadline. A
@@ -52,6 +54,7 @@ from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
     Annotated,
+    Any,
     ClassVar,
     Literal,
     NamedTuple,
@@ -63,7 +66,7 @@ from typing import (
 from typing_extensions import Doc
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from datetime import datetime, timedelta
     from types import TracebackType
 
@@ -264,6 +267,39 @@ def page_of(
     if stopped_at is not None:
         return Listed(records, order_cursor(stopped_at))
     return Listed(records, None)
+
+
+def kept_trims(
+    ended: Iterable[Sequence[Any]],
+) -> builtins.list[tuple[str, bool, int, int, int]]:
+    """Return the caps to apply for the jobs a SQL store just ended.
+
+    Each item of `ended` is a job's name, whether it succeeded, the cap of
+    its kind (`None` for no cap), its end order and its submission order.
+    Jobs ended by one statement share an end order and end in submission
+    order. Each returned trim keeps, among the capped ended jobs of its name
+    and kind up to its job, the newest by end order, as many as its cap.
+
+    A trim is left out when a later end of the same name and kind has a cap
+    no larger, since that one forgets every job it would. The trims come
+    sorted by name and kind, then in end order.
+    """
+    by_kind: dict[tuple[str, bool], builtins.list[tuple[int, int, int]]] = {}
+    for name, succeeded, cap, order, seq in sorted(
+        (tuple(row) for row in ended if row[2] is not None),
+        key=lambda row: (row[3], row[4]),
+    ):
+        by_kind.setdefault((name, succeeded), []).append((cap, order, seq))
+    trims: builtins.list[tuple[str, bool, int, int, int]] = []
+    for (name, succeeded), caps in sorted(by_kind.items()):
+        kept: builtins.list[tuple[str, bool, int, int, int]] = []
+        smallest: int | None = None
+        for cap, order, seq in reversed(caps):
+            if smallest is None or cap < smallest:
+                kept.append((name, succeeded, cap, order, seq))
+                smallest = cap
+        trims += reversed(kept)
+    return trims
 
 
 @runtime_checkable
