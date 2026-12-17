@@ -55,10 +55,12 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
         Field(validate_default=True),
         Doc(
             "JSON serializer used for structured output, always the "
-            "standard library. `auto` writes a record the way orjson "
-            "wrote it. `stdlib` writes what the standard library writes "
-            "on its own. `orjson` warns `OrjsonSerializerWarning` and "
-            "writes as `auto`."
+            "standard library. `auto` writes compact UTF-8 JSON, `null` "
+            "for a NaN or infinite float, a `UUID` as its text, a `date` "
+            "or `time` in ISO 8601, an `Enum` as its value and a "
+            "dataclass as its public fields. `stdlib` writes what the "
+            "standard library writes on its own. `orjson` is still "
+            "accepted, warns `OrjsonSerializerWarning` and writes as `auto`."
         ),
     ] = "auto"
     caller_enabled: Annotated[
