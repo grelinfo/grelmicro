@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, cast, get_args
+from typing import Any, ClassVar, Final, TypeGuard, cast, get_args
 
 from pydantic import ValidationError
 from pydantic_core import ErrorType
@@ -224,6 +224,23 @@ class Grelmicro046Warning(GrelmicroFutureWarning):
     """
 
     switch_in: ClassVar[str] = "0.46.0"
+
+
+class Grelmicro047Warning(GrelmicroFutureWarning):
+    """Warned for a change that lands in 0.47.0.
+
+    The change is a default, a read-back value, a check result, or a removed
+    name or value.
+
+    A filter on it promotes or silences every change that lands in 0.47.0
+    and leaves the other releases alone:
+
+    ```toml
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+    """
+
+    switch_in: ClassVar[str] = "0.47.0"
 
 
 class MiddlewarePlacementError(GrelmicroError, RuntimeError):
@@ -790,3 +807,41 @@ Below this the value is as likely to be a word in the surrounding sentence
 as it is to be the rejected input, and removing it would garble the message
 without protecting anything.
 """
+
+
+class _SharedLeaseWarning(Grelmicro047Warning):
+    """Warned when two lock names share one Kubernetes Lease.
+
+    A leader election ends on it when it is turned into an error, and keeps
+    retrying on any other error.
+    """
+
+
+_SHARED_LEASE: Final = "_grelmicro_shared_lease"
+"""Marks the `SettingsValidationError` of a name that shares a Lease."""
+
+
+def _shared_lease_error(message: str) -> SettingsValidationError:
+    """Return the refusal, from 0.47.0, of a name that shares a Kubernetes Lease.
+
+    It is a plain `SettingsValidationError`, marked so `_is_shared_lease`
+    tells it apart from any other.
+    """
+    error = SettingsValidationError(message)
+    setattr(error, _SHARED_LEASE, True)
+    return error
+
+
+def _is_shared_lease(
+    error: BaseException | None,
+) -> TypeGuard[_SharedLeaseWarning | SettingsValidationError]:
+    """Return whether `error` refuses a name that shares a Kubernetes Lease.
+
+    That is `_SharedLeaseWarning` turned into an error, or the refusal
+    `_shared_lease_error` builds. Any other `SettingsValidationError`, such
+    as one a body raises, is not.
+    """
+    return isinstance(error, _SharedLeaseWarning) or (
+        isinstance(error, SettingsValidationError)
+        and vars(error).get(_SHARED_LEASE) is True
+    )

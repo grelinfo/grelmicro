@@ -7,6 +7,12 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ Two lock names that share one Kubernetes Lease warn with `Grelmicro047Warning`, such as `jobs:eu` and `jobs/eu`, which both become `jobs-eu`. The Lease keeps the name of its holder, so an acquire under another name while the Lease is held warns on every replica, from any process. A free or expired Lease never warns. While one of them holds the Lease, the other never acquires, renews or releases it, also with the same worker, so only one of two leader elections on one Lease leads. The warning names both names and the Lease. From 0.47.0 such an acquire raises `SettingsValidationError`, so it ends a leader election, and every other Lease name stays as it is. Rename one of them. ([#1454](https://github.com/grelinfo/grelmicro/issues/1454))
+
+### Fixed
+* 🐛 An interval task with a `TaskLock` claim and a synchronous body waits for that body to return before it ends the run and releases the claim, also when it is cancelled, so the next run never starts while the body still runs. ([#1454](https://github.com/grelinfo/grelmicro/issues/1454))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added

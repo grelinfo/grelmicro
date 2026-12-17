@@ -14,7 +14,7 @@ import pytest
 from pytest_mock import MockFixture
 
 from grelmicro import Grelmicro
-from grelmicro.coordination import Coordination
+from grelmicro.coordination import Coordination, CoordinationError
 from grelmicro.coordination._protocol import LockBackend, LockPrimitive
 from grelmicro.coordination.errors import LockNotOwnedError
 from grelmicro.coordination.leaderelection import LeaderElection
@@ -23,7 +23,12 @@ from grelmicro.coordination.memory import (
     MemoryScheduleAdapter,
 )
 from grelmicro.coordination.tasklock import TaskLock
-from grelmicro.errors import OutOfContextError
+from grelmicro.errors import (
+    OutOfContextError,
+    SettingsValidationError,
+    _is_shared_lease,
+    _shared_lease_error,
+)
 from grelmicro.resilience import Bulkhead
 from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._cron import CronTask
@@ -883,7 +888,9 @@ async def test_cron_task_leader_gate_replays_missed_fire_on_gaining_leadership(
     election = _election()
     elected = asyncio.Event()
     mocker.patch.object(election, "is_leader", side_effect=elected.is_set)
-    mocker.patch.object(election, "wait_for_leader", side_effect=elected.wait)
+    mocker.patch.object(
+        election, "_wait_for_leader", side_effect=lambda _since: elected.wait()
+    )
     task = CronTask(
         expr=EVERY_MINUTE,
         function=count_execution,
@@ -981,13 +988,13 @@ async def test_cron_task_wait_for_leadership_outlasts_a_lost_win(
     mocker.patch.object(election, "is_leader", return_value=False)
     calls = 0
 
-    async def won_then_lost() -> None:
+    async def won_then_lost(_since: int) -> None:
         nonlocal calls
         calls += 1
         if calls > 1:
             await asyncio.Event().wait()
 
-    mocker.patch.object(election, "wait_for_leader", side_effect=won_then_lost)
+    mocker.patch.object(election, "_wait_for_leader", side_effect=won_then_lost)
     delay = SLEEP * 5
     started = time.monotonic()
 
@@ -1318,3 +1325,184 @@ async def test_cron_task_stopped_takes_a_default_timezone_again(
     assert task.timezone == "Europe/Zurich"
     assert task.next_fire_time is not None
     assert task.next_fire_time.tzinfo == ZoneInfo("Europe/Zurich")
+
+
+def _crashing_election(error: Exception) -> LeaderElection:
+    """Return an election whose loop ends on `error` at its first attempt."""
+    election = _election()
+
+    async def crash_now(**_kwargs: object) -> None:
+        raise error
+
+    election._update_state = crash_now  # type: ignore[method-assign]
+    return election
+
+
+async def test_cron_task_wait_for_leadership_raises_a_shared_lease(
+    mocker: MockFixture,
+) -> None:
+    """An election that ends on a shared Lease ends the wait once."""
+    # Arrange
+    refusal = _shared_lease_error("shared")
+    election = _crashing_election(refusal)
+    waits = mocker.spy(election, "_wait_for_leader")
+    waiting = asyncio.create_task(
+        CronTask._wait_for_leadership(election, SLEEP * 50, None)
+    )
+    await asyncio.sleep(SLEEP)
+
+    # Act
+    with pytest.raises(SettingsValidationError):
+        await election()
+
+    # Assert
+    async with asyncio.timeout(1):
+        with pytest.raises(CoordinationError) as raised:
+            await waiting
+    assert raised.value.__cause__ is refusal
+    assert waits.call_count == 1
+
+
+async def test_gated_cron_task_ends_once_on_a_shared_lease(
+    schedule: MemoryScheduleAdapter, mocker: MockFixture
+) -> None:
+    """A cron gated on an election ended by a shared Lease fails once."""
+    # Arrange
+    election = _crashing_election(_shared_lease_error("shared"))
+    waits = mocker.spy(election, "_wait_for_leader")
+    task = CronTask(
+        expr=EVERY_MINUTE,
+        function=count_execution,
+        backend=schedule,
+        gate=election,
+    )
+    running = asyncio.create_task(task())
+    await asyncio.sleep(0.05)
+
+    # Act
+    with pytest.raises(SettingsValidationError):
+        await election()
+
+    # Assert
+    async with asyncio.timeout(1):
+        with pytest.raises(CoordinationError):
+            await running
+    assert waits.call_count == 1
+    assert samples.execution_count == 0
+
+    # A restarted cron task starts clean, so it waits on as a follower.
+    mocker.patch.object(election, "is_leader", return_value=False)
+    stop = asyncio.Event()
+    restarted = asyncio.create_task(task(stop=stop))
+    await asyncio.sleep(0.05)
+    assert not restarted.done()
+    stop.set()
+    async with asyncio.timeout(1):
+        await restarted
+
+
+async def test_cron_task_keeps_waiting_through_an_ordinary_crash(
+    mocker: MockFixture,
+) -> None:
+    """An ordinary crash keeps the cron waiting for leadership, as in 0.45."""
+    # Arrange
+    election = _crashing_election(RuntimeError("election crashed"))
+    mocker.patch.object(election, "is_leader", return_value=False)
+    waiting = asyncio.create_task(
+        CronTask._wait_for_leadership(election, SLEEP * 20, None)
+    )
+    await asyncio.sleep(SLEEP)
+
+    # Act
+    with pytest.raises(RuntimeError):
+        await election()
+
+    # Assert
+    async with asyncio.timeout(1):
+        assert await waiting is False
+
+
+async def test_cron_task_waits_on_after_an_earlier_crash(
+    mocker: MockFixture,
+) -> None:
+    """A failure from an earlier run never ends a later wait."""
+    # Arrange
+    election = _crashing_election(_shared_lease_error("shared"))
+    with pytest.raises(SettingsValidationError):
+        await election()
+    mocker.patch.object(election, "is_leader", return_value=False)
+
+    # Act
+    result = await CronTask._wait_for_leadership(election, SLEEP, None)
+
+    # Assert
+    assert result is False
+
+
+async def test_gated_cron_task_sleeping_as_leader_ends_on_a_shared_lease(
+    schedule: MemoryScheduleAdapter, mocker: MockFixture
+) -> None:
+    """A cron that sleeps as leader through a shared-Lease failure ends on it."""
+    # Arrange
+    backend = MemoryLeaderElectionAdapter()
+    election = LeaderElection(
+        "svc", backend=backend, retry_interval=0.05, backend_timeout=1
+    )
+    fire = asyncio.Event()
+    sleeping = asyncio.Event()
+
+    async def sleep_to_the_fire(seconds: float, stop: object) -> bool:
+        del seconds, stop
+        sleeping.set()
+        await fire.wait()
+        return False
+
+    mocker.patch(
+        "grelmicro.task._cron.sleep_or_stop", side_effect=sleep_to_the_fire
+    )
+    task = CronTask(
+        expr=EVERY_MINUTE,
+        function=count_execution,
+        backend=schedule,
+        gate=election,
+    )
+    electing = asyncio.create_task(election())
+    async with asyncio.timeout(1):
+        await election.wait_for_leader()
+    running = asyncio.create_task(task())
+    async with asyncio.timeout(1):
+        await sleeping.wait()
+
+    # Act
+    mocker.patch.object(
+        backend, "acquire_or_renew", side_effect=_shared_lease_error("shared")
+    )
+    with pytest.raises(SettingsValidationError):
+        async with asyncio.timeout(1):
+            await electing
+    fire.set()
+
+    # Assert
+    async with asyncio.timeout(1):
+        with pytest.raises(CoordinationError) as raised:
+            await running
+    assert _is_shared_lease(raised.value.__cause__)
+
+
+async def test_cron_task_wait_hands_the_watched_run_to_the_election(
+    mocker: MockFixture,
+) -> None:
+    """The wait checks the watched run itself, so no failure slips between."""
+    # Arrange
+    election = _crashing_election(_shared_lease_error("shared"))
+    with pytest.raises(SettingsValidationError):
+        await election()
+    waits = mocker.spy(election, "_wait_for_leader")
+
+    # Act
+    with pytest.raises(CoordinationError):
+        async with asyncio.timeout(1):
+            await CronTask._wait_for_leadership(election, SLEEP * 20, None, 1)
+
+    # Assert
+    waits.assert_called_once_with(1)

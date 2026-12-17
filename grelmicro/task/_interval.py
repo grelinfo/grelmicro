@@ -14,6 +14,7 @@ from grelmicro._async import sleep_or_stop
 from grelmicro._duration import check_duration
 from grelmicro._task import Task
 from grelmicro.coordination.errors import LockNotOwnedError
+from grelmicro.errors import _is_shared_lease
 from grelmicro.metrics import _emit
 from grelmicro.task._fire import FireInfo, FireRecorder
 from grelmicro.task._gate import check_sync, gate_label, spell_gate
@@ -74,12 +75,6 @@ class IntervalTask(Task):
         self._interval = interval
         self._interval_seconds = interval.total_seconds()
         self._function = function
-        self._fire = FireRecorder(
-            self._name,
-            function,
-            clock=partial(datetime.now, UTC),
-            join_thread=sync is not None,
-        )
 
         gate = spell_gate(gate)
         self._gate = gate
@@ -97,6 +92,14 @@ class IntervalTask(Task):
         if sync is not None:
             primitives.append(sync)
         self._sync_primitives = primitives
+        # A body in a thread cannot be stopped, so a lock or a claim stays
+        # held, and the fire running, until the thread returns.
+        self._fire = FireRecorder(
+            self._name,
+            function,
+            clock=partial(datetime.now, UTC),
+            join_thread=sync is not None or self._claim is not None,
+        )
 
         self._last_loop_start: float | None = None
 
@@ -213,25 +216,57 @@ class IntervalTask(Task):
             # Renew from the moment the claim is held, so waiting for a
             # `sync` lock after it never lets the lease run out.
             done = asyncio.Event()
-            extension = asyncio.create_task(self._extend_claim(primitive, done))
+            body = asyncio.current_task()
+            assert body is not None  # noqa: S101
+            cancelling = body.cancelling()
+            revoked = False
+
+            def revoke() -> None:
+                nonlocal revoked
+                if not done.is_set():
+                    revoked = True
+                    body.cancel()
+
+            extension = asyncio.create_task(
+                self._extend_claim(primitive, done, revoke)
+            )
             try:
                 await self._fire.claimed(
                     self._run_with_sync(primitives, index + 1)
                 )
+            except asyncio.CancelledError as exc:
+                if revoked:
+                    revoked = False
+                    if body.uncancel() <= cancelling:
+                        raise LockNotOwnedError(
+                            name=primitive._named  # noqa: SLF001
+                        ) from exc
+                raise
             finally:
+                if revoked:
+                    # The body ended before the cancel reached it.
+                    body.uncancel()
                 # Signal instead of cancel, so an extension already sent to the
                 # backend lands before the claim is released.
                 done.set()
                 await extension
 
-    async def _extend_claim(self, claim: TaskLock, done: asyncio.Event) -> None:
+    async def _extend_claim(
+        self,
+        claim: TaskLock,
+        done: asyncio.Event,
+        revoke: Callable[[], None],
+    ) -> None:
         """Keep the claim until `done` is set.
 
         Extends every third of the lease, read again before each wait so
         a `reconfigure` sets the pace. An extension the backend fails is
         retried every tenth of the lease for as long as the lease since
         the last one that worked lasts. A claim the backend no longer
-        holds stops the extensions. The body keeps running either way.
+        holds stops the extensions, and the body keeps running. A claim
+        held under another name, refused with the warning as an error or
+        from 0.47.0, stops the extensions and calls `revoke`, which
+        cancels the body.
         """
         extended_at = time.monotonic()
         failing = False
@@ -242,10 +277,12 @@ class IntervalTask(Task):
                 return
             try:
                 await claim._extend_held()  # noqa: SLF001
-            except LockNotOwnedError:
+            except LockNotOwnedError as error:
                 logger.warning(
                     "Task lost its claim while the body ran: %s", self.name
                 )
+                if _is_shared_lease(error.__cause__):
+                    revoke()
                 return
             except Exception:
                 if time.monotonic() - extended_at >= lease:

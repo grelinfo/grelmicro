@@ -65,6 +65,7 @@ from grelmicro.errors import (
     LockTimeoutError,
     SettingsValidationError,
     WouldBlockError,
+    _is_shared_lease,
 )
 
 logger = getLogger("grelmicro.coordination")
@@ -553,6 +554,8 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             try:
                 async with asyncio.timeout_at(cutoff):
                     fencing_token = await self._backend_extend(token, duration)
+            except LockNotOwnedError:
+                fencing_token = None
             except (LockExtendError, TimeoutError) as error:
                 self._metrics.extension(ERROR)
                 if loop.time() + lease / 10 < cutoff:
@@ -680,9 +683,12 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         """
         try:
             return await self.do_acquire(token=token, duration=duration)
-        except BaseException:
-            with suppress(LockReleaseError):
-                await run_to_completion(self.do_release(token))
+        except BaseException as exc:
+            # Refused before any write, so nothing to release. A release
+            # by the same token frees the Lease the other name holds.
+            if not _is_shared_lease(exc):
+                with suppress(LockReleaseError):
+                    await run_to_completion(self.do_release(token))
             raise
 
     async def extend(self) -> LockHandle:
@@ -823,8 +829,9 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         """
         try:
             fencing_token = await self._backend_acquire(token, duration)
-        except LockAcquireError:
-            self._metrics.attempt(ERROR)
+        except Exception as exc:
+            if isinstance(exc, LockAcquireError) or _is_shared_lease(exc):
+                self._metrics.attempt(ERROR)
             raise
         self._metrics.attempt(
             UNAVAILABLE if fencing_token is None else ACQUIRED
@@ -848,6 +855,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
 
         Raises:
             LockExtendError: If the backend call fails.
+            LockNotOwnedError: If the lease is held under another name.
         """
         return await self._ask_backend(token, duration, LockExtendError)
 
@@ -869,6 +877,9 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         except LockExtendError:
             self._metrics.extension(ERROR)
             raise
+        except LockNotOwnedError:
+            self._metrics.extension(LOST)
+            raise
         if granted != fencing_token:
             self._metrics.extension(LOST)
             if granted is not None:
@@ -889,6 +900,8 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         Raises:
             LockAcquireError: If the backend call fails and `error` is it.
             LockExtendError: If the backend call fails and `error` is it.
+            LockNotOwnedError: If an extension finds the lease held under
+                another name.
         """
         backend = self.backend
         try:
@@ -898,6 +911,12 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
                 duration=duration,
             )
         except Exception as exc:
+            if _is_shared_lease(exc):
+                # A name that shares its Lease reaches the caller as itself. A
+                # renewal finds the lease held under another name, so it is lost.
+                if error is LockAcquireError:
+                    raise
+                raise LockNotOwnedError(name=self._name) from exc
             raise error(name=self._name) from exc
 
     async def do_release(self, token: str) -> bool:

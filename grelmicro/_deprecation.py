@@ -20,7 +20,9 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
+    _SharedLeaseWarning,
 )
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
@@ -28,7 +30,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +474,37 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+COLLIDING_LEASE_NAME = FutureChange(
+    change="A coordination name that shares a Kubernetes Lease with another "
+    "name raises `SettingsValidationError` when it acquires",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    narrow=_SharedLeaseWarning,
+    remedy="Rename one of them.",
+)
+"""A coordination name that shares a Kubernetes Lease with another is refused."""
+
+
+def colliding_lease_name(
+    name: str, *, kind: str, shared: str, prefix: str = ""
+) -> FutureChange:
+    """Return `COLLIDING_LEASE_NAME` worded for `name`.
+
+    `kind` names what took `name`, such as `Lock` or `LeaderElection`,
+    `shared` is the Lease and the other name, as the message names them,
+    and `prefix` is the adapter prefix, when there is one.
+    """
+    under = f" under the prefix {prefix!r}" if prefix else ""
+    return replace(
+        COLLIDING_LEASE_NAME,
+        change=f"The {kind} name {name!r}{under} shares {shared} on "
+        "Kubernetes, and its acquire raises `SettingsValidationError`",
+        remedy="Until then both hold that one Lease, so each blocks the "
+        "other. Rename one of them.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +513,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    COLLIDING_LEASE_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

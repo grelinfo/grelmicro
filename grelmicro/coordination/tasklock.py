@@ -65,6 +65,7 @@ from grelmicro.coordination.lock import validate_lock_name
 from grelmicro.errors import (
     SettingsValidationError,
     WouldBlockError,
+    _is_shared_lease,
 )
 
 logger = getLogger("grelmicro.coordination")
@@ -523,7 +524,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             LockNotOwnedError: If this task does not hold the lock or the lease was lost.
             LockExtendError: If the backend call fails.
         """
-        if self._acquired_at is None:
+        if self._acquired_at is None or self._held_token is None:
             raise LockNotOwnedError(name=self._named)
         token = generate_task_token(self._config.worker, self._token_nonce)
         if not await self._extend_lease(token, self._held_fence):
@@ -591,6 +592,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             )
         except Exception as exc:
             self._metrics.attempt(ERROR)
+            if _is_shared_lease(exc):
+                # A name that shares its Lease reaches the caller as itself.
+                raise
             raise LockAcquireError(name=self._named) from exc
         acquired = fencing_token is not None
         if acquired:
@@ -642,6 +646,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
 
         Raises:
             LockReleaseError: Cannot re-acquire the lock due to backend error.
+            LockNotOwnedError: The lease is held under another name.
         """
         return await self._ask_backend(
             token, duration, LockReleaseError, fencing_token
@@ -652,16 +657,30 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
     ) -> bool:
         """Extend the lease held with `token` for another `lease_duration`.
 
+        A lost lease stays lost, so a later extension raises
+        `LockNotOwnedError` without asking the backend.
+
         Returns:
             bool: True if the lease was extended under `fencing_token`,
                 False if it was lost.
 
         Raises:
             LockExtendError: Cannot extend the lease due to backend error.
+            LockNotOwnedError: The lease is held under another name.
         """
-        return await self._ask_backend(
-            token, self._config.lease_duration, LockExtendError, fencing_token
-        )
+        try:
+            held = await self._ask_backend(
+                token,
+                self._config.lease_duration,
+                LockExtendError,
+                fencing_token,
+            )
+        except LockNotOwnedError:
+            self._held_token = None
+            raise
+        if not held:
+            self._held_token = None
+        return held
 
     async def _ask_backend(
         self,
@@ -682,6 +701,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         Raises:
             LockReleaseError: The backend call failed and `error` is it.
             LockExtendError: The backend call failed and `error` is it.
+            LockNotOwnedError: The lease is held under another name.
         """
         key = self._key
         backend = self.backend
@@ -696,6 +716,10 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
                     duration=duration,
                 )
         except Exception as exc:
+            if _is_shared_lease(exc):
+                # The lease is held under another name, so it is lost.
+                self._metrics.extension(LOST)
+                raise LockNotOwnedError(name=self._named) from exc
             self._metrics.extension(ERROR)
             raise error(name=self._named) from exc
         held = granted is not None and fencing_token in (None, granted)
@@ -785,9 +809,12 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         """
         try:
             return await self.do_acquire(token, duration=duration)
-        except BaseException:
-            with suppress(LockReleaseError):
-                await run_to_completion(self.do_release(token))
+        except BaseException as exc:
+            # Refused before any write, so nothing to release. A release
+            # by the same token frees the Lease the other name holds.
+            if not _is_shared_lease(exc):
+                with suppress(LockReleaseError):
+                    await run_to_completion(self.do_release(token))
             raise
 
     async def do_exit(

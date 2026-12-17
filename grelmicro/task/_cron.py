@@ -419,6 +419,7 @@ class CronTask(Task):
             record_coordination(self, backend, "schedule")
         self._gate = chosen
         self._leader: LeaderElection | None = None
+        self._watched_run: int | None = None
         self._watch: LeaderWatch | None = None
         if chosen is not None and not isinstance(chosen, str):
             from grelmicro.task._gated import LeaderWatch  # noqa: PLC0415
@@ -551,10 +552,16 @@ class CronTask(Task):
                     if await sleep_or_stop(_delay_to_next_minute(now), stop):
                         break
                     continue
-                if leader is not None and not leader.is_leader():
+                if leader is not None and not self._leads(leader):
                     # A follower that becomes leader before the next fire
-                    # replays the fire missed while no worker led.
-                    if await self._wait_for_leadership(leader, delay, stop):
+                    # replays the fire missed while no worker led. The wait
+                    # watches the run this task last led or waited in, so a
+                    # shared Lease that ended it meanwhile still ends the task.
+                    if self._watched_run is None:
+                        self._watched_run = leader._current_run()  # noqa: SLF001
+                    if await self._wait_for_leadership(
+                        leader, delay, stop, self._watched_run
+                    ):
                         await self._tick_guarded(catchup=True)
                         continue
                     if stop is not None and stop.is_set():
@@ -591,6 +598,8 @@ class CronTask(Task):
     def _begin(self, ready: asyncio.Future[None] | None) -> None:
         """Mark the task running, report a left-out gate and signal ready."""
         self._running = True
+        # A restarted task watches the runs from now on, not an earlier one.
+        self._watched_run = None
         logger.info(
             "Task started (cron: %s, timezone: %s, gate: %s): %s",
             self._expr_source,
@@ -605,22 +614,40 @@ class CronTask(Task):
         if ready is not None and not ready.done():  # pragma: no branch
             ready.set_result(None)
 
+    def _leads(self, leader: LeaderElection) -> bool:
+        """Return whether this worker leads, noting the run it leads in."""
+        if leader.is_leader():
+            self._watched_run = leader._runs  # noqa: SLF001
+            return True
+        return False
+
     @staticmethod
     async def _wait_for_leadership(
-        leader: LeaderElection, delay: float, stop: asyncio.Event | None
+        leader: LeaderElection,
+        delay: float,
+        stop: asyncio.Event | None,
+        since: int | None = None,
     ) -> bool:
         """Wait up to `delay` seconds for this worker to become the leader.
 
         Returns True when it became the leader, and False when the delay
         ran out or `stop` was set first. Leadership won and lost again
         before it is checked keeps the wait going until the delay ends.
+        A shared-Lease failure of the run going or a later one ends the
+        wait, and so does one of run `since` or later when it is given.
+
+        Raises:
+            BaseException: The error that ended the election loop, once.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + delay
         while (remaining := deadline - loop.time()) > 0:
-            waiters: list[asyncio.Future[object]] = [
-                asyncio.ensure_future(leader.wait_for_leader())
-            ]
+            leading: asyncio.Future[object] = asyncio.ensure_future(
+                leader._wait_for_leader(  # noqa: SLF001
+                    leader._current_run() if since is None else since  # noqa: SLF001
+                )
+            )
+            waiters: list[asyncio.Future[object]] = [leading]
             if stop is not None:
                 waiters.append(asyncio.ensure_future(stop.wait()))
             try:
@@ -632,6 +659,10 @@ class CronTask(Task):
             finally:
                 for waiter in waiters:
                     waiter.cancel()
+            if leading.done() and not leading.cancelled():
+                failure = leading.exception()
+                if failure is not None:
+                    raise failure
             if stop is not None and stop.is_set():
                 return False
             if leader.is_leader():
@@ -702,7 +733,7 @@ class CronTask(Task):
         leader = self._leader
         if leader is None:
             return False
-        if leader.is_leader():
+        if self._leads(leader):
             self._owes_catchup = False
             return False
         self._owes_catchup = True

@@ -5,7 +5,8 @@ import threading
 import time
 import types
 from asyncio import sleep
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Self
@@ -18,12 +19,18 @@ from grelmicro.clock import VirtualClock
 from grelmicro.coordination._protocol import LockPrimitive
 from grelmicro.coordination.errors import LockExtendError, LockNotOwnedError
 from grelmicro.coordination.leaderelection import LeaderElection
+from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.memory import (
     MemoryLeaderElectionAdapter,
     MemoryLockAdapter,
 )
 from grelmicro.coordination.tasklock import TaskLock, TaskLockConfig
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import (
+    SettingsValidationError,
+    _shared_lease_error,
+    _SharedLeaseWarning,
+)
+from grelmicro.metrics import _emit as _emit_module
 from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._interval import IntervalTask
 from tests._logs import records_of
@@ -789,6 +796,163 @@ async def test_interval_task_lost_claim_warns_once_and_keeps_the_body(
     assert len(lost) == 1
 
 
+async def _virtual_body_ignoring_cancel() -> None:
+    """Sleep on `_virtual_clock` through a cancel, then set e2e_event_1."""
+    with suppress(asyncio.CancelledError):
+        await _virtual_clock.sleep(1)
+    samples.e2e_event_1.set()
+
+
+async def _virtual_body_cancelled_again() -> None:
+    """Sleep on `_virtual_clock`, and add a cancel from outside to the one it gets."""
+    try:
+        await _virtual_clock.sleep(1)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        raise
+
+
+def _refused_after_the_claim(
+    mocker: MockFixture,
+    refusal: Callable[[str], Exception],
+    *,
+    answer_after: float = 0,
+) -> tuple[TaskLock, list[int]]:
+    """Return a claim whose every renewal is refused with `refusal`.
+
+    The refusal comes `answer_after` seconds of `_virtual_clock` after the
+    renewal is sent.
+    """
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls: list[int] = []
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        calls.append(1)
+        if len(calls) == 1:
+            return await real_acquire(**kwargs)
+        await _virtual_clock.sleep(answer_after)
+        msg = "shared"
+        raise refusal(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    lock = TaskLock(
+        backend=backend,
+        lease_duration=timedelta(seconds=0.5),
+        min_hold_duration=timedelta(seconds=0.25),
+    )
+    return lock, calls
+
+
+@pytest.mark.parametrize("refusal", [_SharedLeaseWarning, _shared_lease_error])
+async def test_interval_task_claim_held_under_another_name_ends_the_body(
+    mocker: MockFixture, refusal: Callable[[str], Exception]
+) -> None:
+    """A claim renewal refused for a shared Lease cancels the body at once."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, calls = _refused_after_the_claim(mocker, refusal)
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_long_body,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert not samples.e2e_event_1.is_set()
+    assert cancelling == 0
+    assert len(calls) > 1
+
+
+async def test_interval_task_body_that_ended_is_never_cancelled(
+    mocker: MockFixture,
+) -> None:
+    """A refusal that comes after the body ended cancels nothing."""
+    clock = _run_on_virtual_time(mocker, body_seconds=0.2)
+    lock, calls = _refused_after_the_claim(
+        mocker, _shared_lease_error, answer_after=0.1
+    )
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_long_body,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        # Leaving the claim may find it lost too, which is not under test.
+        with suppress(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert samples.e2e_event_1.is_set()
+    assert cancelling == 0
+    assert len(calls) > 1
+
+
+async def test_interval_task_body_that_ignores_the_cancel_ends_clean(
+    mocker: MockFixture,
+) -> None:
+    """A body that swallows the cancel of a refused claim leaves none pending."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, _calls = _refused_after_the_claim(mocker, _shared_lease_error)
+
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_body_ignoring_cancel,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert samples.e2e_event_1.is_set()
+    assert cancelling == 0
+
+
+async def test_interval_task_outside_cancel_wins_over_a_refused_claim(
+    mocker: MockFixture,
+) -> None:
+    """A cancel from outside, with a refused claim, is raised as it is."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, _calls = _refused_after_the_claim(mocker, _shared_lease_error)
+
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_body_cancelled_again,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(asyncio.CancelledError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.uncancel()
+
+    remaining = await _run_virtually(clock, run())
+
+    assert remaining == 0
+
+
 async def test_interval_task_extension_retries_until_the_deadline(
     mocker: MockFixture, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1114,3 +1278,112 @@ async def test_interval_task_keeps_sync_lock_across_repeated_cancels() -> None:
         _BLOCKING_RELEASE.set()
     assert handle.cancelled()
     assert not lock.locked()
+
+
+_overlap_lock = threading.Lock()
+_overlap = {"running": 0, "peak": 0, "active_seen": 0}
+"""How many bodies run at once, the most seen, and the gauge a body last saw."""
+
+_active = {"value": 0}
+"""The `grelmicro.task.active` gauge, summed from its points."""
+
+OVERLAP_BODY_SECONDS = 0.5
+"""How long an overlap body runs, past the lease of its claim."""
+
+FIRST_RENEWAL = 2
+"""The backend call that first renews the first claim, after taking it."""
+
+
+def _enter_body() -> None:
+    with _overlap_lock:
+        _overlap["running"] += 1
+        _overlap["peak"] = max(_overlap["peak"], _overlap["running"])
+
+
+def _leave_body() -> None:
+    with _overlap_lock:
+        _overlap["active_seen"] = _active["value"]
+        _overlap["running"] -= 1
+
+
+def _overlap_sync_body() -> None:
+    """Run in a worker thread past the lease, counting overlaps."""
+    _enter_body()
+    time.sleep(OVERLAP_BODY_SECONDS)
+    _leave_body()
+
+
+async def _overlap_async_body() -> None:
+    """Run past the lease, counting overlaps."""
+    _enter_body()
+    try:
+        await asyncio.sleep(OVERLAP_BODY_SECONDS)
+    finally:
+        _leave_body()
+
+
+@pytest.mark.parametrize("refusal", [_SharedLeaseWarning, _shared_lease_error])
+@pytest.mark.parametrize("with_sync", [False, True], ids=["gate", "gate-sync"])
+@pytest.mark.parametrize(
+    "function", [_overlap_sync_body, _overlap_async_body], ids=["sync", "async"]
+)
+async def test_refused_claim_never_overlaps_two_bodies(
+    mocker: MockFixture,
+    refusal: Callable[[str], Exception],
+    function: Callable[[], Any],
+    *,
+    with_sync: bool,
+) -> None:
+    """A refused claim never lets the next fire start before the body returns.
+
+    A body in a thread cannot be stopped, so the claim and the active
+    gauge stay held until it returns.
+    """
+    _overlap.update(running=0, peak=0, active_seen=0)
+    _active["value"] = 0
+    real_add = _emit_module.add_up_down
+
+    def add_up_down(name: str, amount: int, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        if name == "grelmicro.task.active":
+            _active["value"] += amount
+        real_add(name, amount, *args, **kwargs)
+
+    mocker.patch.object(_emit_module, "add_up_down", side_effect=add_up_down)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls: list[int] = []
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        calls.append(1)
+        if len(calls) == FIRST_RENEWAL:
+            msg = "shared"
+            raise refusal(msg)
+        return await real_acquire(**kwargs)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    gate = TaskLock(
+        "overlap",
+        backend=backend,
+        lease_duration=timedelta(seconds=0.3),
+        min_hold_duration=timedelta(seconds=0.15),
+    )
+    sync = (
+        Lock("overlap-sync", backend=MemoryLockAdapter()) if with_sync else None
+    )
+    task = IntervalTask(
+        interval=timedelta(seconds=0.15),
+        function=function,
+        gate=gate,
+        sync=sync,
+    )
+    stop = asyncio.Event()
+
+    run = asyncio.create_task(task(stop=stop))
+    await asyncio.sleep(OVERLAP_BODY_SECONDS * 2)
+    stop.set()
+    await asyncio.wait_for(run, OVERLAP_BODY_SECONDS * 4)
+
+    assert _overlap["peak"] == 1
+    assert _overlap["running"] == 0
+    assert _overlap["active_seen"] == 1
+    assert _active["value"] == 0
