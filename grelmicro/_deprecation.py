@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,36 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+SHIELD_METHOD_KEY = FutureChange(
+    change="`Shield` on a method with a cache and no `cache_key=` or "
+    "`key_template=` raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="key_template=",
+    remedy="Until then its default key holds `self`, so it depends on the "
+    "object's identity. Pass `key_template=` naming what identifies the "
+    "result.",
+)
+"""A Shield with a cache on a method that takes `self` needs a key."""
+
+
+def shield_method_key(*, method: str, template: str) -> FutureChange:
+    """Return `SHIELD_METHOD_KEY` worded for `method`.
+
+    `method` is the qualified name of the decorated method, and `template`
+    the key template the message offers in place of the default key.
+    """
+    return replace(
+        SHIELD_METHOD_KEY,
+        change=f"`Shield` on the method `{method}` with a cache and no "
+        "`cache_key=` or `key_template=` raises `TypeError`",
+        remedy="Until then its default key holds `self`, so it depends on "
+        f'the object\'s identity. Pass `key_template="{template}"` instead. '
+        "Add an attribute such as `{self.tenant}` when the result depends "
+        "on the object.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +511,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    SHIELD_METHOD_KEY,
 )
 """Every behavior change, rename and removal that currently warns."""

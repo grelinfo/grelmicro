@@ -7,6 +7,9 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, warns with `Grelmicro047Warning` when it decorates the method, or when `reconfigure` adds the cache later. Its default key depends on the object's identity. From 0.47.0 it raises `TypeError`. ([#1357](https://github.com/grelinfo/grelmicro/issues/1357))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added

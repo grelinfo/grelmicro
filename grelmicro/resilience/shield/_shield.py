@@ -24,7 +24,7 @@ from grelmicro._config import (
     refuse_retired_env,
     warn_ignored_env,
 )
-from grelmicro._key_checks import KeyTemplate
+from grelmicro._key_checks import KeyTemplate, takes_self
 from grelmicro._wrapping import (
     generator_message,
     is_generator,
@@ -34,6 +34,7 @@ from grelmicro._wrapping import (
 from grelmicro.clock import monotonic, sleep
 from grelmicro.errors import SettingsValidationError
 from grelmicro.metrics import _emit
+from grelmicro.metrics._naming import callable_name
 from grelmicro.resilience._match import Match
 from grelmicro.resilience._outcome import Outcome
 from grelmicro.resilience._when import WhenInput
@@ -305,6 +306,26 @@ async def _safe_cache_set(
         )
 
 
+def _warn_method_key(fn: Callable[..., Any]) -> None:
+    """Warn that the default key of the method `fn` holds `self`.
+
+    The message offers a key template built from the name of `fn` and the
+    parameters after `self` that a template can read. The warning reports
+    the first line outside grelmicro.
+    """
+    from grelmicro._deprecation import shield_method_key  # noqa: PLC0415
+
+    readable = (
+        f"{{{parameter.name}}}"
+        for parameter in list(inspect.signature(fn).parameters.values())[1:]
+        if parameter.kind
+        not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+    )
+    method = callable_name(fn)
+    template = ":".join((method.rpartition(".")[2], *readable))
+    shield_method_key(method=method, template=template).warn(outside=True)
+
+
 class Shield(Reconfigurable[_BaseShieldConfig]):
     """Shield resilience pattern.
 
@@ -475,6 +496,7 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         self._random = random_source or random.random
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._cache_error_logged_at: float | None = None
+        self._keyless_methods: list[Callable[..., Any]] = []
         self._state = self._build_state(config)
 
     @property
@@ -686,8 +708,12 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
                 f"Got {fn!r}. Wrap sync code in asyncio.to_thread(...)."
             )
             raise TypeError(msg)
-        if self._state.key_template is not None:
-            self._state.key_template.renderer(fn)
+        state = self._state
+        if state.key_template is not None:
+            state.key_template.renderer(fn)
+        elif takes_self(fn):
+            self._keyless_methods.append(fn)
+            self._warn_keyless_methods(state.config)
 
         @functools.wraps(fn)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -931,6 +957,21 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
             )
             raise SettingsValidationError(msg)
         self._state = self._build_state(new_config)
+        self._warn_keyless_methods(new_config)
+
+    def _warn_keyless_methods(self, config: _BaseShieldConfig) -> None:
+        """Warn once for each method this Shield keys on the default key.
+
+        A method that takes `self`, decorated with no `key_template`, is
+        keyed on the default key while `config` has a cache and no
+        `cache_key`. Each such method warns the first time that holds,
+        reported at the first line outside grelmicro.
+        """
+        if config.cache is None or config.cache_key is not None:
+            return
+        methods, self._keyless_methods = self._keyless_methods, []
+        for fn in methods:
+            _warn_method_key(fn)
 
     def _build_state(self, config: _BaseShieldConfig) -> _State:
         """Build a fresh `_State` with helpers wired to `config`."""
