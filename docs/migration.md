@@ -136,6 +136,60 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, still keys its copy as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass a key template](#0-46-shield-method-key).
+
+### A Shield on a method without a key is refused in 0.47.0 {#0-46-shield-method-key}
+
+A Shield with a cache builds a default key from the `repr()` of every
+argument. On a method, that includes `self`, so the key depends on the
+object's identity rather than on what identifies the result.
+
+Such a method warns with `Grelmicro047Warning` once, at the line that
+decorates it. When `reconfigure` adds the cache later, it warns at that call
+instead. The warning names the method and offers a key template built from its
+parameters. From 0.47.0 the same line raises `TypeError`. A method with
+`key_template=` or `cache_key=` warns nothing, and a Shield with no cache
+warns nothing.
+
+```python
+import httpx
+
+from grelmicro.cache import TTLCache
+from grelmicro.resilience import shield
+
+
+# Before: warns, and raises TypeError in 0.47.0
+class Accounts:
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+
+    @shield.api(when=httpx.TimeoutException, cache=TTLCache(ttl=300))
+    async def load(self, account_id: int) -> dict:
+        return {}
+
+
+# After: keyed on the tenant and the account, the same in 0.47.0
+class Accounts:
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+
+    @shield.api(
+        when=httpx.TimeoutException,
+        cache=TTLCache(ttl=300),
+        key_template="account:{self.tenant}:{account_id}",
+    )
+    async def load(self, account_id: int) -> dict:
+        return {}
+```
+
+Leave `{self.tenant}` out when the result is the same for every instance.
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}

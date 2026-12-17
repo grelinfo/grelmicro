@@ -87,6 +87,8 @@ For a key no template can express, pass a `cache_key=` function instead. It rece
 
 Non-hashable arguments (Pydantic models, dataclasses) are hashed via a stable `repr()`. A Pydantic `SecretStr`, `SecretBytes` or `Secret` is hashed by its secret value, so two callers with different secrets never share a key. Pass `key_template=` or `cache_key=` for any other argument whose `repr()` hides what tells callers apart.
 
+On a method, the default key holds `self`, so it depends on the object's identity. A Shield with a cache on a method that takes `self` and has no `cache_key=` or `key_template=` warns with `Grelmicro047Warning` once per method. It warns where the method is decorated, or where `reconfigure` adds the cache later. From 0.47.0 it raises `TypeError`. Read what identifies the result from the instance, as in `key_template="account:{self.tenant}:{account_id}"`.
+
 ### Custom fallback
 
 Pass a callable to `fallback=` for when the cache misses (or no cache is set). It receives the exception that escaped Shield:
