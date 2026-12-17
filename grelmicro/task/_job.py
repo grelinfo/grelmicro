@@ -24,6 +24,7 @@ from typing import (
     Annotated,
     Any,
     NamedTuple,
+    cast,
     get_args,
     get_origin,
 )
@@ -33,6 +34,7 @@ from fast_depends.library import CustomField
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    ConfigDict,
     JsonValue,
     TypeAdapter,
     ValidationError,
@@ -50,7 +52,7 @@ from grelmicro._environment import (
     record,
     required_scope,
 )
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 from grelmicro._task import Task
 from grelmicro.clock._seam import monotonic, sleep
 from grelmicro.errors import OutOfContextError
@@ -98,11 +100,14 @@ from grelmicro.types import BackendScope
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from grelmicro._json import JSONEncodable
     from grelmicro.security.principal import Principal
 
 logger = getLogger("grelmicro.task")
 
-_JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+_JSON: TypeAdapter[JsonValue] = TypeAdapter(
+    JsonValue, config=ConfigDict(allow_inf_nan=False)
+)
 """Checks that a returned result is JSON."""
 
 _FAILED = JOB_FAILED
@@ -1157,6 +1162,7 @@ def _owner_key(owner: str | Principal) -> str:
     if subject is None:
         msg = "for_owner() needs an authenticated caller with a subject."
         raise ValueError(msg)
+    # The standard library writes it: a stored owner key keeps its bytes.
     return "caller:" + json.dumps([owner.issuer, subject])
 
 
@@ -1340,7 +1346,9 @@ def _json_result(value: object) -> str:
         TypeError: If `value` is not JSON.
     """
     try:
-        return json.dumps(_JSON.validate_python(value), allow_nan=False)
+        return json_dumps_str(
+            cast("JSONEncodable", _JSON.validate_python(value))
+        )
     except ValueError:
         msg = f"A job body must return JSON, got a {type(value).__name__}"
         raise TypeError(msg) from None

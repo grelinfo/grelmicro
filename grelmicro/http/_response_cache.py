@@ -1585,6 +1585,7 @@ def _query_of(scope: Scope, selected: tuple[str, ...] | None) -> str:
             (name, grouped.get(name))
             for name in sorted({unquote_plus(name) for name in selected})
         ]
+    # The standard library writes it: a stored cache key keeps its bytes.
     return json.dumps(material, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -1600,6 +1601,7 @@ def _header_of(scope: Scope, name: str) -> str:
         for key, value in scope["headers"]
         if key.lower() == wanted
     ]
+    # The standard library writes it: a stored cache key keeps its bytes.
     return json.dumps([name, values or None], separators=(",", ":"))
 
 

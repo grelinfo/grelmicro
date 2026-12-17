@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,73 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+JSON_WRITE = FutureChange(
+    change="A value grelmicro writes as JSON reads back as `pydantic_core` "
+    "writes it",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="plain JSON data",
+    verb="Compare",
+    remedy="Until then grelmicro writes it as the standard library does. "
+    "Turn it into plain JSON data before writing it to keep what reads back.",
+)
+"""A value whose JSON reads back differently once `pydantic_core` writes it."""
+
+_JSON_WRITE_CHANGES: Mapping[str, tuple[str, str]] = {
+    "utc": (
+        (
+            "A `datetime` or `time` at UTC written as JSON reads back ending in "
+            "`Z`, not `+00:00`,"
+        ),
+        (
+            "Compare it as a parsed `datetime`, or write it as text yourself "
+            "with `isoformat()` to keep `+00:00`."
+        ),
+    ),
+    "offset-seconds": (
+        (
+            "A `datetime` or `time` whose UTC offset has seconds is written as "
+            "JSON with the offset cut to whole minutes"
+        ),
+        (
+            "Convert it to UTC before writing it, so it reads back as the same "
+            "instant."
+        ),
+    ),
+    "none-key": (
+        (
+            'A `None` dict key written as JSON reads back as `"None"`, not '
+            '`"null"`,'
+        ),
+        "Use a str key to keep what reads back.",
+    ),
+    "pydantic-dataclass": (
+        (
+            "A pydantic dataclass is written as JSON as its own serializer "
+            "writes it, as `model_dump_json()` does, computed fields and "
+            "serializers included,"
+        ),
+        (
+            "Until then it is written as its fields by name, excluded "
+            "fields included and computed fields left out. Write a dict of "
+            "the fields you want to keep what reads back."
+        ),
+    ),
+}
+"""The change and the remedy of each kind of value `json_write` names."""
+
+
+def json_write(kind: str) -> FutureChange:
+    """Return `JSON_WRITE` worded for `kind`, a key of `_JSON_WRITE_CHANGES`.
+
+    An unknown `kind` keeps the general wording.
+    """
+    if kind not in _JSON_WRITE_CHANGES:
+        return JSON_WRITE
+    change, remedy = _JSON_WRITE_CHANGES[kind]
+    return replace(JSON_WRITE, change=change, remedy=remedy)
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +548,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    JSON_WRITE,
 )
 """Every behavior change, rename and removal that currently warns."""
