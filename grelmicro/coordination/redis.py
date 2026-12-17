@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self, cast
 
 from typing_extensions import Doc
 
 from grelmicro._duration import MICROSECOND, MILLISECOND, round_up
+from grelmicro._json import json_loads
 from grelmicro.coordination._protocol import (
     LeaderElectionBackend,
     LeaderRecord,
@@ -945,7 +946,7 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
             acquired_at=_EPOCH + _microseconds(acquired_at_us),
             renewed_at=_EPOCH + _microseconds(renewed_at_us),
             transitions=int(_as_str(transitions)),
-            metadata=json.loads(_as_str(metadata)),
+            metadata=cast("dict[str, str]", json_loads(_as_str(metadata))),
         )
 
     async def acquire_or_renew(

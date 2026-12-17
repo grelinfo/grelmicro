@@ -74,6 +74,7 @@ from grelmicro._duration import (
     nanoseconds,
     nanoseconds_from_seconds,
 )
+from grelmicro._json import json_loads_document
 from grelmicro.errors import (
     DependencyNotFoundError,
     GrelmicroError,
@@ -2764,7 +2765,7 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
     A body nested too deeply to parse is not one either.
     """
     try:
-        parsed = json.loads(body)
+        parsed = json_loads_document(body)
     except ValueError, RecursionError:
         return None
     return parsed if isinstance(parsed, dict) else None

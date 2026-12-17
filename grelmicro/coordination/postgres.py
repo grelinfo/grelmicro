@@ -6,12 +6,13 @@ import asyncio
 import json
 import re
 from logging import getLogger
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from asyncpg.exceptions import LockNotAvailableError
 from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
+from grelmicro._json import json_loads
 from grelmicro._unset import (
     DefaultTableName,
     default_name_site,
@@ -1356,5 +1357,5 @@ def _decode_metadata(value: Any) -> dict[str, str]:  # noqa: ANN401
     if value is None:
         return {}
     if isinstance(value, str):
-        return dict(json.loads(value))
+        return dict(cast("dict[str, Any]", json_loads(value)))
     return dict(value)

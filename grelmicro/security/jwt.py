@@ -60,6 +60,7 @@ from grelmicro._duration import (
     nanoseconds,
     nanoseconds_from_seconds,
 )
+from grelmicro._json import json_loads_document
 from grelmicro._unset import UNSET, Unset
 from grelmicro.clock._seam import monotonic, sleep
 from grelmicro.errors import (
@@ -2031,7 +2032,7 @@ def _document_config(
 ) -> JWTKeysConfig:
     """Turn a fetched JWKS document into keys, refusing what it should."""
     try:
-        parsed = json.loads(document)
+        parsed = json_loads_document(document)
     except ValueError, RecursionError:
         msg = "jwks document is not valid JSON"
         raise SigningKeysUnavailableError(msg) from None
@@ -2095,7 +2096,7 @@ def _jwks_uri_of(document: bytes, issuer: str) -> str:
             this issuer and an `https` `jwks_uri`.
     """
     try:
-        parsed = json.loads(document)
+        parsed = json_loads_document(document)
     except ValueError, RecursionError:
         not_json = "not valid JSON"
         raise _UnusableMetadataError(not_json) from None

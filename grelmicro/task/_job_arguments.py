@@ -5,11 +5,13 @@ from __future__ import annotations
 import inspect
 import json
 from annotationlib import ForwardRef
-from typing import TYPE_CHECKING, Any, Unpack, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Unpack, cast, get_args, get_origin
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic.errors import PydanticSchemaGenerationError
 from pydantic_core import PydanticSerializationError
+
+from grelmicro._json import json_loads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -94,7 +96,7 @@ class JobArguments:
                 type hint.
             TypeError: If a parameter's type has no JSON form.
         """
-        stored = json.loads(payload)
+        stored = cast("dict[str, Any]", json_loads(payload))
         arguments: dict[str, Any] = {
             next(iter(self._signature.parameters)): None
         }

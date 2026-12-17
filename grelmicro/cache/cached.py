@@ -42,6 +42,7 @@ from grelmicro._async import (
     run_in_thread,
 )
 from grelmicro._duration import check_duration
+from grelmicro._json import json_loads
 from grelmicro._key_checks import (
     KeyFunction,
     KeyTemplate,
@@ -780,7 +781,7 @@ async def _read_meta(cache: TTLCache, key: str) -> tuple[float, float] | None:
     if raw is None:
         return None
     try:
-        data = json.loads(raw)
+        data = cast("dict[str, Any]", json_loads(raw))
         return float(data["w"]), float(data["d"])
     except ValueError, KeyError, TypeError:  # pragma: no cover - corrupt
         return None
