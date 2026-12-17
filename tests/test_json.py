@@ -2,28 +2,81 @@
 
 from __future__ import annotations
 
+import contextvars
+import gc
 import json
 import math
 import threading
+import time as time_module
+import warnings
+import weakref
+from collections import OrderedDict, defaultdict, deque, namedtuple
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
-from enum import Enum
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import Enum, EnumType, IntEnum, StrEnum
+from fractions import Fraction
+from ipaddress import IPv4Address
+from pathlib import Path
+from re import Pattern
+from types import SimpleNamespace
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Final,
+    NamedTuple,
+    Self,
+    TextIO,
+    cast,
+    overload,
+)
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from pydantic import (
+    AnyUrl,
+    Base64Bytes,
+    BaseModel,
+    ByteSize,
+    ConfigDict,
+    Field,
+    Json,
+    PlainSerializer,
+    RootModel,
+    SecretStr,
+    WrapSerializer,
+    computed_field,
+    field_serializer,
+    model_serializer,
+)
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic_core import CoreSchema, core_schema, from_json, to_json
 
+from grelmicro import _json
+from grelmicro._deprecation import json_write
 from grelmicro._json import (
+    finite,
     json_default,
     json_dumps_bytes,
     json_dumps_plain_bytes,
     json_dumps_str,
     json_loads,
     json_loads_document,
+    public_view,
+    runs_user_code,
+    types_in,
 )
 from grelmicro.cache.serializers import JsonSerializer
+from grelmicro.errors import Grelmicro047Warning
+from grelmicro.task._protocol import JOB_LOST, JOB_NOT_STARTED, JOB_TIMED_OUT
+from grelmicro.task.redis import _LUA_JOB
+from tests._future import assert_future_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -329,6 +382,473 @@ def _has_lone_surrogate(text: str) -> bool:
     return any("\ud800" <= char <= "\udfff" for char in text)
 
 
+def _released_dumps(obj: object, default: Callable[[object], object]) -> str:
+    """Write `obj` exactly as the 0.45.7 helpers wrote it."""
+    try:
+        return json.dumps(
+            obj, separators=(",", ":"), allow_nan=False, default=default
+        )
+    except ValueError as error:
+        if "Circular reference" in str(error):
+            raise TypeError(str(error)) from error
+        return json.dumps(
+            finite(obj), separators=(",", ":"), allow_nan=False, default=default
+        )
+
+
+def _released_plain_default(obj: object) -> object:
+    """Encode a UUID and an Enum, as 0.45.7 plain JSON did, else raise."""
+    if isinstance(obj, UUID):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return finite(obj.value)
+    msg = f"Type is not JSON serializable: {type(obj).__name__}"
+    raise TypeError(msg)
+
+
+class _Flag(IntEnum):
+    ON = 1
+
+
+class _Word(StrEnum):
+    YES = "yes"
+
+
+@dataclass
+class _Box:
+    value: object
+    _secret: object = None
+
+
+@dataclass
+class _Secret:
+    id: int
+    _token: str = "hunter2"
+
+
+@pydantic_dataclass
+class _Computed:
+    x: int
+    _hidden: int = 3
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        """Twice `x`."""
+        return self.x * 2
+
+
+@pydantic_dataclass(
+    config=ConfigDict(serialize_by_alias=True, validate_by_name=True)
+)
+class _Aliased:
+    full_name: str = Field(alias="fullName")
+
+
+@pydantic_dataclass(config=ConfigDict(validate_by_name=True))
+class _Named:
+    full_name: str = Field(alias="fullName")
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True, validate_by_name=True)
+
+    full_name: str = Field(alias="fullName")
+
+
+_REFUSED = st.sampled_from(
+    [{1}, frozenset({2}), b"x", bytearray(b"y"), Decimal("1.5"), 1j]
+)
+"""Values 0.45.7 refused to write."""
+
+_WRITERS: dict[
+    str, tuple[Callable[[Any], bytes | str], Callable[[object], object]]
+] = {
+    "bytes": (json_dumps_bytes, json_default),
+    "plain": (json_dumps_plain_bytes, _released_plain_default),
+    "str": (json_dumps_str, json_default),
+}
+"""Each writer, with the default 0.45.7 gave it."""
+
+
+_TEXT = st.text(max_size=8) | st.sampled_from(
+    ["\ud800", "a\udfffb", "\ud83d\ude00", "\u00e9", "\x00", "\u2028"]
+)
+"""Text with a lone surrogate, raw non-ASCII and control characters."""
+
+_KEYS = (
+    _TEXT
+    | st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | st.sampled_from([_Flag.ON, _Word.YES])
+)
+"""Every key type the standard library writes."""
+
+_PLAIN_LEAVES = (
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.integers(min_value=2**63, max_value=2**200)
+    | st.floats()
+    | _TEXT
+    | st.uuids()
+    | st.sampled_from([_Colour.RED, _Size.LARGE, _Odd.NAN, _Flag.ON, _Word.YES])
+)
+"""Values `json_dumps_plain_bytes` writes in 0.45.7."""
+
+_TIMEZONES = st.none() | st.sampled_from(
+    [UTC, timezone(timedelta(hours=2)), timezone(timedelta(minutes=-90))]
+)
+
+
+@pydantic_dataclass
+class _Mixed:
+    x: int = 0
+
+
+def _mixed(value: object) -> _Mixed:
+    """Return a `_Mixed` whose `x` was set to `value` after it was built."""
+    mixed = _Mixed()
+    mixed.x = value  # ty: ignore[invalid-assignment]
+    return mixed
+
+
+_MIXED = st.builds(
+    _mixed,
+    st.booleans()
+    | st.integers(-3, 3)
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | st.none(),
+)
+"""A pydantic dataclass whose int field holds a bool, an int, a float or None."""
+
+_LEAVES = (
+    _PLAIN_LEAVES
+    | st.dates()
+    | st.times(timezones=_TIMEZONES)
+    | st.datetimes(timezones=_TIMEZONES)
+    | _MIXED
+)
+"""Values `json_dumps_bytes` and `json_dumps_str` write in 0.45.7."""
+
+
+def _nested(leaves: st.SearchStrategy[object], *, boxes: bool) -> Any:  # noqa: ANN401
+    """Nest `leaves` in lists, tuples, dicts and, with `boxes`, dataclasses."""
+
+    def extend(inner: st.SearchStrategy[object]) -> st.SearchStrategy[object]:
+        containers = (
+            st.lists(inner, max_size=3)
+            | st.lists(inner, max_size=3).map(tuple)
+            | st.dictionaries(_KEYS, inner, max_size=3)
+        )
+        if boxes:
+            containers |= st.builds(_Box, inner, inner)
+        return containers
+
+    return st.recursive(leaves, extend, max_leaves=10)
+
+
+def _quiet[T](write: Callable[[], T]) -> T:
+    """Return what `write` returns, with `Grelmicro047Warning` ignored."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Grelmicro047Warning)
+        return write()
+
+
+def _warned(write: Callable[[], object]) -> list[str]:
+    """Return the message of each `Grelmicro047Warning` `write` emits."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        write()
+    return [
+        str(warning.message)
+        for warning in caught
+        if issubclass(warning.category, Grelmicro047Warning)
+    ]
+
+
+_KINDS: tuple[str, ...] = (
+    "utc",
+    "offset-seconds",
+    "none-key",
+    "pydantic-dataclass",
+)
+"""Every kind of value whose JSON changes in 0.47.0."""
+
+
+def _neutral_time(value: datetime | time, kind: str) -> object:
+    """Return `value`, or its 0.45.7 text when its offset is of `kind`."""
+    offset = value.utcoffset()
+    utc = offset is not None and not offset
+    seconds = offset is not None and bool(offset % timedelta(minutes=1))
+    if (kind == "utc" and utc) or (kind == "offset-seconds" and seconds):
+        return value.isoformat()
+    return value
+
+
+def _neutral(value: object, kind: str) -> object:
+    """Return `value` with each value of `kind` replaced by what 0.45.7 wrote for it."""
+    if isinstance(value, datetime | time):
+        return _neutral_time(value, kind)
+    if isinstance(value, dict):
+        return {
+            ("null" if key is None and kind == "none-key" else key): _neutral(
+                item, kind
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_neutral(item, kind) for item in value]
+    if isinstance(value, _Box):
+        return _Box(_neutral(value.value, kind), value._secret)
+    if isinstance(value, _Mixed) and kind == "pydantic-dataclass":
+        return {"x": value.x}
+    return value
+
+
+def _kinds_that_change(value: object) -> set[str]:
+    """Return each kind whose values make 0.47.0 write `value` differently.
+
+    A kind counts when writing `value` with that kind put back in its 0.45.7
+    form changes what 0.47.0 writes. None of them when `to_json` cannot
+    write it, such as a lone surrogate, which keeps the standard library.
+    """
+
+    def written(item: object) -> object:
+        return json.loads(
+            to_json(public_view(item, quiet=True), inf_nan_mode="null")
+        )
+
+    try:
+        after = written(value)
+    except ValueError:
+        return set()
+    return {
+        kind
+        for kind in _KINDS
+        if not _same(written(_neutral(value, kind)), after)
+    }
+
+
+class TestWritesWhatAnEarlierReleaseWrote:
+    """Every value 0.45.7 wrote reads back equal, warning where 0.47.0 differs.
+
+    Transitional: removed in 0.48.0 with the transitional section of `grelmicro._json`, along
+    with the helpers above it in this file that only it uses.
+    """
+
+    @given(_nested(_LEAVES, boxes=True))
+    def test_json_dumps_bytes(self, value: object) -> None:
+        """The writer of cached values, health and error bodies."""
+        expected = json.loads(_released_dumps(value, json_default))
+
+        written = _quiet(lambda: json_dumps_bytes(value))  # ty: ignore[invalid-argument-type]
+
+        assert _same(json_loads(written), expected)
+
+    @given(_nested(_LEAVES, boxes=True))
+    def test_json_dumps_str(self, value: object) -> None:
+        """The writer of outbox payloads, job data and config values."""
+        expected = json.loads(_released_dumps(value, json_default))
+
+        written = _quiet(lambda: json_dumps_str(value))  # ty: ignore[invalid-argument-type]
+
+        assert _same(json_loads(written), expected)
+        assert written.isascii()
+
+    @given(_nested(_PLAIN_LEAVES, boxes=False))
+    def test_json_dumps_plain_bytes(self, value: object) -> None:
+        """The writer of values a `TTLCache` stores with no serializer."""
+        expected = json.loads(_released_dumps(value, _released_plain_default))
+
+        written = _quiet(lambda: json_dumps_plain_bytes(value))
+
+        assert _same(json_loads(written), expected)
+
+    @given(_nested(_LEAVES, boxes=True))
+    def test_warns_exactly_when_0_47_reads_back_differently(
+        self, value: object
+    ) -> None:
+        """The warned kinds are exactly the kinds whose JSON changes in 0.47.0."""
+        messages = {json_write(kind).message: kind for kind in _KINDS}
+
+        warned = _warned(lambda: json_dumps_bytes(value))  # ty: ignore[invalid-argument-type]
+
+        assert {messages[message] for message in warned} == (
+            _kinds_that_change(value)
+        )
+
+    @given(
+        _nested(_LEAVES | _REFUSED, boxes=True),
+        st.sampled_from(["bytes", "plain", "str"]),
+    )
+    def test_refuses_exactly_what_0_45_7_refused(
+        self, value: object, writer: str
+    ) -> None:
+        """A value 0.45.7 refused raises the same error, and any other is written."""
+        dumps, default = _WRITERS[writer]
+        try:
+            _released_dumps(value, default)
+        except (TypeError, ValueError) as error:
+            with pytest.raises(type(error)):
+                _quiet(lambda: dumps(value))
+        else:
+            _quiet(lambda: dumps(value))
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {1, 2},
+            frozenset({3}),
+            b"raw",
+            bytearray(b"raw"),
+            timedelta(days=1),
+            Decimal("1.5"),
+            Path("/srv/x"),
+            1 + 2j,
+            _Model(fullName="x"),
+            {(1, 2): 3},
+        ],
+        ids=repr,
+    )
+    @pytest.mark.parametrize(
+        "dumps", [json_dumps_bytes, json_dumps_plain_bytes, json_dumps_str]
+    )
+    def test_a_value_0_45_7_refused_still_raises(
+        self, dumps: Callable[[Any], bytes | str], value: object
+    ) -> None:
+        """A set, bytes, a Decimal, a model or a tuple key raises `TypeError`, as before."""
+        with pytest.raises(TypeError):
+            dumps({"v": value})
+
+    @pytest.mark.parametrize("first", ["set", "nan"])
+    @pytest.mark.parametrize(
+        "dumps", [json_dumps_bytes, json_dumps_plain_bytes, json_dumps_str]
+    )
+    def test_a_non_finite_key_raises_whatever_comes_first(
+        self, dumps: Callable[[Any], bytes | str], first: str
+    ) -> None:
+        """A NaN key next to a set raises what comes first, as in 0.45.7."""
+        items: list[tuple[object, object]] = [("s", {1}), (math.nan, 1)]
+        value = dict(items if first == "set" else items[::-1])
+
+        with pytest.raises(TypeError if first == "set" else ValueError):
+            dumps(value)
+
+    @pytest.mark.parametrize(
+        "dumps", [json_dumps_bytes, json_dumps_plain_bytes, json_dumps_str]
+    )
+    def test_a_value_with_no_json_form_still_raises(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """A value `pydantic_core` cannot write raises `TypeError`, as before."""
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            dumps({"v": object()})
+
+    @pytest.mark.parametrize(
+        "dumps", [json_dumps_bytes, json_dumps_plain_bytes, json_dumps_str]
+    )
+    def test_a_non_finite_float_key_still_raises(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """JSON has no form for a NaN key, so it raises `ValueError`, as before."""
+        with pytest.raises(ValueError):  # noqa: PT011
+            dumps({math.nan: 1})
+
+    def test_written_by_pydantic_core(self) -> None:
+        """Bytes hold raw UTF-8, as `pydantic_core` writes it."""
+        value = {"name": "Zoë", "at": datetime(2026, 1, 2)}  # noqa: DTZ001
+
+        assert json_dumps_bytes(value) == (
+            '{"name":"Zoë","at":"2026-01-02T00:00:00"}'.encode()
+        )
+
+    def test_a_str_is_written_in_ascii(self) -> None:
+        """The str a SQL column stores escapes text outside ASCII, as 0.45.7 did."""
+        assert json_dumps_str({"name": "Zoë 😀"}) == (
+            '{"name":"Zo\\u00eb \\ud83d\\ude00"}'
+        )
+
+    def test_written_with_pydantic_core(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every helper hands the value to `pydantic_core.to_json`."""
+        seen: list[object] = []
+
+        def spy(value: object, **options: Any) -> bytes:  # noqa: ANN401
+            seen.append(value)
+            return to_json(value, **options)
+
+        monkeypatch.setattr(_json, "to_json", spy)
+
+        json_dumps_bytes([1])
+        json_dumps_plain_bytes([2])
+        json_dumps_str([3])
+
+        assert seen == [[1], [2], [3]]
+
+    def test_a_lone_surrogate_is_written_as_before(self) -> None:
+        """`pydantic_core` cannot write a lone surrogate, so the standard library does, silently."""
+        assert json_dumps_str({"name": "\ud800é"}) == (
+            '{"name":"\\ud800\\u00e9"}'
+        )
+
+    @pytest.mark.parametrize(
+        ("kind", "value", "kept", "plain"),
+        [
+            (
+                "utc",
+                datetime(2026, 1, 2, tzinfo=UTC),
+                '"2026-01-02T00:00:00+00:00"',
+                datetime(2026, 1, 2, tzinfo=UTC).isoformat(),
+            ),
+            ("utc", time(9, 30, tzinfo=UTC), '"09:30:00+00:00"', "09:30:00Z"),
+            (
+                "offset-seconds",
+                datetime(2026, 1, 2, tzinfo=timezone(timedelta(seconds=30))),
+                '"2026-01-02T00:00:00+00:00:30"',
+                "2026-01-02T00:00:00+00:00:30",
+            ),
+            ("none-key", {None: 1}, '{"null":1}', {"null": 1}),
+            (
+                "pydantic-dataclass",
+                _Computed(1),
+                '{"x":1}',
+                {"x": 1, "doubled": 2},
+            ),
+            (
+                "pydantic-dataclass",
+                _Aliased(fullName="x"),
+                '{"full_name":"x"}',
+                {"fullName": "x"},
+            ),
+        ],
+    )
+    def test_a_value_that_reads_back_differently_in_0_47_warns(
+        self, kind: str, value: object, kept: str, plain: object
+    ) -> None:
+        """The value keeps its 0.45.7 form and warns, and plain JSON data does not warn."""
+        entry = json_write(kind)
+        written: list[str] = []
+
+        assert_future_warning(
+            entry,
+            default=lambda: written.append(json_dumps_str([value])),  # ty: ignore[invalid-argument-type]
+            explicit=lambda: json_dumps_str([plain]),  # ty: ignore[invalid-argument-type]
+        )
+        assert written == [f"[{kept}]"]
+        assert entry.category is Grelmicro047Warning
+
+    def test_the_warning_reports_the_callers_line(self) -> None:
+        """The warning points at the line that asked for the write."""
+        with pytest.warns(Grelmicro047Warning) as caught:
+            json_dumps_str({None: 1})  # ty: ignore[invalid-argument-type]
+
+        assert caught[0].filename == __file__
+
+
 def _same(found: object, expected: object) -> bool:
     """Compare JSON values, with NaN equal to NaN and ints and floats apart."""
     if isinstance(expected, float) and math.isnan(expected):
@@ -396,3 +916,2673 @@ class TestReadsAFetchedDocument:
         """A lone surrogate escape, deep nesting and broken text are refused."""
         with pytest.raises(ValueError):  # noqa: PT011
             json_loads_document(document)
+
+
+class TestIdentityBytes:
+    """Bytes compared across replicas stay what 0.45.7 wrote."""
+
+    def test_the_redis_job_script_quotes_its_errors_as_before(self) -> None:
+        """The job script, and so its SHA, holds the same error strings."""
+        for error in (JOB_LOST, JOB_NOT_STARTED, JOB_TIMED_OUT):
+            assert f"= {json.dumps(error)}" in _LUA_JOB
+
+
+class TestNeverWritesAPrivateField:
+    """A dataclass field named with a leading `_` is never written."""
+
+    @pytest.mark.parametrize(
+        "neighbour",
+        [1, datetime(2026, 1, 2, tzinfo=UTC), UUID(int=1), "\ud800"],
+        ids=["number", "utc", "uuid", "surrogate"],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_token_field_stays_out(
+        self, dumps: Callable[[Any], bytes | str], neighbour: object
+    ) -> None:
+        """The token stays out whatever sits next to it."""
+        written = _quiet(lambda: dumps({"n": neighbour, "s": _Secret(1)}))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "_token" not in text
+        assert "hunter2" not in text
+
+    def test_a_pydantic_dataclass_leaves_its_private_field_out(self) -> None:
+        """The view 0.47.0 writes leaves the `_` field out too."""
+        assert public_view([_Computed(1)]) == [{"x": 1, "doubled": 2}]
+
+    def test_a_plain_dataclass_reads_as_its_public_fields(self) -> None:
+        """The view a plain dataclass gets holds its public fields only."""
+        assert public_view({"s": _Secret(1)}) == {"s": {"id": 1}}
+
+
+class TestModelAliases:
+    """A pydantic object is viewed as its own `model_dump_json()` writes it."""
+
+    def test_serialize_by_alias_decides(self) -> None:
+        """`serialize_by_alias=True` writes the alias, the default the name."""
+        assert public_view(_Aliased(fullName="x")) == {"fullName": "x"}
+        assert public_view(_Named(fullName="x")) == {"full_name": "x"}
+
+    def test_matches_model_dump_json(self) -> None:
+        """A model reads as its own `model_dump_json()`."""
+        model = _Model(fullName="x")
+
+        assert public_view(model) == json.loads(model.model_dump_json())
+
+
+@dataclass
+class _Holder:
+    inner: object
+
+
+@pydantic_dataclass
+class _PydanticHolder:
+    inner: Any
+
+
+@pydantic_dataclass
+class _TypedHolder:
+    inner: _Secret
+
+
+class _ModelHolder(BaseModel):
+    inner: Any
+
+
+class _ComputedHolder(BaseModel):
+    held: Any = Field(exclude=True)
+
+    @computed_field
+    @property
+    def inner(self) -> Any:  # noqa: ANN401
+        """The held value, written as a computed field."""
+        return self.held
+
+
+class _SerializedHolder(BaseModel):
+    shown: int = 0
+    held: Any = Field(default=None, exclude=True)
+
+    @field_serializer("shown")
+    def show(self, _value: int) -> Any:  # noqa: ANN401
+        """Write the held value in place of `shown`."""
+        return self.held
+
+
+class _AnnotatedHolder(BaseModel):
+    inner: Annotated[Any, PlainSerializer(lambda value: value)]
+
+
+class _AliasedComputed(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+
+    id: int = Field(serialization_alias="_id")
+
+    @computed_field
+    @property
+    def twice(self) -> int:
+        """Twice `id`."""
+        return self.id * 2
+
+
+class _MadeUpKey(BaseModel):
+    x: int
+
+    @model_serializer
+    def show(self) -> dict[str, int]:
+        """Write `x` under a made up `_x` key."""
+        return {"_x": self.x}
+
+
+class _WrappedHolder(BaseModel):
+    inner: Annotated[Any, WrapSerializer(lambda value, _handler: value)]
+
+
+class _ModelSerializedHolder(BaseModel):
+    held: Any
+
+    @model_serializer
+    def show(self) -> dict[str, Any]:
+        """Write the held value under `inner`."""
+        return {"inner": self.held}
+
+
+@pydantic_dataclass
+class _ComputedDataclass:
+    held: Any
+
+    @computed_field
+    @property
+    def inner(self) -> Any:  # noqa: ANN401
+        """The held value, written as a computed field."""
+        return self.held
+
+
+@pydantic_dataclass
+class _SerializedDataclass:
+    held: Any
+
+    @field_serializer("held")
+    def show(self, value: Any) -> Any:  # noqa: ANN401
+        """Write the held value as it is."""
+        return value
+
+
+@dataclass(eq=False)
+class _Hashed:
+    inner: object
+
+
+@dataclass(frozen=True)
+class _FrozenSecret:
+    id: int
+    _token: str = "hunter2"
+
+
+class _ReadOnly(Mapping[str, object]):
+    """A `Mapping` that is not a dict."""
+
+    def __init__(self, items: dict[str, object]) -> None:
+        self._items = items
+
+    def __getitem__(self, key: str) -> object:
+        return self._items[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+class _Row(Sequence[object]):
+    """A `Sequence` that is not a list."""
+
+    def __init__(self, items: list[object]) -> None:
+        self._items = items
+
+    @overload
+    def __getitem__(self, index: int) -> object: ...
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[object]: ...
+    def __getitem__(self, index: int | slice) -> object:
+        return self._items[index]
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+def _wrappers() -> list[Callable[[object], object]]:
+    """Every way grelmicro builds the view of a value that holds another."""
+    return [
+        _Holder,
+        lambda inner: _PydanticHolder(inner=inner),
+        lambda inner: _ModelHolder(inner=inner),
+        lambda inner: {"k": inner},
+        lambda inner: [inner],
+        lambda inner: (inner,),
+        lambda inner: Enum("_Held", {"VALUE": inner}).VALUE,
+        lambda inner: {_Hashed(inner)},
+        lambda inner: frozenset({_Hashed(inner)}),
+        lambda inner: _ReadOnly({"k": inner}),
+        lambda inner: _Row([inner]),
+        lambda inner: deque([inner]),
+        lambda inner: {"k": inner}.values(),
+        lambda inner: {"k": inner}.items(),
+        lambda inner: SimpleNamespace(k=inner),
+    ]
+
+
+def _all_wrappers() -> list[Callable[[object], object]]:
+    """Every way a value can hold another, code of its own included."""
+    return [
+        *_wrappers(),
+        lambda inner: _ComputedHolder(held=inner),
+        lambda inner: _SerializedHolder(held=inner),
+        lambda inner: _AnnotatedHolder(inner=inner),
+        lambda inner: _ComputedDataclass(held=inner),
+        lambda inner: _SerializedDataclass(held=inner),
+        lambda inner: _ModelSerializedHolder(held=inner),
+        lambda inner: _WrappedHolder(inner=inner),
+    ]
+
+
+_NESTINGS = [
+    pytest.param(outer, inner, id=f"{i}-{j}")
+    for i, outer in enumerate(_wrappers())
+    for j, inner in enumerate(_wrappers())
+]
+
+_ALL_NESTINGS = [
+    pytest.param(outer, inner, id=f"{i}-{j}")
+    for i, outer in enumerate(_all_wrappers())
+    for j, inner in enumerate(_all_wrappers())
+]
+
+
+class TestNeverWritesAPrivateFieldAtAnyDepth:
+    """No `_` field of any dataclass is written, however deep it sits."""
+
+    @pytest.mark.parametrize(("outer", "inner"), _NESTINGS)
+    def test_the_0_47_view_leaves_every_token_out(
+        self,
+        outer: Callable[[object], object],
+        inner: Callable[[object], object],
+    ) -> None:
+        """The view 0.47.0 writes holds no token, or refuses, through any two wrappers."""
+        value = outer(inner(_Secret(1)))
+        try:
+            written = to_json(public_view(value))
+        except TypeError, ValueError:
+            return
+
+        assert b"_token" not in written
+        assert b"hunter2" not in written
+
+    @pytest.mark.parametrize(("outer", "inner"), _ALL_NESTINGS)
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_the_0_46_writer_leaves_every_token_out(
+        self,
+        dumps: Callable[[Any], bytes | str],
+        outer: Callable[[object], object],
+        inner: Callable[[object], object],
+    ) -> None:
+        """What 0.46 writes holds no token, or the value is refused as before."""
+        value = outer(inner(_Secret(1)))
+        try:
+            written = _quiet(lambda: dumps(value))
+        except TypeError:
+            return
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "_token" not in text
+        assert "hunter2" not in text
+
+    @pytest.mark.parametrize(
+        "holder",
+        [
+            lambda: _ComputedHolder(held={"id": 1}),
+            lambda: _SerializedHolder(held=[{"id": 1}]),
+            lambda: _ModelSerializedHolder(held={"id": 1}),
+        ],
+    )
+    def test_the_0_47_view_writes_what_code_returns_without_a_private_key(
+        self, holder: Callable[[], BaseModel]
+    ) -> None:
+        """What a computed field or a serializer returns is written when it holds no `_` key."""
+        assert b'"id":1' in to_json(public_view(holder()))
+
+    @pytest.mark.parametrize(
+        "holder",
+        [
+            lambda: _ComputedHolder(held=_Secret(1)),
+            lambda: _SerializedHolder(held=[_Secret(1)]),
+            lambda: _ModelSerializedHolder(held=_Secret(1)),
+            lambda: _WrappedHolder(inner=_Secret(1)),
+            lambda: _MadeUpKey(x=1),
+        ],
+    )
+    def test_the_0_47_view_writes_what_pydantic_writes_for_code_of_its_own(
+        self, holder: Callable[[], BaseModel]
+    ) -> None:
+        """What a computed field or a serializer returns is written as pydantic writes it."""
+        model = holder()
+
+        assert public_view(model) == json.loads(model.model_dump_json())
+
+    def test_the_0_47_view_keeps_an_alias_with_a_leading_underscore(
+        self,
+    ) -> None:
+        """A field aliased `_id` on a model with a computed field is written."""
+        assert public_view(_AliasedComputed(id=1)) == {"_id": 1, "twice": 2}
+
+    def test_the_0_47_view_leaves_a_deep_token_out(self) -> None:
+        """A plain dataclass deep outside any pydantic object loses its `_` field."""
+        value = {"k": _deep(_Holder(_Secret(1)), 50)}
+
+        assert b"hunter2" not in to_json(public_view(value))
+
+    def test_a_typed_pydantic_field_leaves_the_token_out(self) -> None:
+        """A field typed as the dataclass leaves its token out too."""
+        assert public_view(_TypedHolder(inner=_Secret(1))) == {
+            "inner": {"id": 1}
+        }
+
+
+class TestRefusesWhat0457RefusedInsideADataclass:
+    """A dataclass holding what 0.45.7 refused still raises.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize(
+        "value", [_Model(fullName="x"), Decimal("1.5"), {1}], ids=repr
+    )
+    def test_a_refused_value_in_a_dataclass_raises(self, value: object) -> None:
+        """A model, a Decimal or a set inside a dataclass raises `TypeError`."""
+        with pytest.raises(TypeError):
+            json_dumps_bytes(_Holder(value))  # ty: ignore[invalid-argument-type]
+
+    def test_a_pydantic_dataclass_in_a_dataclass_is_written_as_before(
+        self,
+    ) -> None:
+        """0.45.7 wrote it as its fields, and so does 0.46."""
+        written = _quiet(lambda: json_dumps_str(_Holder(_Computed(1))))  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"inner":{"x":1}}'
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            UUID(int=1),
+            date(2026, 1, 2),
+            datetime(2026, 1, 2),  # noqa: DTZ001
+            time(9),
+            _Colour.RED,
+        ],
+        ids=repr,
+    )
+    @pytest.mark.parametrize(
+        "dumps", [json_dumps_bytes, json_dumps_plain_bytes, json_dumps_str]
+    )
+    def test_a_key_0_45_7_refused_still_raises(
+        self, dumps: Callable[[Any], bytes | str], key: object
+    ) -> None:
+        """A UUID, date, time or plain `Enum` key raises `TypeError`, as before."""
+        with pytest.raises(TypeError):
+            dumps({key: 1, "id": UUID(int=2)})
+
+    @pytest.mark.parametrize("key", [_Flag.ON, _Word.YES], ids=repr)
+    def test_a_str_or_int_enum_key_is_written(self, key: Enum) -> None:
+        """A str or int `Enum` key is written as its value, as before."""
+        value: dict[Any, Any] = {key: UUID(int=2)}
+
+        assert json_dumps_str(value) == (
+            f'{{"{key.value}":"00000000-0000-0000-0000-000000000002"}}'
+        )
+
+
+class TestKeepsAPrivateKeyThePydanticSerializerDidNotTouch:
+    """A `_` key a model holds as data stays."""
+
+    def test_a_data_key_under_a_serializer_of_its_own_stays(self) -> None:
+        """A model with a serializer of its own keeps an `_id` data key."""
+        assert public_view(_SerializedHolder(shown=1, held={"_id": 7})) == {
+            "shown": {"_id": 7}
+        }
+
+    def test_a_dict_field_keeps_its_underscore_key(self) -> None:
+        """A dict field with an `_id` key is written whole."""
+        assert public_view(_ModelHolder(inner={"_id": 1})) == {
+            "inner": {"_id": 1}
+        }
+
+
+_CALLS: list[int] = []
+"""Each call of `_Counted.doubled`."""
+
+
+@pydantic_dataclass
+class _Counted:
+    x: int
+
+    @computed_field
+    @property
+    def doubled(self) -> int:
+        """Twice `x`, counting each call."""
+        _CALLS.append(self.x)
+        return self.x * 2
+
+
+@pydantic_dataclass
+class _Raising:
+    x: int
+
+    @computed_field
+    @property
+    def broken(self) -> int:
+        """Raise, as a computed field may."""
+        msg = "broken"
+        raise RuntimeError(msg)
+
+
+class TestRunsNoUserCodeIn046:
+    """0.46 never runs a computed field or a serializer of its own.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_computed_field_is_not_called(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """Writing a pydantic dataclass calls none of its computed fields."""
+        _CALLS.clear()
+
+        with pytest.warns(Grelmicro047Warning):
+            written = dumps({"v": _Counted(2)})
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == '{"v":{"x":2}}'
+        assert _CALLS == []
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_computed_field_that_raises_is_written_as_before(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """0.45.7 never read it, so the value is written and warns."""
+        with pytest.warns(Grelmicro047Warning):
+            written = dumps({"v": _Raising(3)})
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == '{"v":{"x":3}}'
+
+    def test_a_0_47_form_that_raises_is_written_as_before(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An error while building the 0.47.0 form writes the 0.45.7 bytes."""
+
+        def broken(_value: object) -> object:
+            msg = "broken"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(_json, "public_view", broken)
+
+        with pytest.warns(Grelmicro047Warning):
+            written = json_dumps_str({"v": _Named(fullName="x")})  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"v":{"full_name":"x"}}'
+
+
+@dataclass
+class _Lazy:
+    x: int
+    _cache: int = field(init=False)
+
+
+class _Text(str):
+    __slots__ = ()
+
+
+class _Pair(NamedTuple):
+    left: object
+    right: object
+
+
+def _deep(value: object, depth: int = 600) -> object:
+    """Return `value` inside `depth` lists, deeper than the fast walk looks."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+class TestAnUnsetPrivateFieldOnTheSlowPath:
+    """A dataclass with an unset `_` field is written as 0.45.7 wrote it.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"s": "\ud800", "v": _Lazy(1)},
+            {_Text("k"): _Lazy(1)},
+            {"v": _Text("t"), "w": _Lazy(1)},
+            OrderedDict(v=_Lazy(1)),
+            _Pair(_Lazy(1), 2),
+            _deep(_Lazy(1)),
+        ],
+        ids=[
+            "surrogate",
+            "str-key",
+            "str-value",
+            "dict-subclass",
+            "namedtuple",
+            "deep",
+        ],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_writes_it(
+        self, dumps: Callable[[Any], bytes | str], value: object
+    ) -> None:
+        """It is written, and reads back as 0.45.7 wrote it."""
+        expected = json.loads(_released_dumps(value, json_default))
+
+        written = _quiet(lambda: dumps(value))
+
+        assert json.loads(written) == expected
+
+
+class TestAnEnumIsItsValue:
+    """An `Enum` is looked at as its value."""
+
+    def test_the_0_47_view_leaves_the_token_out(self) -> None:
+        """A dataclass held in an `Enum` loses its `_` field."""
+        held = Enum("_Held", {"SECRET": _Secret(1)})
+
+        assert public_view({"v": held.SECRET}) == {"v": {"id": 1}}
+
+    def test_a_computed_field_in_an_enum_is_not_called(self) -> None:
+        """0.46 never calls a computed field, even inside an `Enum`."""
+        _CALLS.clear()
+        held = Enum("_Held", {"COUNTED": _Counted(2)})
+
+        with pytest.warns(Grelmicro047Warning):
+            written = json_dumps_str({"v": held.COUNTED})  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"v":{"x":2}}'
+        assert _CALLS == []
+
+
+class TestWritesADeepValueAs0457:
+    """A value nested far deeper than the checks look is written as 0.45.7 wrote it.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize("depth", [1_500, 10_000])
+    @pytest.mark.parametrize("writer", ["bytes", "plain", "str"])
+    def test_the_bytes_match(self, writer: str, depth: int) -> None:
+        """The bytes equal what 0.45.7 wrote, and nothing warns."""
+        dumps, default = _WRITERS[writer]
+        value = _deep({"name": "Zoë", "at": UUID(int=1)}, depth)
+
+        written = dumps(value)
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == _released_dumps(value, default)
+
+
+class TestWalksEveryContainerByProtocol:
+    """The private-field rule looks inside any mapping, set or sequence."""
+
+    @pytest.mark.parametrize(
+        ("value", "view"),
+        [
+            ({"a": frozenset({_FrozenSecret(1)})}, {"a": [{"id": 1}]}),
+            ({_FrozenSecret(1)}, [{"id": 1}]),
+            (_ReadOnly({"a": _Secret(1)}), {"a": {"id": 1}}),
+            (_Row([_Secret(1)]), [{"id": 1}]),
+            (deque([_Secret(1)]), [{"id": 1}]),
+            ({"a": _Secret(1)}.values(), [{"id": 1}]),
+            ({"a": _Secret(1)}.items(), [["a", {"id": 1}]]),
+            (SimpleNamespace(a=_Secret(1)), {"a": {"id": 1}}),
+        ],
+        ids=[
+            "frozenset",
+            "set",
+            "mapping",
+            "sequence",
+            "deque",
+            "values",
+            "items",
+            "namespace",
+        ],
+    )
+    def test_the_view_holds_public_fields_only(
+        self, value: object, view: object
+    ) -> None:
+        """Each container becomes a dict or a list of public fields."""
+        assert public_view(value) == view
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            _ModelHolder(inner={_Hashed(_Secret(1))}),
+            _ModelHolder(inner=frozenset({_FrozenSecret(1)})),
+            _ModelHolder(inner=deque([_Secret(1)])),
+            {_FrozenSecret(1): 1},
+            {(1, _FrozenSecret(1)): 1},
+            (item for item in [_Secret(1)]),
+            [iter([_Secret(1)])],
+        ],
+        ids=[
+            "model-set",
+            "model-frozenset",
+            "model-deque",
+            "key",
+            "tuple-key",
+            "generator",
+            "iterator",
+        ],
+    )
+    def test_what_nobody_can_vouch_for_is_refused(self, value: object) -> None:
+        """A set in a model, a dataclass key or an iterator raises `TypeError`."""
+        with pytest.raises(TypeError, match="Cannot tell"):
+            public_view(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            _ModelHolder(inner={_Hashed(_Secret(1))}),
+            {_FrozenSecret(1): 1},
+            {"a": frozenset({_FrozenSecret(1)})},
+        ],
+        ids=["model-set", "key", "frozenset"],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_0_46_still_refuses_them(
+        self, dumps: Callable[[Any], bytes | str], value: object
+    ) -> None:
+        """0.45.7 refused each of them with `TypeError`, and so does 0.46."""
+        with pytest.raises(TypeError):
+            dumps(value)
+
+
+@pydantic_dataclass
+class _PlainPydantic:
+    x: int
+
+
+class TestWarnsOnlyForWhatChanges:
+    """A value warns for a kind only when that kind's own JSON changes.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    def test_a_pydantic_dataclass_that_reads_the_same_warns_nothing(
+        self,
+    ) -> None:
+        """Beside a UTC datetime, only the datetime warns."""
+        value = {"p": _PlainPydantic(1), "at": datetime(2026, 1, 2, tzinfo=UTC)}
+
+        warned = _warned(lambda: json_dumps_str(value))  # ty: ignore[invalid-argument-type]
+
+        assert warned == [json_write("utc").message]
+
+    def test_a_lone_surrogate_value_warns_nothing(self) -> None:
+        """The standard library keeps writing it in 0.47.0, so nothing changes."""
+        value = {"s": "\ud800", "at": datetime(2026, 1, 2, tzinfo=UTC)}
+
+        assert _warned(lambda: json_dumps_str(value)) == []
+
+    def test_a_pydantic_dataclass_that_changes_still_warns(self) -> None:
+        """An alias it writes in 0.47.0 still warns."""
+        warned = _warned(lambda: json_dumps_str({"p": _Aliased(fullName="x")}))  # ty: ignore[invalid-argument-type]
+
+        assert warned == [json_write("pydantic-dataclass").message]
+
+    def test_the_pydantic_dataclass_warning_says_how_it_is_written(
+        self,
+    ) -> None:
+        """The warning says 0.47.0 writes it as its own serializer writes it."""
+        message = json_write("pydantic-dataclass").message
+
+        assert "is written as JSON as its own serializer writes it" in message
+
+
+class TestKeepsDataAPydanticExcludeWouldMisread:
+    """A dict key `__all__` in a pydantic object never costs a sibling its data."""
+
+    def test_the_0_47_view_refuses_it(self) -> None:
+        """An `exclude=` would read the key as every entry, so it is refused."""
+        value = _ModelHolder(
+            inner={"__all__": _Secret(1), "sib": {"_token": "data"}}
+        )
+
+        with pytest.raises(TypeError, match="Cannot tell"):
+            public_view(value)
+
+    def test_0_46_writes_it_as_0_45_7_did(self) -> None:
+        """With nothing to leave out, every data key is kept, with no warning."""
+        value = _PydanticHolder(inner={"__all__": 1, "sib": {"_token": "data"}})
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = json_dumps_str(value)  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"inner":{"__all__":1,"sib":{"_token":"data"}}}'
+
+    def test_a_plain_dict_with_the_key_warns_nothing(self) -> None:
+        """Outside a pydantic object the key is plain data."""
+        assert json_dumps_str({"__all__": 1, "sib": {"_token": "x"}}) == (
+            '{"__all__":1,"sib":{"_token":"x"}}'
+        )
+
+
+class TestComparesTypeByType:
+    """A bool, an int and a float never pass for one another.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    def test_a_bool_in_an_int_field_warns(self) -> None:
+        """0.47.0 writes `1` where 0.45.7 wrote `true`, so it warns."""
+        with pytest.warns(Grelmicro047Warning):
+            written = json_dumps_str({"m": _mixed(value=True)})  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"m":{"x":true}}'
+
+    def test_a_float_in_an_int_field_warns_nothing(self) -> None:
+        """Both write `1.5`, and the pydantic serializer stays quiet."""
+        assert json_dumps_str({"m": _mixed(1.5)}) == '{"m":{"x":1.5}}'  # ty: ignore[invalid-argument-type]
+
+
+@pydantic_dataclass
+class _PydanticOwnTypes:
+    items: Sequence[int]
+    tags: list[str]
+    where: Path
+    amount: Decimal
+    ref: UUID
+    day: date
+    at: datetime
+    colour: _Colour
+    small: Annotated[int, Field(gt=0, le=10)]
+    name: Annotated[str, Field(min_length=1, max_length=8)]
+
+
+@pydantic_dataclass
+class _Writable:
+    items: Sequence[int]
+    ref: UUID
+    day: date
+    at: datetime
+    colour: _Colour
+    small: Annotated[int, Field(gt=0, le=10)]
+    name: Annotated[str, Field(min_length=1, max_length=8)]
+
+
+class _WithFieldSerializer(BaseModel):
+    x: int
+
+    @field_serializer("x")
+    def show(self, value: int) -> int:
+        """Write `x` as it is."""
+        return value
+
+
+class _WithModelSerializer(BaseModel):
+    x: int
+
+    @model_serializer
+    def show(self) -> dict[str, int]:
+        """Write the model as a dict."""
+        return {"x": self.x}
+
+
+class _WithNestedWrap(BaseModel):
+    items: list[
+        Annotated[int, WrapSerializer(lambda value, handler: handler(value))]
+    ]
+
+
+class _DeclaresAnother(BaseModel):
+    inner: _WithFieldSerializer
+
+
+class TestUserCodeIsWhatTheAuthorDeclared:
+    """Only code a class's author declared counts as running user code."""
+
+    @pytest.mark.parametrize("kind", [_PydanticOwnTypes, _Writable, _Named])
+    def test_pydantic_own_types_do_not_count(self, kind: type) -> None:
+        """A `Sequence`, a `Path`, a `Decimal`, a constrained type and the like do not count."""
+        assert not runs_user_code(kind)
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            _Computed,
+            _WithFieldSerializer,
+            _WithModelSerializer,
+            _AnnotatedHolder,
+            _WithNestedWrap,
+            _DeclaresAnother,
+        ],
+    )
+    def test_declared_code_counts(self, kind: type) -> None:
+        """A computed field, a serializer and a model declaring one all count."""
+        assert runs_user_code(kind)
+
+    def test_a_pydantic_dataclass_of_own_types_warns_nothing(self) -> None:
+        """Its JSON does not change, so writing it warns nothing."""
+        value = _Writable(
+            items=[1, 2],
+            ref=UUID(int=1),
+            day=date(2026, 1, 2),
+            at=datetime(2026, 1, 2, 3, 4),  # noqa: DTZ001
+            colour=_Colour.RED,
+            small=3,
+            name="ab",
+        )
+
+        assert json_dumps_str({"v": value}) == (  # ty: ignore[invalid-argument-type]
+            '{"v":{"items":[1,2],'
+            '"ref":"00000000-0000-0000-0000-000000000001",'
+            '"day":"2026-01-02","at":"2026-01-02T03:04:00",'
+            '"colour":"red","small":3,"name":"ab"}}'
+        )
+
+
+def _holds_itself_twice_list() -> list[object]:
+    value: list[object] = []
+    value.extend([value, value])
+    return value
+
+
+def _holds_itself_twice_dict() -> dict[str, object]:
+    value: dict[str, object] = {}
+    value.update(a=value, b=value)
+    return value
+
+
+_EVERY_WRITER: dict[str, Callable[[Any], object]] = {
+    "bytes": json_dumps_bytes,
+    "str": json_dumps_str,
+    "cache": JsonSerializer().dumps,
+}
+
+
+class TestRefusesAValueThatHoldsItselfAtOnce:
+    """A value held twice inside itself raises TypeError, as in 0.45.7.
+
+    The type scan looks inside each container once, so it ends at once
+    instead of doubling its work on every level.
+    """
+
+    @pytest.mark.parametrize(
+        "make", [_holds_itself_twice_list, _holds_itself_twice_dict]
+    )
+    @pytest.mark.parametrize("writer", list(_EVERY_WRITER))
+    def test_raises_type_error_fast(
+        self, make: Callable[[], object], writer: str
+    ) -> None:
+        """Every writer raises within a second."""
+        value = make()
+        start = time_module.perf_counter()
+        with pytest.raises(TypeError, match="Circular reference"):
+            _EVERY_WRITER[writer](value)
+        assert time_module.perf_counter() - start < 1
+
+    def test_writes_a_shared_value_fast(self) -> None:
+        """One value held many times is written within a second."""
+        shared = {"k": [1, 2, {"z": "v"}]}
+        many = [shared] * 10_000
+        value: Any = [many, {"a": many, "b": [[shared]]}]
+        start = time_module.perf_counter()
+        written = json_dumps_bytes(value)
+        assert time_module.perf_counter() - start < 1
+        assert json.loads(written) == json.loads(json.dumps(value))
+
+    def test_scans_a_shared_value_once(self) -> None:
+        """A value held on every level is looked inside once."""
+        shared: list[object] = [1]
+        value: object = shared
+        for _ in range(64):
+            value = [value, value]
+        assert types_in(value) == {list, int}
+
+
+@dataclass(init=False)
+class _Label(str):
+    __slots__ = ()
+
+
+@dataclass(init=False)
+class _Count(int):
+    unit: str = "item"
+
+
+@dataclass(init=False)
+class _Share(float):
+    unit: str = "share"
+
+
+@dataclass(init=False)
+class _Moment(datetime):
+    zone: str = "local"
+
+
+@dataclass(init=False)
+class _Day(date):
+    zone: str = "local"
+
+
+@dataclass(init=False)
+class _Clock(time):
+    zone: str = "local"
+
+
+@dataclass(init=False)
+class _Id(UUID):
+    kind: str = "id"
+
+
+@dataclass(init=False)
+class _Amount(Decimal):
+    unit: str = "chf"
+
+
+@dataclass(init=False)
+class _Bag(dict[str, int]):
+    kind: str = "bag"
+
+
+@dataclass(init=False)
+class _Items(list[int]):
+    kind: str = "items"
+
+
+@dataclass(init=False)
+class _Blob(bytes):
+    id: int = 1
+    _token: str = "hunter2"
+
+
+_SCALAR_DATACLASSES = [
+    pytest.param(lambda: _Blob(b"raw"), id="bytes"),
+    pytest.param(lambda: _Label("hello"), id="str"),
+    pytest.param(lambda: _Count(5), id="int"),
+    pytest.param(lambda: _Share(1.5), id="float"),
+    pytest.param(lambda: _Moment(2026, 1, 2, 3), id="datetime"),
+    pytest.param(lambda: _Day(2026, 1, 2), id="date"),
+    pytest.param(lambda: _Clock(9), id="time"),
+    pytest.param(lambda: _Id(int=1), id="uuid"),
+    pytest.param(lambda: _Amount("1.5"), id="decimal"),
+    pytest.param(lambda: _Bag(a=1), id="dict"),
+    pytest.param(lambda: _Items([1, 2]), id="list"),
+]
+"""A dataclass of each type 0.45.7 checked before or after the dataclass rule."""
+
+_AROUND: list[Callable[[object], object]] = [
+    lambda value: value,
+    lambda value: [value],
+    lambda value: {"k": value},
+    lambda value: [{"k": (value,)}, value],
+]
+"""Where such a dataclass sits in the value written."""
+
+
+class TestWritesADataclassScalarAsItsValue:
+    """A dataclass that subclasses a JSON scalar is written as that scalar, as in 0.45.7."""
+
+    @pytest.mark.parametrize("writer", list(_EVERY_WRITER))
+    def test_a_str_dataclass_is_its_text(self, writer: str) -> None:
+        """It is written as its text, not as an empty object."""
+        written = _quiet(lambda: _EVERY_WRITER[writer]({"v": _Label("hello")}))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == '{"v":"hello"}'
+
+    @pytest.mark.parametrize("make", _SCALAR_DATACLASSES)
+    @pytest.mark.parametrize("around", _AROUND)
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_0_46_writes_the_bytes_0_45_7_wrote(
+        self,
+        writer: str,
+        around: Callable[[object], object],
+        make: Callable[[], object],
+    ) -> None:
+        """A scalar or container base is checked before the dataclass rule, in 0.45.7 order."""
+        dumps, default = _WRITERS[writer]
+        value = around(make())
+        try:
+            expected: str | type[Exception] = _released_dumps(value, default)
+        except TypeError:
+            expected = TypeError
+
+        try:
+            written = _quiet(lambda: dumps(value))
+        except TypeError:
+            assert expected is TypeError
+            return
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+    @pytest.mark.parametrize(
+        ("make", "expected"),
+        [
+            (lambda: _Moment(2026, 1, 2, 3), '"2026-01-02T03:00:00"'),
+            (lambda: _Day(2026, 1, 2), '"2026-01-02"'),
+            (lambda: _Clock(9), '"09:00:00"'),
+            (lambda: _Count(5), "5"),
+            (lambda: _Share(1.5), "1.5"),
+            (lambda: _Label("hello"), '"hello"'),
+            (lambda: _Bag(a=1), '{"a":1}'),
+            (lambda: _Items([1, 2]), "[1,2]"),
+        ],
+    )
+    def test_the_0_47_view_keeps_the_scalar(
+        self, make: Callable[[], object], expected: str
+    ) -> None:
+        """The 0.47.0 view checks the same bases first."""
+        assert to_json(public_view(make())).decode() == expected
+
+    def test_the_0_47_view_leaves_the_token_of_a_bytes_dataclass_out(
+        self,
+    ) -> None:
+        """A dataclass that is also bytes is written as its fields, as in 0.45.7."""
+        assert public_view(_Blob(b"raw")) == {"id": 1}
+
+    def test_warns_nothing_for_a_date_dataclass(self) -> None:
+        """A date that is a dataclass reads back the same, so nothing warns."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert json_dumps_str([_Day(2026, 1, 2)]) == '["2026-01-02"]'  # ty: ignore[invalid-argument-type]
+
+
+class TestStaysLinearInDistinctValues:
+    """The fast path looks inside each value once, as 0.45.7 refused at once."""
+
+    def test_a_cycle_beside_a_shared_tree_and_a_dataclass_raises_fast(
+        self,
+    ) -> None:
+        """A list holding itself, a tree shared 2^40 times and a dataclass raise TypeError."""
+        cycle: list[object] = []
+        cycle.append(cycle)
+        tree: object = [1]
+        for _ in range(40):
+            tree = [tree, tree]
+        value = [cycle, tree, _Secret(1)]
+        start = time_module.perf_counter()
+        with pytest.raises(TypeError, match="Circular reference"):
+            json_dumps_bytes(value)  # ty: ignore[invalid-argument-type]
+        assert time_module.perf_counter() - start < 1
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize(
+        "leaf",
+        [
+            pytest.param(lambda: _Secret(1), id="dataclass"),
+            pytest.param(lambda: 1, id="int"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "place",
+        [
+            pytest.param(lambda tree, bad: [bad, tree], id="before"),
+            pytest.param(lambda tree, bad: [tree, bad], id="after"),
+            pytest.param(
+                lambda tree, bad: {"t": tree, "b": [bad]}, id="dict-after"
+            ),
+            pytest.param(
+                lambda tree, bad: [tree, [tree, bad], tree], id="between"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            pytest.param(object, id="object"),
+            pytest.param(lambda: {1}, id="set"),
+        ],
+    )
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_a_value_0_45_7_refused_beside_a_shared_tree_raises_fast(
+        self,
+        writer: str,
+        bad: Callable[[], object],
+        place: Callable[[object, object], object],
+        leaf: Callable[[], object],
+    ) -> None:
+        """A tree shared 2^40 times next to a value 0.45.7 refused raises TypeError at once."""
+        dumps, _default = _WRITERS[writer]
+        tree: object = leaf()
+        for _ in range(40):
+            tree = [tree, tree]
+        value = place(tree, bad())
+        start = time_module.perf_counter()
+        with pytest.raises(TypeError):
+            dumps(value)
+        assert time_module.perf_counter() - start < 1
+
+    def test_a_shared_dataclass_is_written_fast(self) -> None:
+        """A dataclass held on every level of a shared tree is written fast."""
+        tree: object = _Secret(1)
+        for _ in range(12):
+            tree = [tree, tree]
+        start = time_module.perf_counter()
+        written = json_dumps_bytes(tree)
+        assert time_module.perf_counter() - start < 1
+        assert b"hunter2" not in written
+
+
+class TestKeepsTheErrorBesideANonFiniteKey:
+    """A NaN key next to a `"nan"` key raises what 0.45.7 raised."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param({"nan": object(), math.nan: 1}, id="text-first"),
+            pytest.param({math.nan: 1, "nan": object()}, id="nan-first"),
+            pytest.param({"inf": object(), math.inf: 1}, id="inf"),
+        ],
+    )
+    def test_raises_the_0_45_7_error(
+        self, writer: str, value: dict[object, object]
+    ) -> None:
+        """The same exception type, whichever key comes first."""
+        dumps, default = _WRITERS[writer]
+        with pytest.raises(Exception) as released:  # noqa: PT011
+            _released_dumps(value, default)
+        with pytest.raises(released.type):
+            dumps(value)
+
+
+def _serialize_counted(value: int) -> int:
+    _CALLS.append(value)
+    return value
+
+
+type _CountedAmount = Annotated[int, PlainSerializer(_serialize_counted)]
+
+
+@pydantic_dataclass
+class _AliasedSerializer:
+    amount: _CountedAmount
+
+
+class TestSeesASerializerBehindATypeAlias:
+    """A serializer declared through a `type` alias counts as user code."""
+
+    def test_it_counts(self) -> None:
+        """`runs_user_code` looks through the alias."""
+        assert runs_user_code(_AliasedSerializer)
+
+    def test_it_is_not_called(self) -> None:
+        """Writing it calls none of its serializers and warns."""
+        _CALLS.clear()
+
+        with pytest.warns(Grelmicro047Warning):
+            written = json_dumps_str({"v": _AliasedSerializer(2)})  # ty: ignore[invalid-argument-type]
+
+        assert written == '{"v":{"amount":2}}'
+        assert _CALLS == []
+
+
+class TestKeepsNoClassItWrote:
+    """Writing a value of a class made on the fly keeps no hold on that class."""
+
+    def test_a_namedtuple_class_is_released(self) -> None:
+        """The class is freed once nothing else holds it."""
+        kind = namedtuple("_Made", ["x"])  # noqa: PYI024
+        json_dumps_bytes(kind(1))
+        ref = weakref.ref(kind)
+        del kind
+        gc.collect()
+
+        assert ref() is None
+
+
+def _counted_text(value: int) -> str:
+    _CALLS.append(value)
+    return str(value)
+
+
+def _excluded_when(value: int) -> bool:
+    _CALLS.append(value)
+    return False
+
+
+@pydantic_dataclass
+class _ExcludedIf:
+    x: int = Field(default=0, exclude_if=_excluded_when)
+
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+
+    @pydantic_dataclass(config=ConfigDict(json_encoders={int: _counted_text}))
+    class _Encoded:
+        x: int
+
+
+class _CustomSchema(str):
+    """A type that declares its own pydantic serializer."""
+
+    __slots__ = ()
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, _source: object, _handler: object
+    ) -> CoreSchema:
+        return core_schema.no_info_plain_validator_function(
+            cls,
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                _counted_upper
+            ),
+        )
+
+
+def _counted_upper(value: str) -> str:
+    _CALLS.append(len(value))
+    return value.upper()
+
+
+@pydantic_dataclass
+class _WithCustomSchema:
+    x: _CustomSchema
+
+
+class TestCountsEveryCallableSerializationRuns:
+    """A callable pydantic runs while writing counts as user code.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize(
+        "kind", [_ExcludedIf, _Encoded, _WithCustomSchema], ids=repr
+    )
+    def test_runs_user_code(self, kind: type) -> None:
+        """`exclude_if`, `json_encoders` and a type's own serializer count."""
+        assert runs_user_code(kind)
+
+    @pytest.mark.parametrize(
+        ("make", "expected"),
+        [
+            (lambda: _ExcludedIf(x=2), '{"v":{"x":2}}'),
+            (
+                lambda: _WithCustomSchema(x=_CustomSchema("ab")),
+                '{"v":{"x":"ab"}}',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_0_46_never_calls_it(
+        self,
+        dumps: Callable[[Any], bytes | str],
+        make: Callable[[], object],
+        expected: str,
+    ) -> None:
+        """The value is written as 0.45.7 wrote it, and nothing is called."""
+        value = make()
+        _CALLS.clear()
+
+        with pytest.warns(Grelmicro047Warning):
+            written = dumps({"v": value})
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+        assert _CALLS == []
+
+
+class _Raises:
+    """A descriptor that raises when read from an instance."""
+
+    def __get__(self, obj: object, _owner: type) -> object:
+        if obj is None:
+            return "unset"
+        msg = "never read"
+        raise RuntimeError(msg)
+
+    def __set__(self, _obj: object, _value: object) -> None:
+        return
+
+
+@dataclass
+class _Guarded:
+    x: int
+    _token: Any = _Raises()
+
+
+class _PydanticTypesOnly(BaseModel):
+    path: Path
+    numbers: Sequence[int]
+    queue: deque[int]
+    amount: Decimal
+    address: IPv4Address
+    pattern: Pattern[str]
+    wait: timedelta
+    url: AnyUrl
+    secret: SecretStr
+    size: ByteSize
+    blob: Base64Bytes
+    rate: Fraction
+    tags: frozenset[str]
+    raw: Json[Any]
+
+
+class TestCountsNoSerializerPydanticBuilds:
+    """pydantic's own types run no code of the author.
+
+    Transitional: removed in 0.48.0.
+    """
+
+    def test_runs_no_user_code(self) -> None:
+        """A model of pydantic and standard library types runs none."""
+        assert not runs_user_code(_PydanticTypesOnly)
+
+
+class TestNeverReadsAPrivateField:
+    """A field with a leading `_` is never read, as `public_fields` never read it."""
+
+    @pytest.mark.parametrize(
+        "around",
+        [
+            lambda value: value,
+            lambda value: [value],
+            lambda value: _PydanticHolder(inner=value),
+            lambda value: {"k": _PydanticHolder(inner=[value])},
+        ],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_writes_what_0_45_7_wrote(
+        self,
+        dumps: Callable[[Any], bytes | str],
+        around: Callable[[object], object],
+    ) -> None:
+        """The other fields are written, and the private one is never read."""
+        value = around(_Guarded(1))
+        expected = _released_dumps(value, json_default)
+
+        written = _quiet(lambda: dumps(value))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+
+class _Unhashable(type):
+    """A metaclass whose classes cannot be hashed."""
+
+    def __eq__(cls, other: object) -> bool:
+        return cls is other
+
+    __hash__ = None
+
+
+class _OddText(str, metaclass=_Unhashable):
+    __slots__ = ()
+
+
+class TestWritesAValueOfAnUnhashableClass:
+    """A value whose class cannot be hashed takes the slow path."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_writes_what_0_45_7_wrote(self, writer: str) -> None:
+        """A str subclass with an unhashable metaclass is written as its text."""
+        dumps, default = _WRITERS[writer]
+        value = {"v": [_OddText("a")]}
+
+        written = _quiet(lambda: dumps(value))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == _released_dumps(value, default)
+
+
+class TestWarnsNothingWhenThe047ViewMatches:
+    """A private field in a plain dataclass inside a pydantic `Any` field.
+
+    0.45.7 left it out, and so does the 0.47.0 view, so the bytes match.
+    Transitional: removed in 0.48.0.
+    """
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_writes_the_same_bytes_and_warns_nothing(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """The 0.45.7 bytes and the 0.47.0 bytes are the same."""
+        value = _PydanticHolder(inner=_Secret(1))
+        assert to_json(public_view(value)) == b'{"inner":{"id":1}}'
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = dumps(value)
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == _released_dumps(value, json_default)
+
+
+class TestKeepsAnAllKeyWithNothingToLeaveOut:
+    """A data key `__all__` matters only when an `exclude=` names it."""
+
+    def test_the_0_47_view_writes_it(self) -> None:
+        """Nothing is left out, so the key is plain data."""
+        value = _PydanticHolder(inner={"__all__": 1, "id": 2})
+
+        assert public_view(value) == {"inner": {"__all__": 1, "id": 2}}
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_0_46_warns_nothing(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """The 0.45.7 bytes are written, with no warning."""
+        value = _PydanticHolder(inner={"__all__": 1, "id": 2})
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = dumps(value)
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == '{"inner":{"__all__":1,"id":2}}'
+
+    def test_the_0_47_view_refuses_it_with_a_private_field_below(self) -> None:
+        """An `exclude=` that names `__all__` would reach every entry."""
+        value = _PydanticHolder(inner={"__all__": _Secret(1), "id": 2})
+
+        with pytest.raises(TypeError, match="leading `_`"):
+            public_view(value)
+
+
+class _Once:
+    """A descriptor that gives the next item each time it is read."""
+
+    def __get__(self, obj: object, _owner: type) -> object:
+        if obj is None:
+            return "unset"
+        reads = vars(obj).setdefault("reads", iter(["first", "second"]))
+        return next(reads)
+
+    def __set__(self, _obj: object, _value: object) -> None:
+        return
+
+
+@dataclass
+class _Consumed:
+    x: Any = _Once()
+
+
+class TestReadsEachFieldOnce:
+    """Each dataclass field is read once per write, as 0.45.7 read it."""
+
+    @pytest.mark.parametrize(
+        "around",
+        [
+            lambda value: value,
+            lambda value: [value],
+            lambda value: [value, datetime(2026, 1, 2, tzinfo=UTC)],
+            lambda value: _PydanticHolder(inner=value),
+            lambda value: {"k": value, "s": {1}},
+        ],
+    )
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_writes_the_first_read(
+        self, writer: str, around: Callable[[object], object]
+    ) -> None:
+        """What is written holds the first item, never the second."""
+        dumps, _default = _WRITERS[writer]
+        value = around(_Consumed())
+
+        try:
+            written = _quiet(lambda: dumps(value))
+        except TypeError:
+            return
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "second" not in text
+        assert '"first"' in text
+
+
+@pydantic_dataclass
+class _WithClassVar:
+    x: int
+    kinds: ClassVar[frozenset[object]] = frozenset({_FrozenSecret(1)})
+
+
+class TestPassesOverAClassVar:
+    """A `ClassVar` is not a field, so it is never looked at."""
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_warns_nothing(self, dumps: Callable[[Any], bytes | str]) -> None:
+        """A class value nobody writes costs no warning."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = dumps({"v": _WithClassVar(1)})
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == '{"v":{"x":1}}'
+
+
+def test_a_class_made_per_write_is_freed() -> None:
+    """An `Enum` or a model class built at run time is not kept by the writer."""
+    from enum import Enum  # noqa: PLC0415
+
+    from pydantic import create_model  # noqa: PLC0415
+
+    from grelmicro._json import runs_user_code  # noqa: PLC0415
+
+    status = Enum("Status", {"OK": 1})
+    model = create_model("Row", x=(int, 1))
+    json_dumps_bytes(cast("Any", [status.OK]))
+    runs_user_code(model)
+    status_ref = weakref.ref(status)
+    model_ref = weakref.ref(model)
+
+    del status, model
+    gc.collect()
+
+    assert status_ref() is None
+    assert model_ref() is None
+
+
+class _Itself(StrEnum):
+    """A str `Enum` whose value is the member itself."""
+
+    A = "a"
+
+    @property
+    def value(self) -> str:
+        """The member itself."""
+        return self
+
+
+class TestEndsAnEnumWhoseValueIsItself:
+    """An `Enum` whose value is itself is written as its text, as in 0.45.7."""
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize(
+        "around",
+        [
+            pytest.param(lambda value: [value], id="list"),
+            pytest.param(lambda value: {value: 1}, id="key"),
+            pytest.param(
+                lambda value: _PydanticHolder(inner=value), id="pydantic"
+            ),
+            pytest.param(
+                lambda value: [_Secret(1), value], id="beside-dataclass"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_writes_what_0_45_7_wrote(
+        self, writer: str, around: Callable[[object], object]
+    ) -> None:
+        """It ends, with the bytes 0.45.7 wrote or the error it raised."""
+        dumps, default = _WRITERS[writer]
+        value = around(_Itself.A)
+        try:
+            expected: str | None = _released_dumps(value, default)
+        except TypeError:
+            expected = None
+
+        try:
+            written = _quiet(lambda: dumps(value))
+        except TypeError:
+            assert expected is None
+            return
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+    @pytest.mark.timeout(10)
+    def test_the_0_47_view_is_its_text(self) -> None:
+        """The 0.47.0 view writes it as its text."""
+        assert to_json(public_view([_Itself.A])) == b'["a"]'
+
+
+class TestWarnsAfterTheWrite:
+    """A warning is emitted only once the write has cleared its own state."""
+
+    def test_a_context_copied_by_a_warning_handler_reads_fresh_fields(
+        self,
+    ) -> None:
+        """A write run in that context sees the field as it is then."""
+        box = _Box(1)
+        copied: list[contextvars.Context] = []
+
+        def capture(
+            message: Warning | str,
+            category: type[Warning],
+            filename: str,
+            lineno: int,
+            file: TextIO | None = None,
+            line: str | None = None,
+        ) -> None:
+            del message, category, filename, lineno, file, line
+            copied.append(contextvars.copy_context())
+
+        with (
+            warnings.catch_warnings(),
+            patch.object(warnings, "showwarning", capture),
+        ):
+            warnings.simplefilter("always")
+            json_dumps_bytes([box, datetime(2026, 1, 2, tzinfo=UTC)])  # ty: ignore[invalid-argument-type]
+
+        assert copied
+        box.value = 2
+        written = copied[0].run(json_dumps_bytes, [box])  # ty: ignore[invalid-argument-type]
+
+        assert written == b'[{"value":2}]'
+
+
+@pydantic_dataclass(config=ConfigDict(ser_json_temporal="seconds"))
+class _InSeconds:
+    at: datetime
+
+
+class TestClaimsACauseOnlyWhenItExplainsTheChange:
+    """A specific warning is given only when it accounts for the whole difference."""
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_pydantic_dataclass_writing_seconds_warns_for_itself(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """The UTC warning alone would not explain a number in place of the text."""
+        value = {"v": _InSeconds(at=datetime(2026, 1, 2, tzinfo=UTC))}
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dumps(value)
+
+        messages = [str(warning.message) for warning in caught]
+        assert any("pydantic dataclass" in message for message in messages)
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_utc_datetime_warns_only_for_utc(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """The UTC change explains the whole difference, so it is the only warning."""
+        value = {
+            "at": datetime(2026, 1, 2, tzinfo=UTC),
+            "t": time(9, tzinfo=UTC),
+        }
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dumps(value)
+
+        assert [str(warning.message) for warning in caught] == [
+            json_write("utc").message
+        ]
+
+
+_FAST_ENOUGH = 0.5
+"""Seconds a deep write takes at most, well under the time an exponential check takes."""
+
+
+@pydantic_dataclass
+class _Nest:
+    inner: Any
+
+
+def _nest_in(leaf: object, depth: int) -> object:
+    """Return `leaf` inside `depth` pydantic dataclasses."""
+    value = leaf
+    for _ in range(depth):
+        value = _Nest(inner=value)
+    return value
+
+
+def _timed_warnings(
+    dumps: Callable[[Any], bytes | str], value: object
+) -> tuple[float, list[str]]:
+    """Return how long writing `value` took and the warnings it gave."""
+    start = time_module.perf_counter()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dumps(value)
+    elapsed = time_module.perf_counter() - start
+    return elapsed, [str(warning.message) for warning in caught]
+
+
+class TestChecksNestingInLinearTime:
+    """Each value is checked once, however deep it sits."""
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_utc_datetime_inside_pydantic_dataclasses_warns_fast(
+        self, dumps: Callable[[Any], bytes | str], depth: int
+    ) -> None:
+        """The UTC warning comes, and only it, well under a second."""
+        value = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
+
+        elapsed, messages = _timed_warnings(dumps, value)
+
+        assert messages == [json_write("utc").message]
+        assert elapsed < _FAST_ENOUGH
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_pydantic_dataclass_deep_inside_others_warns_fast(
+        self, dumps: Callable[[Any], bytes | str], depth: int
+    ) -> None:
+        """One that writes a number in place of text warns for pydantic dataclasses."""
+        value = _nest_in(_InSeconds(at=datetime(2026, 1, 2, tzinfo=UTC)), depth)
+
+        elapsed, messages = _timed_warnings(dumps, value)
+
+        assert json_write("pydantic-dataclass").message in messages
+        assert elapsed < _FAST_ENOUGH
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_shared_nest_met_again_warns_fast(
+        self, dumps: Callable[[Any], bytes | str], depth: int
+    ) -> None:
+        """The same nest, alone and inside another, is checked once as a whole."""
+        shared = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
+        value = [_Nest(inner=shared), shared, shared]
+
+        elapsed, messages = _timed_warnings(dumps, value)
+
+        assert messages == [json_write("utc").message]
+        assert elapsed < _FAST_ENOUGH
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_private_field_deep_inside_pydantic_dataclasses_stays_out(
+        self, dumps: Callable[[Any], bytes | str], depth: int
+    ) -> None:
+        """A plain dataclass at the bottom keeps its `_` field out, well under a second."""
+        value = _nest_in(_Order(1), depth)
+
+        start = time_module.perf_counter()
+        written = dumps(value)
+        elapsed = time_module.perf_counter() - start
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "_lock" not in text
+        assert text.endswith('{"id":1}' + "}" * depth)
+        assert elapsed < _FAST_ENOUGH
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    def test_a_none_key_deep_inside_dicts_warns_fast_in_plain(
+        self, depth: int
+    ) -> None:
+        """The plain writer warns for a `None` key at the bottom, well under a second."""
+        value: object = {None: 1}
+        for _ in range(depth):
+            value = {"inner": value}
+
+        elapsed, messages = _timed_warnings(json_dumps_plain_bytes, value)
+
+        assert messages == [json_write("none-key").message]
+        assert elapsed < _FAST_ENOUGH
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("depth", [25, 200])
+    def test_pydantic_dataclasses_raise_fast_in_plain(self, depth: int) -> None:
+        """The plain writer refuses them at once, as 0.45.7 did."""
+        value = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
+
+        start = time_module.perf_counter()
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            json_dumps_plain_bytes(value)
+        assert time_module.perf_counter() - start < _FAST_ENOUGH
+
+
+class _OddChoice(Enum):
+    A = _OddText("a")
+
+
+class TestWritesAnEnumOfAnUnhashableClassValue:
+    """An `Enum` whose value's class cannot be hashed is written as its value."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(lambda: {"v": _OddChoice.A}, id="in-dict"),
+            pytest.param(lambda: [_OddChoice.A], id="in-list"),
+            pytest.param(lambda: _Box(_OddChoice.A), id="in-dataclass"),
+        ],
+    )
+    def test_writes_what_0_45_7_wrote(
+        self, writer: str, value: Callable[[], object]
+    ) -> None:
+        """The text of the value, as 0.45.7 wrote it, or the same refusal."""
+        dumps, default = _WRITERS[writer]
+        try:
+            expected: str | type[Exception] = _released_dumps(value(), default)
+        except TypeError:
+            expected = TypeError
+
+        if expected is TypeError:
+            with pytest.raises(TypeError):
+                _quiet(lambda: dumps(value()))
+            return
+        written = _quiet(lambda: dumps(value()))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+
+class _UnhashableEnumType(EnumType):
+    """An `Enum` metaclass whose classes cannot be hashed."""
+
+    def __eq__(cls, other: object) -> bool:
+        return cls is other
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class _OddEnum(Enum, metaclass=_UnhashableEnumType):
+    A = "a"
+
+
+class TestWritesAnEnumOfAnUnhashableClass:
+    """An `Enum` class that cannot be hashed is written as 0.45.7 wrote it."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(lambda: [_OddEnum.A], id="in-list"),
+            pytest.param(lambda: [_Box(_OddEnum.A)], id="in-dataclass"),
+        ],
+    )
+    def test_writes_what_0_45_7_wrote(
+        self, writer: str, value: Callable[[], object]
+    ) -> None:
+        """Its value, as 0.45.7 wrote it."""
+        dumps, default = _WRITERS[writer]
+        try:
+            expected: str | None = _released_dumps(value(), default)
+        except TypeError:
+            expected = None
+
+        if expected is None:
+            with pytest.raises(TypeError):
+                _quiet(lambda: dumps(value()))
+            return
+        written = _quiet(lambda: dumps(value()))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+    def test_its_plain_values_are_told_without_a_cache(self) -> None:
+        """The class is looked at each time, never kept."""
+        assert _json._plain_enum(_OddEnum)
+        assert _json._plain_enum(_OddEnum)
+
+
+_SER_JSON: Final[dict[str, tuple[str, ...]]] = {
+    "ser_json_timedelta": ("iso8601", "float"),
+    "ser_json_temporal": ("iso8601", "seconds", "milliseconds"),
+    "ser_json_bytes": ("utf8", "base64", "hex"),
+    "ser_json_inf_nan": ("null", "constants", "strings"),
+}
+"""Each pydantic `ser_json_*` setting, with every value it takes."""
+
+_SER_JSON_VALUES: Final[dict[str, tuple[type, object]]] = {
+    "inf": (float, math.inf),
+    "minus-inf": (float, -math.inf),
+    "nan": (float, math.nan),
+    "any-inf": (Any, [math.inf]),
+    "bytes": (bytes, b"ab"),
+    "timedelta": (timedelta, timedelta(seconds=1.5)),
+    "datetime": (datetime, datetime(2026, 1, 2, 3, 4, 5)),  # noqa: DTZ001
+    "date": (date, date(2026, 1, 2)),
+    "time": (time, time(3, 4, 5)),
+}
+"""A field type and a value of it for each kind a `ser_json_*` setting writes."""
+
+
+def _configured(setting: str, choice: str, kind: object) -> type:
+    """Return a pydantic dataclass with one field of `kind`, `setting` set to `choice`."""
+
+    @pydantic_dataclass(config=ConfigDict(**{setting: choice}))  # type: ignore[misc]
+    class _Configured:
+        field: kind  # type: ignore[valid-type]  # ty: ignore[invalid-type-form]
+
+    return _Configured
+
+
+class TestWarnsForEveryPydanticJsonSetting:
+    """A pydantic dataclass that reads back differently in 0.47.0 warns, whatever its settings."""
+
+    @pytest.mark.parametrize("name", list(_SER_JSON_VALUES))
+    @pytest.mark.parametrize(
+        ("setting", "choice"),
+        [
+            (setting, choice)
+            for setting, choices in _SER_JSON.items()
+            for choice in choices
+        ],
+    )
+    def test_warns_when_pydantic_writes_it_differently(
+        self, setting: str, choice: str, name: str
+    ) -> None:
+        """Warned when pydantic's own bytes read back differently from what 0.45.7 wrote."""
+        kind, sample = _SER_JSON_VALUES[name]
+        value = _configured(setting, choice, kind)(sample)
+        real = from_json(type(value).__pydantic_serializer__.to_json(value))
+        try:
+            released: object = json.loads(_released_dumps(value, json_default))
+        except TypeError:
+            released = TypeError
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if released is TypeError:
+                with pytest.raises(TypeError):
+                    json_dumps_bytes(value)
+                return
+            written = json_dumps_bytes(value)
+
+        assert json.loads(written) == released
+        assert bool(caught) is not _same_read_back(real, released)
+
+    @pytest.mark.parametrize("name", list(_SER_JSON_VALUES))
+    @pytest.mark.parametrize(
+        ("setting", "choice"),
+        [
+            (setting, choice)
+            for setting, choices in _SER_JSON.items()
+            for choice in choices
+        ],
+    )
+    def test_the_0_47_view_writes_pydantic_bytes(
+        self, setting: str, choice: str, name: str
+    ) -> None:
+        """The 0.47.0 view writes what pydantic writes, or refuses a bare constant."""
+        kind, sample = _SER_JSON_VALUES[name]
+        value = _configured(setting, choice, kind)(sample)
+        real = type(value).__pydantic_serializer__.to_json(value)
+
+        if _holds_a_bare_constant(real):
+            with pytest.raises(TypeError, match="bare"):
+                public_view(value)
+            return
+
+        assert to_json(public_view(value), inf_nan_mode="null") == real
+
+
+def _holds_a_bare_constant(written: bytes) -> bool:
+    """Return whether `written` holds a bare `Infinity`, `-Infinity` or `NaN`."""
+    found: list[str] = []
+    json.loads(written, parse_constant=found.append)
+    return bool(found)
+
+
+def _same_read_back(first: object, second: object) -> bool:
+    """Return whether two read-back values are equal, NaN equal to NaN."""
+    return json.dumps(first, sort_keys=True) == json.dumps(
+        second, sort_keys=True
+    )
+
+
+class _RaisingHash(type):
+    """A metaclass whose classes raise `RuntimeError` when hashed."""
+
+    def __eq__(cls, other: object) -> bool:
+        return cls is other
+
+    def __hash__(cls) -> int:
+        msg = "no hash"
+        raise RuntimeError(msg)
+
+
+class _HashlessText(str, metaclass=_RaisingHash):
+    __slots__ = ()
+
+
+class TestWritesAValueWhoseClassHashRaises:
+    """A value whose class raises when hashed is written as 0.45.7 wrote it."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    def test_writes_what_0_45_7_wrote(self, writer: str) -> None:
+        """A str subclass whose metaclass hash raises is written as its text."""
+        dumps, default = _WRITERS[writer]
+        value = {"v": [_HashlessText("a")]}
+
+        written = _quiet(lambda: dumps(value))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == _released_dumps(value, default)
+
+
+class _HashlessChoice(Enum):
+    A = _HashlessText("a")
+
+
+@pydantic_dataclass
+class _AnyField:
+    value: Any
+
+
+_HASHLESS_PLACES: Final[dict[str, Callable[[], object]]] = {
+    "alone": lambda: _HashlessText("a"),
+    "dict-value": lambda: {"v": _HashlessText("a")},
+    "dict-key": lambda: {_HashlessText("k"): 1},
+    "list": lambda: [_HashlessText("a")],
+    "tuple": lambda: (_HashlessText("a"),),
+    "dataclass-field": lambda: _Box(_HashlessText("a")),
+    "dataclass-in-list": lambda: [_Box(_HashlessText("a"))],
+    "dataclass-dict-key": lambda: _Box({_HashlessText("k"): 1}),
+    "dataclass-list": lambda: _Box([_HashlessText("a")]),
+    "pydantic-field": lambda: _AnyField(_HashlessText("a")),
+    "pydantic-in-dataclass": lambda: _Box(_AnyField(_HashlessText("a"))),
+    "enum-value": lambda: [_HashlessChoice.A],
+    "enum-in-dataclass": lambda: _Box(_HashlessChoice.A),
+    "beside-utc": lambda: [
+        _Box(_HashlessText("a")),
+        datetime(2026, 1, 2, tzinfo=UTC),
+    ],
+}
+"""Each place a value whose class raises when hashed may sit."""
+
+
+class TestWritesAHashlessClassAnywhere:
+    """A value whose class raises when hashed is written as 0.45.7 wrote it, wherever it sits."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize("place", list(_HASHLESS_PLACES))
+    def test_writes_what_0_45_7_wrote(self, writer: str, place: str) -> None:
+        """The same text, or the same refusal."""
+        dumps, default = _WRITERS[writer]
+        value = _HASHLESS_PLACES[place]
+        try:
+            expected: str | None = _released_dumps(value(), default)
+        except TypeError:
+            expected = None
+
+        if expected is None:
+            with pytest.raises(TypeError):
+                _quiet(lambda: dumps(value()))
+            return
+        written = _quiet(lambda: dumps(value()))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+
+class _HoldsARoot(BaseModel):
+    inner: RootModel[_Secret]
+
+
+def _without_private(value: object) -> object:
+    """Return the read-back `value` with every key named with a leading ``_`` left out."""
+    if isinstance(value, dict):
+        return {
+            key: _without_private(item)
+            for key, item in value.items()
+            if not key.startswith("_")
+        }
+    if isinstance(value, list):
+        return [_without_private(item) for item in value]
+    return value
+
+
+_ROOTS: Final[dict[str, Callable[[], object]]] = {
+    "dataclass": lambda: RootModel[_Secret](_Secret(1)),
+    "list": lambda: RootModel[list[_Secret]]([_Secret(1), _Secret(2)]),
+    "dict": lambda: RootModel[dict[str, _Secret]]({"a": _Secret(1)}),
+    "nested-root": lambda: RootModel[RootModel[_Secret]](
+        RootModel[_Secret](_Secret(1))
+    ),
+    "in-a-model": lambda: _HoldsARoot(inner=RootModel[_Secret](_Secret(1))),
+    "in-a-list": lambda: [RootModel[_Secret](_Secret(1))],
+}
+"""A `RootModel` around a dataclass with a private field, in each shape."""
+
+
+class TestLeavesPrivateFieldsOutOfARootModel:
+    """A `RootModel` holding a dataclass keeps its private fields out of the 0.47.0 view."""
+
+    @pytest.mark.parametrize("shape", list(_ROOTS))
+    def test_the_0_47_view_is_pydantic_bytes_without_private_fields(
+        self, shape: str
+    ) -> None:
+        """What pydantic writes, each `_` field left out."""
+        value = _ROOTS[shape]()
+        real = json.loads(to_json(value))
+
+        written = to_json(public_view(value), inf_nan_mode="null")
+
+        assert b"_token" not in written
+        assert json.loads(written) == _without_private(real)
+
+
+class _WithExtras(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: int = 1
+
+
+class _ModelExcluded(BaseModel):
+    id: int = 1
+    hidden: Any = Field(default=None, exclude=True)
+
+
+class _ModelExcludedIf(BaseModel):
+    id: int = 1
+    maybe: Any = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class _ModelComputed(BaseModel):
+    id: int = 1
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def double(self) -> int:
+        """Twice the id."""
+        return self.id * 2
+
+
+@pydantic_dataclass
+class _DataclassExcluded:
+    id: int = 1
+    hidden: Any = Field(default=None, exclude=True)
+
+
+def _shadowing_extras() -> _WithExtras:
+    """Return a model whose extras are named like `BaseModel` attributes."""
+    return _WithExtras(
+        model_dump=_Secret(1),
+        dict=_Secret(2),
+        copy=[_Secret(3)],
+        schema={"s": _Secret(4)},
+        model_fields=_Secret(5),
+        json=RootModel[_Secret](_Secret(6)),
+    )
+
+
+_PYDANTIC_VIEWS: Final[dict[str, Callable[[], object]]] = {
+    "extras-shadowing": _shadowing_extras,
+    "extras-plain": lambda: _WithExtras(note=_Secret(1)),
+    "excluded-iterator": lambda: _ModelExcluded(hidden=iter([1])),
+    "excluded-dataclass": lambda: _ModelExcluded(hidden=_Secret(1)),
+    "dataclass-excluded-iterator": lambda: _DataclassExcluded(hidden=iter([1])),
+    "excluded-if-kept": lambda: _ModelExcludedIf(maybe=_Secret(1)),
+    "excluded-if-dropped": _ModelExcludedIf,
+    "computed": lambda: _ModelComputed(id=2),
+    "nested-roots": lambda: RootModel[RootModel[list[_Secret]]](
+        RootModel[list[_Secret]]([_Secret(1)])
+    ),
+    "root-of-extras": lambda: RootModel[_WithExtras](_shadowing_extras()),
+    "extras-in-dataclass": lambda: _Box(_shadowing_extras()),
+}
+"""Models whose fields pydantic reads its own way: extras, exclusions, computed fields, roots."""
+
+
+class TestFollowsPydanticsViewOfAModel:
+    """The 0.47.0 view is what pydantic writes, each private field left out."""
+
+    @pytest.mark.parametrize("shape", list(_PYDANTIC_VIEWS))
+    def test_the_0_47_view_is_pydantic_bytes_without_private_fields(
+        self, shape: str
+    ) -> None:
+        """Extras, excluded and computed fields, and roots, as pydantic writes them."""
+        value = _PYDANTIC_VIEWS[shape]()
+        real = json.loads(to_json(value))
+
+        written = to_json(public_view(value), inf_nan_mode="null")
+
+        assert b"_token" not in written
+        assert json.loads(written) == _without_private(real)
+
+    def test_a_root_model_holding_itself_raises_as_pydantic_does(self) -> None:
+        """Pydantic refuses the cycle, and so does the view, at once."""
+        value = RootModel[Any](1)
+        object.__setattr__(value, "root", value)
+        with pytest.raises(ValueError, match="Circular reference") as expected:
+            to_json(value)
+
+        with pytest.raises(type(expected.value), match="Circular reference"):
+            public_view(value)
+
+
+class _FastRow(NamedTuple):
+    id: int
+    name: str
+
+
+class _FastText(str):
+    __slots__ = ()
+
+
+class _FastNumber(int):
+    __slots__ = ()
+
+
+class _FastReal(float):
+    __slots__ = ()
+
+
+class _FastRows(list[object]):
+    __slots__ = ()
+
+
+@pydantic_dataclass
+class _FastPydantic:
+    id: int
+    name: str
+    tags: list[str]
+
+
+_FAST_VALUES: Final[dict[str, Callable[[], object]]] = {
+    "utc-text": lambda: {"id": 1, "at": "2026-01-02T03:04:05Z"},
+    "offset-text": lambda: [{"at": "2026-01-02T03:04:05+00:00"}] * 3,
+    "clock-text": lambda: {"t": "at 10:30:05", "d": -1},
+    "none-text-key": lambda: {"None": 1, "v": None},
+    "naive-datetime": lambda: {"at": datetime(2026, 1, 2)},  # noqa: DTZ001
+    "ordered-dict": lambda: [OrderedDict(id=1, name="n")],
+    "default-dict": lambda: defaultdict(list, {"a": [1]}),
+    "named-tuple": lambda: [_FastRow(1, "n")],
+    "str-subclass": lambda: [_FastText("x")],
+    "int-subclass": lambda: {"n": _FastNumber(3)},
+    "float-subclass": lambda: [_FastReal(1.5)],
+    "list-subclass": lambda: _FastRows([1, "a"]),
+    "pydantic-dataclass": lambda: [_FastPydantic(1, "n", ["a"])],
+    "uuid": lambda: {"u": UUID(int=3)},
+    "tuple-beside-dict": lambda: [({"a": 1},)],
+}
+"""Values 0.45.7 wrote that read back the same, which never take the slow path."""
+
+
+class TestWritesCommonValuesOnTheFastPath:
+    """A value that reads back the same in 0.47.0 is written without the 0.45.7 check."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize("name", list(_FAST_VALUES))
+    def test_never_runs_the_check(self, writer: str, name: str) -> None:
+        """The value is written as 0.45.7 wrote it, never by the slow path."""
+        dumps, default = _WRITERS[writer]
+        value = _FAST_VALUES[name]
+        try:
+            expected: str | None = _released_dumps(value(), default)
+        except TypeError:
+            expected = None
+        if expected is None:
+            pytest.skip("0.45.7 refused it")
+
+        with (
+            patch.object(_json, "_slow", side_effect=AssertionError("slow")),
+            patch.object(
+                _json, "_released", side_effect=AssertionError("released")
+            ),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error")
+            written = dumps(value())
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+
+
+class _RenamedEnum(StrEnum):
+    A = "Alpha"
+
+    def __new__(cls, value: str) -> Self:
+        member = str.__new__(cls, "a")
+        member._value_ = value
+        return member
+
+
+class _CountedEnum(IntEnum):
+    ONE = 10
+
+    def __new__(cls, value: int) -> Self:
+        member = int.__new__(cls, 1)
+        member._value_ = value
+        return member
+
+
+class TestWritesAnEnumWhoseValueIsNotItsContent:
+    """A str or int `Enum` whose value differs from its own content is written as its content."""
+
+    @pytest.mark.parametrize("writer", list(_WRITERS))
+    @pytest.mark.parametrize(
+        ("value", "changed"),
+        [
+            pytest.param(lambda: [_RenamedEnum.A], b'["Alpha"]', id="str"),
+            pytest.param(
+                lambda: {"n": _CountedEnum.ONE}, b'{"n":10}', id="int"
+            ),
+            pytest.param(
+                lambda: {_RenamedEnum.A: 1}, b'{"Alpha":1}', id="str-key"
+            ),
+            pytest.param(
+                lambda: _Box(_RenamedEnum.A), b'{"value":"Alpha"}', id="field"
+            ),
+        ],
+    )
+    def test_writes_what_0_45_7_wrote_and_warns(
+        self, writer: str, value: Callable[[], object], changed: bytes
+    ) -> None:
+        """0.45.7 wrote the content. 0.47.0 writes the value, so it warns."""
+        dumps, default = _WRITERS[writer]
+        try:
+            expected = _released_dumps(value(), default)
+        except TypeError:
+            with pytest.raises(TypeError):
+                _quiet(lambda: dumps(value()))
+            return
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            written = dumps(value())
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == expected
+        assert caught
+        assert to_json(public_view(value())) == changed
+
+
+class TestWarnsForAnAllKeyOnlyInsidePydantic:
+    """A dict key ``__all__`` outside any pydantic object is plain data."""
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_key_all_beside_a_dataclass_warns_nothing(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """Written as 0.45.7 wrote it, with no warning, on the slow path too."""
+        value = {"__all__": _Secret(1), "x": "\ud800"}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = dumps(value)
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert text == _released_dumps(value, json_default)
+
+
+class _FastHolder(dict[str, object]):
+    __slots__ = ()
+
+
+class TestThePlainWriterRefusesADateInsideASubclass:
+    """The writer that refused a date still refuses one held by a subclass of a container."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(
+                lambda: _FastRow(cast("int", datetime(2026, 1, 2)), "n"),  # noqa: DTZ001
+                id="named-tuple",
+            ),
+            pytest.param(
+                lambda: _FastHolder(at=time(1, 2, 3)), id="dict-subclass"
+            ),
+            pytest.param(
+                lambda: _FastRows([date(2026, 1, 2)]), id="list-subclass"
+            ),
+            pytest.param(
+                lambda: [OrderedDict(at=datetime(2026, 1, 2))],  # noqa: DTZ001
+                id="ordered-dict",
+            ),
+        ],
+    )
+    def test_raises_as_0_45_7_did(self, value: Callable[[], object]) -> None:
+        """TypeError, as 0.45.7 raised."""
+        with pytest.raises(TypeError):
+            _released_dumps(value(), _released_plain_default)
+
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            json_dumps_plain_bytes(value())
+
+
+class TestWarnsForAPydanticDataclassFieldItsTypeTurns:
+    """A field holding a value its type writes differently takes the 0.45.7 form and warns."""
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            pytest.param("id", True, id="bool-in-int"),
+            pytest.param("id", 1.5, id="float-in-int"),
+            pytest.param("tags", ("a", "b"), id="tuple-in-list"),
+            pytest.param("tags", [1], id="int-in-list-of-str"),
+            pytest.param("name", 3, id="int-in-str"),
+        ],
+    )
+    def test_writes_0_45_7_form_and_warns(
+        self, field: str, value: object
+    ) -> None:
+        """The 0.45.7 bytes, and a warning exactly when pydantic writes another value."""
+        item = _FastPydantic(1, "n", ["a"])
+        object.__setattr__(item, field, value)
+        before = _released_dumps(item, json_default)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            written = json_dumps_str(cast("Any", item))
+            after = to_json(item, fallback=str)
+        warned = [w for w in caught if w.category is Grelmicro047Warning]
+
+        def reread(text: str | bytes) -> str:
+            return json.dumps(json.loads(text), sort_keys=True)
+
+        assert written == before
+        assert bool(warned) == (reread(after) != reread(before))
+
+    def test_writes_a_matching_one_quietly(self) -> None:
+        """Every field of its own type: written as 0.45.7 did, with no warning."""
+        item = _FastPydantic(1, "n", ["a"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = json_dumps_str(cast("Any", item))
+
+        assert written == _released_dumps(item, json_default)
+
+
+def _text(written: str | bytes) -> str:
+    """Return what a writer wrote, as text."""
+    return written.decode() if isinstance(written, bytes) else written
+
+
+class _FreshLists(dict[str, object]):
+    """Hands out a new list for each value, and an empty `OrderedDict` last."""
+
+    def items(self) -> Any:  # noqa: ANN401
+        return [(key, [value]) for key, value in dict.items(self)] + [
+            ("z", OrderedDict())
+        ]
+
+
+class _FreshDicts(dict[str, object]):
+    """Hands out a new `OrderedDict` for each value, and an empty list last."""
+
+    def items(self) -> Any:  # noqa: ANN401
+        return [
+            (key, OrderedDict(v=value)) for key, value in dict.items(self)
+        ] + [("z", [])]
+
+
+class _Snapshot(dict[str, object]):
+    """Hands out a copy of each list value."""
+
+    def items(self) -> Any:  # noqa: ANN401
+        return [
+            (key, list(value) if isinstance(value, list) else value)
+            for key, value in dict.items(self)
+        ]
+
+
+class _Doubled(list[int]):
+    """Yields each item twice its value."""
+
+    def __iter__(self) -> Any:  # noqa: ANN401
+        return (item * 2 for item in list.__iter__(self))
+
+
+class _CustomPoint(NamedTuple):
+    x: int
+    y: int
+
+    def __iter__(self) -> Any:  # noqa: ANN401
+        yield "custom"
+
+
+def _forced_slow[T](write: Callable[[], T]) -> T:
+    """Return what `write` returns with the fast path turned off."""
+    with patch.object(_json, "_fast", lambda *_: None):
+        return write()
+
+
+class TestWritesEachValueAnItemsMethodHandsOut:
+    """Values a dict subclass makes in `items` are never mixed up, though they die."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(
+                lambda: [_FreshLists(a=i) for i in range(50)], id="lists"
+            ),
+            pytest.param(
+                lambda: [_FreshDicts(a=i) for i in range(50)], id="dicts"
+            ),
+            pytest.param(
+                lambda: [_Snapshot(name=f"n{i}", tags=[i]) for i in range(6)],
+                id="snapshot",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("writer", ["bytes", "plain", "str"])
+    def test_writes_as_0_45_7_did(
+        self, value: Callable[[], object], writer: str
+    ) -> None:
+        """Each record keeps its own data."""
+        dumps, default = _WRITERS[writer]
+        expected = _released_dumps(value(), default)
+
+        written = _quiet(lambda: dumps(value()))
+
+        assert _text(written) == expected
+
+
+class TestWritesWhatAnOverriddenIterYields:
+    """A list or tuple subclass with its own `__iter__` is written from it."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(lambda: _Doubled([1, 2]), id="list"),
+            pytest.param(lambda: {"a": _Doubled([1])}, id="list-in-dict"),
+            pytest.param(lambda: _CustomPoint(1, 2), id="named-tuple"),
+            pytest.param(
+                lambda: [_CustomPoint(1, 2)], id="named-tuple-in-list"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("writer", ["bytes", "plain", "str"])
+    def test_writes_as_0_45_7_did(
+        self, value: Callable[[], object], writer: str
+    ) -> None:
+        """What `__iter__` yields, as 0.45.7 wrote."""
+        dumps, default = _WRITERS[writer]
+
+        written = _quiet(lambda: dumps(value()))
+
+        assert _text(written) == _released_dumps(value(), default)
+
+
+def _overriding(base: type, name: str, result: object) -> type:
+    """Return a subclass of `base` whose method `name` returns `result`."""
+
+    def method(*_: object, **__: object) -> object:
+        return iter(["X"]) if result is _YIELDS_X else result
+
+    return type(f"_{base.__name__}_{name}", (base,), {name: method})
+
+
+_YIELDS_X: Final = object()
+"""Stands for a new iterator over ``["X"]`` at each call."""
+
+
+class _POINT(NamedTuple):
+    x: int
+    y: str
+
+
+_OVERRIDES: Final[list[tuple[type, object, str, object]]] = [
+    *(
+        (base, made, name, result)
+        for base, made in [
+            (list, [1, "a"]),
+            (tuple, (1, "a")),
+            (_POINT, (1, "a")),
+        ]
+        for name, result in [
+            ("__iter__", _YIELDS_X),
+            ("__getitem__", "X"),
+            ("__len__", 0),
+            ("__reversed__", _YIELDS_X),
+            ("__contains__", False),
+            ("__bool__", False),
+            ("__repr__", "X"),
+            ("__str__", "X"),
+        ]
+    ),
+    *(
+        (dict, {"a": 1, "b": "c"}, name, result)
+        for name, result in [
+            ("items", [("X", 1)]),
+            ("keys", ["X"]),
+            ("values", ["X"]),
+            ("__iter__", _YIELDS_X),
+            ("__getitem__", "X"),
+            ("get", "X"),
+            ("__len__", 0),
+            ("__contains__", False),
+            ("__bool__", False),
+            ("__repr__", "X"),
+        ]
+    ),
+    *(
+        (base, made, name, result)
+        for base, made in [(str, "ab"), (int, 7), (float, 2.5)]
+        for name, result in [
+            ("__str__", "X"),
+            ("__repr__", "X"),
+            ("__format__", "X"),
+            ("__int__", 3),
+            ("__index__", 3),
+            ("__float__", 3.5),
+            ("__iter__", _YIELDS_X),
+            ("__len__", 0),
+            ("__getitem__", "X"),
+            ("__bool__", False),
+            ("__hash__", 0),
+            ("__eq__", True),
+        ]
+    ),
+]
+"""Each base, a value of it, a method a subclass overrides, and what it returns."""
+
+
+class TestWritesASubclassThatOverridesAMethod:
+    """The fast path never writes a subclass whose own method could change it."""
+
+    @pytest.mark.parametrize(
+        ("base", "made", "name", "result"),
+        _OVERRIDES,
+        ids=[f"{base.__name__}-{name}" for base, _, name, _ in _OVERRIDES],
+    )
+    @pytest.mark.parametrize("writer", ["bytes", "plain", "str"])
+    def test_writes_as_the_slow_path_and_0_45_7(
+        self, base: type, made: object, name: str, result: object, writer: str
+    ) -> None:
+        """The same text, or the same error, three ways."""
+        kind = _overriding(base, name, result)
+
+        def value() -> object:
+            if issubclass(base, tuple) and base is not tuple:
+                return {"v": kind(*cast("tuple[object, ...]", made))}
+            return {"v": kind(made)}
+
+        dumps, default = _WRITERS[writer]
+        outcomes = []
+        for write in (
+            lambda: _released_dumps(value(), default),
+            lambda: _text(_quiet(lambda: dumps(value()))),
+            lambda: _text(_forced_slow(lambda: _quiet(lambda: dumps(value())))),
+        ):
+            try:
+                outcomes.append(("written", write()))
+            except (TypeError, ValueError) as error:
+                outcomes.append(("raised", type(error).__name__))
+
+        assert outcomes[1] == outcomes[2]
+        assert outcomes[1] == outcomes[0]
+
+
+class TestKeepsTheReleasedFormWhenTwoKeysWriteAlike:
+    """Two keys written as the same text never hide a change in the first one."""
+
+    @pytest.mark.parametrize("writer", ["bytes", "str"])
+    def test_writes_as_0_45_7_did_and_warns(self, writer: str) -> None:
+        """The offset seconds stay, and a warning names the change."""
+        thirty = timezone(timedelta(seconds=30))
+        value = {"1": time(3, 21, 50, tzinfo=thirty), 1: -5}
+        dumps, default = _WRITERS[writer]
+
+        warned = _warned(lambda: dumps(cast("Any", value)))
+
+        assert _text(_quiet(lambda: dumps(cast("Any", value)))) == (
+            _released_dumps(value, default)
+        )
+        assert warned
+
+    def test_writes_alike_keys_quietly_when_nothing_changes(self) -> None:
+        """The same pairs, in the same order: no warning."""
+        value = {"1": 1, 1: 2}
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            written = json_dumps_str(cast("Any", value))
+
+        assert written == _released_dumps(value, json_default)

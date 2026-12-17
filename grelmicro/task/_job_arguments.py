@@ -11,10 +11,12 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic.errors import PydanticSchemaGenerationError
 from pydantic_core import PydanticSerializationError
 
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from grelmicro._json import JSONEncodable
 
 
 def resolve_annotation(
@@ -85,7 +87,7 @@ class JobArguments:
             for name, value in bound.arguments.items()
             if name in self._parameters
         }
-        return json.dumps(payload)
+        return json_dumps_str(cast("JSONEncodable", payload))
 
     def decode(self, payload: str) -> tuple[tuple[Any, ...], dict[str, Any]]:
         """Return the call a payload holds, after `progress`.

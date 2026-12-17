@@ -7,7 +7,6 @@ the Postgres clock.
 
 from __future__ import annotations
 
-import json
 import re
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -24,7 +23,7 @@ from typing import (
 from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
@@ -631,7 +630,7 @@ class PostgresJobAdapter(JobBackend):
                         else JobStatus.RUNNING
                     ).value,
                     payload,
-                    json.dumps(dict(context)),
+                    json_dumps_str(dict(context)),
                     None if keep is None else _us(keep),
                     runner,
                     runner is not None,
