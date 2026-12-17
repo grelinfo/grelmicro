@@ -10,11 +10,12 @@ import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Self, cast
 
 from typing_extensions import Doc
 
 from grelmicro._duration import MICROSECOND, MILLISECOND, round_up
+from grelmicro._json import json_loads
 from grelmicro.providers.redis import RedisProvider, kind_prefix
 from grelmicro.task._protocol import (
     CLAIM_CATCH_UP,
@@ -850,7 +851,7 @@ class RedisJobAdapter(JobBackend):
             Claimed(
                 _record(_text(job_id), fields),
                 payload=_text(payload),
-                context=json.loads(_text(context)),
+                context=cast("dict[str, str]", json_loads(_text(context))),
                 max_run=(
                     None
                     if max_run is None

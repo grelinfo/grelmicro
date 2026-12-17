@@ -9,12 +9,13 @@ import sqlite3
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from typing_extensions import Doc
 
 from grelmicro._async import run_to_completion
 from grelmicro._duration import MILLISECOND, round_up
+from grelmicro._json import json_loads
 from grelmicro._unset import (
     DefaultTableName,
     default_name_site,
@@ -1155,7 +1156,7 @@ class SQLiteLeaderElectionAdapter(LeaderElectionBackend):
             acquired_at=_utc(acquired_at),
             renewed_at=_utc(renewed_at),
             transitions=int(transitions),
-            metadata=json.loads(metadata),
+            metadata=cast("dict[str, str]", json_loads(metadata)),
         )
 
 

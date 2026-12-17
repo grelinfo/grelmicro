@@ -12,11 +12,20 @@ import re
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NamedTuple, Self
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    NamedTuple,
+    Self,
+    cast,
+)
 
 from typing_extensions import Doc
 
 from grelmicro._duration import MILLISECOND, round_up
+from grelmicro._json import json_loads
 from grelmicro.coordination.sqlite import _immediate
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -612,7 +621,7 @@ class SQLiteJobAdapter(JobBackend):
                     Claimed(
                         _record(row[1:]),
                         payload=row[13],
-                        context=json.loads(row[14]),
+                        context=cast("dict[str, str]", json_loads(row[14])),
                         max_run=_duration(row[15]),
                     )
                     for row in rows

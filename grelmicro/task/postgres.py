@@ -11,11 +11,20 @@ import json
 import re
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NamedTuple, Self
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    NamedTuple,
+    Self,
+    cast,
+)
 
 from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
+from grelmicro._json import json_loads
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
@@ -667,7 +676,7 @@ class PostgresJobAdapter(JobBackend):
                     Claimed(
                         _record(tuple(row)[1:]),
                         payload=row[13],
-                        context=json.loads(row[14]),
+                        context=cast("dict[str, str]", json_loads(row[14])),
                         max_run=_duration(row[15]),
                     )
                     for row in sorted(rows, key=lambda r: r[0])

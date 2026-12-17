@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from dataclasses import dataclass, field
@@ -11,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from grelmicro._json import (
     json_default,
@@ -18,6 +21,7 @@ from grelmicro._json import (
     json_dumps_plain_bytes,
     json_dumps_str,
     json_loads,
+    json_loads_document,
 )
 from grelmicro.cache.serializers import JsonSerializer
 
@@ -266,3 +270,129 @@ class TestDatetimeSerialization:
 
         assert b"2025-06-15T10:30:00" in result
         assert b"alice" in result
+
+
+_STORED_TEXT = st.text(max_size=12) | st.sampled_from(
+    ["\ud800", "a\udfffb", "\ud83d\ude00", "\ud800\ud800", "\u00e9", "\x00"]
+)
+"""Text that includes a lone surrogate, which an earlier release could store."""
+
+_STORED = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats() | _STORED_TEXT,
+    lambda inner: (
+        st.lists(inner, max_size=4)
+        | st.dictionaries(_STORED_TEXT, inner, max_size=4)
+    ),
+    max_leaves=12,
+)
+"""Values the standard library writes, as grelmicro stored them before."""
+
+
+class TestReadsWhatAnEarlierReleaseWrote:
+    """`json_loads` reads every document the standard library wrote."""
+
+    @given(_STORED, st.booleans(), st.booleans())
+    def test_a_stored_document_reads_as_the_standard_library_reads_it(
+        self,
+        value: object,
+        ascii_only: bool,  # noqa: FBT001
+        compact: bool,  # noqa: FBT001
+    ) -> None:
+        """Escaped or raw text, compact or spaced, NaN included."""
+        written = json.dumps(
+            value,
+            ensure_ascii=ascii_only,
+            separators=(",", ":") if compact else None,
+        )
+        if not ascii_only and _has_lone_surrogate(written):
+            return
+        expected = json.loads(written)
+
+        assert _same(json_loads(written), expected)
+        assert _same(json_loads(written.encode()), expected)
+
+    def test_a_lone_surrogate_escape_reads_back(self) -> None:
+        """An earlier release wrote a lone surrogate as an escape."""
+        assert json_loads('{"name":"\\ud800"}') == {"name": "\ud800"}
+
+    @pytest.mark.parametrize("document", ["", "{", '{"a":1}x', "[1,]", "﻿{}"])
+    def test_a_document_that_is_not_json_raises_value_error(
+        self, document: str
+    ) -> None:
+        """Every reader catches `ValueError`."""
+        with pytest.raises(ValueError):  # noqa: PT011
+            json_loads(document)
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    """Whether `text` holds a lone surrogate, which UTF-8 cannot encode."""
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
+def _same(found: object, expected: object) -> bool:
+    """Compare JSON values, with NaN equal to NaN and ints and floats apart."""
+    if isinstance(expected, float) and math.isnan(expected):
+        return isinstance(found, float) and math.isnan(found)
+    if type(found) is not type(expected):
+        return False
+    if isinstance(expected, dict) and isinstance(found, dict):
+        return found.keys() == expected.keys() and all(
+            _same(found[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list) and isinstance(found, list):
+        return len(found) == len(expected) and all(
+            _same(a, b) for a, b in zip(found, expected, strict=True)
+        )
+    return found == expected
+
+
+class TestReadsARawLoneSurrogate:
+    """A str can hold a lone surrogate, such as an environment value."""
+
+    def test_a_str_with_a_raw_lone_surrogate_reads_back(self) -> None:
+        """Python decodes an undecodable byte in `os.environ` this way."""
+        assert json_loads('{"a":"\udcff"}') == {"a": "\udcff"}
+
+
+class TestReadsAFetchedDocument:
+    """`json_loads_document` reads a document fetched from the network."""
+
+    @pytest.mark.parametrize(
+        "encoded",
+        [
+            b'{"keys":[]}',
+            b'\xef\xbb\xbf{"keys":[]}',
+            '{"keys":[]}'.encode("utf-16"),
+            '{"keys":[]}'.encode("utf-16-le"),
+            '{"keys":[]}'.encode("utf-16-be"),
+            '{"keys":[]}'.encode("utf-32"),
+        ],
+        ids=[
+            "utf-8",
+            "utf-8-bom",
+            "utf-16",
+            "utf-16-le",
+            "utf-16-be",
+            "utf-32",
+        ],
+    )
+    def test_every_encoding_json_allows_reads(self, encoded: bytes) -> None:
+        """RFC 8259 text, with a BOM or in UTF-16 or UTF-32, as before."""
+        assert json_loads_document(encoded) == {"keys": []}
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            b'{"a":"\\ud800"}',
+            b"[" * 300 + b"]" * 300,
+            b'{"a":1}x',
+            b"\xff\xfe\xfd",
+        ],
+        ids=["lone-surrogate", "deep", "trailing", "not-text"],
+    )
+    def test_a_document_it_refuses_raises_value_error(
+        self, document: bytes
+    ) -> None:
+        """A lone surrogate escape, deep nesting and broken text are refused."""
+        with pytest.raises(ValueError):  # noqa: PT011
+            json_loads_document(document)

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from types import TracebackType
-from typing import Annotated, ClassVar, Self
+from typing import Annotated, ClassVar, Self, cast
 
 from lightkube import AsyncClient, KubeConfig
 from lightkube.core.exceptions import ApiError
@@ -19,6 +19,7 @@ from pydantic_settings import BaseSettings
 from typing_extensions import Doc
 
 from grelmicro._duration import round_up
+from grelmicro._json import json_loads
 from grelmicro.coordination._protocol import (
     LeaderElectionBackend,
     LeaderRecord,
@@ -593,7 +594,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
         raw = annotations.get(annotation)
         if not raw:
             return {}
-        stored: Mapping[str, float] = json.loads(raw)
+        stored = cast("Mapping[str, float]", json_loads(raw))
         cutoff = now.timestamp()
         return {
             token: expire_at

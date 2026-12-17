@@ -50,6 +50,7 @@ from grelmicro._environment import (
     record,
     required_scope,
 )
+from grelmicro._json import json_loads
 from grelmicro._task import Task
 from grelmicro.clock._seam import monotonic, sleep
 from grelmicro.errors import OutOfContextError
@@ -1396,7 +1397,7 @@ def _info(record: JobRecord) -> JobInfo:
         status=record.status,
         done=record.done,
         total=record.total,
-        result=None if record.result is None else json.loads(record.result),
+        result=None if record.result is None else json_loads(record.result),
         error=record.error,
         cancel_requested=record.cancel_requested,
         created_at=record.created_at,
