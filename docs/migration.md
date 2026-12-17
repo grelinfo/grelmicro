@@ -428,8 +428,10 @@ first, then to 0.46.
 ### A generator function warns in `Retry`, `Fallback` and `CircuitBreaker` {#0-46-generator-functions}
 
 A generator function runs its body while it is iterated, not when it is
-called. A pattern around the call wraps building the generator and
-protects nothing. `Bulkhead`, `Timeout`, `RateLimiter`, `Shield` and
+called. A pattern around the call wraps building the generator. An error
+raised in the body escapes `Retry` with no retry and `Fallback` with no
+fallback value, and `CircuitBreaker` counts a stream that fails as a
+success. `Bulkhead`, `Timeout`, `RateLimiter`, `Shield` and
 `Stack` already refuse one, and `CircuitBreaker` an async one.
 
 `Retry`, `@retry`, `Fallback` and `@fallback` on a generator function, sync

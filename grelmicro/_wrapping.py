@@ -22,9 +22,13 @@ from inspect import (
     isgeneratorfunction,
 )
 from types import FunctionType
+from typing import TYPE_CHECKING
 
 from grelmicro._async import is_async_callable
 from grelmicro._markers import registration_of
+
+if TYPE_CHECKING:
+    from grelmicro._deprecation import GeneratorPattern
 
 __all__ = [
     "is_generator",
@@ -125,7 +129,11 @@ def refuse_generator(function: object, by: str, *, sync: bool = True) -> None:
 
 
 def warn_generator(
-    function: object, by: str, *, sync_only: bool = False
+    function: object,
+    by: str,
+    pattern: GeneratorPattern,
+    *,
+    sync_only: bool = False,
 ) -> None:
     """Warn that a generator `function` is refused from 0.47.0.
 
@@ -138,6 +146,7 @@ def warn_generator(
         function: The function about to be wrapped.
         by: What is wrapping it, as it reads in the message, for
             example `"Retry 'db'"` or `"@fallback"`.
+        pattern: What the message says `by` misses in the body today.
         sync_only: Whether only a sync generator function warns, for a
             decorator that already refuses an async one.
     """
@@ -147,7 +156,7 @@ def warn_generator(
         return
     from grelmicro._deprecation import generator_function  # noqa: PLC0415
 
-    generator_function(function, by).warn(outside=True)
+    generator_function(function, by, pattern).warn(outside=True)
 
 
 def refuse_registered(function: object, by: str) -> None:

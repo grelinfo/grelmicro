@@ -403,19 +403,34 @@ So is a sync one passed to `CircuitBreaker`.
 """
 
 
-def generator_function(function: object, by: str) -> FutureChange:
+type GeneratorPattern = Literal["retry", "fallback", "circuit"]
+"""A pattern that wraps a generator function until 0.47.0."""
+
+_MISSED: dict[GeneratorPattern, str] = {
+    "retry": "An error raised while it is iterated escapes with no retry.",
+    "fallback": "An error raised while it is iterated escapes with no "
+    "fallback value.",
+    "circuit": "A stream that fails while it is iterated counts as a success.",
+}
+"""What each pattern misses in the body of a generator today, by pattern."""
+
+
+def generator_function(
+    function: object, by: str, pattern: GeneratorPattern
+) -> FutureChange:
     """Return `GENERATOR_FUNCTION` worded for `function` and the decorator `by`.
 
     `by` is the decorator as it reads in the message, such as
-    `"Retry 'db'"` or `"@fallback"`.
+    `"Retry 'db'"` or `"@fallback"`. `pattern` picks what the message
+    says `by` misses in the body today.
     """
     return replace(
         GENERATOR_FUNCTION,
         change=f"{by} refuses the generator function {named(function)} "
         "with `TypeError`",
         remedy="A generator runs its body while it is iterated and not "
-        f"when it is called, so {by} only wraps building the generator "
-        "and protects nothing. Wrap the function that consumes it, or the "
+        f"when it is called, so {by} only wraps building the generator. "
+        f"{_MISSED[pattern]} Wrap the function that consumes it, or the "
         "call inside the body.",
     )
 

@@ -445,7 +445,7 @@ class Fallback(Reconfigurable[FallbackConfig]):
                 wrap direct calls alone.
         """
         refuse_registered(fn, f"Fallback {self._name!r}")
-        warn_generator(fn, f"Fallback {self._name!r}")
+        warn_generator(fn, f"Fallback {self._name!r}", "fallback")
         return self._wrap(fn)
 
     def _wrap(self, fn: Callable[..., Any], /) -> Callable[..., Any]:
@@ -506,7 +506,7 @@ def fallback(
 
     def wrap(fn: F) -> F:
         refuse_registered(fn, "@fallback")
-        warn_generator(fn, "@fallback")
+        warn_generator(fn, "@fallback", "fallback")
         if is_async_callable(fn):
 
             @functools.wraps(fn)
