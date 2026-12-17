@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -29,6 +30,12 @@ if TYPE_CHECKING:
 @dataclass
 class _Point:
     x: int
+
+
+@dataclass
+class _Order:
+    id: int
+    _lock: object = field(default_factory=threading.Lock)
 
 
 @dataclass
@@ -132,6 +139,21 @@ class TestStandardLibrary:
     def test_plain_writes_an_enum_holding_nan_as_null(self) -> None:
         """Plain JSON writes an `Enum` holding a non-finite float as `null`."""
         assert json_dumps_plain_bytes([_Odd.NAN]) == b"[null]"
+
+    def test_a_private_dataclass_field_is_left_out(self) -> None:
+        """A field whose name starts with `_` is not written, as orjson left it out."""
+        written = json_dumps_bytes({"order": _Order(1)})  # ty: ignore[invalid-argument-type]
+
+        assert json_loads(written) == {"order": {"id": 1}}
+
+    @pytest.mark.parametrize("first", [1, math.nan], ids=["number", "nan"])
+    def test_a_circular_value_raises_type_error(self, first: float) -> None:
+        """A value that holds itself raises `TypeError`, as orjson did, with or without a NaN."""
+        looped: list[object] = [first]
+        looped.append(looped)
+
+        with pytest.raises(TypeError):
+            json_dumps_str({"a": looped})  # ty: ignore[invalid-argument-type]
 
     def test_a_cached_nan_reads_back_as_none(self) -> None:
         """A cached non-finite float reads back as `None`."""

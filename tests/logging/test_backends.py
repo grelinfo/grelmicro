@@ -425,6 +425,12 @@ class _Spot:
     x: int
 
 
+@dataclass
+class _Hidden:
+    x: int
+    _token: str = "secret-token"
+
+
 class TestConfigureLoggingJSONSerializer:
     """Test JSON serializer configuration across backends."""
 
@@ -537,6 +543,43 @@ class TestConfigureLoggingJSONSerializer:
         out = capsys.readouterr().out
         for field, written in expected.items():
             assert re.search(rf'"{field}": ?{re.escape(written)}', out), field
+
+    @pytest.mark.parametrize(
+        ("field", "value", "written"),
+        [
+            pytest.param(
+                "path", "Zürich\udcff", '"Zürich\\udcff"', id="lone-surrogate"
+            ),
+            pytest.param(
+                "by_ratio", {float("nan"): 1}, '{"null":1}', id="nan-key"
+            ),
+            pytest.param("spot", _Hidden(1), '{"x":1}', id="private-field"),
+        ],
+    )
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_auto_writes_a_value_orjson_wrote(
+        self,
+        backend: str,
+        field: str,
+        value: object,
+        written: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """A NaN key and a private field are written as orjson did, a lone surrogate escaped."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", backend)
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+
+        # Act
+        configure()
+        log_message(backend, "Odd value", **{field: value})
+
+        # Assert
+        out = capsys.readouterr().out
+        assert f'"{field}":{written}' in out.replace('": ', '":')
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_orjson_warns_and_writes_with_the_standard_library(

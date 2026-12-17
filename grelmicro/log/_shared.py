@@ -1,12 +1,13 @@
 """Shared logging utilities."""
 
 import json
+import math
 import os
 import re
 import sys
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import fields, is_dataclass
+from dataclasses import is_dataclass
 from datetime import date, datetime, time, tzinfo
 from enum import Enum
 from pathlib import Path
@@ -17,7 +18,7 @@ from pydantic import ValidationError
 
 from grelmicro._config import resolve_config
 from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
-from grelmicro._json import finite
+from grelmicro._json import finite, public_fields
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
@@ -61,10 +62,13 @@ def _log_json_default(obj: object) -> str:
 def _text_key(key: object) -> object:
     """Return a dict key the standard library writes, the way orjson writes it.
 
-    A string, a number, a bool and ``None`` are left alone. A ``datetime``,
+    A string, a finite number, a bool and ``None`` are left alone. A NaN or
+    infinite float becomes ``"null"``. A ``datetime``,
     ``date`` or ``time`` becomes ISO 8601, an ``Enum`` its value, and any
     other key its ``str``.
     """
+    if isinstance(key, float) and not math.isfinite(key):
+        return "null"
     if key is None or isinstance(key, str | int | float | bool):
         return key
     if isinstance(key, datetime | date | time):
@@ -110,10 +114,17 @@ def _compatible_json_default(obj: object) -> object:
     if isinstance(obj, Enum):
         return finite(obj.value)
     if is_dataclass(obj) and not isinstance(obj, type):
-        return finite(
-            {field.name: getattr(obj, field.name) for field in fields(obj)}
-        )
+        return finite(public_fields(obj))
     return repr(obj)
+
+
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+"""A lone surrogate, which UTF-8 cannot encode."""
+
+
+def _escaped(match: re.Match[str]) -> str:
+    """Return a lone surrogate as the JSON escape that keeps it."""
+    return f"\\u{ord(match[0]):04x}"
 
 
 def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
@@ -121,32 +132,36 @@ def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
 
     Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
     dict key JSON has no form for written as orjson wrote it. Only a record
-    that holds a non-finite float or an odd key pays for the second pass.
-    Extra keyword arguments, such as the ``default`` a renderer passes, are
+    that holds a non-finite float or an odd key pays for the second pass. A
+    lone surrogate, which UTF-8 cannot encode, is written escaped, and the
+    rest of the line stays UTF-8. Extra
+    keyword arguments, such as the ``default`` a renderer passes, are
     ignored.
     """
     try:
-        return json.dumps(
-            obj,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-            default=_compatible_json_default,
-        )
+        text = _compatible_dumps(obj)
     except TypeError, ValueError:
-        return json.dumps(
-            finite(_text_keys(obj)),
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-            default=_compatible_json_default,
-        )
+        text = _compatible_dumps(finite(_text_keys(obj)))
+    if text.isascii() or _SURROGATE.search(text) is None:
+        return text
+    return _SURROGATE.sub(_escaped, text)
+
+
+def _compatible_dumps(obj: object, *, ensure_ascii: bool = False) -> str:
+    """Serialize ``obj`` compact, refusing a non-finite float."""
+    return json.dumps(
+        obj,
+        separators=(",", ":"),
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+        default=_compatible_json_default,
+    )
 
 
 def _stdlib_json_dumps(obj: object) -> str:
-    """Serialize a log record to compact JSON with the standard library.
+    """Serialize a log record to compact JSON with the standard library's own text.
 
-    The default serializer. A value JSON has no encoding for is written as
+    Used when ``stdlib`` is named. A value JSON has no encoding for is written as
     its ``repr``, and a dict key it has none for as text.
     """
     return stdlib_record_dumps(

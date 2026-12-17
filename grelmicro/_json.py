@@ -8,8 +8,11 @@ from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from enum import Enum
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Final, TypeAlias
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 # Recursive aliases stay on `TypeAlias`, not PEP 695 `type`: the `type`
 # keyword breaks recursive expansion in `ty`.
@@ -43,6 +46,23 @@ def _plain_default(obj: object) -> object:
     raise TypeError(msg)
 
 
+_CIRCULAR: Final = "Circular reference"
+"""The start of the error the standard library raises for a value that holds itself."""
+
+
+def public_fields(obj: DataclassInstance) -> dict[str, object]:
+    """Return the fields of a dataclass instance, without those named with a leading ``_``.
+
+    orjson leaves those out, so a private field such as a lock or a token is
+    never written.
+    """
+    return {
+        field.name: getattr(obj, field.name)
+        for field in fields(obj)
+        if not field.name.startswith("_")
+    }
+
+
 def _finite_plain_default(obj: object) -> object:
     """Encode a ``UUID`` or an ``Enum``, writing a non-finite float as ``None``."""
     return finite(_plain_default(obj))
@@ -57,23 +77,28 @@ def json_default(obj: object) -> object:
     if isinstance(obj, datetime | date | time):
         return obj.isoformat()
     if is_dataclass(obj) and not isinstance(obj, type):
-        return finite(
-            {field.name: getattr(obj, field.name) for field in fields(obj)}
-        )
+        return finite(public_fields(obj))
     return finite(_plain_default(obj))
 
 
-def finite(obj: object) -> object:
+def finite(obj: object, _seen: frozenset[int] = frozenset()) -> object:
     """Return `obj` with every non-finite float replaced by `None`.
 
     Lists, tuples and dicts are rebuilt, and every other value is kept.
+
+    Raises:
+        TypeError: `obj` holds itself, which JSON cannot write.
     """
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {key: finite(value) for key, value in obj.items()}
-    if isinstance(obj, list | tuple):
-        return [finite(value) for value in obj]
+    if isinstance(obj, dict | list | tuple):
+        if id(obj) in _seen:
+            msg = f"{_CIRCULAR} detected"
+            raise TypeError(msg)
+        seen = _seen | {id(obj)}
+        if isinstance(obj, dict):
+            return {key: finite(value, seen) for key, value in obj.items()}
+        return [finite(value, seen) for value in obj]
     return obj
 
 
@@ -87,7 +112,9 @@ def _dumps(obj: object, **options: Any) -> str:  # noqa: ANN401
         return json.dumps(
             obj, separators=(",", ":"), allow_nan=False, **options
         )
-    except ValueError:
+    except ValueError as error:
+        if _CIRCULAR in str(error):
+            raise TypeError(str(error)) from error
         return json.dumps(
             finite(obj), separators=(",", ":"), allow_nan=False, **options
         )
