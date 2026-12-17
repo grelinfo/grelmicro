@@ -9,7 +9,6 @@ service gets must be the values pydantic reads from the same bytes.
 from __future__ import annotations
 
 import importlib
-import time
 from typing import Any, Final
 
 import pytest
@@ -27,7 +26,8 @@ AUDIENCE: Final = "grelmicro-api"
 ISSUER: Final = "https://auth.grel.info/"
 SIGNER: Final = Signer()
 CORE: Any = importlib.import_module("grelmicro_core")
-EXPIRES: Final = int(time.time()) + 3600
+EXPIRES: Final = 4_102_444_800
+"""2100-01-01, fixed so the test IDs that hold it are the same in every worker."""
 BASE: Final = (
     f'"iss":"{ISSUER}","sub":"victim","aud":"{AUDIENCE}","exp":{EXPIRES}'
 )
