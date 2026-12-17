@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from typing_extensions import Doc
 
-from grelmicro._config import resolve_config
+from grelmicro._config import (
+    EnvFallbacks,
+    new_from_config,
+    otlp_endpoint_fallback,
+    resolve_config,
+)
 from grelmicro._environment import resolve_environment
 from grelmicro.errors import DependencyNotFoundError
 from grelmicro.trace.config import (
@@ -199,6 +204,7 @@ class Trace:
         self._env_load = env_load
         self._instrument = instrument
         self._resolved: TraceConfig | None = None
+        self._env_fallbacks: tuple[TraceConfig, EnvFallbacks] | None = None
         self._provider: Any = None
         self._prior_provider: Any = None
 
@@ -236,7 +242,7 @@ class Trace:
         ] = True,
     ) -> Self:
         """Construct a `Trace` from a pre-built `TraceConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             name=name,
             config=config,
@@ -320,6 +326,14 @@ class Trace:
                 kwargs=self._kwargs,
                 env_prefix="GREL_TRACE_",
                 env_load=self._env_load,
+            )
+            self._env_fallbacks = (
+                self._resolved,
+                otlp_endpoint_fallback(
+                    self._resolved,
+                    _resolve_exporter_type(self._resolved),
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                ),
             )
         return self._resolved
 

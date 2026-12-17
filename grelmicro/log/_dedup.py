@@ -16,7 +16,12 @@ from typing import Annotated, Any, Self
 from pydantic import BaseModel, PositiveInt, field_validator
 from typing_extensions import Doc
 
-from grelmicro._config import any_case, env_prefixes, resolve_config
+from grelmicro._config import (
+    any_case,
+    env_prefixes,
+    new_from_config,
+    resolve_config,
+)
 from grelmicro._duration import Duration, nanoseconds, no_limit_from_text
 from grelmicro.log._shared import KeyMode
 
@@ -283,7 +288,7 @@ class DuplicateFilter(Filter):
         ] = None,
     ) -> Self:
         """Construct a `DuplicateFilter` from a pre-built `DuplicateFilterConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         Filter.__init__(instance)
         instance._setup(config, key)  # noqa: SLF001
         return instance

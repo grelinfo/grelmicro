@@ -425,6 +425,25 @@ def test_both_doors_leave_the_same_attributes(
     )
 
 
+@pytest.mark.parametrize(("module_name", "class_name"), DOORS, ids=IDS)
+def test_from_config_records_the_config_as_passed_whole(
+    module_name: str, class_name: str
+) -> None:
+    """Every door that skips the constructor builds through `new_from_config`.
+
+    That one helper records the object as built from a config passed whole,
+    so the report never lends it the story of the object that resolved it.
+    """
+    cls = _resolve(module_name, class_name)
+    source = inspect.getsource(cls.from_config)
+    if "_setup" not in source:
+        assert _calls_the_constructor(source)
+        return
+    assert "new_from_config(cls, config)" in source, (
+        f"{class_name}.from_config builds its object without new_from_config"
+    )
+
+
 _POSITIONAL = (
     inspect.Parameter.POSITIONAL_ONLY,
     inspect.Parameter.POSITIONAL_OR_KEYWORD,

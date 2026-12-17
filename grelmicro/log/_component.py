@@ -11,6 +11,7 @@ from typing_extensions import Doc
 from grelmicro._config import (
     hold_ignored_env_reports,
     ignored_env_reports_enabled,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._timezone import SHARED_TIMEZONE_ENV
@@ -190,7 +191,7 @@ class Log:
         ] = "default",
     ) -> Self:
         """Construct a `Log` from a pre-built `LogConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             name=name, config=config, kwargs={}, env_load=None
         )

@@ -17,6 +17,7 @@ from grelmicro._async import run_to_completion, sleep_or_stop
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._duration import Duration
@@ -394,7 +395,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         ] = None,
     ) -> Self:
         """Construct a `LeaderElection` from a name and a pre-built `LeaderElectionConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend, metadata)  # noqa: SLF001
         return instance
 

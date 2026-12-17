@@ -20,6 +20,7 @@ from typing_extensions import Doc
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._environment import (
@@ -768,7 +769,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         ] = None,
     ) -> Self:
         """Construct an `Idempotency` from a name and a pre-built config."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             name, config, fingerprint, cache, serializer, requires, backend
         )

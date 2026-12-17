@@ -21,6 +21,7 @@ from grelmicro._async import (
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._environment import record_coordination
@@ -268,7 +269,7 @@ class ReadWriteLock(Reconfigurable[ReadWriteLockConfig]):
         ] = None,
     ) -> Self:
         """Construct a `ReadWriteLock` from a name and a pre-built config."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend)  # noqa: SLF001
         return instance
 

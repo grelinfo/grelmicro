@@ -42,7 +42,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Self
 from pydantic import BaseModel, field_validator
 from typing_extensions import Doc
 
-from grelmicro._config import Reconfigurable, env_prefixes, resolve_config
+from grelmicro._config import (
+    Reconfigurable,
+    env_prefixes,
+    new_from_config,
+    resolve_config,
+)
 from grelmicro._duration import NANOSECONDS_PER_SECOND, Duration, nanoseconds
 from grelmicro.metrics import _hub
 from grelmicro.security._errors import ClientBannedError, TokenRejectedReason
@@ -242,7 +247,7 @@ class ClientBans(Reconfigurable[ClientBansConfig]):
         The one declarative door. What you pass is what runs: no environment
         variable is read, and the table is not registered for live reload.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, reasons=reasons, name=name)  # noqa: SLF001
         return instance
 

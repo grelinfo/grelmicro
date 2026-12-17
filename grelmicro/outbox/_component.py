@@ -10,7 +10,7 @@ from typing_extensions import Doc
 
 from grelmicro._app import resolve_ambient
 from grelmicro._backend_kinds import resolve_source
-from grelmicro._config import env_prefixes, resolve_config
+from grelmicro._config import env_prefixes, new_from_config, resolve_config
 from grelmicro._duration import NO_LIMIT, check_retention
 from grelmicro._environment import required_scope
 from grelmicro._unset import UNSET, Unset
@@ -288,7 +288,7 @@ class Outbox(OutboxRouter):
 
         The config is taken as-is, so no environment variable is read.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             source,
             config,

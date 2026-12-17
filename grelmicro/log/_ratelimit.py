@@ -13,7 +13,12 @@ from typing import Annotated, Self
 from pydantic import BaseModel, PositiveFloat, PositiveInt
 from typing_extensions import Doc
 
-from grelmicro._config import any_case, env_prefixes, resolve_config
+from grelmicro._config import (
+    any_case,
+    env_prefixes,
+    new_from_config,
+    resolve_config,
+)
 from grelmicro.log._shared import KeyMode
 
 
@@ -273,7 +278,7 @@ class RateLimitFilter(Filter):
         ] = None,
     ) -> Self:
         """Construct a `RateLimitFilter` from a pre-built `RateLimitFilterConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         Filter.__init__(instance)
         instance._setup(config, key)  # noqa: SLF001
         return instance

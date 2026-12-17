@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     )
     from types import TracebackType
 
+    from grelmicro._config_report import ConfigReport
     from grelmicro._describe import AppReport, CheckReport
     from grelmicro._environment import Binding, Unmet
     from grelmicro.cache._component import Cache
@@ -124,6 +125,7 @@ else:
     Cache = Any
     CheckReport = Any
     CircuitBreakerComponent = Any
+    ConfigReport = Any
     Coordination = Any
     Environment = Any
     HealthChecks = Any
@@ -1256,6 +1258,45 @@ class Grelmicro:
             report,
             checks=(*report.checks, self._ambient_check(app), *extra),
         )
+
+    def describe_config(self) -> ConfigReport:
+        """Return every configuration value in effect, and where it came from.
+
+        One report per configured object, each with one row per field: the
+        value, the source that supplied it, and each value that was set for
+        it and lost. Look an object up with `of()`:
+
+        ```python
+        report = micro.describe_config()
+
+        lease = report.of(lock)["lease_duration"]
+        assert lease.source == "env"
+        assert lease.variable == "GREL_LOCK_CART_LEASE_DURATION"
+
+        print(report.render())
+        ```
+
+        It covers the providers, the registered components and every live
+        pattern, such as `Lock("cart")`. A pattern is process-wide, so the
+        report also lists patterns this app did not build. A pattern built
+        with `from_config` is not listed, as `ExternalConfig` does not
+        reconfigure it.
+
+        A credential is never shown: a value of a secret type, the
+        password in a URL and every value from the `secrets=` source of
+        `ExternalConfig` are masked. Each config keeps what it was
+        resolved from when it is built, which costs a construction a few
+        microseconds and a request nothing. The report is worked out when
+        this is called, and reads no environment. Read more in the
+        [Configuration](../config.md#see-where-a-value-came-from) docs.
+        """
+        from grelmicro._config_report import build_config_report  # noqa: PLC0415
+
+        if self._pending_providers:
+            self._register_provider_defaults(
+                "micro.describe_config() was called"
+            )
+        return build_config_report(self)
 
     def _unserved_health(self) -> _UnservedHealth | None:
         """Return the registered `HealthChecks` nothing serves.

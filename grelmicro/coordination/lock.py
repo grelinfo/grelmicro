@@ -25,6 +25,7 @@ from grelmicro._async import (
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._duration import Duration
@@ -356,7 +357,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         ] = None,
     ) -> Self:
         """Construct a `Lock` from a name and a pre-built `LockConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend)  # noqa: SLF001
         return instance
 
