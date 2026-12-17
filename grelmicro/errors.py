@@ -104,9 +104,11 @@ class SentinelPasswordWarning(GrelmicroConfigWarning):
 
 
 class OrjsonSerializerWarning(GrelmicroConfigWarning):
-    """`orjson` is set as the log JSON serializer, which grelmicro no longer uses.
+    """`orjson` was set as the log JSON serializer, which grelmicro no longer uses.
 
-    Log records are written with the standard library instead.
+    Grelmicro no longer emits it, because `orjson` is refused with
+    `SettingsValidationError` since 0.47.0. It stays importable, so a filter
+    that names it keeps loading.
     """
 
     code: ClassVar[str] = "orjson-serializer"
@@ -663,8 +665,11 @@ catalogue could not be read, and `_is_echoing` then falls back to the
 explicit list alone rather than treating every message as unreviewed.
 """
 
-_SAFE_CUSTOM_ERROR_TYPES = frozenset({"time_zone_name"})
+_SAFE_CUSTOM_ERROR_TYPES = frozenset({"time_zone_name", "retired_value"})
 """grelmicro's own custom codes, whose messages are written not to echo.
+
+`retired_value` names the value a field no longer takes and its fix, a
+literal grelmicro wrote, never the input.
 
 `time_zone_name` offers a member of the timezone database, which can
 share a segment with the name it rejects. Scrubbing would take the

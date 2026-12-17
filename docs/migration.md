@@ -135,6 +135,51 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `SettingsValidationError: ... json_serializer: grelmicro dropped orjson in 0.45.7` | 0.47 | [Remove the setting](#0-47-orjson-serializer) |
+| A warning filter on `OrjsonSerializerWarning` matches nothing | 0.47 | [Remove the setting](#0-47-orjson-serializer) |
+
+## 0.47
+
+### Changes that do not raise {#0-47-silent}
+
+- Grelmicro no longer emits `OrjsonSerializerWarning`, so a filter on it matches nothing. [Remove the setting](#0-47-orjson-serializer).
+
+### Changes that raise {#0-47-raising}
+
+- `GREL_LOG_JSON_SERIALIZER=orjson` and `json_serializer="orjson"` raise `SettingsValidationError`. [Remove the setting](#0-47-orjson-serializer).
+- A value annotated `LogSerializer` as `"orjson"` fails the type checker. [Remove the setting](#0-47-orjson-serializer).
+
+### The orjson log serializer is refused {#0-47-orjson-serializer}
+
+grelmicro stopped using orjson in 0.45.7. From 0.45.7 to 0.46, `orjson` warned
+with `OrjsonSerializerWarning` and logs were written the way `auto` writes
+them. From 0.47.0 the value is refused, from the environment and from code,
+so the service does not start. The error names the setting and the fix.
+
+Remove the setting. The default, `auto`, writes the same lines `orjson` did:
+
+```bash
+# Before
+export GREL_LOG_JSON_SERIALIZER=orjson
+
+# After
+unset GREL_LOG_JSON_SERIALIZER
+```
+
+```python
+from grelmicro.log import configure
+
+# Before
+configure(json_serializer="orjson")
+
+# After
+configure()
+```
+
+`OrjsonSerializerWarning` stays importable, so a `filterwarnings` entry that
+names it keeps loading, but it matches nothing. Remove the entry.
+
+Full list: [the unreleased changes in the changelog](changelog.md#unreleased)
 
 ## 0.45
 

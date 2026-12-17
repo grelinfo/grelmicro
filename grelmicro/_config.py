@@ -51,6 +51,7 @@ from typing import (
 from weakref import WeakSet
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ValidationError
+from pydantic_core import PydanticCustomError
 
 from grelmicro._diagnostics import ENV_LOAD_OFF, diagnostic
 from grelmicro._json import json_loads
@@ -221,6 +222,28 @@ def retired_fields(config_cls: type[BaseModel]) -> Mapping[str, str]:
     `{"ignore_exceptions": "is no longer read, set {prefix}WHEN ..."}`.
     """
     return getattr(config_cls, "_RETIRED_FIELDS", {})
+
+
+RETIRED_VALUE_ERROR = "retired_value"
+"""Error code pydantic reports for a value a field no longer takes."""
+
+
+def retired_values(fixes: Mapping[str, str]) -> BeforeValidator:
+    """Refuse a value the field no longer takes, matched in any case, with its fix.
+
+    `fixes` maps each retired value, in lowercase, to the message that says
+    what to set instead. The message names the retired value, never the
+    input, so it is safe to show for a value read from the environment.
+    """
+
+    def refuse(value: Any) -> Any:  # noqa: ANN401
+        if isinstance(value, str) and value.lower() in fixes:
+            raise PydanticCustomError(
+                RETIRED_VALUE_ERROR, "{fix}", {"fix": fixes[value.lower()]}
+            )
+        return value
+
+    return BeforeValidator(refuse)
 
 
 def _retired_message(prefix: str, field: str, fix: str) -> str:

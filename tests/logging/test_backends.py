@@ -20,14 +20,14 @@ import pytest
 import pytest_mock
 import structlog
 from loguru import logger as loguru_logger
+from pydantic import ValidationError
 
 from grelmicro._json import json_default
 from grelmicro.errors import (
     DependencyNotFoundError,
-    OrjsonSerializerWarning,
     SettingsValidationError,
 )
-from grelmicro.log import configure
+from grelmicro.log import LogConfig, configure
 from grelmicro.log._shared import (
     _logfmt_format_value,
     get_otel_trace_context,
@@ -50,6 +50,10 @@ _USER_ID_2 = 456
 _USER_ID_3 = 789
 _COUNT = 42
 _AWARE_MOMENT = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+_ORJSON_FIX = (
+    "grelmicro dropped orjson in 0.45.7. Remove GREL_LOG_JSON_SERIALIZER "
+    'or json_serializer="orjson", or set it to auto.'
+)
 
 
 class TestConfigureLoggingJSON:
@@ -581,30 +585,45 @@ class TestConfigureLoggingJSONSerializer:
         out = capsys.readouterr().out
         assert f'"{field}":{written}' in out.replace('": ', '":')
 
-    @pytest.mark.parametrize("backend", BACKENDS)
-    def test_orjson_warns_and_writes_with_the_standard_library(
+    @pytest.mark.parametrize("value", ["orjson", "ORJSON"])
+    def test_orjson_from_the_environment_is_refused(
         self,
-        backend: str,
-        capsys: pytest.CaptureFixture[str],
+        value: str,
         monkeypatch: pytest.MonkeyPatch,
         reset_backend: None,  # noqa: ARG002
     ) -> None:
-        """`orjson` is no longer used: the setting warns and the record is still written."""
+        """`orjson` was dropped in 0.45.7: the variable is refused with its fix."""
         # Arrange
-        monkeypatch.setenv("GREL_LOG_BACKEND", backend)
         monkeypatch.setenv("GREL_LOG_FORMAT", "json")
-        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
-        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", "orjson")
+        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", value)
 
         # Act
-        with pytest.warns(OrjsonSerializerWarning, match="orjson-serializer"):
+        with pytest.raises(SettingsValidationError) as error:
             configure()
-        log_message(backend, "Still written", city="Zürich")
 
         # Assert
-        out = capsys.readouterr().out
-        assert '"Zürich"' in out
-        assert parse_json_log(out)["city"] == "Zürich"
+        assert _ORJSON_FIX in str(error.value)
+
+    def test_orjson_from_code_is_refused(
+        self,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """`json_serializer="orjson"` in code is refused with the same fix."""
+        # Act
+        with pytest.raises(SettingsValidationError) as error:
+            configure(json_serializer="orjson", env_load=False)  # ty: ignore[invalid-argument-type]
+
+        # Assert
+        assert _ORJSON_FIX in str(error.value)
+
+    def test_orjson_in_a_log_config_is_refused(self) -> None:
+        """A `LogConfig` built with `orjson` raises pydantic's error with the fix."""
+        # Act
+        with pytest.raises(ValidationError) as error:
+            LogConfig(json_serializer="orjson")  # ty: ignore[invalid-argument-type]
+
+        # Assert
+        assert _ORJSON_FIX in str(error.value)
 
     @pytest.mark.parametrize("serializer", ["auto", "stdlib"])
     @pytest.mark.parametrize("backend", BACKENDS)

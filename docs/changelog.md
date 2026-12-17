@@ -2,10 +2,16 @@
 
 ## Unreleased
 
+### Breaking
+* 💥 `GREL_LOG_JSON_SERIALIZER=orjson` and `json_serializer="orjson"` raise `SettingsValidationError`, which names the setting and says to remove it or set `auto`. grelmicro dropped orjson in 0.45.7, and the value warned since. `LogSerializer` no longer lists `"orjson"`.
+
 ### Changed
 * ♻️ grelmicro reads JSON with `pydantic_core`, the parser pydantic uses: cached values, outbox payloads, jobs, coordination records, config files and JSON in the environment. Every value reads as before, including a lone surrogate escape an earlier release wrote. A JWKS, an OpenID metadata document or a token response is still read as UTF-8, UTF-16 or UTF-32, with or without a byte order mark. One that holds a lone surrogate escape, which is not valid Unicode, or that nests deeper than 200 levels is refused as not JSON. ([#1555](https://github.com/grelinfo/grelmicro/pull/1555))
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
+
+### Deprecated
+* 🗑️ `OrjsonSerializerWarning` stays importable, so a warning filter that names it keeps loading. Grelmicro no longer emits it. Remove the filter.
 
 ## 0.45.7 - 2026-12-17
 

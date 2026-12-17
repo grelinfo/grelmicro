@@ -30,7 +30,7 @@ def strings() -> None:
     TraceConfig(sampler="parentbased_always_on")
     configure(backend="loguru", level="DEBUG", format="json")
     Log(backend="stdlib", level="INFO")
-    LogConfig(json_serializer="orjson", format="{level} | {message}")
+    LogConfig(json_serializer="stdlib", format="{level} | {message}")
 
 
 def annotated(
@@ -44,6 +44,7 @@ def annotated(
 def unknown() -> None:
     """Refuse a string outside the choices."""
     Metrics(exporter="jaeger")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    configure(json_serializer="orjson")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 def log_format_spellings() -> None:
