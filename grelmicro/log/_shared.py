@@ -5,24 +5,20 @@ import math
 import os
 import re
 import sys
-import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import is_dataclass
 from datetime import date, datetime, time, tzinfo
 from enum import Enum
-from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, TypeIs, get_args
 from uuid import UUID
 
 from pydantic import ValidationError
 
 from grelmicro._config import resolve_config
-from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
 from grelmicro._json import finite, public_fields
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
-    OrjsonSerializerWarning,
     SettingsValidationError,
 )
 from grelmicro.log.config import (
@@ -34,9 +30,6 @@ try:
     from opentelemetry import trace
 except ImportError:  # pragma: no cover
     trace: Any = None  # type: ignore[no-redef]
-
-_PACKAGE_DIR: Final = f"{Path(__file__).parent.parent}{os.sep}"
-"""The grelmicro package directory, skipped when a warning names its caller."""
 
 _LEVEL_WIDTH = 8
 """Column the level is padded to in the text format."""
@@ -661,19 +654,6 @@ def load_settings(
             env_load=env_load,
         )
 
-    if settings.json_serializer == "orjson":
-        warnings.warn(
-            diagnostic(
-                ORJSON_SERIALIZER,
-                "The orjson log serializer is set, but grelmicro no longer "
-                "uses orjson, which has unpatched advisories. Log records "
-                "are written the way orjson wrote them, with the standard "
-                "library. Remove GREL_LOG_JSON_SERIALIZER=orjson or "
-                'json_serializer="orjson".',
-            ),
-            OrjsonSerializerWarning,
-            skip_file_prefixes=(_PACKAGE_DIR,),
-        )
     json_dumps: Callable[[Mapping[str, Any]], str] = (
         _stdlib_json_dumps
         if settings.json_serializer == "stdlib"

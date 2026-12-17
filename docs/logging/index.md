@@ -324,7 +324,7 @@ environment:
 | `GREL_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` | `INFO` |
 | `GREL_LOG_FORMAT` | `auto`, `json`, `logfmt`, `text`, `pretty` | `auto` |
 | `GREL_LOG_TIMEZONE` | IANA timezone (e.g., `UTC`, `Europe/Zurich`) | `UTC` |
-| `GREL_LOG_JSON_SERIALIZER` | `auto`, `stdlib`, `orjson` (warns, writes as `auto`) | `auto` |
+| `GREL_LOG_JSON_SERIALIZER` | `auto`, `stdlib` | `auto` |
 | `GREL_LOG_CALLER_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_OTEL_ENABLED` | `true`, `false` | auto-detected |
 | `GREL_LOG_UVICORN_ENABLED` | `true`, `false` | `true` |
@@ -381,7 +381,7 @@ export GREL_LOG_JSON_SERIALIZER=stdlib
 
 Bare `NaN` is not valid JSON, so a strict reader rejects the `stdlib` line where it accepts the `null` of `auto`. With either setting, any other value JSON has no form for is written as its `repr`, and a dict key JSON has no key for, such as a `UUID`, is written as text. No record is lost to a value or a key.
 
-`orjson` is still accepted, so a deployment that sets it keeps starting. It warns `OrjsonSerializerWarning` and writes the way `auto` does. Remove the setting.
+Since 0.47.0, `orjson` is refused with `SettingsValidationError`, so the service does not start. Remove the setting, or set `auto`.
 
 ## JSON Record Structure
 

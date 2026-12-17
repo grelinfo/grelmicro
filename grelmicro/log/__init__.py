@@ -59,7 +59,7 @@ def configure(  # noqa: PLR0913
         Doc(
             "JSON serializer. Default: `auto`, which writes a record the "
             "way orjson wrote it. `stdlib` writes what the standard "
-            "library writes. `orjson` warns `OrjsonSerializerWarning`."
+            "library writes. `orjson` is refused since 0.47.0."
         ),
     ] = None,
     caller_enabled: Annotated[
