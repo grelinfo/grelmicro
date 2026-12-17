@@ -4,7 +4,7 @@
 
 ### Changed
 * ♻️ A pattern, a component that takes `reconfigure` and a `TTLCache` return themselves from `copy.copy` and `copy.deepcopy`. A copy shares their state and follows their live reconfiguration. Before, a copy split the state, or raised `TypeError` on a backend that holds a lock. Build a new instance to get an independent one. ([#1539](https://github.com/grelinfo/grelmicro/pull/1539))
-* ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.6, built with PyO3 0.30.1, aws-lc-rs 1.20.0 and serde_json 1.0.157. serde_json 1.0.157 clears three advisories that a dependency scanner reports on the wheel. None of them is reachable from grelmicro. ([#1540](https://github.com/grelinfo/grelmicro/pull/1540))
+* ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.6, built with PyO3 0.30.1, jsonwebtoken 12.0.0, aws-lc-rs 1.20.0 and serde_json 1.0.157. serde_json 1.0.157 clears three advisories that a dependency scanner reports on the wheel. None of them is reachable from grelmicro. ([#1540](https://github.com/grelinfo/grelmicro/pull/1540), [#1549](https://github.com/grelinfo/grelmicro/pull/1549))
 
 ### Fixed
 * 🐛 On Litestar, a `RateLimitMiddleware` declared on a router builds and meters the limiter it was given. Before, the app failed to build with `cannot pickle '_thread.lock' object`. ([#1539](https://github.com/grelinfo/grelmicro/pull/1539))
@@ -14,6 +14,7 @@
 * 🐛 A rejection raised at a route of a mounted FastAPI or Starlette app, such as a `RateLimited` refusal or a failed `check_precondition`, answers its status in the registered format, as on the app it is mounted in. Before, it answered `500`. ([#1538](https://github.com/grelinfo/grelmicro/pull/1538))
 
 ### Security
+* 🔒 `JWTVerifier` refuses as `malformed` a token whose `crit` header lists a parameter grelmicro does not understand, or whose `b64` header is not `true`, as [RFC 7515](https://www.rfc-editor.org/rfc/rfc7515#section-4.1.11) requires. Only `"crit": ["b64"]` with `"b64": true` passes. Before, it accepted such a token. `unverified_header` still reads it. ([#1549](https://github.com/grelinfo/grelmicro/pull/1549))
 * 🔒 grelmicro no longer uses orjson, which has [unpatched advisories](https://github.com/advisories?query=orjson): heap overflows in `dumps()` and a key mix-up in `loads()`. The cache `JsonSerializer`, the outbox and the other JSON helpers use the standard library `json` module. `GREL_LOG_JSON_SERIALIZER=auto` uses it too, and orjson writes logs only when you set `orjson`. The `standard` and `structlog` extras no longer install orjson. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 * 🔒 With orjson installed, a JSON log line now writes non-ASCII text escaped, a `UUID`, an `Enum` or a dataclass as its `repr`, and a non-finite float as `NaN`. Set `GREL_LOG_JSON_SERIALIZER=orjson` to keep the old log text. A cached value or an outbox payload keyed by a number is stored with a string key instead of raising `TypeError`. ([#1541](https://github.com/grelinfo/grelmicro/pull/1541))
 
