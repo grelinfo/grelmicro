@@ -18,7 +18,7 @@ Decorate an async or sync function. Pass `when=` to say which outcomes should re
 --8<-- "resilience/retry.py"
 ```
 
-The decorator auto-detects whether it wraps an async or sync function.
+The decorator auto-detects whether it wraps an async or sync function. A generator function warns with `Grelmicro047Warning`, because its body runs while it is iterated and an error raised there escapes with no retry. From 0.47.0 it raises `TypeError`. Wrap the function that consumes the generator, or the call inside its body.
 
 For inline retries that span multiple statements, use the block form:
 

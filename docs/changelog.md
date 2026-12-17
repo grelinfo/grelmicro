@@ -7,6 +7,10 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ `Retry`, `@retry`, `Fallback` and `@fallback` warn with `Grelmicro047Warning` where they decorate a sync or async generator function. The generator body runs while it is iterated, so an error raised there escapes with no retry, or no fallback value. From 0.47.0 they raise `TypeError`. Wrap the function that consumes the generator, or the call inside its body. ([#1359](https://github.com/grelinfo/grelmicro/issues/1359))
+* 🗑️ `CircuitBreaker` warns with `Grelmicro047Warning` where it decorates a sync generator function. The breaker sees only the call that builds the generator, so a stream that fails is counted as a success. From 0.47.0 it raises `TypeError`, as it already does for an async generator function. Wrap the function that consumes the generator, or the call inside its body. ([#1359](https://github.com/grelinfo/grelmicro/issues/1359))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added
