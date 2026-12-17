@@ -63,6 +63,7 @@ from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
     match_case,
+    new_from_config,
     parse_csv_or_json,
     resolve_config,
 )
@@ -1086,7 +1087,7 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
             raise TypeError(msg)
         config = _with_client_auth(config, client_auth)
         _check_auth(config, client_auth, prefix="")
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, client_auth, name)  # noqa: SLF001
         return instance
 
@@ -2154,7 +2155,7 @@ class ClientCredentials(_TokenPattern[ClientCredentialsConfig]):
         ] = None,
     ) -> Self:
         """Build from a configuration that is already whole, reading no variable."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, client)  # noqa: SLF001
         return instance
 
@@ -2380,7 +2381,7 @@ class TokenExchange(_TokenPattern[TokenExchangeConfig]):
             raise SettingsValidationError(msg)
         if grant == "on_behalf_of":
             _check_on_behalf_of(config)
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, client, grant=grant)  # noqa: SLF001
         return instance
 

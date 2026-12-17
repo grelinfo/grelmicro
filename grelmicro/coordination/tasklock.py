@@ -29,6 +29,7 @@ from grelmicro._config import (
     default_env_prefix,
     env_prefixes,
     kind_env_prefix,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._duration import Duration
@@ -326,7 +327,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         ] = None,
     ) -> Self:
         """Construct a `TaskLock` from a name and a pre-built `TaskLockConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend)  # noqa: SLF001
         return instance
 

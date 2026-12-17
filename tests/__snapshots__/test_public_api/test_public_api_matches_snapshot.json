@@ -265,8 +265,20 @@
     "ComponentReport": {
       "()": "(kind, name, component, backends=(), provider=None, config=<factory>, default_of=None) -> None"
     },
+    "ConfigReport": {
+      "()": "(entries) -> 'None'"
+    },
+    "ConfigSource": {
+      "()": "(*args, **kwargs)"
+    },
     "EndpointReport": {
       "()": "(method, path, applies=()) -> None"
+    },
+    "FieldReport": {
+      "()": "(name, value, source, variable=None, location=None, sensitive=False, key_removed=False, unapplied=()) -> None"
+    },
+    "InstanceReport": {
+      "()": "(kind, name, fields) -> 'None'"
     },
     "ProviderReport": {
       "()": "(short_name, provider, url=None, env_prefix=None, serves=(), declines=(), prefix=None) -> None"
@@ -276,6 +288,12 @@
     },
     "TaskReport": {
       "()": "(name, interval=None, cron=None, timezone=None, gate=None, leader=None, claim_name=None, backend=None, provider=None) -> None"
+    },
+    "Unapplied": {
+      "()": "(variable, reason, source) -> None"
+    },
+    "UnappliedReason": {
+      "()": "(*args, **kwargs)"
     }
   },
   "grelmicro.health": {

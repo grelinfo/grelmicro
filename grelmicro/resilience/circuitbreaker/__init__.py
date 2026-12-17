@@ -28,6 +28,7 @@ from grelmicro._config import (
     Reconfigurable,
     default_env_prefix,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._guards import is_subclass
@@ -464,7 +465,7 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
         ] = _KEYED_MAXSIZE,
     ) -> Self:
         """Construct a `CircuitBreaker` from a name and a pre-built `CircuitBreakerConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend, maxsize=maxsize)  # noqa: SLF001
         return instance
 

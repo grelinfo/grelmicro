@@ -337,3 +337,31 @@ class _BlockAsyncpg(importlib.abc.MetaPathFinder):
         if fullname.split(".", maxsplit=1)[0] == "asyncpg":
             msg = "asyncpg is not installed"
             raise ImportError(msg)
+
+
+def test_a_report_works_without_an_optional_dependency() -> None:
+    """Both reports answer without asyncpg, with just a lock built."""
+    # Arrange
+    code = (
+        f"{_WITHOUT_ASYNCPG}"
+        "import json\n"
+        "from grelmicro import Grelmicro\n"
+        "from grelmicro.coordination import Lock\n"
+        "from grelmicro.coordination.memory import MemoryLockAdapter\n"
+        "lock = Lock('report', backend=MemoryLockAdapter(), lease_duration=30)\n"
+        "micro = Grelmicro()\n"
+        "fields = micro.describe_config().of(lock)\n"
+        "micro.describe()\n"
+        "print(json.dumps([\n"
+        "    'asyncpg' in sys.modules, fields['lease_duration'].source,\n"
+        "    fields['lease_duration'].sensitive,\n"
+        "]))"
+    )
+
+    # Act
+    loaded, source, sensitive = json.loads(_run(code))
+
+    # Assert
+    assert not loaded
+    assert source == "keyword"
+    assert not sensitive

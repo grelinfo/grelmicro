@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Doc
 
-from grelmicro._config import any_case
+from grelmicro._config import any_case, provider_from_config, provider_source
 from grelmicro._unset import CallSite, DefaultTableName
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
@@ -307,6 +307,18 @@ class SQLiteProvider(Provider):
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._own = True
+        self._sources = {
+            "path": provider_source(
+                passed=path is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}PATH",),
+            ),
+            "synchronous": provider_source(
+                passed=synchronous is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}SYNCHRONOUS",),
+            ),
+        }
 
     @classmethod
     def from_config(
@@ -319,13 +331,17 @@ class SQLiteProvider(Provider):
         env_prefix: str = "SQLITE_",
     ) -> Self:
         """Build a provider from a `SQLiteConfig` instance (no env reads)."""
-        return cls(
+        provider = cls(
             path=config.path,
             synchronous=config.synchronous,
             table_names=config.table_names,
             env_prefix=env_prefix,
             env_load=False,
         )
+        provider._sources = provider_from_config(
+            config, {"path": ("path",), "synchronous": ("synchronous",)}
+        )
+        return provider
 
     @classmethod
     def from_client(
@@ -370,6 +386,7 @@ class SQLiteProvider(Provider):
         self._lock = asyncio.Lock()
         self._own = own
         self._from_client = True
+        self._sources = {}
         return self
 
     @property

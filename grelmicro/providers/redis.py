@@ -18,7 +18,12 @@ from redis.asyncio.cluster import RedisCluster
 from redis.asyncio.sentinel import Sentinel
 from typing_extensions import Doc
 
-from grelmicro._config import refuse_link_shaped_port, settings_sources
+from grelmicro._config import (
+    provider_from_config,
+    provider_source,
+    refuse_link_shaped_port,
+    settings_sources,
+)
 from grelmicro._diagnostics import SENTINEL_PASSWORD, diagnostic
 from grelmicro._redact import redact_url
 from grelmicro.errors import (
@@ -128,6 +133,10 @@ class _RedisEnvSettings(BaseSettings):
             dotenv_settings,
             file_secret_settings,
         )
+
+
+_URL_FIELDS = {"url": ("url", "host")}
+"""The config fields that make up a provider's connection URL."""
 
 
 class RedisProvider(Provider):
@@ -243,6 +252,13 @@ class RedisProvider(Provider):
             env_prefix=env_prefix,
             env_load=env_load,
         )
+        self._sources = {
+            "url": provider_source(
+                passed=url is not None or host is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}URL", f"{env_prefix}HOST"),
+            )
+        }
         self._sentinel: Sentinel | None = None
         self._client = self._build_client(
             self._url,
@@ -315,7 +331,7 @@ class RedisProvider(Provider):
 
         The config is treated as authoritative: no environment reads.
         """
-        return cls(
+        provider = cls(
             url=(
                 config.url.get_secret_value().unicode_string()
                 if config.url
@@ -336,6 +352,8 @@ class RedisProvider(Provider):
             env_prefix=env_prefix,
             env_load=False,
         )
+        provider._sources = provider_from_config(config, _URL_FIELDS)
+        return provider
 
     @classmethod
     def from_client(
@@ -374,6 +392,7 @@ class RedisProvider(Provider):
         self._client = client
         self._instrumentor = None
         self._own = own
+        self._sources = {}
         return self
 
     @classmethod
@@ -439,6 +458,9 @@ class RedisProvider(Provider):
         self._client = self._build_client(url, sentinel_kwargs=sentinel_kwargs)
         self._instrumentor = None
         self._own = True
+        self._sources = {
+            "url": provider_source(passed=True, env_load=False, variables=())
+        }
         return self
 
     @classmethod
@@ -478,6 +500,9 @@ class RedisProvider(Provider):
         self._client = self._build_client(url)
         self._instrumentor = None
         self._own = True
+        self._sources = {
+            "url": provider_source(passed=True, env_load=False, variables=())
+        }
         return self
 
     @property

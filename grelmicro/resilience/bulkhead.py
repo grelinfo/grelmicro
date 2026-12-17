@@ -33,6 +33,7 @@ from grelmicro._component import Component, Usable, instantiate_if_class
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._current_app import _current_micro
@@ -351,7 +352,7 @@ class Bulkhead(Reconfigurable[BulkheadConfig]):
             ComponentAlreadyRegisteredError: Two Components in `uses=` claim
                 one `(kind, name)`, or one kind only one of them may hold.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, uses)  # noqa: SLF001
         return instance
 

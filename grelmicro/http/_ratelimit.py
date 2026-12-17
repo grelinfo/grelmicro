@@ -34,6 +34,7 @@ from grelmicro._config import (
     Reconfigurable,
     build_config,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._paths import (
@@ -1495,7 +1496,7 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
         config, because they are objects with buckets of their own, each
         tuned under its own `GREL_RATELIMITER_` address.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             config,
             name=name,

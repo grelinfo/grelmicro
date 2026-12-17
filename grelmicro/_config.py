@@ -32,7 +32,11 @@ import warnings
 # `typing.get_type_hints` has to resolve from module globals.
 from collections import abc, deque
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from functools import lru_cache
 from types import UnionType
 from typing import (
@@ -41,6 +45,7 @@ from typing import (
     Any,
     ClassVar,
     Final,
+    Literal,
     Self,
     TypeVar,
     Union,
@@ -48,17 +53,25 @@ from typing import (
     get_args,
     get_origin,
 )
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ValidationError
+from typing_extensions import Doc
 
 from grelmicro._diagnostics import ENV_LOAD_OFF, diagnostic
 from grelmicro._json import json_loads
+from grelmicro._redact import (
+    MAX_DEPTH,
+    field_names,
+    has_type,
+    is_own_config,
+    read_field,
+)
 from grelmicro.errors import EnvLoadOffWarning, SettingsValidationError
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Sequence
+    from collections.abc import Collection, Generator, Sequence
 
     from pydantic_settings import (
         BaseSettings,
@@ -386,6 +399,14 @@ def settings_sources(
             continue
         kept[key] = value
     env.env_vars = kept
+    seen = _env_seen.get()
+    if seen is not None:
+        # The names this class reads that the environment holds, after
+        # service links are dropped: exactly what pydantic-settings will
+        # match, in any case. A handful of lookups, never a sweep.
+        seen.update(
+            name for name in read if name in kept or name.lower() in kept
+        )
     return init_settings, env_settings, dotenv_settings, file_secret_settings
 
 
@@ -410,7 +431,7 @@ def _union_arms(union: object) -> tuple[type[BaseModel], ...]:
     Unwraps `Annotated[A | B, Discriminator("kind")]` down to `(A, B)`.
     A non-union returns empty, so a caller can pass one unconditionally.
     """
-    from typing import get_args, get_origin  # noqa: PLC0415
+    from typing import get_args  # noqa: PLC0415
 
     inner = union
     if get_origin(inner) is Annotated:
@@ -493,6 +514,915 @@ def _reject_cross_arm_env(
     raise SettingsValidationError(msg)
 
 
+UnappliedReason = Literal[
+    "env-load-off", "keyword", "outranked", "external", "reconfigure"
+]
+"""Why a value that was set is not the one in effect.
+
+`env-load-off` when `GREL_ENV_LOAD=0` turns the environment off, `keyword`
+when code passed the field, `outranked` when a more specific variable is set
+too, `external` when an `ExternalConfig` key replaced the value, and
+`reconfigure` when a call to `reconfigure()` from code replaced it.
+"""
+
+ConfigSource = Literal[
+    "keyword", "env", "external", "from_config", "reconfigure", "default"
+]
+"""Which source supplied a configuration value.
+
+`keyword` for a keyword argument or a factory method, `env` for an
+environment variable, `external` for a key in an `ExternalConfig` source,
+`from_config` for a field set on a config passed to `from_config`,
+`reconfigure` for a value a call to `reconfigure()` from code set, and
+`default` for the field default.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class Unapplied:
+    """A value that was set for a field and is not the one in effect."""
+
+    variable: Annotated[
+        str | None,
+        Doc(
+            "The variable that was set, such as `GREL_LOCK_LEASE_DURATION`. "
+            "`None` when the value that lost was set in code."
+        ),
+    ]
+    reason: Annotated[UnappliedReason, Doc("Why it is not in effect.")]
+    source: Annotated[
+        ConfigSource,
+        Doc(
+            "Where the value that lost came from, such as `env`, "
+            "`keyword` or `reconfigure`."
+        ),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class FieldSource:
+    """Where one field's value came from, as recorded when it was set."""
+
+    source: ConfigSource
+    variable: str | None = None
+    location: str | None = None
+    secret: bool = False
+    key_removed: bool = False
+    unapplied: tuple[Unapplied, ...] = ()
+    origin: int | None = dataclass_field(default=None, compare=False)
+    """Identity of the external source that set the value, if one did."""
+    leaves: Mapping[str, FieldSource] | None = dataclass_field(
+        default=None, hash=False
+    )
+    """The source of each field of a nested model, where it differs.
+
+    Filled by a `reconfigure` that changed some fields of a nested model
+    and kept the others. A field it does not list answers by `leaf_source`.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSources:
+    """Where each field of one config object came from.
+
+    `whole` answers for every field `fields` does not list, which is
+    `default` for every config grelmicro records. The prefixes are the
+    addresses the config was resolved under, which give a report its kind
+    and name.
+    """
+
+    whole: ConfigSource
+    fields: Mapping[str, FieldSource] = dataclass_field(default_factory=dict)
+    env_prefix: str | None = None
+    kind_env_prefix: str | None = None
+
+    def of(self, field: str) -> FieldSource:
+        """Return the source of `field`."""
+        found = self.fields.get(field)
+        return found if found is not None else _WHOLE[self.whole]
+
+
+_WHOLE: Final[Mapping[ConfigSource, FieldSource]] = {
+    source: FieldSource(source)
+    for source in (
+        "keyword",
+        "env",
+        "external",
+        "from_config",
+        "reconfigure",
+        "default",
+    )
+}
+"""One shared record per source, so a plain field costs no allocation."""
+
+_KEYWORD: Final = _WHOLE["keyword"]
+
+_config_sources: dict[int, tuple[ref[Any], ConfigSources]] = {}
+"""How each live config object was resolved, keyed by its identity.
+
+Held beside the config rather than on it: a config is frozen, and a private
+attribute would take part in its equality, which `reconfigure` relies on.
+Each entry holds its config weakly and goes when the config does, so a
+pattern built per request keeps nothing.
+"""
+
+_claims: dict[int, ref[Any]] = {}
+"""The object each resolved config belongs to, keyed by the config's identity.
+
+A config can be handed to a second object, through `from_config`. The
+resolution record tells the story of the object that resolved it, so only
+that object reads it.
+"""
+
+_instance_sources: dict[int, tuple[ref[Any], ref[Any], ConfigSources]] = {}
+"""Where each object's current values came from, once they changed after construction.
+
+Keyed by the object, weakly, so two objects sharing one config object keep
+their own story. The second reference is the config the record describes:
+a record for a config the object no longer runs on is stale and ignored.
+"""
+
+_env_seen: ContextVar[set[str] | None] = ContextVar("_env_seen", default=None)
+"""The variable names the settings source found, while a config resolves."""
+
+
+class _SourceRef(ref[Any]):
+    """A weak reference that knows its key, and the table it is a key of."""
+
+    __slots__ = ("key", "table")
+    key: int
+    table: dict[int, Any]
+
+
+def _forget(dead: ref[Any]) -> None:
+    """Drop the entry of an object or a config that was collected."""
+    held = cast("_SourceRef", dead)
+    entry = held.table.get(held.key)
+    if entry is not None and entry[0] is dead:
+        del held.table[held.key]
+        if held.table is _config_sources:
+            _claims.pop(held.key, None)
+
+
+def _hold(item: object, table: dict[int, Any]) -> _SourceRef:
+    """Return a weak reference to `item` that removes its entry from `table`."""
+    held = _SourceRef(item, _forget)
+    held.key = id(item)
+    held.table = table
+    return held
+
+
+def _record(config: BaseModel, sources: ConfigSources) -> None:
+    """Remember how `config` was resolved, for as long as it lives."""
+    held = _hold(config, _config_sources)
+    _config_sources[held.key] = (held, sources)
+    _claims.pop(held.key, None)
+
+
+def record_config(config: BaseModel, sources: ConfigSources) -> None:
+    """Record how a pattern that resolves its own config resolved it.
+
+    The door `Fallback` and `Shield` take: they build their config outside
+    `resolve_config`, from the same `sources_from_env` and
+    `sources_gate_off` answers.
+    """
+    _record(config, sources)
+
+
+def copy_with_keywords[C: BaseModel](
+    config: C, update: Mapping[str, object]
+) -> C:
+    """Return a copy of `config` with `update` set, as keyword arguments would.
+
+    The copy keeps the record of how `config` was resolved. Each field in
+    `update` reports `keyword`, and lists every variable it beat as not
+    applied.
+    """
+    copied = config.model_copy(update=dict(update))
+    resolved = config_sources(config)
+    if resolved is None:
+        return copied
+    fields = dict(resolved.fields)
+    for field in update:
+        prior = resolved.of(field)
+        beaten = [prior.variable] if prior.source == "env" else []
+        beaten += [lost.variable for lost in prior.unapplied]
+        fields[field] = FieldSource(
+            "keyword",
+            unapplied=tuple(
+                Unapplied(variable, "keyword", "env")
+                for variable in beaten
+                if variable is not None
+            ),
+        )
+    _record(copied, replace(resolved, fields=fields))
+    return copied
+
+
+def record_keywords(config: BaseModel, passed: Collection[str]) -> None:
+    """Record a config a component built from its own keyword arguments.
+
+    A field in `passed` reports `keyword`, and every other one `default`.
+    """
+    _record(config, ConfigSources("default", dict.fromkeys(passed, _KEYWORD)))
+
+
+def new_from_config[T](cls: type[T], config: BaseModel) -> T:
+    """Return a bare `cls`, recorded as built from `config` passed whole.
+
+    The one door every `from_config` takes. The new object reports what
+    the caller set on `config` as `from_config` and the rest as
+    `default`, whichever object resolved `config` first, and never claims
+    it from that object.
+    """
+    item = cls.__new__(cls)
+    try:
+        held = _hold(item, _instance_sources)
+    except TypeError:
+        return item
+    _instance_sources[held.key] = (held, ref(config), passed_whole(config))
+    return item
+
+
+def _forget_passed_whole(item: object, config: BaseModel) -> None:
+    """Drop the `from_config` record of `item`, which resolved `config` itself.
+
+    A factory that resolves a config and builds through `from_config`
+    registers the object afterwards, which makes it the resolver.
+    """
+    entry = _instance_sources.get(id(item))
+    if entry is not None and entry[0]() is item and entry[1]() is config:
+        del _instance_sources[id(item)]
+
+
+def claim(item: object, config: BaseModel) -> None:
+    """Mark `item` as the object `config` was resolved for.
+
+    Called when an object takes its config. A config another object already
+    claimed stays that object's, even once it is freed, so the second one
+    reads it as passed whole.
+    """
+    if config_sources(config) is None or id(config) in _claims:
+        return
+    try:
+        _claims[id(config)] = ref(item)
+    except TypeError:
+        return
+
+
+def _record_for(
+    item: object, config: BaseModel, sources: ConfigSources
+) -> None:
+    """Remember where `item`'s values came from, while it runs on `config`."""
+    try:
+        held = _hold(item, _instance_sources)
+    except TypeError:
+        # An object that takes no weak reference keeps the record on its
+        # config instead, which it does not share in practice.
+        _record(config, sources)
+        return
+    _instance_sources[held.key] = (held, ref(config), sources)
+
+
+def sources_for(item: object, config: BaseModel) -> ConfigSources | None:
+    """Return where `item`'s values came from, while it runs on `config`.
+
+    A change after construction, from a reload or a `reconfigure`, is kept
+    for the object itself. Otherwise the record of how `config` was resolved
+    answers, when `item` is the object it was resolved for. A config that
+    another object resolved and `item` was handed reports as passed whole.
+    """
+    entry = _instance_sources.get(id(item))
+    if entry is not None and entry[0]() is item and entry[1]() is config:
+        return entry[2]
+    resolved = config_sources(config)
+    if resolved is None:
+        return None
+    owner = _claims.get(id(config))
+    if owner is None or owner() is item:
+        return resolved
+    return passed_whole(config, resolved.env_prefix, resolved.kind_env_prefix)
+
+
+_secret_marks: dict[int, tuple[ref[Any], frozenset[str]]] = {}
+"""The fields of each live config object a secret source set.
+
+Kept per config object, so the mark follows the object wherever it goes,
+whatever the object that first held it does later. Keyed by identity and
+held weakly like the other tables: two equal configs are two objects, and
+a config that cannot be hashed is still marked.
+"""
+
+
+def secret_fields(config: BaseModel) -> frozenset[str]:
+    """Return the fields of `config` whose value came from a secret source."""
+    entry = _secret_marks.get(id(config))
+    if entry is None or entry[0]() is not config:
+        return frozenset()
+    return entry[1]
+
+
+def _mark_secret(
+    config: BaseModel, fields: Collection[str], depth: int = 0
+) -> None:
+    """Add `fields` to the fields of `config` a secret source set.
+
+    A grelmicro config a marked field holds, alone or in a list, a tuple,
+    a set or as a dict value, is marked whole too, so it stays masked once
+    it is passed somewhere else.
+    """
+    marked = secret_fields(config).union(fields)
+    if not marked:
+        return
+    held = _hold(config, _secret_marks)
+    _secret_marks[held.key] = (held, marked)
+    if depth >= MAX_DEPTH:
+        return
+    for field in fields:
+        for nested in _nested_configs(read_field(config, field)):
+            if not type(nested).model_fields.keys() <= secret_fields(nested):
+                _mark_secret(nested, type(nested).model_fields, depth + 1)
+
+
+def _nested_configs(value: object, depth: int = 0) -> list[BaseModel]:
+    """Return the grelmicro configs `value` is or holds.
+
+    Looks through dict values, lists, tuples and sets, at most `MAX_DEPTH`
+    deep. Never raises.
+    """
+    if depth >= MAX_DEPTH:
+        return []
+    if _same_config_type(value, value):
+        return [cast("BaseModel", value)]
+    return [
+        found
+        for member in _members(value)
+        for found in _nested_configs(member, depth + 1)
+    ]
+
+
+def _members(value: object) -> list[object]:
+    """Return what a dict, a list, a tuple or a set holds, nothing otherwise."""
+    kind = type(value)
+    if kind is dict:
+        return list(cast("dict[Any, Any]", value).values())
+    if kind is list or kind is tuple or kind is set or kind is frozenset:
+        return list(cast("abc.Iterable[object]", value))
+    return []
+
+
+@lru_cache(maxsize=256)
+def _plain_sources(
+    whole: ConfigSource, env_prefix: str, kind_env_prefix: str | None
+) -> ConfigSources:
+    """Return the shared record of a config no field of which says more.
+
+    Most configs are all defaults, so one frozen record per address serves
+    every one of them and recording costs no allocation.
+    """
+    return ConfigSources(
+        whole, env_prefix=env_prefix, kind_env_prefix=kind_env_prefix
+    )
+
+
+def passed_whole(
+    config: BaseModel,
+    env_prefix: str | None = None,
+    kind_env_prefix: str | None = None,
+) -> ConfigSources:
+    """Return the sources of a config the caller built and passed whole.
+
+    A field the caller set reports `from_config`. One left out holds the
+    class default, and reports `default`.
+    """
+    try:
+        given = tuple(config.model_fields_set)
+    except Exception:  # noqa: BLE001
+        given = ()
+    return ConfigSources(
+        "default",
+        dict.fromkeys(given, _WHOLE["from_config"]),
+        env_prefix,
+        kind_env_prefix,
+    )
+
+
+def _replaced(
+    prior: FieldSource, reason: UnappliedReason
+) -> tuple[Unapplied, ...]:
+    """Return what a field lists as not applied once `reason` replaced it.
+
+    Everything it already listed lost to the new value too, so each takes
+    the new reason, except a variable the gate left unread. The value that
+    was in effect is listed last, unless it was the default. Each entry is
+    listed once, at its last place, so repeated changes keep it bounded.
+    """
+    lost = [
+        item
+        if item.reason == "env-load-off"
+        else Unapplied(item.variable, reason, item.source)
+        for item in prior.unapplied
+    ]
+    if prior.source != "default":
+        lost.append(Unapplied(prior.variable, reason, prior.source))
+    return tuple(reversed(dict.fromkeys(reversed(lost))))
+
+
+def _same(
+    left: object,
+    right: object,
+    depth: int = 0,
+    path: frozenset[int] = frozenset(),
+) -> bool:
+    """Return whether two field values are the same, never raising.
+
+    A model, a list, a tuple or a dict is compared part by part, at most
+    `MAX_DEPTH` deep, and one that holds itself counts as changed, so a
+    value that refers to itself never recurses without end. A value such
+    as a numpy array answers `==` with something that is no bool, so a
+    value that cannot say counts as changed.
+    """
+    if left is right:
+        return True
+    try:
+        if type(left) is type(right) and has_type(
+            left, BaseModel, list, tuple, dict
+        ):
+            if depth >= MAX_DEPTH or id(left) in path:
+                return False
+            return _same_parts(left, right, depth + 1, path | {id(left)})
+        return bool(left == right)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _unchanged(new: BaseModel, current: BaseModel) -> bool:
+    """Return whether a `reconfigure` to `new` changes nothing.
+
+    The model's own `==` decides first, so a private attribute or a custom
+    `__eq__` counts. Then each field must be the same by `_same`. A
+    comparison that raises counts as a change.
+    """
+    try:
+        equal = bool(new == current)
+    except Exception:  # noqa: BLE001
+        return False
+    return equal and _same(new, current)
+
+
+def _same_parts(
+    left: object, right: object, depth: int, path: frozenset[int]
+) -> bool:
+    """Return whether two models, lists, tuples or dicts hold the same parts."""
+    if has_type(left, BaseModel):
+        left, right = cast("BaseModel", left), cast("BaseModel", right)
+        return all(
+            _same(getattr(left, name), getattr(right, name), depth, path)
+            for name in type(left).model_fields
+        ) and _same(
+            left.__pydantic_extra__, right.__pydantic_extra__, depth, path
+        )
+    if has_type(left, dict):
+        left, right = (
+            cast("dict[Any, Any]", left),
+            cast("dict[Any, Any]", right),
+        )
+        return left.keys() == right.keys() and all(
+            _same(item, right[key], depth, path) for key, item in left.items()
+        )
+    left, right = cast("list[Any]", left), cast("list[Any]", right)
+    return len(left) == len(right) and all(
+        _same(a, b, depth, path) for a, b in zip(left, right, strict=True)
+    )
+
+
+def record_reconfigure(
+    item: object,
+    previous: BaseModel,
+    config: BaseModel,
+    env_prefix: str | None,
+) -> None:
+    """Record that code moved `item` from `previous` to `config` with `reconfigure`.
+
+    A field whose value changed reports `reconfigure` and lists what it
+    replaced, whoever built the config object passed. One whose value is the
+    same keeps the source it had, since that source still supplies it, and
+    the secret mark it had too.
+    """
+    before = sources_for(item, previous) or passed_whole(previous, env_prefix)
+    _record_for(item, config, _changed_by(before, previous, config))
+    _carry_marks(previous, config)
+
+
+def _carry_marks(
+    previous: BaseModel,
+    config: BaseModel,
+    depth: int = 0,
+    skip: Collection[str] = (),
+) -> None:
+    """Carry the secret marks of `previous` to `config`, field by field.
+
+    A marked field whose value did not change stays marked. A nested
+    grelmicro config that is a new object, equal or changed in part, keeps
+    the marks of its own unchanged fields, at any depth up to `MAX_DEPTH`.
+    A field in `skip` carries nothing.
+    """
+    marked = secret_fields(previous)
+    kept: set[str] = set()
+    for field in field_names(config):
+        if field in skip:
+            continue
+        old, new = read_field(previous, field), read_field(config, field)
+        if field in marked and _same(new, old):
+            kept.add(field)
+        for before, after in _config_pairs(old, new, depth):
+            _carry_marks(before, after, depth + 1)
+    _mark_secret(config, kept)
+
+
+def _config_pairs(
+    old: object, new: object, depth: int
+) -> list[tuple[BaseModel, BaseModel]]:
+    """Return each grelmicro config of `new` beside the one it replaced in `old`.
+
+    Looks through dict values, lists, tuples and sets, at most `MAX_DEPTH`
+    deep. A list or a tuple pairs by position, a dict by key and a set
+    with an equal member. Never raises.
+    """
+    if new is old or depth >= MAX_DEPTH:
+        return []
+    if _same_config_type(old, new):
+        return [(cast("BaseModel", old), cast("BaseModel", new))]
+    kind = type(new)
+    if type(old) is not kind:
+        return []
+    if kind is dict:
+        pairs = _matched_keys(
+            cast("dict[Any, Any]", old), cast("dict[Any, Any]", new)
+        )
+    elif kind is list or kind is tuple or kind is set or kind is frozenset:
+        pairs = _matched(
+            _members(old),
+            _members(new),
+            by_position=kind is list or kind is tuple,
+        )
+    else:
+        return []
+    return [
+        found
+        for before, after in pairs
+        for found in _config_pairs(before, after, depth + 1)
+    ]
+
+
+def _matched_keys(
+    old: dict[Any, Any], new: dict[Any, Any]
+) -> list[tuple[object, object]]:
+    """Pair each value of `new` with the value `old` holds under its key.
+
+    A key that refuses comparison pairs nothing.
+    """
+    try:
+        return [(old[key], item) for key, item in new.items() if key in old]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _matched(
+    old: list[object], new: list[object], *, by_position: bool
+) -> list[tuple[object, object]]:
+    """Pair each member of `new` with the member of `old` it replaced.
+
+    The very object first, then an equal one. What is left pairs by
+    position in a list or a tuple, and stays unpaired in a set.
+    """
+    left = list(old)
+    pairs: list[tuple[object, object]] = []
+    unmatched: list[object] = []
+    for item in new:
+        index = next((i for i, a in enumerate(left) if a is item), None)
+        if index is None:
+            unmatched.append(item)
+        else:
+            pairs.append((left.pop(index), item))
+    rest: list[object] = []
+    for item in unmatched:
+        index = next((i for i, a in enumerate(left) if _same(a, item)), None)
+        if index is None:
+            rest.append(item)
+        else:
+            pairs.append((left.pop(index), item))
+    if by_position:
+        pairs.extend(zip(left, rest, strict=False))
+    return pairs
+
+
+def _same_config_type(old: object, new: object) -> bool:
+    """Return whether both are grelmicro configs of one type, never raising."""
+    return (
+        type(old) is type(new)
+        and has_type(new, BaseModel)
+        and is_own_config(new)
+    )
+
+
+def leaf_source(
+    parent: FieldSource, model: BaseModel, field: str
+) -> FieldSource:
+    """Return the source of `field` of `model`, a nested model `parent` set.
+
+    A field a `reconfigure` recorded answers as recorded. Otherwise a field
+    the nested model was given takes `parent`'s source, and one it left out
+    holds its class default and reports `default`. A `kind` counts as given
+    with its model: choosing the model chose it.
+    """
+    found = parent.leaves.get(field) if parent.leaves else None
+    if found is not None:
+        return found
+    if parent.source == "default" or (
+        field != "kind" and field not in model.model_fields_set
+    ):
+        return _WHOLE["default"]
+    return replace(parent, leaves=None) if parent.leaves else parent
+
+
+def _changed(
+    prior: FieldSource,
+    old: object,
+    new: object,
+    depth: int = 0,
+    path: frozenset[int] = frozenset(),
+) -> FieldSource:
+    """Return the source of a field after `reconfigure` moved it from `old`.
+
+    A nested grelmicro model of the same type is compared field by field,
+    so only the fields whose value changed report `reconfigure`. Past
+    `MAX_DEPTH`, or in a model that holds itself, the whole field does.
+    """
+    if not (
+        _same_config_type(old, new)
+        and depth < MAX_DEPTH
+        and id(new) not in path
+    ):
+        return FieldSource(
+            "reconfigure", unapplied=_replaced(prior, "reconfigure")
+        )
+    old, new = cast("BaseModel", old), cast("BaseModel", new)
+    path |= {id(new)}
+    leaves: dict[str, FieldSource] = {}
+    for field in field_names(new):
+        before = leaf_source(prior, old, field)
+        left, right = read_field(old, field), read_field(new, field)
+        leaves[field] = (
+            before
+            if _same(left, right)
+            else _changed(before, left, right, depth + 1, path)
+        )
+    return replace(prior, leaves=leaves, secret=False)
+
+
+def _changed_by(
+    before: ConfigSources, previous: BaseModel, config: BaseModel
+) -> ConfigSources:
+    """Return `before` with every field `config` changed marked `reconfigure`."""
+    fields = dict(before.fields)
+    for field in field_names(config):
+        old, new = read_field(previous, field), read_field(config, field)
+        if _same(new, old):
+            continue
+        try:
+            fields[field] = _changed(before.of(field), old, new)
+        except Exception:  # noqa: BLE001
+            fields[field] = FieldSource(
+                "reconfigure",
+                unapplied=_replaced(before.of(field), "reconfigure"),
+            )
+    return ConfigSources(
+        before.whole, fields, before.env_prefix, before.kind_env_prefix
+    )
+
+
+def provider_source(
+    *, passed: bool, env_load: bool, variables: Sequence[str]
+) -> FieldSource:
+    """Return where one provider setting came from.
+
+    A provider composes its connection from a keyword argument or from the
+    first of `variables` that is set, read in any case as its settings
+    class reads them. Each other one that is set is listed as not applied,
+    as a component lists it. It is asked once, at construction, beside
+    that read.
+    """
+    present: list[str] = []
+    if env_load:
+        names = {key.upper() for key in os.environ}
+        present = [
+            variable.upper()
+            for variable in variables
+            if variable.upper() in names
+        ]
+    if passed:
+        if not present:
+            return _KEYWORD
+        return FieldSource(
+            "keyword",
+            unapplied=tuple(
+                Unapplied(name, "keyword", "env") for name in present
+            ),
+        )
+    if present:
+        return FieldSource(
+            "env",
+            variable=present[0],
+            unapplied=tuple(
+                Unapplied(name, "outranked", "env") for name in present[1:]
+            ),
+        )
+    return _WHOLE["default"]
+
+
+def provider_from_config(
+    config: BaseModel, fields: Mapping[str, Sequence[str]]
+) -> dict[str, FieldSource]:
+    """Return the sources of a provider built from a config passed whole.
+
+    `fields` maps each reported setting to the config fields that make it,
+    such as `url` to `url` and `host`. A setting the config set reports
+    `from_config`, one it left out `default`.
+    """
+    given = config.model_fields_set
+    return {
+        name: _WHOLE["from_config"]
+        if given.intersection(parts)
+        else _WHOLE["default"]
+        for name, parts in fields.items()
+    }
+
+
+def config_sources(config: BaseModel) -> ConfigSources | None:
+    """Return where `config`'s values came from, or `None` if not recorded.
+
+    A config grelmicro did not resolve has no record, such as one passed to
+    `reconfigure` by hand.
+    """
+    entry = _config_sources.get(id(config))
+    if entry is None or entry[0]() is not config:
+        return None
+    return entry[1]
+
+
+@lru_cache(maxsize=256)
+def _declared_names(
+    config_cls: type[BaseModel],
+    env_prefix: str,
+    kind_env_prefix: str | None,
+    shared_env: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Return each value field with the variables it reads, upper case.
+
+    Most specific first, as `_field_variables` orders them. `kind` is left
+    out, because the environment never chooses an algorithm. Cached per
+    address, as `_build_settings_cls` is.
+    """
+    shared = dict(shared_env)
+    return tuple(
+        (
+            field,
+            tuple(
+                name.upper()
+                for name in _field_variables(
+                    field, env_prefix, kind_env_prefix, shared
+                )
+            ),
+        )
+        for field in config_cls.model_fields
+        if field != "kind"
+    )
+
+
+@contextmanager
+def capture_env() -> Generator[set[str]]:
+    """Collect the variables a grelmicro settings class reads while open.
+
+    The set fills with each declared name the environment holds, as the
+    settings source sees it: in any case, service links dropped.
+    """
+    seen: set[str] = set()
+    token = _env_seen.set(seen)
+    try:
+        yield seen
+    finally:
+        _env_seen.reset(token)
+
+
+def present_variables(
+    config_cls: type[BaseModel],
+    env_prefix: str,
+    kind_env_prefix: str | None,
+    fields: Collection[str],
+) -> set[str]:
+    """Return the declared variables of `fields` that are set, by exact name.
+
+    For a pattern that reads the environment itself, as `Shield` does, with
+    `os.environ` and exact names. Still a lookup of declared names only,
+    never a sweep.
+    """
+    return {
+        name
+        for field, names in _declared_names(
+            config_cls, env_prefix, kind_env_prefix, ()
+        )
+        if field in fields
+        for name in names
+        if name in os.environ
+    }
+
+
+def sources_from_env(
+    config_cls: type[BaseModel],
+    provided: Collection[str],
+    seen: Collection[str],
+    env_prefix: str,
+    kind_env_prefix: str | None,
+    shared_env: Mapping[str, str] | None = None,
+) -> ConfigSources:
+    """Return the sources of a config read from the environment.
+
+    `provided` names the fields code passed. `seen` holds the variables that
+    were set and read, from `capture_env` or `present_variables`, so this
+    repeats the choice the read made: the first variable of a field that is
+    set wins, and a keyword argument beats them all. `resolve_config`,
+    `Fallback` and `Shield` all answer through it.
+    """
+    model_fields = config_cls.model_fields
+    if not provided and not seen and "kind" not in model_fields:
+        return _plain_sources("default", env_prefix, kind_env_prefix)
+    fields: dict[str, FieldSource] = dict.fromkeys(provided, _KEYWORD)
+    if "kind" in model_fields:
+        # The environment never chooses an algorithm (R6).
+        fields["kind"] = _KEYWORD
+    if seen:
+        shared = tuple(sorted(shared_env.items())) if shared_env else ()
+        for field, names in _declared_names(
+            config_cls, env_prefix, kind_env_prefix, shared
+        ):
+            present = [name for name in names if name in seen]
+            if not present:
+                continue
+            if field in provided:
+                fields[field] = FieldSource(
+                    "keyword",
+                    unapplied=tuple(
+                        Unapplied(name, "keyword", "env") for name in present
+                    ),
+                )
+            else:
+                fields[field] = FieldSource(
+                    "env",
+                    variable=present[0],
+                    unapplied=tuple(
+                        Unapplied(name, "outranked", "env")
+                        for name in present[1:]
+                    ),
+                )
+    return ConfigSources("default", fields, env_prefix, kind_env_prefix)
+
+
+def sources_gate_off(
+    config_cls: type[BaseModel],
+    provided: Collection[str],
+    found: Sequence[tuple[str, str]],
+    env_prefix: str,
+    kind_env_prefix: str | None,
+) -> ConfigSources:
+    """Return the sources of a config resolved with the environment off.
+
+    `found` pairs each field with a variable of it that is set and was not
+    read, as `warn_ignored_env` looked them up. An algorithm `kind` reports
+    `keyword`, as it does with the environment on: code chose it.
+    """
+    has_kind = "kind" in config_cls.model_fields
+    if not provided and not found and not has_kind:
+        return _plain_sources("default", env_prefix, kind_env_prefix)
+    fields: dict[str, FieldSource] = dict.fromkeys(provided, _KEYWORD)
+    if has_kind:
+        fields["kind"] = _KEYWORD
+    lost: dict[str, list[Unapplied]] = {}
+    for field, name in found:
+        if field == "kind":
+            continue
+        reason: UnappliedReason = (
+            "keyword" if field in provided else "env-load-off"
+        )
+        lost.setdefault(field, []).append(Unapplied(name, reason, "env"))
+    for field, unapplied in lost.items():
+        fields[field] = FieldSource(
+            "keyword" if field in provided else "default",
+            unapplied=tuple(unapplied),
+        )
+    return ConfigSources("default", fields, env_prefix, kind_env_prefix)
+
+
 def resolve_config[C: BaseModel](
     config_cls: type[C],
     *,
@@ -548,6 +1478,13 @@ def resolve_config[C: BaseModel](
         if provided:
             msg = "pass a pre-built config OR individual kwargs, not both"
             raise TypeError(msg)
+        # A config another object resolved keeps the record it has: its
+        # values still came from where that record says.
+        if config_sources(explicit) is None:
+            _record(
+                explicit,
+                passed_whole(explicit, env_prefix, kind_env_prefix),
+            )
         return explicit
 
     # An explicit `env_load=False` is a deliberate opt-out and is never
@@ -561,8 +1498,9 @@ def resolve_config[C: BaseModel](
 
     try:
         if not env_load:
+            found: Sequence[tuple[str, str]] = ()
             if implicit:
-                warn_ignored_env(
+                found = warn_ignored_env(
                     config_cls,
                     env_prefix,
                     provided,
@@ -570,13 +1508,31 @@ def resolve_config[C: BaseModel](
                     sibling,
                     kind_env_prefix,
                 )
-            return config_cls.model_validate(provided)
-
-        refuse_retired_env(config_cls, (env_prefix, kind_env_prefix))
-        _reject_cross_arm_env(config_cls, sibling, env_prefix, kind_env_prefix)
-        return _resolve_from_env(
-            config_cls, provided, env_prefix, shared_env, kind_env_prefix
-        )
+            config = config_cls.model_validate(provided)
+            sources = sources_gate_off(
+                config_cls, provided, found, env_prefix, kind_env_prefix
+            )
+        else:
+            refuse_retired_env(config_cls, (env_prefix, kind_env_prefix))
+            _reject_cross_arm_env(
+                config_cls, sibling, env_prefix, kind_env_prefix
+            )
+            with capture_env() as seen:
+                config = _resolve_from_env(
+                    config_cls,
+                    provided,
+                    env_prefix,
+                    shared_env,
+                    kind_env_prefix,
+                )
+            sources = sources_from_env(
+                config_cls,
+                provided,
+                seen,
+                env_prefix,
+                kind_env_prefix,
+                shared_env,
+            )
     except ValidationError as error:
         # Never let the raw pydantic error escape: it carries `input_value`,
         # and the value came from the environment, where a credential can
@@ -584,6 +1540,8 @@ def resolve_config[C: BaseModel](
         # and the reason without the input. The reload path already
         # redacts, so this makes both directions of the same layer agree.
         raise SettingsValidationError(error) from None
+    _record(config, sources)
+    return config
 
 
 def _resolve_from_env[C: BaseModel](
@@ -685,6 +1643,40 @@ def _ignored_env_message(name: str) -> str:
     return _IGNORED_ENV_MESSAGE % (name, _ENV_LOAD_VAR, _ENV_LOAD_VAR)
 
 
+_environ_in_any_case: tuple[dict[object, object], dict[str, str]] | None = None
+"""The environment as last read, beside its values keyed by upper-case name."""
+
+
+def environ_in_any_case() -> Mapping[str, str]:
+    """Return the value of each variable, keyed by its upper-case name.
+
+    Of two names that differ only by case, the one the environment lists
+    first is kept. The environment is walked again only when it changed
+    since the last call, so one call costs one comparison.
+    """
+    global _environ_in_any_case  # noqa: PLW0603
+    known = _environ_in_any_case
+    raw = getattr(os.environ, "_data", None)
+    if known is not None and known[0] == raw:
+        return known[1]
+    folded: dict[str, str] = {}
+    for key, value in os.environ.items():
+        folded.setdefault(key.upper(), value)
+    if type(raw) is dict:
+        _environ_in_any_case = (dict(raw), folded)
+    return folded
+
+
+def environ_value(name: str) -> str | None:
+    """Return the value of variable `name`, by exact name, then in any case.
+
+    The lookup a settings class makes, which matches a name in any case,
+    shared by every place that reads one variable by name or reports it.
+    """
+    value = environ_in_any_case().get(name.upper())
+    return value if value is None else os.environ.get(name, value)
+
+
 def warn_ignored_env(
     config_cls: type[BaseModel],
     env_prefix: str,
@@ -692,7 +1684,7 @@ def warn_ignored_env(
     shared_env: Mapping[str, str] | None = None,
     sibling: frozenset[str] = frozenset(),
     kind_env_prefix: str | None = None,
-) -> None:
+) -> list[tuple[str, str]]:
     """Report a variable this config declares that is set but will not be read.
 
     Only the exact names `config_cls` declares are looked up, plus the
@@ -710,20 +1702,33 @@ def warn_ignored_env(
     error. `logging` carries it on the `grelmicro` logger with the name in a
     `variable` field, so a pipeline can match the field instead of the
     message text. The log record waits until logging is configured.
+
+    Returns each declared field paired with a variable of it that is set,
+    the passed fields included, whether or not it was reported before. A
+    configuration report lists them as not applied.
     """
-    for field in (*config_cls.model_fields, *sorted(sibling)):
-        if field in provided:
-            continue
+    found: list[tuple[str, str]] = []
+    in_any_case = environ_in_any_case()
+    fields = config_cls.model_fields
+    for field in (*fields, *sorted(sibling)):
         # The kind address applies to every instance since 0.38.0, so a
         # variable set there would have been read too. Still an exact-name
         # lookup of a declared field, never a prefix sweep.
         names = _field_variables(field, env_prefix, kind_env_prefix, shared_env)
         instance_name = names[0]
         for name in names:
+            value = in_any_case.get(name.upper())
+            if value is None or is_service_link(
+                name, os.environ.get(name, value)
+            ):
+                continue
+            if field in fields:
+                found.append((field, name))
+            # The warning keeps to the exact name it always matched.
             if (
-                name not in os.environ
+                field in provided
                 or name in _warned_ignored_env
-                or is_service_link(name, os.environ[name])
+                or name not in os.environ
             ):
                 continue
             _warned_ignored_env.add(name)
@@ -752,6 +1757,7 @@ def warn_ignored_env(
                 _log_ignored_env(name, message)
             else:
                 _pending_ignored_env.append((name, message))
+    return found
 
 
 def _log_ignored_env(name: str, message: str) -> None:
@@ -878,6 +1884,10 @@ def _build_settings_cls[C: BaseModel](
         namespace["__annotations__"] = annotations
     namespace["model_config"] = SettingsConfigDict(**merged_config)
     namespace["settings_customise_sources"] = classmethod(settings_sources)
+    # The module of the config it extends, so a report knows the class as
+    # grelmicro's own and applies grelmicro's rules to it.
+    namespace["__module__"] = config_cls.__module__
+    namespace["__grelmicro_config__"] = config_cls
     return type(
         f"_{config_cls.__name__}Settings",
         (config_cls, BaseSettings),
@@ -1005,6 +2015,10 @@ class Reconfigurable[ConfigT: BaseModel]:
         """
         self._env_prefix = env_prefix
         _reconfigurables.add(self)
+        config = getattr(self, "_config", None)
+        if isinstance(config, BaseModel):
+            _forget_passed_whole(self, config)
+            claim(self, config)
 
     async def reconfigure(self, new_config: ConfigT) -> None:
         """Atomically swap to `new_config`.
@@ -1034,17 +2048,26 @@ class Reconfigurable[ConfigT: BaseModel]:
                 f"got {type(new_config).__name__}"
             )
             raise TypeError(msg)
-        if new_config == current:
+        if _unchanged(new_config, current):
             return
         async with self._reconfigure_lock:
             # Double-checked locking. A concurrent caller can win the lock
             # first and install the same `new_config`; this re-read avoids
             # rebinding twice. Not deterministically reachable from a
             # single-event-loop test, so coverage is excluded by design.
-            if new_config == self._config:  # pragma: no cover
+            if _unchanged(new_config, self._config):  # pragma: no cover
                 return
+            previous = self._config
             await self._apply_reconfigure(new_config)
             self._config = new_config
+            # Inside the lock, right after the swap: two concurrent calls
+            # then record in the order they installed their configs.
+            try:
+                record_reconfigure(self, previous, new_config, self._env_prefix)
+            except Exception:  # noqa: BLE001
+                # The new config is live, so the call must not fail now. The
+                # report then says only that `reconfigure` set every field.
+                _record_for(self, new_config, ConfigSources("reconfigure"))
 
     async def _apply_reconfigure(self, new_config: ConfigT) -> None:
         """Rebuild cached derived state for `new_config`.
@@ -1102,12 +2125,33 @@ def resolve_config_from_mapping[C: BaseModel](
         pydantic.ValidationError: If a present value fails validation.
         SettingsValidationError: If a key names a retired field.
     """
+    return _patch_from_mapping(
+        current,
+        env_prefix=env_prefix,
+        mapping=mapping,
+        immutable_fields=immutable_fields,
+    )[0]
+
+
+def _patch_from_mapping[C: BaseModel](
+    current: C,
+    *,
+    env_prefix: str,
+    mapping: Mapping[str, str],
+    immutable_fields: frozenset[str] = frozenset(),
+) -> tuple[C, dict[str, str]]:
+    """Patch `current` from `mapping`, and say which key set each field.
+
+    The work of `resolve_config_from_mapping`, which see. Also returns each
+    patched field with the key it came from, so a report can name it.
+    """
     cls = type(current)
     fields = cls.model_fields
     retired = retired_fields(cls)
     prefix_len = len(env_prefix)
     prefix_upper = env_prefix.upper()
     overrides: dict[str, str] = {}
+    keys: dict[str, str] = {}
     unmatched = 0
     for key, value in mapping.items():
         if not key.upper().startswith(prefix_upper):
@@ -1128,6 +2172,7 @@ def resolve_config_from_mapping[C: BaseModel](
             continue
         if field in fields:
             overrides[field] = value
+            keys[field] = key
         else:
             unmatched += 1
     if unmatched:
@@ -1141,12 +2186,104 @@ def resolve_config_from_mapping[C: BaseModel](
             cls.__name__,
         )
     if not overrides:
-        return current
+        return current, {}
     decoded = {
         field: _decode_external(fields[field].annotation, value)
         for field, value in overrides.items()
     }
-    return cls.model_validate({**current.model_dump(), **decoded})
+    # The current values are passed as they are, not dumped, so a nested
+    # model keeps the fields it was given and reports the others as default.
+    kept = {field: getattr(current, field) for field in fields}
+    return cls.model_validate({**kept, **decoded}), keys
+
+
+def _record_external(
+    item: object,
+    before: ConfigSources,
+    config: BaseModel,
+    keys: Mapping[str, str],
+    origins: Mapping[str, tuple[str | None, bool]],
+    origin: int | None = None,
+) -> None:
+    """Record that `keys` from an external source set fields of `item`.
+
+    `before` is where `item`'s values came from before the reload. Every
+    other field keeps that source. A replaced field lists what it replaced
+    as not applied: the key replaces a keyword argument too, until #1568
+    changes the order. The same key read again replaces nothing.
+    """
+    fields = dict(before.fields)
+    for field, key in keys.items():
+        prior = before.of(field)
+        unapplied = (
+            prior.unapplied
+            if prior.source == "external" and prior.variable == key
+            else _replaced(prior, "external")
+        )
+        location, secret = origins.get(key, (None, False))
+        fields[field] = FieldSource(
+            "external",
+            variable=key,
+            location=location,
+            secret=secret,
+            unapplied=unapplied,
+            origin=origin,
+        )
+    _record_for(
+        item,
+        config,
+        ConfigSources(
+            before.whole, fields, before.env_prefix, before.kind_env_prefix
+        ),
+    )
+
+
+def _flag_removed_keys(
+    item: object,
+    config: BaseModel,
+    present: Mapping[str, object],
+    origin: int | None,
+) -> None:
+    """Mark each external key of `item` that its source no longer holds.
+
+    The value it set stays in effect until a restart or a new value, so the
+    report keeps its source and says the key is gone. A key that comes back
+    clears the flag. Only keys `origin` set are checked: `present` is that
+    source's snapshot, and says nothing of another source's keys.
+    """
+    sources = sources_for(item, config)
+    if sources is None:
+        return
+    upper = {key.upper() for key in present}
+    changed = {
+        field: _removed(source, removed=removed)
+        for field, source in sources.fields.items()
+        if source.source == "external"
+        and source.origin == origin
+        and source.variable is not None
+        and (removed := source.variable.upper() not in upper)
+        != source.key_removed
+    }
+    if changed:
+        _record_for(
+            item,
+            config,
+            replace(sources, fields={**sources.fields, **changed}),
+        )
+
+
+def _removed(source: FieldSource, *, removed: bool) -> FieldSource:
+    """Return `source` with its key flagged, and every leaf the key set."""
+    leaves = source.leaves
+    if leaves:
+        leaves = {
+            field: _removed(leaf, removed=removed)
+            if (leaf.source, leaf.variable, leaf.origin)
+            == (source.source, source.variable, source.origin)
+            else leaf
+            for field, leaf in leaves.items()
+        }
+    return replace(source, key_removed=removed, leaves=leaves)
 
 
 _CONTAINER_ORIGINS: Final = (
@@ -1292,8 +2429,41 @@ def _redact_validation_error(exc: ValidationError) -> str:
     return ", ".join(parts)
 
 
-async def reconfigure_all(mapping: Mapping[str, str]) -> None:
+def _mark_reloaded(
+    previous: BaseModel,
+    config: BaseModel,
+    keys: Mapping[str, str],
+    origins: Mapping[str, tuple[str | None, bool]] | None,
+) -> set[str]:
+    """Mark the fields of a reloaded `config` a secret source set.
+
+    A field the reload left alone keeps the mark it had on `previous`.
+    Returns the fields a key from a secret source set in this reload.
+    """
+    secret = {
+        field
+        for field, key in keys.items()
+        if (origins or {}).get(key, (None, False))[1]
+    }
+    if config is not previous:
+        _carry_marks(previous, config, skip=keys.keys())
+        _mark_secret(config, secret)
+    return secret
+
+
+async def reconfigure_all(
+    mapping: Mapping[str, str],
+    *,
+    origins: Mapping[str, tuple[str | None, bool]] | None = None,
+    origin: object = None,
+) -> None:
     """Reconfigure every live registered instance from `mapping`.
+
+    `origins` maps a key to the location of the source it came from and
+    whether that source holds secrets, so a configuration report can name
+    it and mask it. `origin` is the object that reloads, such as an
+    `ExternalConfig`, so two sources never flag each other's keys as
+    removed.
 
     Patches each instance from the flat env-style `mapping` and applies it
     through `reconfigure`, which is a no-op when the config is unchanged. A
@@ -1308,50 +2478,82 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
         env_prefix = instance._env_prefix  # noqa: SLF001
         if env_prefix is None:  # pragma: no cover
             continue
+        # `origins` comes with a whole snapshot of the sources, so a key
+        # missing from it was removed, whether or not the rest validated. A
+        # bare mapping says nothing of that.
         try:
-            new_config = resolve_config_from_mapping(
-                instance._config,  # noqa: SLF001
-                env_prefix=env_prefix,
-                mapping=mapping,
-                immutable_fields=instance._IMMUTABLE_RECONFIGURE_FIELDS,  # noqa: SLF001
+            previous = instance._config  # noqa: SLF001
+            before = sources_for(instance, previous) or passed_whole(
+                previous, env_prefix
             )
-        except SettingsValidationError as exc:
-            # Raised only for a retired key, with a message that names the
-            # key and the fix and never the value.
-            logger.warning(
-                "Ignoring invalid external config for %s: %s",
-                env_prefix,
-                exc,
-            )
-            continue
-        except ValidationError as exc:
-            logger.warning(
-                "Ignoring invalid external config for %s: %s",
-                env_prefix,
-                _redact_validation_error(exc),
-            )
-            continue
-        except (ValueError, TypeError) as exc:
-            # A validator can raise something pydantic does not convert into
-            # a `ValidationError`, and a `TypeError` in particular is never
-            # converted. Uncaught it aborts the loop, so one bad key in a
-            # mounted ConfigMap stops every other instance from updating.
-            # Only the class name is logged: the message is not ours and may
-            # carry the value.
-            logger.warning(
-                "Ignoring invalid external config for %s: %s",
-                env_prefix,
-                type(exc).__name__,
-            )
-            continue
-        try:
-            await instance.reconfigure(new_config)
-        except (ValueError, TypeError) as exc:
-            # Only the class name, for the reason the handler above gives:
-            # the message belongs to a `reconfigure` implementation and may
-            # name the value it rejected.
-            logger.warning(
-                "External config rejected for %s: %s",
-                env_prefix,
-                type(exc).__name__,
-            )
+            try:
+                new_config, keys = _patch_from_mapping(
+                    previous,
+                    env_prefix=env_prefix,
+                    mapping=mapping,
+                    immutable_fields=instance._IMMUTABLE_RECONFIGURE_FIELDS,  # noqa: SLF001
+                )
+            except SettingsValidationError as exc:
+                # Raised only for a retired key, with a message that names the
+                # key and the fix and never the value.
+                logger.warning(
+                    "Ignoring invalid external config for %s: %s",
+                    env_prefix,
+                    exc,
+                )
+                continue
+            except ValidationError as exc:
+                logger.warning(
+                    "Ignoring invalid external config for %s: %s",
+                    env_prefix,
+                    _redact_validation_error(exc),
+                )
+                continue
+            except (ValueError, TypeError) as exc:
+                # A validator can raise something pydantic does not convert into
+                # a `ValidationError`, and a `TypeError` in particular is never
+                # converted. Uncaught it aborts the loop, so one bad key in a
+                # mounted ConfigMap stops every other instance from updating.
+                # Only the class name is logged: the message is not ours and may
+                # carry the value.
+                logger.warning(
+                    "Ignoring invalid external config for %s: %s",
+                    env_prefix,
+                    type(exc).__name__,
+                )
+                continue
+            secret_keys = _mark_reloaded(previous, new_config, keys, origins)
+            try:
+                await instance.reconfigure(new_config)
+            except (ValueError, TypeError) as exc:
+                # Only the class name, for the reason the handler above gives:
+                # the message belongs to a `reconfigure` implementation and may
+                # name the value it rejected.
+                logger.warning(
+                    "External config rejected for %s: %s",
+                    env_prefix,
+                    type(exc).__name__,
+                )
+                continue
+            # A key the source sets is the source of its field, even when it
+            # repeats the value in effect and `reconfigure` kept the running
+            # config: its removal is then tracked, and a secret mount masks it.
+            running = instance._config  # noqa: SLF001
+            if keys and (running is new_config or running is previous):
+                _mark_secret(running, secret_keys)
+                _record_external(
+                    instance,
+                    before,
+                    running,
+                    keys,
+                    origins or {},
+                    None if origin is None else id(origin),
+                )
+        finally:
+            if origins is not None:
+                _flag_removed_keys(
+                    instance,
+                    instance._config,  # noqa: SLF001
+                    mapping,
+                    None if origin is None else id(origin),
+                )

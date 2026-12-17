@@ -3,9 +3,22 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+import string
+import sys
+from collections import abc
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
+from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
+from typing import Any, Final, cast
 from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlencode
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
+from pydantic.networks import (
+    _BaseMultiHostUrl,
+    _BaseUrl,
+)
 from pydantic_core import MultiHostUrl, Url
 
 MASK = "***"
@@ -489,3 +502,567 @@ def _redact_url_fully(url: str, *, multi_host: bool = False) -> str:
     # original once more. The substitution is a no-op when there is
     # genuinely nothing to redact, which keeps the input string intact.
     return _redact_unparsed_url(swept, multi_host=multi_host)
+
+
+_MRO: Final = type.__dict__["__mro__"]
+"""The `__mro__` of a class, read past anything its metaclass defines."""
+
+
+def has_type(value: object, *types: type) -> bool:
+    """Return whether the real type of `value` is or derives from one of `types`.
+
+    Reads `type(value)` and its `__mro__`, never `__class__`, which an
+    object can make answer anything. Compares by identity, so a class
+    that refuses `==` or hashing is still checked. Never raises: the real
+    `__mro__` of a class is always a tuple of classes.
+    """
+    mro = _MRO.__get__(type(value))
+    return any(base is wanted for base in mro for wanted in types)
+
+
+def _is_secret_type(value: object) -> bool:
+    """Return whether `value` is one of pydantic's secret types."""
+    from pydantic import Secret, SecretBytes, SecretStr  # noqa: PLC0415
+
+    return has_type(value, Secret, SecretStr, SecretBytes)
+
+
+MAX_DEPTH: Final = 16
+"""How deep a value is opened before it is shown as its type alone."""
+
+_PLAIN_SCALARS: Final = (
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+    date,
+    time,
+    datetime,
+    timedelta,
+    timezone,
+    ZoneInfo,
+    UUID,
+    Decimal,
+    PurePosixPath,
+    PureWindowsPath,
+    PosixPath,
+    WindowsPath,
+)
+"""Types shown as they are: plain data that cannot hide anything else.
+
+Matched by exact type, never a subclass, whose `str` or `repr` could say
+anything. An enum member whose value is one of these is plain too.
+"""
+
+
+def _is_plain_scalar(value: object) -> bool:
+    """Return whether `value` is plain data of an exact type.
+
+    An enum member counts when its value is plain data of an exact type.
+    """
+    if has_type(value, Enum):
+        value = cast("Enum", value).value
+    return _exact(type(value), _PLAIN_SCALARS)
+
+
+def _exact(cls: type, types: tuple[type, ...]) -> bool:
+    """Return whether `cls` is one of `types`, by identity.
+
+    Never hashes or compares `cls`, whose metaclass may refuse both.
+    """
+    return any(cls is allowed for allowed in types)
+
+
+_PLAIN_CONTAINERS: Final = (list, tuple, set, frozenset, dict)
+"""Containers opened when exactly one of these types, never a subclass."""
+
+
+def placeholder(value: object) -> str:
+    """Return what a value no rule shows becomes: its type name, no content."""
+    name = type.__dict__["__name__"].__get__(type(value))
+    return f"<{name}>"
+
+
+SECRET_HINTS = frozenset(
+    {
+        "auth",
+        "certificate",
+        "credential",
+        "key",
+        "password",
+        "secret",
+        "token",
+    }
+)
+"""Fragments that make a field name read as a credential, in a config grelmicro does not own.
+
+Matched anywhere in the name, as 0.45 did, so `api_keys`, `apikey`,
+`refresh_tokens` and `authorization` are all masked. grelmicro types every
+credential of its own as a secret, and a contract test keeps it so, so its
+fields are masked by type only. A config written elsewhere comes with no
+such promise, and is never masked less than it was in 0.45.
+"""
+
+
+def names_a_secret(name: str) -> bool:
+    """Return whether `name` holds one of `SECRET_HINTS`, in any case."""
+    lowered = name.lower()
+    return any(hint in lowered for hint in SECRET_HINTS)
+
+
+CONFIG_CLASSES: Final = (
+    "grelmicro.cache.ttl.TTLCacheConfig",
+    "grelmicro.coordination._base.BaseLockConfig",
+    "grelmicro.coordination.leaderelection.LeaderElectionConfig",
+    "grelmicro.coordination.lock.LockConfig",
+    "grelmicro.coordination.readwritelock.ReadWriteLockConfig",
+    "grelmicro.coordination.tasklock.TaskLockConfig",
+    "grelmicro.health._checks.HealthChecksConfig",
+    "grelmicro.http._authentication.AuthenticatedRequestsConfig",
+    "grelmicro.http._conditional.ConditionalRequestsConfig",
+    "grelmicro.http._idempotency.IdempotentRequestsConfig",
+    "grelmicro.http._ratelimit.RateLimitedRequestsConfig",
+    "grelmicro.http._response_cache.CachedResponsesConfig",
+    "grelmicro.http._server.OpsServerConfig",
+    "grelmicro.idempotency.config.IdempotencyConfig",
+    "grelmicro.log._access.AccessLogConfig",
+    "grelmicro.log._dedup.DuplicateFilterConfig",
+    "grelmicro.log._ratelimit.RateLimitFilterConfig",
+    "grelmicro.log.config.LogConfig",
+    "grelmicro.metrics.config.MetricsConfig",
+    "grelmicro.outbox._config.OutboxConfig",
+    "grelmicro.providers.postgres.PostgresConfig",
+    "grelmicro.providers.redis.RedisConfig",
+    "grelmicro.providers.sqlite.SQLiteConfig",
+    "grelmicro.providers.valkey.ValkeyConfig",
+    "grelmicro.resilience.bulkhead.BulkheadConfig",
+    "grelmicro.resilience.circuitbreaker.consecutive_count.ConsecutiveCountConfig",
+    "grelmicro.resilience.fallback.FallbackConfig",
+    "grelmicro.resilience.ratelimiter.sliding_window.SlidingWindowConfig",
+    "grelmicro.resilience.ratelimiter.token_bucket.TokenBucketConfig",
+    "grelmicro.resilience.retry.RetryConfig",
+    "grelmicro.resilience.shield._api.ApiShieldConfig",
+    "grelmicro.resilience.shield._internal.InternalShieldConfig",
+    "grelmicro.resilience.shield._slow.SlowShieldConfig",
+    "grelmicro.resilience.timeout.TimeoutConfig",
+    "grelmicro.security.bans.ClientBansConfig",
+    "grelmicro.security.jwt.DiscoveryConfig",
+    "grelmicro.security.jwt.JWKSConfig",
+    "grelmicro.security.jwt.JWTKeysConfig",
+    "grelmicro.security.oauth.ClientCredentialsConfig",
+    "grelmicro.security.oauth.OAuthClientConfig",
+    "grelmicro.security.oauth.TokenExchangeConfig",
+    "grelmicro.task._tasks.TasksConfig",
+    "grelmicro.trace.config.TraceConfig",
+    "grelmicro.resilience.backoffs.constant.ConstantBackoff",
+    "grelmicro.resilience.backoffs.exponential.ExponentialBackoff",
+    "grelmicro.resilience.backoffs.fibonacci.FibonacciBackoff",
+    "grelmicro.resilience.backoffs.linear.LinearBackoff",
+    "grelmicro.resilience.backoffs.random.RandomBackoff",
+    "grelmicro.security.jwt.JWTKey",
+)
+"""Every grelmicro config class, and every model their fields declare.
+
+A report opens these, matched by module and qualified name, never by
+importing one, so a missing optional dependency cannot break a report.
+Any other model, grelmicro's own included, shows as its type. A test keeps
+this list equal to the configs grelmicro ships and the models they hold.
+"""
+
+_CONFIG_CLASS_NAMES: Final = frozenset(CONFIG_CLASSES)
+
+
+def is_own_config(config: object) -> bool:
+    """Return whether `config` is a grelmicro config, whose types are checked.
+
+    Only the classes `CONFIG_CLASSES` names count, and the settings class
+    grelmicro builds over one of them. A subclass of yours does not, nor
+    any other grelmicro model. The class must be the very one its module,
+    already imported, holds under that name: a class that only borrows the
+    name and the module does not count. Never imports, never raises.
+    """
+    try:
+        actual = type(config)
+        declared = actual.__dict__.get("__grelmicro_config__", actual)
+        module_name, qualname = declared.__module__, declared.__qualname__
+        if type(module_name) is not str or type(qualname) is not str:
+            return False
+        if f"{module_name}.{qualname}" not in _CONFIG_CLASS_NAMES:
+            return False
+        module = sys.modules.get(module_name)
+        held = vars(module).get(qualname) if module is not None else None
+        mro = _MRO.__get__(actual)
+    except Exception:  # noqa: BLE001
+        return False
+    return held is declared and any(base is declared for base in mro)
+
+
+_PYDANTIC_PACKAGES: Final = frozenset({"pydantic", "pydantic_core"})
+"""The packages whose URL types a report reads as URLs."""
+
+
+def _is_url(value: object) -> bool:
+    """Return whether `value` is one of pydantic's URL types.
+
+    Checked by its real type, never by `__class__` or the attributes an
+    object happens to carry. A subclass declared outside pydantic is not
+    a URL.
+    """
+    if not has_type(value, Url, MultiHostUrl, _BaseUrl, _BaseMultiHostUrl):
+        return False
+    module = type(value).__module__
+    return module.split(".", 1)[0] in _PYDANTIC_PACKAGES
+
+
+_SAFE_NAME: Final = re.compile(r"[A-Za-z0-9._~-]*")
+"""A user name shown as it is: ASCII letters, digits, `-`, `.`, `_` and `~`."""
+
+_SCHEME_TAIL: Final = "+-.0123456789"
+"""What a URL scheme name may hold besides ASCII letters."""
+
+_PLAIN_LEAD: Final = re.compile(r"[\x20-\x24\x26-\x7e]*")
+"""Text before a URL shown as it is: printable ASCII with no `%`."""
+
+
+def redact_text(text: str) -> str:
+    """Return text with every password a URL in it may carry masked.
+
+    A password stands between a `:` and an `@`, and may hold any character:
+    a space, a quote, a bracket, `/`, `#`, `?`, `@`, `:` or a whole URL.
+    So the text is never split into URLs. One span is masked, from where
+    the first password may begin to the last `@` of the whole text:
+
+    - The span begins after the first `:` of the text. A `://` that
+      follows a scheme name is skipped once, when it holds that first `:`,
+      and the span then begins after the next `:`.
+    - What stands before that `:` is read as a user name. Its start is
+      the end of the skipped `://`, else the end of a `//` that comes
+      first, else the start of the text. A user name of ASCII letters,
+      digits, `-`, `.`, `_` and `~` is kept. Any other one is masked too,
+      as is the text before the user name when it holds a `%` or anything
+      but printable ASCII.
+    - With no `:` to begin the span, a user name alone is kept by the
+      same rule, and anything else before the last `@` is masked.
+
+    No character between the first such `:` and the last `@` is ever
+    shown, so no reading of the text shows any part of a password. A text
+    with several URLs shows the start of the first and the host of the
+    last. A text with no `@` is not changed here.
+
+    A name followed by `://` that holds the first `:` of the text is read
+    as a URL scheme, never as a user of that name whose password starts
+    with `//`.
+
+    `redact_url` then masks what a query or a fragment carries.
+    """
+    return redact_url(_mask_passwords(text), multi_host=True)
+
+
+def _mask_passwords(text: str) -> str:
+    """Return `text` with the span that may hold a password masked."""
+    end = text.rfind("@")
+    if end < 0:
+        return text
+    head = text[:end]
+    start = _user_name_start(head)
+    colon = head.find(":", start)
+    name = head[start:] if colon < 0 else head[start:colon]
+    if _SAFE_NAME.fullmatch(name) is None:
+        return f"{text[:start]}{MASK}{text[end:]}"
+    if colon < 0:
+        return text
+    return f"{text[: colon + 1]}{MASK}{text[end:]}"
+
+
+def _user_name_start(head: str) -> int:
+    """Return where the first user name of `head` may begin.
+
+    After the `://` of a scheme that holds the first `:`, or after a `//`
+    that comes before any `:`. The start of the text otherwise, and
+    whenever the text before that point is not plain.
+    """
+    colon = head.find(":")
+    slashes = head.find("//")
+    if slashes < 0:
+        return 0
+    if colon < 0 or slashes < colon:
+        lead = slashes
+    elif slashes == colon + 1 and _ends_with_scheme_name(head[:colon]):
+        lead = colon
+    else:
+        return 0
+    if _PLAIN_LEAD.fullmatch(head, 0, lead) is None:
+        return 0
+    return slashes + 2
+
+
+def _ends_with_scheme_name(text: str) -> bool:
+    """Return whether `text` ends with a URL scheme name."""
+    rest = text.rstrip(string.ascii_letters + _SCHEME_TAIL)
+    return bool(text[len(rest) :].lstrip(_SCHEME_TAIL))
+
+
+def _redact_scalar(value: str | object) -> object:
+    """Return a string or a pydantic URL with its credentials masked.
+
+    The very object comes back when it holds nothing to mask.
+    """
+    if type(value) is str:
+        redacted = redact_text(value)
+        return value if redacted == value else redacted
+    text = str(value)
+    redacted = redact_url(text, multi_host=hasattr(value, "hosts"))
+    return value if redacted == text else redacted
+
+
+def mask_setting(
+    value: object,
+    *,
+    name: str | None = None,
+    own: bool = True,
+    secret: bool = False,
+) -> tuple[object, bool]:
+    """Return a setting as it may be shown, and whether it was masked.
+
+    The one rule `describe()` and `describe_config()` share, deny by
+    default:
+
+    - Plain data is shown as it is: text, numbers, booleans, `None`,
+      dates, times, durations, UUIDs, decimals and paths, and the lists,
+      tuples, sets, frozen sets and dicts that hold only these. An enum
+      member whose value is one of these is shown as that value.
+    - A URL, as text or as a pydantic URL type, is shown with its password
+      masked. A `SecretUrl` shows that redacted form too.
+    - A grelmicro config model is opened field by field, by these rules,
+      and a field a secret source set in it reads `***`.
+    - A grelmicro value type `_shown_value_types` lists, such as `Match`,
+      is shown as it is.
+    - A secret type reads `***`.
+    - Anything else, such as a model or a dataclass of yours or any other
+      object, is shown as its type name alone, such as `<UserCreds>`. So is
+      a container nested deeper than `MAX_DEPTH` or one that holds itself.
+
+    `secret` says the value came from a source that holds secrets, such as
+    the `secrets=` source of `ExternalConfig`, and masks it whatever it is.
+    A field of a config grelmicro does not own is masked as well when its
+    `name` reads as a credential, as 0.45 masked it: pass `own=False`.
+
+    A container comes back as a new one, built now, so the result shares
+    nothing the config can still change, and never holds a secret object
+    that could be unwrapped. The flag says whether anything was masked.
+    """
+    if secret or (not own and name is not None and names_a_secret(name)):
+        return MASK, True
+    return _shown(value, 0, frozenset())
+
+
+def _shown(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return `value` as a report may show it, and whether it changed.
+
+    Never raises: a value that fails to render shows as its type name.
+    """
+    try:
+        leaf = _shown_leaf(value)
+        if leaf is not None:
+            return leaf
+        if depth >= MAX_DEPTH or id(value) in path:
+            return placeholder(value), True
+        return _shown_container(value, depth, path | {id(value)})
+    except Exception:  # noqa: BLE001
+        return placeholder(value), True
+
+
+def _shown_value_types() -> tuple[type, ...]:
+    """Return the grelmicro value types a report shows as they are.
+
+    Each is immutable and holds no credential. Any other grelmicro object
+    that is not a config model is shown as its type, as any object is.
+    """
+    from grelmicro.resilience._match import Match  # noqa: PLC0415
+
+    return (Match,)
+
+
+def _shown_leaf(value: object) -> tuple[object, bool] | None:
+    """Return a value no walk opens as a report shows it, `None` otherwise."""
+    from pydantic import BaseModel  # noqa: PLC0415
+
+    outright = _masked_outright(value)
+    if outright is not None:
+        return outright
+    original = value
+    if has_type(value, Enum):
+        # Shown as its value, never as the member, whose `repr` is the
+        # user's own.
+        member = cast("Enum", value).value
+        value = member if _exact(type(member), _PLAIN_SCALARS) else _NOT_PLAIN
+    if type(value) is str or _is_url(value):
+        shown = _redact_scalar(value)
+        return (value, False) if shown is value else (shown, True)
+    if _is_plain_scalar(value) or _exact(type(value), _shown_value_types()):
+        return value, False
+    if value is _NOT_PLAIN:
+        return placeholder(original), True
+    if _exact(type(value), _PLAIN_CONTAINERS) or (
+        has_type(value, BaseModel) and is_own_config(value)
+    ):
+        return None
+    return placeholder(original), True
+
+
+def _masked_outright(value: object) -> tuple[object, bool] | None:
+    """Return a field that could not be read or a secret type, masked."""
+    from grelmicro.types import SecretUrl  # noqa: PLC0415
+
+    if value is UNREADABLE:
+        return "<unreadable>", True
+    if _is_secret_type(value):
+        return (
+            _shown_secret_url(value) if type(value) is SecretUrl else MASK
+        ), True
+    return None
+
+
+def _shown_secret_url(value: object) -> str:
+    """Return a `SecretUrl` redacted from the URL it holds.
+
+    Only text or a pydantic URL type inside is redacted. Anything else
+    reads `***`. Never calls the `str` of an object pydantic did not build.
+    """
+    from pydantic import Secret  # noqa: PLC0415
+
+    inner = Secret.get_secret_value(cast("Secret[object]", value))
+    if type(inner) is str:
+        return redact_text(inner)
+    if _is_url(inner):
+        return redact_url(
+            str(inner),
+            multi_host=has_type(inner, MultiHostUrl, _BaseMultiHostUrl),
+        )
+    return MASK
+
+
+_NOT_PLAIN: Final = object()
+"""Stands for the value of an enum member that is not plain data."""
+
+
+def _shown_container(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return a plain container or a grelmicro model as a report shows it.
+
+    Always a new container, built now, so a report never shares an object
+    the config can still change. A grelmicro model becomes a dict, each
+    field a secret source set masked, by the marks of that very model. A
+    dict with a key that is not a plain scalar is shown as its type.
+    """
+    from pydantic import BaseModel  # noqa: PLC0415
+
+    from grelmicro._config import secret_fields  # noqa: PLC0415
+
+    if has_type(value, BaseModel):
+        marked = secret_fields(cast("BaseModel", value))
+        return _shown_pairs(
+            (
+                (name, _SECRET if name in marked else read_field(value, name))
+                for name in field_names(value)
+            ),
+            depth,
+            path,
+        )
+    if type(value) is dict:
+        value = cast("dict[object, object]", value)
+        if all(_is_plain_scalar(key) for key in value):
+            return _shown_pairs(value.items(), depth, path)
+        return placeholder(value), True
+    return _shown_members(value, depth, path)
+
+
+def _shown_members(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return a list, a tuple or a set as a report shows it, as a new one."""
+    kind = type(value)
+    members = [
+        _shown(item, depth + 1, path)
+        for item in cast("abc.Iterable[object]", value)
+    ]
+    changed = any(masked for _, masked in members)
+    items = [shown for shown, _ in members]
+    if kind is tuple:
+        return tuple(items), changed
+    if kind is set or kind is frozenset:
+        try:
+            return (
+                frozenset(items) if kind is frozenset else set(items)
+            ), changed
+        except TypeError:
+            return items, changed
+    return items, changed
+
+
+def _shown_pairs(
+    pairs: abc.Iterable[tuple[object, object]],
+    depth: int,
+    path: frozenset[int],
+) -> tuple[object, bool]:
+    """Return a dict or a model as a new dict, and whether a part changed."""
+    shown: dict[object, object] = {}
+    changed = False
+    for key, item in pairs:
+        new_key, key_changed = _shown(key, depth + 1, path)
+        new_item, item_changed = (
+            (MASK, True) if item is _SECRET else _shown(item, depth + 1, path)
+        )
+        if new_key in shown:
+            new_key, key_changed = _unique_key(new_key, shown), True
+        shown[new_key] = new_item
+        changed = changed or key_changed or item_changed
+    return shown, changed
+
+
+def _unique_key(key: object, taken: abc.Container[object]) -> str:
+    """Return `key` with the first ` (n)` suffix no entry holds yet.
+
+    Two keys masked into the same text, such as two URLs that differ only
+    by their password, both keep their entry.
+    """
+    number = 2
+    while f"{key} ({number})" in taken:
+        number += 1
+    return f"{key} ({number})"
+
+
+class _Unreadable:
+    """Stands for a field whose value could not be read."""
+
+    __slots__ = ()
+
+
+UNREADABLE: Final = _Unreadable()
+"""Stands for a field whose value could not be read. Shown as `<unreadable>`."""
+
+
+def read_field(model: object, name: str) -> object:
+    """Return a field of `model`, or `UNREADABLE` when reading it raises."""
+    try:
+        return getattr(model, name)
+    except Exception:  # noqa: BLE001
+        return UNREADABLE
+
+
+def field_names(model: object) -> tuple[str, ...]:
+    """Return the declared fields of `model`, or none when they cannot be read."""
+    from pydantic import BaseModel  # noqa: PLC0415
+
+    try:
+        return tuple(cast("type[BaseModel]", type(model)).model_fields)
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+_SECRET: Final = object()
+"""Stands for a field a secret source set, while a model is opened."""

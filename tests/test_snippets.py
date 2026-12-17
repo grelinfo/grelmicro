@@ -134,6 +134,10 @@ _ENV = {
     "task/job.py": {
         "REDIS_URL": "redis://localhost:6379/0",
     },
+    "config/where_from.py": {
+        "GREL_LOCK_CART_LEASE_DURATION": "120",
+        "GREL_LOCK_LEASE_DURATION": "90",
+    },
 }
 
 

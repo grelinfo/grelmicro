@@ -26,7 +26,7 @@ from pydantic import BaseModel, field_validator, model_validator
 from typing_extensions import Doc
 
 from grelmicro._caller import is_authenticated, subject_of
-from grelmicro._config import build_config
+from grelmicro._config import build_config, new_from_config, record_keywords
 from grelmicro._discovery import load_integration
 from grelmicro._paths import (
     PathPatterns,
@@ -1659,6 +1659,20 @@ class AuthenticatedRequests:
             scopes=_names(scopes, name="scopes"),
             enduser=enduser,
         )
+        record_keywords(
+            config,
+            [
+                field
+                for field, value, default in (
+                    ("exclude", exclude, ()),
+                    ("resource", resource, None),
+                    ("authorization_servers", authorization_servers, ()),
+                    ("scopes", scopes, ()),
+                    ("enduser", enduser, False),
+                )
+                if value is not default
+            ],
+        )
         self._setup(
             config,
             verifier=verifier,
@@ -1725,7 +1739,7 @@ class AuthenticatedRequests:
                 " pass from_config(verifier, config)"
             )
             raise TypeError(msg)
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             config,
             verifier=verifier,

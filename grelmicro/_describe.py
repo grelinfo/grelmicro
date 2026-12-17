@@ -13,8 +13,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 from typing_extensions import Doc
 
 from grelmicro._diagnostics import (
@@ -27,7 +29,15 @@ from grelmicro._discovery import framework_of, load_integration, serves_http
 from grelmicro._duration import SECOND, microseconds
 from grelmicro._environment import recorded_bindings, unmet_requirements
 from grelmicro._paths import matches, names_route, segment_pattern
-from grelmicro._redact import redact_url
+from grelmicro._redact import (
+    field_names,
+    has_type,
+    is_own_config,
+    mask_setting,
+    placeholder,
+    read_field,
+    redact_text,
+)
 from grelmicro.providers._base import PATTERNS
 
 if TYPE_CHECKING:
@@ -62,9 +72,6 @@ TaskGate = Literal["claim", "leader", "lock"]
 for a `TaskLock`.
 """
 
-_SECRET_HINTS = frozenset({"password", "secret", "token", "key", "auth"})
-"""Field-name fragments whose value is masked whatever its type."""
-
 
 @dataclass(frozen=True)
 class ComponentReport:
@@ -83,7 +90,10 @@ class ComponentReport:
     ] = None
     config: Annotated[
         Mapping[str, Any],
-        Doc("Resolved configuration, with credential-like values masked."),
+        Doc(
+            "Resolved configuration, masked by the rule `describe_config()` "
+            "applies."
+        ),
     ] = field(default_factory=dict)
     default_of: Annotated[
         str | None,
@@ -285,31 +295,54 @@ class AppReport:
         return _render(self)
 
 
-def _mask(name: str, value: Any) -> Any:  # noqa: ANN401
-    """Return `value` with credentials masked, by field name and by shape."""
-    lowered = name.lower()
-    if any(hint in lowered for hint in _SECRET_HINTS):
-        return "***"
-    if isinstance(value, str) and "://" in value:
-        return redact_url(value, multi_host=True)
-    return value
-
-
 def _config_of(component: object) -> Mapping[str, Any]:
     """Return a component's resolved config as a masked plain mapping.
 
     Reads the frozen `_config` model every component keeps. A component that
-    holds none reports an empty mapping rather than failing the report.
+    holds none reports an empty mapping rather than failing the report. Each
+    field goes through `shown_field`, the walk `describe_config()` takes
+    too, so a value from a secret mount is masked in both, and a model of
+    yours is shown as its type alone.
     """
     config = getattr(component, "_config", None)
-    dump = getattr(config, "model_dump", None)
-    if dump is None:
+    if not has_type(config, BaseModel):
         return {}
+    config = cast("BaseModel", config)
     try:
-        fields = dump(mode="json")
-    except TypeError, ValueError:  # pragma: no cover
-        return {}
-    return {name: _mask(name, value) for name, value in fields.items()}
+        dumped: Mapping[str, object] | None = config.model_dump(mode="json")
+    except Exception:  # noqa: BLE001
+        dumped = None
+    from grelmicro._config import secret_fields, sources_for  # noqa: PLC0415
+    from grelmicro._config_report import shown_field  # noqa: PLC0415
+
+    sources = sources_for(component, config)
+    own = is_own_config(config)
+    marked = secret_fields(config)
+    fields: dict[str, Any] = {}
+    for name in field_names(config) if dumped is None else dumped:
+        shown, sensitive = shown_field(
+            read_field(config, name),
+            name=name,
+            own=own,
+            secret=name in marked
+            or (sources is not None and sources.of(name).secret),
+        )
+        # A serializer can turn a safe value into one that is not, so the
+        # serialized form is masked by the same rule as the value.
+        fields[name] = (
+            _plain(shown)
+            if sensitive or dumped is None
+            else mask_setting(dumped[name], name=name, own=own)[0]
+        )
+    return fields
+
+
+def _plain(value: object) -> object:
+    """Return a masked value as JSON data, its type name where none fits."""
+    try:
+        return to_jsonable_python(value, fallback=placeholder)
+    except Exception:  # noqa: BLE001
+        return placeholder(value)
 
 
 def _backends_of(component: object) -> tuple[object, ...]:
@@ -371,15 +404,16 @@ def describe_provider(provider: Provider) -> ProviderReport:
             serves.append(kind)
         else:
             serves.append(kind)
-    # `safe_url` is the Provider's own masked form, so the report never has
-    # to decide what a credential looks like for a given vendor.
+    # `safe_url` is the Provider's own masked form. `redact_text` then
+    # masks it as any text, so a password a URL parser reads another way
+    # is not shown either.
     url = getattr(provider, "safe_url", None)
     env_prefix = getattr(provider, "env_prefix", None)
     prefix = getattr(provider, "prefix", None)
     return ProviderReport(
         short_name=getattr(provider, "short_name", "?"),
         provider=type(provider).__name__,
-        url=url if isinstance(url, str) else None,
+        url=redact_text(url) if isinstance(url, str) else None,
         env_prefix=env_prefix if isinstance(env_prefix, str) else None,
         prefix=prefix if isinstance(prefix, str) and prefix else None,
         serves=tuple(serves),

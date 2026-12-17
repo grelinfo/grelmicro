@@ -10,6 +10,7 @@ import pytest
 from fastapi import APIRouter, Depends, FastAPI, Security
 from fastapi.security import APIKeyHeader
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from starlette.applications import Starlette
 from starlette.authentication import AuthenticationBackend
 from starlette.middleware import Middleware
@@ -23,10 +24,10 @@ from grelmicro.__main__ import TargetError, load_target, main
 from grelmicro._describe import (
     AppReport,
     ComponentReport,
-    _mask,
     describe_provider,
 )
 from grelmicro._discovery import load_integration
+from grelmicro._redact import mask_setting
 from grelmicro.cache import Cache
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.describe import AppReport as PublicAppReport
@@ -1054,16 +1055,19 @@ def test_describe_warns_on_unknown_framework() -> None:
 
 
 def test_describe_masks_secret_config_fields() -> None:
-    """A config field whose name reads as a credential is masked by name."""
-    assert _mask("password", "hunter2") == "***"
-    assert _mask("api_key", "abc") == "***"
-    assert _mask("auth_token", "abc") == "***"
-    assert _mask("timeout", _TIMEOUT) == _TIMEOUT
+    """A config field of a secret type is masked, whatever it is called."""
+    assert mask_setting(SecretStr("hunter2")) == ("***", True)
+    assert mask_setting({"X-Api": SecretStr("abc")}) == (
+        {"X-Api": "***"},
+        True,
+    )
+    assert mask_setting(_TIMEOUT) == (_TIMEOUT, False)
 
 
 def test_describe_masks_url_shaped_config_values() -> None:
     """A URL in any field is redacted even when the name says nothing."""
-    masked = _mask("dsn", "postgres://user:hunter2@localhost:5432/db")
+    masked, _ = mask_setting("postgres://user:hunter2@localhost:5432/db")
+    assert isinstance(masked, str)
 
     assert "hunter2" not in masked
     assert "***" in masked

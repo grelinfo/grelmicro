@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from typing_extensions import Doc
 
-from grelmicro._config import resolve_config
+from grelmicro._config import new_from_config, resolve_config
 from grelmicro.errors import DependencyNotFoundError
 from grelmicro.metrics import _hub
 from grelmicro.metrics.config import (
@@ -206,7 +206,7 @@ class Metrics:
         ] = "default",
     ) -> Self:
         """Construct a `Metrics` from a pre-built `MetricsConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             name=name, config=config, kwargs={}, env_load=None
         )
