@@ -66,6 +66,9 @@ MIDDLEWARE_PLACEMENT: Final = "middleware-placement"
 PROVIDER_ORDER: Final = "provider-order"
 """A Provider is listed after the Component that borrows it."""
 
+ORJSON_SERIALIZER: Final = "orjson-serializer"
+"""`orjson` is set as the log JSON serializer, which grelmicro no longer uses."""
+
 HEALTH_NOT_SERVED: Final = "health-not-served"
 """A `HealthChecks` is registered but nothing serves its endpoints, so probes get 404."""
 

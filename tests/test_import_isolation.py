@@ -52,7 +52,7 @@ _PUBLIC_MODULES = sorted(
 _EVERYWHERE: frozenset[str] = frozenset()
 """Optional dependencies every module loads at import when they are installed."""
 
-_USES = {"grelmicro.log": frozenset({"opentelemetry", "orjson"})}
+_USES = {"grelmicro.log": frozenset({"opentelemetry"})}
 """Optional dependencies one module loads at import when they are installed.
 
 `grelmicro.log` loads OpenTelemetry to add the trace and span ids to each record.

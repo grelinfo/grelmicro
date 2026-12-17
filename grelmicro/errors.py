@@ -103,6 +103,15 @@ class SentinelPasswordWarning(GrelmicroConfigWarning):
     code: ClassVar[str] = "sentinel-password"
 
 
+class OrjsonSerializerWarning(GrelmicroConfigWarning):
+    """`orjson` is set as the log JSON serializer, which grelmicro no longer uses.
+
+    Log records are written with the standard library instead.
+    """
+
+    code: ClassVar[str] = "orjson-serializer"
+
+
 class HealthNotServedWarning(GrelmicroConfigWarning):
     """A `HealthChecks` is registered but nothing serves its endpoints.
 

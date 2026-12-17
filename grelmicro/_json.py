@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from datetime import datetime
-from typing import Any, NoReturn, TypeAlias
+from dataclasses import fields, is_dataclass
+from datetime import date, datetime, time
+from enum import Enum
+from typing import Any, TypeAlias
+from uuid import UUID
 
 # Recursive aliases stay on `TypeAlias`, not PEP 695 `type`: the `type`
 # keyword breaks recursive expansion in `ty`.
@@ -30,15 +33,37 @@ JSONDecodable: TypeAlias = (  # noqa: UP040
 """Value returned by ``json_loads``."""
 
 
-def json_default(obj: object) -> str:
-    """Encode ``datetime`` as ISO 8601 for stdlib json, else raise ``TypeError``."""
-    if isinstance(obj, datetime):
-        return obj.isoformat()
+def _plain_default(obj: object) -> object:
+    """Encode a ``UUID`` as its text and an ``Enum`` as its value, else raise ``TypeError``."""
+    if isinstance(obj, UUID):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return obj.value
     msg = f"Type is not JSON serializable: {type(obj).__name__}"
     raise TypeError(msg)
 
 
-def _finite(obj: object) -> object:
+def _finite_plain_default(obj: object) -> object:
+    """Encode a ``UUID`` or an ``Enum``, writing a non-finite float as ``None``."""
+    return finite(_plain_default(obj))
+
+
+def json_default(obj: object) -> object:
+    """Encode the values orjson writes natively, else raise ``TypeError``.
+
+    A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
+    text, an ``Enum`` its value, and a dataclass instance its fields.
+    """
+    if isinstance(obj, datetime | date | time):
+        return obj.isoformat()
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return finite(
+            {field.name: getattr(obj, field.name) for field in fields(obj)}
+        )
+    return finite(_plain_default(obj))
+
+
+def finite(obj: object) -> object:
     """Return `obj` with every non-finite float replaced by `None`.
 
     Lists, tuples and dicts are rebuilt, and every other value is kept.
@@ -46,9 +71,9 @@ def _finite(obj: object) -> object:
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
-        return {key: _finite(value) for key, value in obj.items()}
+        return {key: finite(value) for key, value in obj.items()}
     if isinstance(obj, list | tuple):
-        return [_finite(value) for value in obj]
+        return [finite(value) for value in obj]
     return obj
 
 
@@ -64,14 +89,8 @@ def _dumps(obj: object, **options: Any) -> str:  # noqa: ANN401
         )
     except ValueError:
         return json.dumps(
-            _finite(obj), separators=(",", ":"), allow_nan=False, **options
+            finite(obj), separators=(",", ":"), allow_nan=False, **options
         )
-
-
-def _refuse_constant(name: str) -> NoReturn:
-    """Refuse `NaN`, `Infinity` and `-Infinity`, which JSON does not define."""
-    msg = f"Invalid JSON constant: {name}"
-    raise ValueError(msg)
 
 
 def json_dumps_bytes(obj: JSONEncodable) -> bytes:
@@ -82,10 +101,11 @@ def json_dumps_bytes(obj: JSONEncodable) -> bytes:
 def json_dumps_plain_bytes(obj: object) -> bytes:
     """Serialize JSON types to compact JSON bytes.
 
-    A `datetime` or a dataclass raises `TypeError` instead of turning
+    A ``UUID`` is written as its text and an ``Enum`` as its value. A
+    ``datetime`` or a dataclass raises ``TypeError`` instead of turning
     into a string or a dict.
     """
-    return _dumps(obj).encode("utf-8")
+    return _dumps(obj, default=_finite_plain_default).encode("utf-8")
 
 
 def json_dumps_str(obj: JSONEncodable) -> str:
@@ -96,7 +116,7 @@ def json_dumps_str(obj: JSONEncodable) -> str:
 def json_loads(data: bytes | str) -> JSONDecodable:
     """Deserialize JSON bytes or string.
 
-    Raises:
-        ValueError: The document is not JSON, or holds `NaN` or `Infinity`.
+    ``NaN`` and ``Infinity`` read back as floats, as an earlier release
+    could write them.
     """
-    return json.loads(data, parse_constant=_refuse_constant)
+    return json.loads(data)

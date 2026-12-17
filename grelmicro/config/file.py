@@ -263,9 +263,9 @@ def _segment(key: object) -> str | None:
 def _encoded(value: object) -> str | None:
     """Return the mapping as JSON, or `None` when it does not encode.
 
-    A document may hold a value JSON has no form for, a date above all.
-    That reading is simply not offered, and walking the mapping as a
-    level still is.
+    A date or a time is written as ISO 8601. A document may hold another
+    value JSON has no form for. That reading is simply not offered, and
+    walking the mapping as a level still is.
     """
     try:
         return json_dumps_str(cast("JSONEncodable", value))

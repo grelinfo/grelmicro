@@ -171,7 +171,7 @@ def dict_config(
         into it changes nothing else.
 
     Raises:
-        DependencyNotFoundError: If orjson or OpenTelemetry is enabled but not installed.
+        DependencyNotFoundError: If OpenTelemetry is enabled but not installed.
         SettingsValidationError: If configuration is invalid.
     """
     return _build(None, env_load=env_load)
@@ -201,6 +201,6 @@ def dict_config_with(
         [`dict_config()`][grelmicro.log.dict_config] returns.
 
     Raises:
-        DependencyNotFoundError: If orjson or OpenTelemetry is enabled but not installed.
+        DependencyNotFoundError: If OpenTelemetry is enabled but not installed.
     """
     return _build(config)

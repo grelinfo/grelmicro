@@ -75,6 +75,7 @@ configuration it names. Each entry below says which.
 | `ungated-cron` | `UngatedCronWarning` | none | A cron task with no `gate=` runs each fire on every worker, although a schedule backend is registered. |
 | `gate-backend` | none | none | A gated task resolves no backend to claim through, so every fire runs nothing. Reported by `grelmicro check` and `micro.describe()`. |
 | `health-not-served` | `HealthNotServedWarning` | none | A `HealthChecks` is registered but nothing serves its endpoints, so probes get 404. |
+| `orjson-serializer` | `OrjsonSerializerWarning` | none | The orjson log serializer is set, but grelmicro no longer uses orjson, so logs are written the way orjson wrote them, with the standard library. |
 | `routes-not-declared` | `RoutesNotDeclaredWarning` | none | `AuthenticatedRequests` is installed through an integration with no `install_route_gate`, so every route needs a credential, `Anonymous()` included. `grelmicro check` also reports an HTTP integration with no `route_declarations` when a component acting per endpoint is registered. |
 
 ### `env-load-off`
@@ -222,6 +223,10 @@ Reported once the app opens, only when it is installed on an app that serves
 HTTP, and quiet in `development` and `test`. `python -m grelmicro check` shows
 the same check. If you serve the checks some other way, filter
 `HealthNotServedWarning`.
+
+### `orjson-serializer`
+
+grelmicro stopped using orjson in 0.45.7, because it has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson). The setting is still accepted, so the service starts, and its logs are written the way orjson wrote them, with the standard library. Remove `GREL_LOG_JSON_SERIALIZER=orjson`, or `json_serializer="orjson"` in code. [Which serializer you get](logging/index.md#which-serializer-you-get) shows what each setting writes.
 
 ### `routes-not-declared`
 

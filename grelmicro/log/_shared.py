@@ -4,22 +4,29 @@ import json
 import os
 import re
 import sys
+import warnings
 from collections.abc import Callable, Mapping
-from datetime import datetime, tzinfo
-from typing import Any, Literal, NamedTuple, TypeIs, get_args
+from dataclasses import fields, is_dataclass
+from datetime import date, datetime, time, tzinfo
+from enum import Enum
+from pathlib import Path
+from typing import Any, Final, Literal, NamedTuple, TypeIs, get_args
+from uuid import UUID
 
 from pydantic import ValidationError
 
 from grelmicro._config import resolve_config
+from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
+from grelmicro._json import finite
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
+    OrjsonSerializerWarning,
     SettingsValidationError,
 )
 from grelmicro.log.config import (
     LogConfig,
     LogFormat,
-    LogSerializer,
 )
 
 try:
@@ -27,16 +34,8 @@ try:
 except ImportError:  # pragma: no cover
     trace: Any = None  # type: ignore[no-redef]
 
-try:
-    from orjson import (  # ty: ignore[import-not-found]
-        OPT_NON_STR_KEYS as _OPT_NON_STR_KEYS,
-    )
-    from orjson import (  # pragma: no cover  # ty: ignore[import-not-found]
-        dumps as _orjson_dumps,
-    )
-except ImportError:
-    _orjson_dumps: Any = None  # type: ignore[no-redef]
-    _OPT_NON_STR_KEYS = 0
+_PACKAGE_DIR: Final = f"{Path(__file__).parent.parent}{os.sep}"
+"""The grelmicro package directory, skipped when a warning names its caller."""
 
 _LEVEL_WIDTH = 8
 """Column the level is padded to in the text format."""
@@ -59,62 +58,100 @@ def _log_json_default(obj: object) -> str:
     return repr(obj)
 
 
-def orjson_record_dumps(obj: object, **kwargs: Any) -> bytes:  # noqa: ANN401
-    """Serialize a log record with orjson, keeping the line on odd values.
+def _text_key(key: object) -> object:
+    """Return a dict key the standard library writes, the way orjson writes it.
 
-    orjson refuses a non-string dict key, where the standard library writes
-    it as a string. The retry writes the record the same way rather than
-    losing it, and only a record that carries such a key pays for it:
-    `OPT_NON_STR_KEYS` costs about 80% on every call when it is always on.
+    A string, a number, a bool and ``None`` are left alone. A ``datetime``,
+    ``date`` or ``time`` becomes ISO 8601, an ``Enum`` its value, and any
+    other key its ``str``.
+    """
+    if key is None or isinstance(key, str | int | float | bool):
+        return key
+    if isinstance(key, datetime | date | time):
+        return key.isoformat()
+    if isinstance(key, Enum):
+        return _text_key(key.value)
+    return str(key)
 
-    `kwargs` reaches `orjson.dumps`, so a caller keeps its own `default`.
-    An `option` a caller passed is merged rather than replaced, since
-    overwriting it would raise a second, more confusing `TypeError`.
 
-    Anything orjson still refuses goes to the standard library, which
-    writes values orjson has no encoding for, an integer wider than 64 bits
-    among them. `orjson.JSONEncodeError` subclasses `TypeError`, so both
-    arms of this catch every way orjson can decline a record. The fallback
-    keeps the caller's `default`, so one field taking this route does not
-    change how the rest of the record renders. Non-ASCII text still comes
-    back escaped, because that is what the standard library writes.
+def _text_keys(obj: object) -> object:
+    """Return ``obj`` with every dict key the standard library refuses written as text."""
+    if isinstance(obj, dict):
+        return {_text_key(key): _text_keys(value) for key, value in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_text_keys(value) for value in obj]
+    return obj
 
-    A dict key the standard library also refuses, a tuple among them,
-    raises from here. Both libraries decline it, so there is nothing left
-    to fall back to.
+
+def stdlib_record_dumps(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
+    """Serialize a log record with the standard library, keeping the line on odd keys.
+
+    A dict key the standard library refuses, such as a ``UUID``, is written
+    as text, so the record is never lost. Only a record that holds such a
+    key pays for the second pass. ``kwargs`` reaches ``json.dumps``.
     """
     try:
-        return _orjson_dumps(obj, **kwargs)
+        return json.dumps(obj, **kwargs)
     except TypeError:
-        option = kwargs.pop("option", 0) | _OPT_NON_STR_KEYS
-        try:
-            return _orjson_dumps(obj, option=option, **kwargs)
-        except TypeError:
-            return json.dumps(
-                obj,
-                separators=(",", ":"),
-                default=kwargs.get("default", _log_json_default),
-            ).encode("utf-8")
+        return json.dumps(_text_keys(obj), **kwargs)
 
 
-def orjson_record_dumps_str(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
-    """Return `orjson_record_dumps` as text, for a writer that takes `str`."""
-    return orjson_record_dumps(obj, **kwargs).decode("utf-8")
+def _compatible_json_default(obj: object) -> object:
+    """Encode a value a log record carried the way orjson wrote it, else as its ``repr``.
+
+    A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
+    text, an ``Enum`` its value, and a dataclass instance its fields. Any
+    other value is written as its ``repr``, so a record is never lost.
+    """
+    if isinstance(obj, datetime | date | time):
+        return obj.isoformat()
+    if isinstance(obj, UUID):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return finite(obj.value)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return finite(
+            {field.name: getattr(obj, field.name) for field in fields(obj)}
+        )
+    return repr(obj)
 
 
-def _orjson_log_dumps(obj: Mapping[str, Any]) -> str:
-    """Serialize a log record with orjson, rendering odd values as text."""
-    return orjson_record_dumps_str(obj, default=repr)
+def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
+    """Serialize a log record the way orjson wrote it, with the standard library.
+
+    Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
+    dict key JSON has no form for written as orjson wrote it. Only a record
+    that holds a non-finite float or an odd key pays for the second pass.
+    Extra keyword arguments, such as the ``default`` a renderer passes, are
+    ignored.
+    """
+    try:
+        return json.dumps(
+            obj,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+            default=_compatible_json_default,
+        )
+    except TypeError, ValueError:
+        return json.dumps(
+            finite(_text_keys(obj)),
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+            default=_compatible_json_default,
+        )
 
 
 def _stdlib_json_dumps(obj: object) -> str:
-    """Serialize object to JSON string using stdlib json.
+    """Serialize a log record to compact JSON with the standard library.
 
-    Always uses the standard library ``json`` module regardless of
-    whether ``orjson`` is installed. Used when the user explicitly
-    selects ``LOG_JSON_SERIALIZER=stdlib``.
+    The default serializer. A value JSON has no encoding for is written as
+    its ``repr``, and a dict key it has none for as text.
     """
-    return json.dumps(obj, separators=(",", ":"), default=_log_json_default)
+    return stdlib_record_dumps(
+        obj, separators=(",", ":"), default=_log_json_default
+    )
 
 
 def has_opentelemetry() -> bool:
@@ -575,27 +612,6 @@ def _resolve_format(
     return name
 
 
-def resolve_serializer(
-    json_serializer: LogSerializer,
-) -> LogSerializer:
-    """Resolve AUTO to the standard library.
-
-    `orjson` is used only when named. It does not render every value the
-    way the standard library does: it writes a `UUID`, an `Enum`, and a
-    dataclass natively, writes non-ASCII as UTF-8, and writes a non-finite
-    float as `null`, where the standard library falls back to `repr`,
-    escapes, and writes `NaN`.
-
-    Raises:
-        DependencyNotFoundError: `orjson` was asked for and is not installed.
-    """
-    if json_serializer == "orjson" and _orjson_dumps is None:
-        raise DependencyNotFoundError(module="orjson")
-    if json_serializer == "auto":
-        return "stdlib"
-    return json_serializer
-
-
 class LoadedSettings(NamedTuple):
     """Validated logging settings."""
 
@@ -617,7 +633,7 @@ def load_settings(
     variables via `resolve_config`.
 
     Raises:
-        DependencyNotFoundError: If orjson or OpenTelemetry is enabled but not installed.
+        DependencyNotFoundError: If OpenTelemetry is enabled but not installed.
         SettingsValidationError: If environment variables are invalid.
     """
     if settings is None:
@@ -630,11 +646,24 @@ def load_settings(
             env_load=env_load,
         )
 
-    json_dumps: Callable[[Mapping[str, Any]], str]
-    if resolve_serializer(settings.json_serializer) == "orjson":
-        json_dumps = _orjson_log_dumps
-    else:
-        json_dumps = _stdlib_json_dumps
+    if settings.json_serializer == "orjson":
+        warnings.warn(
+            diagnostic(
+                ORJSON_SERIALIZER,
+                "The orjson log serializer is set, but grelmicro no longer "
+                "uses orjson, which has unpatched advisories. Log records "
+                "are written the way orjson wrote them, with the standard "
+                "library. Remove GREL_LOG_JSON_SERIALIZER=orjson or "
+                'json_serializer="orjson".',
+            ),
+            OrjsonSerializerWarning,
+            skip_file_prefixes=(_PACKAGE_DIR,),
+        )
+    json_dumps: Callable[[Mapping[str, Any]], str] = (
+        _stdlib_json_dumps
+        if settings.json_serializer == "stdlib"
+        else compatible_record_dumps
+    )
 
     if settings.otel_enabled and not has_opentelemetry():
         raise DependencyNotFoundError(module="opentelemetry")

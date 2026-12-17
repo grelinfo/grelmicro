@@ -28,6 +28,14 @@ async def test_json_flat_mapping(tmp_path: Path) -> None:
     }
 
 
+async def test_json_nan_reads_as_the_value_it_names(tmp_path: Path) -> None:
+    """A `NaN` in a .json file reads as `nan`, as it did before, and is not refused."""
+    path = tmp_path / "config.json"
+    path.write_text('{"RATIO": NaN}')
+    adapter = FileConfigAdapter(path)
+    assert await adapter.load() == {"RATIO": "nan"}
+
+
 async def test_json_nested_mapping_flattens(tmp_path: Path) -> None:
     """A nested .json mapping joins segments with `_` and uppercases."""
     path = tmp_path / "config.json"

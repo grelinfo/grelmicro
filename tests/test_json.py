@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time
+from enum import Enum
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import pytest
 
@@ -22,6 +24,28 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from grelmicro._json import JSONEncodable
+
+
+@dataclass
+class _Point:
+    x: int
+
+
+@dataclass
+class _Ratio:
+    value: float
+
+
+class _Odd(Enum):
+    NAN = math.nan
+
+
+class _Colour(Enum):
+    RED = "red"
+
+
+class _Size(Enum):
+    LARGE = 3
 
 
 class TestStandardLibrary:
@@ -47,10 +71,67 @@ class TestStandardLibrary:
         assert json_loads(written) == {"ratio": None, "seen": [1.5, None]}
 
     @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
-    def test_a_non_finite_token_is_refused(self, token: str) -> None:
-        """A token JSON does not define is refused, not read as a float."""
-        with pytest.raises(ValueError, match=token):
-            json_loads(f'{{"timeout": {token}}}')
+    def test_a_non_finite_token_reads_as_a_float(self, token: str) -> None:
+        """A value an earlier release stored as `NaN` still reads back."""
+        value = json_loads(f'{{"ratio": {token}}}')
+
+        assert isinstance(value, dict)
+        assert not math.isfinite(value["ratio"])
+
+    @pytest.mark.parametrize(
+        ("value", "written"),
+        [
+            (
+                UUID("0d8e5c3a-1f2b-4c5d-8e9f-0a1b2c3d4e5f"),
+                '"0d8e5c3a-1f2b-4c5d-8e9f-0a1b2c3d4e5f"',
+            ),
+            (_Colour.RED, '"red"'),
+            (_Size.LARGE, "3"),
+            (date(2026, 12, 16), '"2026-12-16"'),
+            (time(9, 30), '"09:30:00"'),
+            (_Point(1), '{"x":1}'),
+        ],
+    )
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_value_orjson_wrote_is_written_the_same_way(
+        self,
+        dumps: Callable[[Any], bytes | str],
+        value: object,
+        written: str,
+    ) -> None:
+        """A UUID, an Enum, a date, a time and a dataclass are written as orjson wrote them."""
+        result = dumps({"v": value})
+
+        text = result.decode() if isinstance(result, bytes) else result
+        assert text == f'{{"v":{written}}}'
+
+    @pytest.mark.parametrize(
+        ("value", "written"),
+        [
+            (
+                UUID("0d8e5c3a-1f2b-4c5d-8e9f-0a1b2c3d4e5f"),
+                b'"0d8e5c3a-1f2b-4c5d-8e9f-0a1b2c3d4e5f"',
+            ),
+            (_Colour.RED, b'"red"'),
+        ],
+    )
+    def test_plain_writes_a_uuid_and_an_enum(
+        self, value: object, written: bytes
+    ) -> None:
+        """Plain JSON writes a UUID and an Enum as orjson did, and still refuses a datetime."""
+        assert json_dumps_plain_bytes([value]) == b"[" + written + b"]"
+
+    def test_a_non_finite_float_inside_a_dataclass_or_enum_is_null(
+        self,
+    ) -> None:
+        """A non-finite float the default handler reaches is written as `null` too."""
+        written = json_dumps_bytes({"p": _Ratio(math.nan), "e": _Odd.NAN})  # ty: ignore[invalid-argument-type]
+
+        assert json_loads(written) == {"p": {"value": None}, "e": None}
+
+    def test_plain_writes_an_enum_holding_nan_as_null(self) -> None:
+        """Plain JSON writes an `Enum` holding a non-finite float as `null`."""
+        assert json_dumps_plain_bytes([_Odd.NAN]) == b"[null]"
 
     def test_a_cached_nan_reads_back_as_none(self) -> None:
         """A cached non-finite float reads back as `None`."""
@@ -110,11 +191,6 @@ class TestStandardLibrary:
         result = json_loads(json_dumps_bytes(obj))
 
         assert result == obj
-
-
-@dataclass
-class _Point:
-    x: int
 
 
 class TestPlainDumps:
