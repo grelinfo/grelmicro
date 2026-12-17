@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.45.7 - 2026-12-17
 
 ### Added
 * ✨ `OrjsonSerializerWarning`, with the `orjson-serializer` diagnostic, warns when `GREL_LOG_JSON_SERIALIZER=orjson` is set, which grelmicro no longer uses. ([#1548](https://github.com/grelinfo/grelmicro/pull/1548))
