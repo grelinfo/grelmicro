@@ -373,7 +373,7 @@ The default, `auto`, writes a record the way orjson wrote it, so a deployment th
 | `"Zürich"` | `"Zürich"` | `"Z\u00fcrich"` |
 | `UUID(...)` | `"0d8e..."` | `"UUID('0d8e...')"` |
 | `date(...)`, `time(...)` | ISO 8601 | `repr` of the object |
-| a plain `Enum`, a dataclass | the value, the fields | `repr` of the object |
+| a plain `Enum`, a dataclass | the value, the public fields | `repr` of the object |
 
 ```bash
 export GREL_LOG_JSON_SERIALIZER=stdlib
