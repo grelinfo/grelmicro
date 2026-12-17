@@ -7,13 +7,21 @@ environment variables. No code change between the two.
 
 A field takes the first of these that supplies it:
 
-1. **A keyword argument.** Always wins, always available, needs nothing enabled.
+1. **A keyword argument.** Always available, needs nothing enabled.
 2. **A `GREL_*` environment variable**, unless `GREL_ENV_LOAD=0`. On by
    default.
 3. **A file**, through
    [`ExternalConfig`](configuration/reconfigure-from-configmap.md), which also
    reconfigures a running component when the file changes.
 4. The field's default.
+
+In 0.46, a file key still replaces a keyword argument once the app opens.
+It warns with `Grelmicro047Warning` once per field, at the line that built
+the component. From 0.47.0 the keyword argument wins, as the order above
+says. Remove the key or the keyword argument to settle which one applies.
+See [the migration guide](migration.md#0-46-keyword-over-file).
+
+A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
 
 The flag gates the `GREL_*` namespace, which is grelmicro's own. It does not
 gate a [Provider](providers/index.md), and it never did. `RedisProvider()` reads

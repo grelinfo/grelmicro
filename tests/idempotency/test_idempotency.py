@@ -863,6 +863,8 @@ class TestConfig:
         expected_ttl = timedelta(seconds=10)
         assert idem.config.ttl == expected_ttl
 
+    # A source key still replaces a keyword argument until 0.47.0, and warns.
+    @pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
     async def test_reconfigure_via_mapping(self, cache: TTLCache) -> None:
         """A ConfigMap-style mapping reconfigures the tracked instance."""
         idem = Idempotency("charge-reload", ttl=3600, cache=cache)

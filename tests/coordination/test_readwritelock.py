@@ -853,6 +853,8 @@ async def test_environment_configuration_env_load_false(
     assert lock.config.lease_duration == ReadWriteLockConfig().lease_duration
 
 
+# A source key still replaces a keyword argument until 0.47.0, and warns.
+@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
 async def test_external_config_reloads_the_lock(
     backend: MemoryReadWriteLockAdapter,
 ) -> None:

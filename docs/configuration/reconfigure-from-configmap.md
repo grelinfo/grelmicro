@@ -14,7 +14,6 @@ metadata:
 data:
   GREL_LOCK_LEDGER_LEASE_DURATION: "30"
   GREL_LOCK_LEDGER_RETRY_INTERVAL: "0.5"
-  GREL_RATELIMITER_API_LIMIT: "200"
 ```
 
 Mount it as a volume:
@@ -37,12 +36,10 @@ Add `ExternalConfig` to the app and point it at the mount:
 from grelmicro import ExternalConfig, Grelmicro
 from grelmicro.coordination import Lock
 from grelmicro.providers.redis import RedisProvider
-from grelmicro.resilience import RateLimiter
 
 redis = RedisProvider("redis://localhost:6379/0")
 
 ledger_lock = Lock("ledger")
-api_limiter = RateLimiter.sliding_window("api", limit=100, window=60)
 
 micro = Grelmicro(uses=[
     redis,
@@ -50,7 +47,7 @@ micro = Grelmicro(uses=[
 ])
 ```
 
-Editing the `ConfigMap` now updates the lock's lease and the limiter's quota on the next poll, without a restart. A held lease and in-flight acquires survive the swap. See [Live reconfiguration](../architecture/reconfigure.md) for the contract.
+Editing the `ConfigMap` now updates the lock's lease and retry interval on the next poll, without a restart. A held lease and in-flight acquires survive the swap. See [Live reconfiguration](../architecture/reconfigure.md) for the contract.
 
 ## What reloads, and what does not
 
@@ -58,6 +55,25 @@ Editing the `ConfigMap` now updates the lock's lease and the limiter's quota on 
 - Instances built with `from_config` stay static. The declarative path hands ownership of the config tree to your settings layer, so `ExternalConfig` leaves it alone.
 - Identity fields (a lock `worker`) and keys that match no config field are ignored.
 - A value that fails validation is logged (field names only, never values) and skipped. The component keeps the last good configuration.
+
+## A key and a keyword argument for the same field
+
+The [resolution order](../config.md#how-a-value-is-resolved) puts a keyword argument before a file. In 0.46, a key still replaces a keyword argument for the same field once the app opens:
+
+```python
+lock = Lock("cart", lease_duration=60)
+micro = Grelmicro(uses=[ExternalConfig("app.env")])
+# app.env holds GREL_LOCK_CART_LEASE_DURATION=30.
+# The lease is 60 seconds before the app opens and 30 seconds after.
+```
+
+The key applies, and warns with `Grelmicro047Warning` once per field, at the line that built the component. The warning names the field, the key and the component. A later reload does not warn again. A key that holds the same value as the keyword argument does not warn.
+
+From 0.47.0 the keyword argument wins and the key is ignored for that field. Remove the key or the keyword argument now, whichever should not apply. Leave a field out of the constructor to let the file set it.
+
+A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
+
+Under a filter that turns `Grelmicro047Warning` into an error, the app fails to open once every component has the file values. A reload in the background logs the error and keeps polling.
 
 ## Polling and tests
 

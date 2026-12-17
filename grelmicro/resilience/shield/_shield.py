@@ -22,6 +22,7 @@ from grelmicro._config import (
     env_load_default,
     env_prefixes,
     refuse_retired_env,
+    remember_keywords,
     warn_ignored_env,
 )
 from grelmicro._key_checks import KeyTemplate
@@ -194,20 +195,38 @@ def _build_config(
     fallback: Callable[..., Any] | None,
     env_load: bool | None,
 ) -> _BaseShieldConfig:
-    """Resolve a `_BaseShieldConfig` from kwargs or env."""
+    """Resolve a `_BaseShieldConfig` from kwargs or env.
+
+    Records the values passed, so a source key that replaces one warns.
+    """
+    passed = tuple(
+        field
+        for field, value in (
+            ("when", when),
+            ("max_rate", max_rate),
+            ("cache", cache),
+            ("cache_key", cache_key),
+            ("key_template", key_template),
+            ("fallback", fallback),
+        )
+        if value is not None
+    )
     implicit = env_load is None
     if implicit:
         env_load = env_load_default()
     if env_load:
-        return _resolve_config_from_env(
-            name,
-            profile=profile,
-            when=when,
-            max_rate=max_rate,
-            cache=cache,
-            cache_key=cache_key,
-            key_template=key_template,
-            fallback=fallback,
+        return remember_keywords(
+            _resolve_config_from_env(
+                name,
+                profile=profile,
+                when=when,
+                max_rate=max_rate,
+                cache=cache,
+                cache_key=cache_key,
+                key_template=key_template,
+                fallback=fallback,
+            ),
+            passed,
         )
     cls = _PROFILE_BY_NAME[profile]
     kwargs: dict[str, Any] = {"kind": profile}
@@ -235,7 +254,7 @@ def _build_config(
             kwargs,
             kind_env_prefix=kind_prefix,
         )
-    return _validate(cls, kwargs)
+    return remember_keywords(_validate(cls, kwargs), passed)
 
 
 @dataclass(frozen=True, slots=True)

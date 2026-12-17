@@ -14,7 +14,7 @@ from grelmicro._config import reconfigure_all
 from grelmicro._discovery import load_adapter
 from grelmicro.clock._seam import sleep
 from grelmicro.config.file import FileConfigAdapter
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import GrelmicroFutureWarning, SettingsValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -235,6 +235,10 @@ class ExternalConfig:
         Values rejected by a component are logged and skipped by
         `reconfigure_all`, leaving the running config in place. A reload
         that starts while another runs waits for it to finish.
+
+        A key that replaces a field passed as a keyword argument warns with
+        `Grelmicro047Warning`. Under a filter that turns it into an error,
+        this method raises it once every component has the new config.
         """
         async with self._reload_lock:
             merged = await self._load_merged()
@@ -243,10 +247,31 @@ class ExternalConfig:
             await reconfigure_all(merged)
 
     async def _poll(self) -> None:
-        """Re-apply the sources on every interval until cancelled."""
+        """Re-apply the sources on every interval until cancelled.
+
+        Any error one pass raises is logged, and the loop polls on, so one
+        bad value never stops reloading for good. `reload` itself raises it,
+        so the same error at open fails the app. A warning that a filter
+        turns into an error is logged with its message when it is grelmicro's
+        own `GrelmicroFutureWarning`, such as `Grelmicro047Warning`. Any
+        other warning or error is logged by its class name only, because
+        its message may carry a mounted value.
+        """
         while True:
             await sleep(self._interval)
-            await self.reload()
+            try:
+                await self.reload()
+            except GrelmicroFutureWarning as warning:
+                logger.warning(
+                    "External config reload raised %s: %s",
+                    type(warning).__name__,
+                    warning,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(  # noqa: TRY400
+                    "External config reload failed with %s, polling on",
+                    type(exc).__name__,
+                )
 
     async def _load_merged(self) -> Mapping[str, str] | None:
         """Return the merged mapping, or `None` when no source has data yet.
