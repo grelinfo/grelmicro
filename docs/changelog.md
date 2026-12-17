@@ -7,6 +7,12 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ A Postgres or SQLite job store adds an `end_order` column to its job table on its first job call. The column is nullable, so adding it rewrites no row. On Postgres the store also creates a sequence for it. With `auto_migrate=False`, a table without the column warns once with `Grelmicro047Warning` when the store opens, or at its first job call when it opens before its provider, and the warning gives the SQL to run. On Postgres, so does a missing sequence, or an app role without `USAGE` on it, with `auto_migrate` on or off. The store then keeps the jobs with the latest end time, as 0.45 did. From 0.47.0 it raises `SettingsValidationError`. See the [migration guide](migration.md#0-46-job-end-order). ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+
+### Fixed
+* 🐛 Past a `max_kept_succeeded` or `max_kept_failed` cap, a Postgres or SQLite job store keeps the jobs that ended last, as the memory and Redis stores do. Before, it kept the job submitted last among jobs that ended in the same clock tick. A newer job could also be forgotten by the cap of an older job ended in the same step. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added

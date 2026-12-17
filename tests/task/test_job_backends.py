@@ -31,6 +31,7 @@ from grelmicro.task._protocol import (
     Listed,
     ProgressUpdate,
     Settled,
+    kept_trims,
     scan_limit,
 )
 from grelmicro.task.memory import MemoryJobAdapter
@@ -2576,6 +2577,78 @@ async def test_job_backend_max_kept_takes_the_largest_cap(
 
     # Assert
     assert await _kept(store, ended) == [True, True]
+
+
+async def test_job_backend_max_kept_keeps_the_run_that_ended_last(
+    store: _Store,
+) -> None:
+    """Past the cap, the run that ended last stays, even in one clock tick."""
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_succeeded": 1}
+    older = await store.submit(start_as="r", **caps)
+    newer = await store.submit(start_as="r", **caps)
+    await _settle(store, newer.id)
+
+    # Act
+    await _settle(store, older.id)
+
+    # Assert
+    assert await _kept(store, [older.id, newer.id]) == [True, False]
+
+
+async def test_job_backend_max_kept_applies_each_cap_in_end_order(
+    store: _Store,
+) -> None:
+    """Jobs the store ends at once apply their caps one by one, oldest first.
+
+    The older job's cap of zero forgets it, and the newer job ends after it
+    under its own cap.
+    """
+    # Arrange
+    older = await store.submit(start_as="r", max_kept_failed=0)
+    await store.elapse(1)
+    newer = await store.submit(start_as="r", max_kept_failed=10)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    await store.backend.reap(limit=10)
+
+    # Assert
+    assert await _kept(store, [older.id, newer.id]) == [False, True]
+    assert (await _read(store, newer.id)).error == JOB_LOST
+
+
+def test_kept_trims_applies_caps_in_end_order() -> None:
+    """Trims come per name and kind, in end order, then submission order."""
+    # Arrange
+    ended = [
+        ("b", True, 1, 7, 2),
+        ("a", True, 3, 8, 1),
+        ("a", True, 0, 7, 9),
+        ("a", False, None, 7, 3),
+    ]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [
+        ("a", True, 0, 7, 9),
+        ("a", True, 3, 8, 1),
+        ("b", True, 1, 7, 2),
+    ]
+
+
+def test_kept_trims_leaves_out_a_cap_a_later_end_covers() -> None:
+    """An earlier cap no smaller than a later one of its kind is left out."""
+    # Arrange
+    ended = [("a", True, 5, 7, 1), ("a", True, 2, 7, 2), ("a", True, 2, 8, 3)]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [("a", True, 2, 8, 3)]
 
 
 async def test_job_backend_max_kept_forgotten_run_is_not_listed(

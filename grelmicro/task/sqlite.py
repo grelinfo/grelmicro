@@ -26,6 +26,7 @@ from typing_extensions import Doc
 
 from grelmicro._duration import MILLISECOND, round_up
 from grelmicro._json import json_loads
+from grelmicro._unset import caller_site
 from grelmicro.coordination.sqlite import _immediate
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -46,6 +47,7 @@ from grelmicro.task._protocol import (
     ProgressUpdate,
     Settled,
     Submitted,
+    kept_trims,
     page_of,
     read_cursor,
     scan_limit,
@@ -81,11 +83,25 @@ _END = """
     finished_at = :now,
     due_at = NULL,
     run_by = NULL,
-    expires_at = :now + keep_ms
+    expires_at = :now + keep_ms{ends}
 """
 """What every move to an end state writes besides the status and error.
 
-`keep_ms` is NULL for no limit, so `expires_at` is NULL then.
+`keep_ms` is NULL for no limit, so `expires_at` is NULL then. `ends` writes
+`end_order` when the table has it.
+"""
+
+_ENDS = """,
+    end_order = (
+        SELECT coalesce(max(end_order), 0) + 1 FROM {table_name}
+        WHERE end_order IS NOT NULL
+    )
+"""
+"""What a move to an end state writes in `end_order`.
+
+The jobs one statement ends share one `end_order`, past every job ended
+before. The filter lets SQLite read the last one from the `end_order`
+index, not the whole table.
 """
 
 _CATCH_UP = (
@@ -120,8 +136,35 @@ _CAPPED = (
 )
 """Whether an ended job carries a cap of its kind, so a cap counts it."""
 
-_ENDED = "name, status = 'succeeded', max_kept_failed"
-"""What a move to `failed` returns for the cap of each job it ended."""
+_ENDED = "name, status = 'succeeded', max_kept_failed, {end_order}, seq"
+"""What a move to `failed` returns for the cap of each job it ended.
+
+`end_order` is the column, or 0 when the table has none.
+"""
+
+_END_ORDER = "end_order"
+"""The column that holds the order jobs ended in."""
+
+_SQL_ADD_COLUMN = "ALTER TABLE {table_name} ADD COLUMN end_order INTEGER;"
+"""What widens a job table created before `end_order`."""
+
+_SQL_END_ORDER_INDEX = """
+    CREATE INDEX IF NOT EXISTS {table_name}_end_order_idx
+        ON {table_name} (end_order) WHERE end_order IS NOT NULL;
+"""
+"""The index an end reads the last `end_order` from.
+
+It holds only the jobs ended since the upgrade, so it builds fast on an
+older table. A cap reads the few ended jobs of one name and kind from the
+kept index, and sorts them by end order.
+"""
+
+_SQL_HAS_END_ORDER = """
+    SELECT
+        (SELECT count(*) FROM pragma_table_info(:table)),
+        (SELECT count(*) FROM pragma_table_info(:table) WHERE name = :column);
+"""
+"""Whether the job table exists, and whether it has `end_order`."""
 
 _ERRORS = {
     "lost": JOB_LOST,
@@ -222,7 +265,8 @@ class SQLiteJobAdapter(JobBackend):
             finished_at INTEGER,
             due_at INTEGER,
             run_by INTEGER,
-            expires_at INTEGER
+            expires_at INTEGER,
+            end_order INTEGER
         );
         """,
         """
@@ -247,13 +291,14 @@ class SQLiteJobAdapter(JobBackend):
             WHERE finished_at IS NOT NULL AND {capped};
         """,
     )
-    """The table and its indexes.
+    """The table and its indexes, but `_SQL_END_ORDER_INDEX`.
 
     `seq` keeps submission order and never takes a value twice. `due_at` is
     the earlier of the lease end and the `run_by` of a running job, and the
     `max_wait` end of a queued one. `run_by` is when a running job passes its
-    `max_run`. `expires_at` is when an ended job stops being kept. The owner
-    index serves `list`, and the kept index the caps on ended jobs.
+    `max_run`. `expires_at` is when an ended job stops being kept, and
+    `end_order` orders the ends. The owner index serves `list`, and the kept
+    index the caps on ended jobs.
     """
 
     _SQL: ClassVar[dict[str, str]] = {
@@ -319,10 +364,27 @@ class SQLiteJobAdapter(JobBackend):
                   AND finished_at IS NOT NULL
                   AND {capped}
                   AND (expires_at IS NULL OR expires_at > :now)
+                  AND (
+                      end_order IS NULL
+                      OR (end_order, seq) <= (:end_order, :seq)
+                  )
+                ORDER BY end_order DESC, finished_at DESC, seq DESC
+                LIMIT -1 OFFSET :cap
+            );
+        """,
+        "trim_by_end_time": """
+            DELETE FROM {table_name} WHERE seq IN (
+                SELECT seq FROM {table_name}
+                WHERE name = :name
+                  AND (status = 'succeeded') = :succeeded
+                  AND finished_at IS NOT NULL
+                  AND {capped}
+                  AND (expires_at IS NULL OR expires_at > :now)
                 ORDER BY finished_at DESC, seq DESC
                 LIMIT -1 OFFSET :cap
             );
         """,
+        "has_end_order": _SQL_HAS_END_ORDER,
         "forget": """
             DELETE FROM {table_name} WHERE id = :id AND expires_at <= :now;
         """,
@@ -398,7 +460,7 @@ class SQLiteJobAdapter(JobBackend):
             RETURNING name, status = 'succeeded', CASE
                 WHEN status = 'succeeded' THEN max_kept_succeeded
                 ELSE max_kept_failed
-            END;
+            END, {end_order}, seq;
             """
         ),
         "cancel_queued": (
@@ -423,7 +485,11 @@ class SQLiteJobAdapter(JobBackend):
             RETURNING {record};
         """,
     }
-    """Every statement, formatted with the table name."""
+    """Every statement, formatted with the table name.
+
+    A table without `end_order` takes them with no `end_order`, and its caps
+    use `trim_by_end_time`.
+    """
 
     def __init__(
         self,
@@ -485,9 +551,21 @@ class SQLiteJobAdapter(JobBackend):
         self._env_prefix = env_prefix
         self._table_name = table_name
         self._migrated = not auto_migrate
-        self._sql = {
+        self._site = caller_site()
+        self._ordered: bool | None = True if auto_migrate else None
+        self._sql = self._statements(ordered=auto_migrate)
+
+    def _statements(self, *, ordered: bool) -> dict[str, str]:
+        """Return every statement for this table, with `end_order` or not."""
+        return {
             key: template.format(
-                table_name=table_name, record=_RECORD, capped=_CAPPED
+                table_name=self._table_name,
+                record=_RECORD,
+                capped=_CAPPED,
+                ends=_ENDS.format(table_name=self._table_name)
+                if ordered
+                else "",
+                end_order=_END_ORDER if ordered else "0",
             )
             for key, template in self._SQL.items()
         }
@@ -503,10 +581,56 @@ class SQLiteJobAdapter(JobBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the provider when owned."""
+        """Open the provider when owned, and read a schema the app manages.
+
+        With `auto_migrate=False` and the provider open, the read runs now,
+        so a warning comes at startup. It is a plain read, outside any write
+        transaction, so it never waits for another process that writes. A
+        store entered before its provider reads the schema at its first job
+        call instead.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
+        if self._ordered is None and self._provider._is_open():  # noqa: SLF001
+            try:
+                async with self._provider.connection_lock:
+                    await self._check_schema(self._provider.client)
+            except BaseException as error:
+                if self._owns_provider:
+                    await self._provider.__aexit__(
+                        type(error), error, error.__traceback__
+                    )
+                raise
         return self
+
+    async def _check_schema(self, conn: Connection) -> None:
+        """Read a schema the app manages, at open or before the first job call.
+
+        A job table without the `end_order` column warns with
+        `Grelmicro047Warning`, at the line that built the adapter, and the
+        adapter runs without the column. A missing table leaves the read to
+        the next job call, and warns nothing.
+        """
+        columns, has_end_order = await self._fetch(
+            conn, "has_end_order", table=self._table_name, column=_END_ORDER
+        )
+        if not columns:
+            return
+        self._ordered = bool(has_end_order)
+        self._sql = self._statements(ordered=self._ordered)
+        if self._ordered:
+            return
+        from grelmicro._deprecation import job_end_order  # noqa: PLC0415
+
+        job_end_order(
+            adapter="SQLiteJobAdapter(auto_migrate=False)",
+            table=self._table_name,
+            missing=f"column '{_END_ORDER}'",
+            sql="\n".join(
+                " ".join(sql.split()).format(table_name=self._table_name)
+                for sql in (_SQL_ADD_COLUMN, _SQL_END_ORDER_INDEX)
+            ),
+        ).warn_at(self._site)
 
     async def __aexit__(
         self,
@@ -745,7 +869,7 @@ class SQLiteJobAdapter(JobBackend):
                 ended = await self._fetch(
                     conn, "cancel_queued", now=now, id=job_id
                 )
-                await self._trim(conn, now, [ended[-3:]])
+                await self._trim(conn, now, [ended[-5:]])
                 return _record(ended)
             if (
                 record.status is JobStatus.RUNNING
@@ -825,16 +949,34 @@ class SQLiteJobAdapter(JobBackend):
         """Run a body in one `BEGIN IMMEDIATE` transaction, at the SQLite time.
 
         The first transaction of this adapter creates the table and its
-        indexes before the body, unless `auto_migrate` is off.
+        indexes before the body, unless `auto_migrate` is off. With it off,
+        a transaction reads whether the table has `end_order` until the
+        table exists.
         """
         async with _immediate(self._provider) as conn:
             if not self._migrated:
-                for sql in self._SQL_CREATE:
-                    await conn.execute(
-                        sql.format(table_name=self._table_name, capped=_CAPPED)
-                    )
+                await self._migrate(conn)
+            elif self._ordered is None:
+                await self._check_schema(conn)
             yield conn, await _now(conn)
         self._migrated = True
+
+    async def _migrate(self, conn: Connection) -> None:
+        """Create the table and its indexes, or widen an older table.
+
+        SQLite has no `ADD COLUMN IF NOT EXISTS`, so a table is widened only
+        when it misses `end_order`.
+        """
+        for sql in self._SQL_CREATE:
+            await conn.execute(
+                sql.format(table_name=self._table_name, capped=_CAPPED)
+            )
+        _, has_end_order = await self._fetch(
+            conn, "has_end_order", table=self._table_name, column=_END_ORDER
+        )
+        upgrade = () if has_end_order else (_SQL_ADD_COLUMN,)
+        for sql in (*upgrade, _SQL_END_ORDER_INDEX):
+            await conn.execute(sql.format(table_name=self._table_name))
 
     async def _run(
         self,
@@ -874,19 +1016,23 @@ class SQLiteJobAdapter(JobBackend):
     ) -> None:
         """Forget the oldest ended jobs past the cap of each job that ended.
 
-        Each item of `ended` is a job's name, whether it succeeded, and the
-        cap of its kind, `None` for no cap.
+        Each item of `ended` is a job's name, whether it succeeded, the cap
+        of its kind (`None` for no cap), its end order and its submission
+        order. Each cap applies in end order, to the jobs that ended up to
+        its job. An end order of 0, from a table without `end_order`, keeps
+        the jobs with the latest end time instead.
         """
-        for name, succeeded, cap in {tuple(row) for row in ended}:
-            if cap is not None:
-                await self._run(
-                    conn,
-                    "trim",
-                    now,
-                    name=name,
-                    succeeded=succeeded,
-                    cap=cap,
-                )
+        for name, succeeded, cap, order, seq in kept_trims(ended):
+            await self._run(
+                conn,
+                "trim" if order else "trim_by_end_time",
+                now,
+                name=name,
+                succeeded=succeeded,
+                cap=cap,
+                end_order=order,
+                seq=seq,
+            )
 
     async def _fetch(
         self,
