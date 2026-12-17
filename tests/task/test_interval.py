@@ -4,8 +4,10 @@ import asyncio
 import threading
 import time
 import types
+import warnings
 from asyncio import sleep
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Self
@@ -16,14 +18,25 @@ from pytest_mock import MockFixture
 from grelmicro._config import reconfigure_all
 from grelmicro.clock import VirtualClock
 from grelmicro.coordination._protocol import LockPrimitive
-from grelmicro.coordination.errors import LockExtendError, LockNotOwnedError
+from grelmicro.coordination.errors import (
+    LockExtendError,
+    LockNotOwnedError,
+    LockReleaseError,
+)
 from grelmicro.coordination.leaderelection import LeaderElection
+from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.memory import (
     MemoryLeaderElectionAdapter,
     MemoryLockAdapter,
 )
 from grelmicro.coordination.tasklock import TaskLock, TaskLockConfig
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import (
+    SettingsValidationError,
+    WouldBlockError,
+    _shared_lease_error,
+    _shared_lease_warning,
+)
+from grelmicro.metrics import _emit as _emit_module
 from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._interval import IntervalTask
 from tests._logs import records_of
@@ -789,6 +802,165 @@ async def test_interval_task_lost_claim_warns_once_and_keeps_the_body(
     assert len(lost) == 1
 
 
+async def _virtual_body_ignoring_cancel() -> None:
+    """Sleep on `_virtual_clock` through a cancel, then set e2e_event_1."""
+    with suppress(asyncio.CancelledError):
+        await _virtual_clock.sleep(1)
+    samples.e2e_event_1.set()
+
+
+async def _virtual_body_cancelled_again() -> None:
+    """Sleep on `_virtual_clock`, and add a cancel from outside to the one it gets."""
+    try:
+        await _virtual_clock.sleep(1)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        raise
+
+
+def _refused_after_the_claim(
+    mocker: MockFixture,
+    refusal: Callable[[str], Exception],
+    *,
+    answer_after: float = 0,
+) -> tuple[TaskLock, list[int]]:
+    """Return a claim whose every renewal is refused with `refusal`.
+
+    The refusal comes `answer_after` seconds of `_virtual_clock` after the
+    renewal is sent.
+    """
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls: list[int] = []
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        calls.append(1)
+        if len(calls) == 1:
+            return await real_acquire(**kwargs)
+        await _virtual_clock.sleep(answer_after)
+        msg = "shared"
+        raise refusal(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    lock = TaskLock(
+        backend=backend,
+        lease_duration=timedelta(seconds=0.5),
+        min_hold_duration=timedelta(seconds=0.25),
+    )
+    return lock, calls
+
+
+@pytest.mark.parametrize(
+    "refusal", [_shared_lease_warning, _shared_lease_error]
+)
+async def test_interval_task_claim_held_under_another_name_ends_the_body(
+    mocker: MockFixture, refusal: Callable[[str], Exception]
+) -> None:
+    """A claim renewal refused for a shared Lease cancels the body at once."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, calls = _refused_after_the_claim(mocker, refusal)
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_long_body,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert not samples.e2e_event_1.is_set()
+    assert cancelling == 0
+    assert len(calls) > 1
+
+
+async def test_interval_task_body_that_ended_is_never_cancelled(
+    mocker: MockFixture,
+) -> None:
+    """A refusal that comes after the body ended cancels nothing."""
+    clock = _run_on_virtual_time(mocker, body_seconds=0.2)
+    lock, calls = _refused_after_the_claim(
+        mocker, _shared_lease_error, answer_after=0.1
+    )
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_long_body,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        # Leaving the claim may find it lost too, which is not under test.
+        with suppress(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert samples.e2e_event_1.is_set()
+    assert cancelling == 0
+    assert len(calls) > 1
+
+
+async def test_interval_task_body_that_ignores_the_cancel_ends_clean(
+    mocker: MockFixture,
+) -> None:
+    """A body that swallows the cancel of a refused claim leaves none pending."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, _calls = _refused_after_the_claim(mocker, _shared_lease_error)
+
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_body_ignoring_cancel,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(LockNotOwnedError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.cancelling()
+
+    cancelling = await _run_virtually(clock, run())
+
+    assert samples.e2e_event_1.is_set()
+    assert cancelling == 0
+
+
+async def test_interval_task_outside_cancel_wins_over_a_refused_claim(
+    mocker: MockFixture,
+) -> None:
+    """A cancel from outside, with a refused claim, is raised as it is."""
+    clock = _run_on_virtual_time(mocker, body_seconds=1)
+    lock, _calls = _refused_after_the_claim(mocker, _shared_lease_error)
+
+    task = IntervalTask(
+        interval=timedelta(seconds=0.25),
+        function=_virtual_body_cancelled_again,
+        gate=lock,
+    )
+
+    async def run() -> int:
+        with pytest.raises(asyncio.CancelledError):
+            await task._run_with_sync(task._sync_primitives)
+        current = asyncio.current_task()
+        assert current is not None
+        return current.uncancel()
+
+    remaining = await _run_virtually(clock, run())
+
+    assert remaining == 0
+
+
 async def test_interval_task_extension_retries_until_the_deadline(
     mocker: MockFixture, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1153,3 +1325,491 @@ async def test_interval_task_keeps_its_claim_until_cancelled_thread_ends() -> (
     assert handle.cancelled()
     assert held
     assert released.is_set()
+
+
+_overlap_lock = threading.Lock()
+_overlap = {"running": 0, "peak": 0, "active_seen": 0}
+"""How many bodies run at once, the most seen, and the gauge a body last saw."""
+
+_active = {"value": 0}
+"""The `grelmicro.task.active` gauge, summed from its points."""
+
+OVERLAP_BODY_SECONDS = 0.5
+"""How long an overlap body runs, past the lease of its claim."""
+
+FIRST_RENEWAL = 2
+"""The backend call that first renews the first claim, after taking it."""
+
+
+def _enter_body() -> None:
+    with _overlap_lock:
+        _overlap["running"] += 1
+        _overlap["peak"] = max(_overlap["peak"], _overlap["running"])
+
+
+def _leave_body() -> None:
+    with _overlap_lock:
+        _overlap["active_seen"] = _active["value"]
+        _overlap["running"] -= 1
+
+
+def _overlap_sync_body() -> None:
+    """Run in a worker thread past the lease, counting overlaps."""
+    _enter_body()
+    time.sleep(OVERLAP_BODY_SECONDS)
+    _leave_body()
+
+
+async def _overlap_async_body() -> None:
+    """Run past the lease, counting overlaps."""
+    _enter_body()
+    try:
+        await asyncio.sleep(OVERLAP_BODY_SECONDS)
+    finally:
+        _leave_body()
+
+
+@pytest.mark.parametrize(
+    "refusal", [_shared_lease_warning, _shared_lease_error]
+)
+@pytest.mark.parametrize("with_sync", [False, True], ids=["gate", "gate-sync"])
+@pytest.mark.parametrize(
+    "function", [_overlap_sync_body, _overlap_async_body], ids=["sync", "async"]
+)
+async def test_refused_claim_never_overlaps_two_bodies(
+    mocker: MockFixture,
+    refusal: Callable[[str], Exception],
+    function: Callable[[], Any],
+    *,
+    with_sync: bool,
+) -> None:
+    """A refused claim never lets the next fire start before the body returns.
+
+    A body in a thread cannot be stopped, so the claim and the active
+    gauge stay held until it returns.
+    """
+    _overlap.update(running=0, peak=0, active_seen=0)
+    _active["value"] = 0
+    real_add = _emit_module.add_up_down
+
+    def add_up_down(name: str, amount: int, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        if name == "grelmicro.task.active":
+            _active["value"] += amount
+        real_add(name, amount, *args, **kwargs)
+
+    mocker.patch.object(_emit_module, "add_up_down", side_effect=add_up_down)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls: list[int] = []
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        calls.append(1)
+        if len(calls) == FIRST_RENEWAL:
+            msg = "shared"
+            raise refusal(msg)
+        return await real_acquire(**kwargs)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    gate = TaskLock(
+        "overlap",
+        backend=backend,
+        lease_duration=timedelta(seconds=0.3),
+        min_hold_duration=timedelta(seconds=0.15),
+    )
+    sync = (
+        Lock("overlap-sync", backend=MemoryLockAdapter()) if with_sync else None
+    )
+    task = IntervalTask(
+        interval=timedelta(seconds=0.15),
+        function=function,
+        gate=gate,
+        sync=sync,
+    )
+    stop = asyncio.Event()
+
+    run = asyncio.create_task(task(stop=stop))
+    await asyncio.sleep(OVERLAP_BODY_SECONDS * 2)
+    stop.set()
+    await asyncio.wait_for(run, OVERLAP_BODY_SECONDS * 4)
+
+    assert _overlap["peak"] == 1
+    assert _overlap["running"] == 0
+    assert _overlap["active_seen"] == 1
+    assert _active["value"] == 0
+
+
+def _spy_runs(mocker: MockFixture) -> list[str]:
+    """Return the outcome of each `grelmicro.task.runs` point, as emitted."""
+    outcomes: list[str] = []
+    real_incr = _emit_module.incr
+
+    def incr(name: str, attributes: dict[str, Any], **kwargs: Any) -> None:  # noqa: ANN401
+        if name == "grelmicro.task.runs":
+            outcomes.append(attributes["grelmicro.outcome"])
+        real_incr(name, attributes, **kwargs)
+
+    mocker.patch.object(_emit_module, "incr", side_effect=incr)
+    return outcomes
+
+
+class _RefusingAfterLosingClaim(LockPrimitive):
+    """A `sync` lock that refuses after a peer took the claim's lease."""
+
+    def __init__(self, claim: TaskLock, backend: MemoryLockAdapter) -> None:
+        self._claim = claim
+        self._backend = backend
+
+    async def __aenter__(self) -> Self:
+        token = self._claim._held_token
+        assert token is not None
+        await self._backend.release(name=self._claim._key, token=token)
+        await self._backend.acquire(
+            name=self._claim._key, token="peer", duration=timedelta(seconds=60)
+        )
+        msg = "busy"
+        raise WouldBlockError(msg)
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+    async def locked(self) -> bool:
+        return True
+
+    async def owned(self) -> bool:
+        return False
+
+
+class _NeverAdmits(LockPrimitive):
+    """A `sync` lock that never admits the body."""
+
+    async def __aenter__(self) -> Self:
+        await asyncio.Event().wait()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+    async def locked(self) -> bool:
+        return True
+
+    async def owned(self) -> bool:
+        return False
+
+
+async def _nothing() -> None:
+    """Return at once."""
+
+
+async def test_a_missed_fire_whose_claim_is_lost_counts_once(
+    mocker: MockFixture,
+) -> None:
+    """A fire the sync lock refused stays one missed fire when the claim is lost."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    async with MemoryLockAdapter() as backend:
+        claim = TaskLock(
+            backend=backend,
+            lease_duration=timedelta(seconds=10),
+            min_hold_duration=timedelta(seconds=5),
+        )
+        task = IntervalTask(
+            interval=1,
+            function=_nothing,
+            gate=claim,
+            sync=_RefusingAfterLosingClaim(claim, backend),
+        )
+
+        # Act
+        await task._fire.guard(task._run_with_sync(task._sync_primitives))
+
+    # Assert
+    assert outcomes == [FireOutcome.MISSED]
+    assert task.last_fire is not None
+    assert task.last_fire.outcome is FireOutcome.MISSED
+
+
+async def test_a_claim_revoked_while_waiting_for_sync_counts_once(
+    mocker: MockFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A claim refused for a shared Lease before the body is one coordination error."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls = 0
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await real_acquire(**kwargs)
+        msg = "shared"
+        raise _shared_lease_error(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    async with backend:
+        claim = TaskLock(
+            backend=backend,
+            lease_duration=timedelta(seconds=0.3),
+            min_hold_duration=timedelta(seconds=0.15),
+        )
+        task = IntervalTask(
+            interval=timedelta(seconds=0.15),
+            function=_nothing,
+            gate=claim,
+            sync=_NeverAdmits(),
+        )
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            await asyncio.wait_for(
+                task._fire.guard(task._run_with_sync(task._sync_primitives)), 5
+            )
+
+    # Assert
+    assert outcomes == [FireOutcome.COORDINATION_ERROR]
+    assert "before the body started" in caplog.text
+
+
+async def _slow_async_body() -> None:
+    """Run longer than the claim survives a refused renewal."""
+    await asyncio.sleep(2)
+
+
+def _slow_sync_body() -> None:
+    """Run in a thread longer than the claim survives a refused renewal."""
+    time.sleep(0.6)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_slow_async_body, id="async"),
+        pytest.param(_slow_sync_body, id="sync"),
+    ],
+)
+async def test_a_claim_revoked_while_the_body_runs_counts_once(
+    mocker: MockFixture,
+    caplog: pytest.LogCaptureFixture,
+    body: Callable[[], object],
+) -> None:
+    """A body cancelled by a revoked claim is one error fire, counted and shown."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls = 0
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await real_acquire(**kwargs)
+        msg = "shared"
+        raise _shared_lease_error(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    async with backend:
+        claim = TaskLock(
+            backend=backend,
+            lease_duration=timedelta(seconds=0.3),
+            min_hold_duration=timedelta(seconds=0.15),
+        )
+        task = IntervalTask(
+            interval=timedelta(seconds=0.15), function=body, gate=claim
+        )
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            await asyncio.wait_for(
+                task._fire.guard(task._run_with_sync(task._sync_primitives)), 5
+            )
+
+    # Assert
+    assert outcomes == [FireOutcome.ERROR]
+    assert "to another name while the body ran" in caplog.text
+    assert task.last_fire is not None
+    assert task.last_fire.outcome is FireOutcome.ERROR
+
+
+class _ReleaseRaises(LockPrimitive):
+    """A `sync` lock whose release raises `error`."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        raise self._error
+
+    async def locked(self) -> bool:
+        return True
+
+    async def owned(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(LockReleaseError(name="sync"), id="release"),
+        pytest.param(LockNotOwnedError(name="sync"), id="not-owned"),
+        pytest.param(RuntimeError("closing"), id="other"),
+    ],
+)
+async def test_a_shutdown_during_the_body_counts_no_run(
+    mocker: MockFixture, error: Exception
+) -> None:
+    """A body stopped by a shutdown counts no run, even when a release raises."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    task = IntervalTask(
+        interval=timedelta(seconds=10),
+        function=_slow_async_body,
+        sync=_ReleaseRaises(error),
+    )
+    running = asyncio.create_task(task())
+    await asyncio.sleep(0.2)
+
+    # Act
+    running.cancel()
+    with suppress(asyncio.CancelledError):
+        await running
+
+    # Assert
+    assert outcomes == []
+    assert task.last_fire is not None
+    assert task.last_fire.outcome is FireOutcome.ERROR
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(LockReleaseError(name="sync"), id="release"),
+        pytest.param(LockNotOwnedError(name="sync"), id="not-owned"),
+        pytest.param(RuntimeError("closing"), id="other"),
+    ],
+)
+@pytest.mark.parametrize("shutdown", [False, True], ids=["alone", "shutdown"])
+async def test_a_revoked_claim_counts_once_when_a_release_raises(
+    mocker: MockFixture, error: Exception, *, shutdown: bool
+) -> None:
+    """A release that raises does not hide the revoke, and a shutdown still counts none."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls = 0
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await real_acquire(**kwargs)
+        if shutdown:
+            fire.cancel()
+        msg = "shared"
+        raise _shared_lease_error(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    async with backend:
+        task = IntervalTask(
+            interval=timedelta(seconds=0.15),
+            function=_slow_async_body,
+            gate=TaskLock(
+                backend=backend,
+                lease_duration=timedelta(seconds=0.3),
+                min_hold_duration=timedelta(seconds=0.15),
+            ),
+            sync=_ReleaseRaises(error),
+        )
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fire = asyncio.create_task(
+                task._fire.guard(task._run_with_sync(task._sync_primitives))
+            )
+            await asyncio.wait({fire}, timeout=5)
+
+    # Assert
+    assert fire.cancelled() is shutdown
+    assert outcomes == ([] if shutdown else [FireOutcome.ERROR])
+    assert task.last_fire is not None
+    assert task.last_fire.outcome is FireOutcome.ERROR
+
+
+_extending: dict[str, Any] = {}
+"""The claim `_self_extending_body` extends, and whether that body ended."""
+
+
+async def _self_extending_body() -> None:
+    """Extend the claim, catch the refusal and carry on."""
+    with pytest.raises(LockNotOwnedError):
+        await _extending["claim"].extend()
+    await asyncio.sleep(3)
+    _extending["ended"] = True
+
+
+@pytest.mark.parametrize(
+    "refusal", [_shared_lease_warning, _shared_lease_error]
+)
+async def test_a_body_that_extends_a_refused_claim_itself_is_still_cancelled(
+    mocker: MockFixture, refusal: Callable[[str], Exception]
+) -> None:
+    """A body told first that its claim is refused is cancelled all the same."""
+    # Arrange
+    outcomes = _spy_runs(mocker)
+    backend = MemoryLockAdapter()
+    real_acquire = backend.acquire
+    calls = 0
+
+    async def acquire(**kwargs: Any) -> int | None:  # noqa: ANN401
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await real_acquire(**kwargs)
+        msg = "shared"
+        raise refusal(msg)
+
+    mocker.patch.object(backend, "acquire", side_effect=acquire)
+    async with backend:
+        claim = TaskLock(
+            backend=backend,
+            lease_duration=timedelta(seconds=0.3),
+            min_hold_duration=timedelta(seconds=0.15),
+        )
+        task = IntervalTask(
+            interval=timedelta(seconds=0.15),
+            function=_self_extending_body,
+            gate=claim,
+        )
+        mocker.patch.dict(_extending, claim=claim, ended=False)
+
+        # Act
+        await asyncio.wait_for(
+            task._fire.guard(task._run_with_sync(task._sync_primitives)), 10
+        )
+
+    # Assert
+    assert not _extending["ended"]
+    assert outcomes == [FireOutcome.ERROR]

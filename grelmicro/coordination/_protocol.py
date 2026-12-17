@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Annotated,
+    Final,
     Protocol,
     Self,
     runtime_checkable,
@@ -494,6 +495,21 @@ class LeaderRecord:
             " (pod name, version, region). Empty when none were set."
         ),
     ] = field(default_factory=dict)
+
+
+_NOT_HELD: Final = "_grelmicro_not_held"
+"""The private attribute that marks a record no worker holds."""
+
+
+def _not_held(record: LeaderRecord) -> LeaderRecord:
+    """Mark `record` as held by no worker, leaving its fields as they are."""
+    object.__setattr__(record, _NOT_HELD, True)
+    return record
+
+
+def _held_by(record: LeaderRecord, worker: str) -> bool:
+    """Return whether `worker` holds `record`, never for a not-held record."""
+    return not getattr(record, _NOT_HELD, False) and record.holder == worker
 
 
 @runtime_checkable

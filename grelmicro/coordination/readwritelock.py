@@ -57,6 +57,7 @@ from grelmicro.coordination.lock import LockConfig, validate_lock_name
 from grelmicro.errors import (
     LockTimeoutError,
     WouldBlockError,
+    _is_shared_lease,
 )
 
 if TYPE_CHECKING:
@@ -553,8 +554,11 @@ class ReadMode(_Mode):
         sent = monotonic()
         try:
             generation = await self.do_acquire(token, duration=duration)
-        except BaseException:
-            await self._settle_interrupted(token, self.backend.release_read)
+        except BaseException as exc:
+            # Refused before any write, so nothing to release. A release
+            # by the same token frees the Lease the other name holds.
+            if not _is_shared_lease(exc):
+                await self._settle_interrupted(token, self.backend.release_read)
             raise
         if generation is None:
             msg = f"Read lock not acquired: name={self.name}, token={token}"
@@ -651,8 +655,11 @@ class ReadMode(_Mode):
             )
         except LockTimeoutError:
             raise
-        except BaseException:
-            await self._settle_interrupted(token, self.backend.release_read)
+        except BaseException as exc:
+            # Refused before any write, so nothing to release. A release
+            # by the same token frees the Lease the other name holds.
+            if not _is_shared_lease(exc):
+                await self._settle_interrupted(token, self.backend.release_read)
             raise
 
     async def _drop_lease[K](
@@ -707,10 +714,15 @@ class ReadMode(_Mode):
         guards: WeakKeyDictionary[K, ReadGuard],
         holder: K,
     ) -> None:
-        """Spend `guard` and stop counting `holder` as a read holder."""
-        self._lock._read_metrics.hold(-1)  # noqa: SLF001
+        """Spend `guard` and stop counting `holder` as a read holder.
+
+        A lost extension may have forgotten `holder` first, so it is
+        forgotten and counted once, whoever comes first.
+        """
         guard._invalidate()  # noqa: SLF001
-        del guards[holder]
+        if guards.get(holder) is guard:
+            del guards[holder]
+            self._lock._read_metrics.hold(-1)  # noqa: SLF001
 
     async def _owned_on_backend(self, token: str) -> bool:
         """Ask the backend whether `token` holds a live read lease.
@@ -738,7 +750,7 @@ class ReadMode(_Mode):
         metrics = self._lock._read_metrics  # noqa: SLF001
         try:
             generation = await self._backend_acquire(token, duration)
-        except LockAcquireError:
+        except Exception:
             metrics.attempt(ERROR)
             raise
         if generation is None:
@@ -779,6 +791,8 @@ class ReadMode(_Mode):
         Raises:
             LockAcquireError: The backend call failed and `error` is it.
             LockExtendError: The backend call failed and `error` is it.
+            LockNotOwnedError: An extension found the lease held under
+                another name.
         """
         backend = self.backend
         try:
@@ -788,7 +802,33 @@ class ReadMode(_Mode):
                 duration=duration,
             )
         except Exception as exc:
+            if _is_shared_lease(exc):
+                # A name that shares its Lease reaches the caller as itself. A
+                # renewal finds the lease held under another name, so it is lost.
+                if error is LockAcquireError:
+                    raise
+                raise LockNotOwnedError(name=self.name) from exc
             raise error(name=self.name) from exc
+
+    def _lose(self, guard: ReadGuard) -> None:
+        """Spend `guard`, refused for a shared Lease, and forget its holder.
+
+        Nothing releases it afterwards, and no later extension reaches the
+        backend.
+        """
+        metrics = self._lock._read_metrics  # noqa: SLF001
+        metrics.extension(LOST)
+        guard._invalidate()  # noqa: SLF001
+        for task in [
+            t for t, held in self._task_guards.items() if held is guard
+        ]:
+            del self._task_guards[task]
+            metrics.hold(-1)
+        for owner in [
+            o for o, held in self._thread_guards.items() if held is guard
+        ]:
+            del self._thread_guards[owner]
+            metrics.hold(-1)
 
     async def do_extend(self, guard: ReadGuard) -> None:
         """Extend the lease behind `guard`.
@@ -804,6 +844,10 @@ class ReadMode(_Mode):
             generation = await self._backend_extend(guard.token, duration)
         except LockExtendError:
             metrics.extension(ERROR)
+            raise
+        except LockNotOwnedError:
+            # Held under another name: the lease is forgotten at once.
+            self._lose(guard)
             raise
         if generation is None:
             metrics.extension(LOST)
@@ -1009,8 +1053,13 @@ class WriteMode(_Mode):
             grant = await self.do_acquire(
                 token, duration=duration, intent=False
             )
-        except BaseException:
-            await self._settle_interrupted(token, self.backend.release_write)
+        except BaseException as exc:
+            # Refused before any write, so nothing to release. A release
+            # by the same token frees the Lease the other name holds.
+            if not _is_shared_lease(exc):
+                await self._settle_interrupted(
+                    token, self.backend.release_write
+                )
             raise
         if grant is None:
             msg = f"Write lock not acquired: name={self.name}, token={token}"
@@ -1118,7 +1167,11 @@ class WriteMode(_Mode):
                 timeout=timeout,
             )
         except BaseException as error:
-            if not isinstance(error, LockTimeoutError):
+            if not isinstance(error, LockTimeoutError) and not _is_shared_lease(
+                error
+            ):
+                # A shared-Lease refusal comes before any write, and a
+                # release by the same token frees the other name's Lease.
                 await self._settle_interrupted(
                     token, self.backend.release_write
                 )
@@ -1188,10 +1241,15 @@ class WriteMode(_Mode):
         guards: WeakKeyDictionary[K, WriteGuard],
         holder: K,
     ) -> None:
-        """Spend `guard` and stop counting `holder` as a write holder."""
-        self._lock._write_metrics.hold(-1)  # noqa: SLF001
+        """Spend `guard` and stop counting `holder` as a write holder.
+
+        A lost extension may have forgotten `holder` first, so it is
+        forgotten and counted once, whoever comes first.
+        """
         guard._invalidate()  # noqa: SLF001
-        del guards[holder]
+        if guards.get(holder) is guard:
+            del guards[holder]
+            self._lock._write_metrics.hold(-1)  # noqa: SLF001
 
     async def do_acquire(
         self, token: str, *, duration: timedelta, intent: bool
@@ -1206,7 +1264,7 @@ class WriteMode(_Mode):
             grant = await self._backend_acquire(
                 token, duration=duration, intent=intent
             )
-        except LockAcquireError:
+        except Exception:
             metrics.attempt(ERROR)
             raise
         if grant is None:
@@ -1253,6 +1311,8 @@ class WriteMode(_Mode):
         Raises:
             LockAcquireError: The backend call failed and `error` is it.
             LockExtendError: The backend call failed and `error` is it.
+            LockNotOwnedError: An extension found the lease held under
+                another name.
         """
         backend = self.backend
         try:
@@ -1263,7 +1323,33 @@ class WriteMode(_Mode):
                 intent=intent,
             )
         except Exception as exc:
+            if _is_shared_lease(exc):
+                # A name that shares its Lease reaches the caller as itself. A
+                # renewal finds the lease held under another name, so it is lost.
+                if error is LockAcquireError:
+                    raise
+                raise LockNotOwnedError(name=self.name) from exc
             raise error(name=self.name) from exc
+
+    def _lose(self, guard: WriteGuard) -> None:
+        """Spend `guard`, refused for a shared Lease, and forget its holder.
+
+        Nothing releases it afterwards, and no later extension reaches the
+        backend.
+        """
+        metrics = self._lock._write_metrics  # noqa: SLF001
+        metrics.extension(LOST)
+        guard._invalidate()  # noqa: SLF001
+        for task in [
+            t for t, held in self._task_guards.items() if held is guard
+        ]:
+            del self._task_guards[task]
+            metrics.hold(-1)
+        for owner in [
+            o for o, held in self._thread_guards.items() if held is guard
+        ]:
+            del self._thread_guards[owner]
+            metrics.hold(-1)
 
     async def do_extend(self, guard: WriteGuard) -> None:
         """Extend the lease behind `guard`.
@@ -1283,6 +1369,10 @@ class WriteMode(_Mode):
             grant = await self._backend_extend(guard.token, duration)
         except LockExtendError:
             metrics.extension(ERROR)
+            raise
+        except LockNotOwnedError:
+            # Held under another name: the lease is forgotten at once.
+            self._lose(guard)
             raise
         if grant is None:
             metrics.extension(LOST)
@@ -1334,14 +1424,9 @@ class WriteMode(_Mode):
         # The write lease is given up either way, so the holder it was
         # counted as goes with it. Only a granted downgrade takes one on
         # the read side.
+        self._spend(guard, self._task_guards, task)
         if generation is None:
-            guard._invalidate()  # noqa: SLF001
-            self._task_guards.pop(task, None)
-            self._lock._write_metrics.hold(-1)  # noqa: SLF001
             raise LockNotOwnedError(name=self.name)
-        guard._invalidate()  # noqa: SLF001
-        self._task_guards.pop(task, None)
-        self._lock._write_metrics.hold(-1)  # noqa: SLF001
         read_guard = self._lock.read._new_guard(  # noqa: SLF001
             guard.token, generation, duration, sent
         )

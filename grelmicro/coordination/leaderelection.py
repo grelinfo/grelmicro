@@ -37,10 +37,16 @@ from grelmicro.coordination._protocol import (
     LeaderRecord,
     LockPrimitive,
     Seconds,
+    _held_by,
 )
 from grelmicro.coordination._tokens import resolve_worker
+from grelmicro.coordination.errors import CoordinationError
 from grelmicro.coordination.lock import validate_lock_name
-from grelmicro.errors import OutOfContextError, WouldBlockError
+from grelmicro.errors import (
+    OutOfContextError,
+    WouldBlockError,
+    _is_shared_lease,
+)
 from grelmicro.metrics import _emit
 
 logger = getLogger("grelmicro.leader_election")
@@ -434,6 +440,8 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
 
         self._service_running = False
         self._state_change_condition: asyncio.Condition = asyncio.Condition()
+        self._runs = 0
+        self._failure: tuple[int, Exception] | None = None
         self._is_leader: bool = False
         self._state_updated_at: float = monotonic()
         # Monotonic timestamp of the last backend response that
@@ -559,10 +567,50 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         return (monotonic() - self._last_confirmed_at) <= max_age
 
     async def wait_for_leader(self) -> None:
-        """Wait until the current worker is the leader."""
-        while not self.is_leader():
-            async with self._state_change_condition:
+        """Wait until the current worker is the leader.
+
+        Raises:
+            CoordinationError: When a run that was going, or that starts
+                while this waits, ends before this worker leads because its
+                name shares a Kubernetes Lease with another name. The error
+                is chained from the one that ended the run. Any other error
+                that ends a run keeps this waiting for a restart. An error
+                from an earlier run is not raised.
+        """
+        await self._wait_for_leader(self._current_run())
+
+    async def _wait_for_leader(self, since: int) -> None:
+        """Wait until this worker leads, or raise for a shared Lease.
+
+        The check and the wait run under one condition, so no failure of
+        run `since` or a later one slips between them.
+
+        Raises:
+            CoordinationError: When run `since` or a later one ended before
+                this worker led because its name shares a Kubernetes Lease.
+        """
+        async with self._state_change_condition:
+            while not self.is_leader():
+                if failure := self._failure_since(since):
+                    raise failure
                 await self._state_change_condition.wait()
+
+    def _current_run(self) -> int:
+        """Return the number of the run going, or of the next one to start."""
+        return self._runs if self._service_running else self._runs + 1
+
+    def _failure_since(self, since: int) -> CoordinationError | None:
+        """Return the error for a shared-Lease failure of run `since` or later.
+
+        The error is chained from the one that ended the run. Returns
+        `None` when no such run ended that way.
+        """
+        if self._failure is None or self._failure[0] < since:
+            return None
+        msg = f"Leader Election {self.name} ended on an error before this worker led"
+        error = CoordinationError(msg)
+        error.__cause__ = self._failure[1]
+        return error
 
     async def wait_lose_leader(self) -> None:
         """Wait until the current worker is no longer the leader."""
@@ -624,8 +672,17 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
 
         await election.lead(emit_metrics, repeat=True)
         ```
+
+        Raises:
+            CoordinationError: When the election ends because its name
+                shares a Kubernetes Lease with another name, while this
+                waits to lead, or to lead again with `repeat=True`.
         """
+        since = self._current_run()
         while True:
+            await self._wait_for_leader(since)
+            # A shared Lease that ends the run it leads in ends it too.
+            since = self._runs
             result = await self._lead_once(func, *args)
             if not repeat:
                 return result
@@ -633,8 +690,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
     async def _lead_once[T](
         self, func: Callable[..., Awaitable[T]], *args: object
     ) -> T | None:
-        """Wait for leadership, run `func` once, cancel it if leadership ends."""
-        await self.wait_for_leader()
+        """Run `func` once while leading, cancel it if leadership ends."""
         work: asyncio.Future[T] = asyncio.ensure_future(func(*args))
         loss = asyncio.ensure_future(self.wait_lose_leader())
         racing: set[asyncio.Future[Any]] = {work, loss}
@@ -667,6 +723,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             logger.warning("Leader Election already running: %s", self.name)
             return
         self._service_running = True
+        self._runs += 1
         logger.info("Leader Election started: %s", self.name)
         try:
             while True:
@@ -682,8 +739,14 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         except asyncio.CancelledError:
             logger.info("Leader Election stopped: %s", self.name)
             raise
-        except BaseException:
+        except BaseException as error:
             logger.exception("Leader Election crashed: %s", self.name)
+            if _is_shared_lease(error):
+                # Only a shared Lease ends the waiters. Any other crash
+                # keeps them waiting for a restart, as in 0.45.
+                self._failure = (self._runs, error)
+                async with self._state_change_condition:
+                    self._state_change_condition.notify_all()
             raise
         finally:
             self._service_running = False
@@ -737,7 +800,16 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
                     duration=config.lease_duration,
                     metadata=self._metadata,
                 )
-        except Exception:
+        except Exception as exc:
+            if _is_shared_lease(exc):
+                # A name that shares its Lease, refused or with the warning turned
+                # into an error, fails every retry the same way, so it ends the
+                # election. Leadership ends first, so no guard passes meanwhile.
+                await self._update_state(
+                    is_leader=False, reason_if_no_more_leader="lease shared"
+                )
+                self._emit_attempt(ERROR)
+                raise
             if self._check_error_interval(config):
                 logger.exception(
                     "Leader Election failed to acquire lock: %s", self.name
@@ -754,7 +826,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         else:
             self._record = record
             await self._update_state(
-                is_leader=record.holder == resolve_worker(config.worker),
+                is_leader=_held_by(record, resolve_worker(config.worker)),
                 reason_if_no_more_leader="lock not acquired",
             )
             self._emit_attempt(ACQUIRED if self._is_leader else UNAVAILABLE)

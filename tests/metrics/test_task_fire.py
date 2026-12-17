@@ -162,6 +162,22 @@ class TestGuard:
         assert fire.last is not None
         assert fire.last.outcome is FireOutcome.SUCCESS
 
+    async def test_a_claim_lost_before_the_body_is_a_coordination_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A claim lost before the body starts records the fire as unrun."""
+
+        async def lost() -> None:
+            raise LockNotOwnedError(name="claim")
+
+        fire = _recorder()
+        await fire.guard(lost())
+
+        assert fire.last is not None
+        assert fire.last.outcome is FireOutcome.COORDINATION_ERROR
+        assert "before the body started" in caplog.text
+        assert "while the body ran" not in caplog.text
+
     async def test_each_guard_starts_a_new_fire(self) -> None:
         """A body that started on one tick does not mark the next one."""
         fire = _recorder()

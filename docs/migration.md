@@ -153,6 +153,7 @@ with more than a master name and a database index after its hosts, and
 - A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
+- Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 
 ### A keyword argument wins over a file key in 0.47.0 {#0-46-keyword-over-file}
 
@@ -377,6 +378,62 @@ logger.info("signup", extra={"tags": tags})
 
 # After: a JSON array now, the same in 0.47.0
 logger.info("signup", extra={"tags": sorted(tags)})
+```
+
+### Two names that share a Kubernetes Lease warn {#0-46-shared-lease}
+
+On Kubernetes, a lock lives in a Lease named after the lock. The Lease name
+is the lock name in lowercase, with each character other than a letter, a
+digit or a hyphen turned into a hyphen, and repeated hyphens merged. So
+`jobs:eu`, `jobs/eu`, `jobs.eu` and `Jobs-EU` all reach one Lease. Two locks
+on one Lease exclude each other when they should not: while `Lock("jobs:eu")`
+is held, `Lock("jobs/eu")` waits. Two leader elections on one Lease share a
+single leader.
+
+Each Lease now keeps the name of its holder, in the
+`coordination.grelmicro.io/name` annotation. An acquire under another name
+while the Lease is held warns with `Grelmicro047Warning` on the Kubernetes
+backend. The warning names both names and the Lease they share. Every
+replica reads the same Lease, so every replica warns the same, whatever
+process took it first. A free or expired Lease never warns, so after you
+rename one of the two locks, the other takes the Lease and writes its own
+name. While one name holds the Lease, the other never acquires, renews,
+releases or writes to it, also with the same worker, such as the pod name.
+Only an acquire warns, so a release or a renewal under the same name never
+warns. A Lease written by 0.45 has no annotation and warns nothing. The
+next acquire that finds it free, or the next renewal of its holder, writes
+it. The warning reports the first line outside grelmicro that acquired the
+Lease, such as `async with lock:`. A leader election, an interval task and a
+`from_thread` acquire take the Lease from the event loop, so their warning can
+report a line inside `asyncio`. The names in the message still tell which ones to rename.
+The same name on every replica warns nothing, and a name with a Lease of its
+own warns nothing. From 0.47.0 an acquire under another name while the Lease
+is held raises `SettingsValidationError`, where 0.46 warns. A warning turned
+into an error does the same today. Unlike a name that reaches another lock's
+Redis key, which raises where the lock is built, this one raises on acquire,
+because the Lease name depends on the backend and its prefix. A leader
+election acquires in its background task, so the error ends the election,
+and `wait_for_leader()` and `lead()` raise a `CoordinationError` chained from
+it. Any other error that ends an election keeps them waiting for a restart,
+as in 0.45. A `Lock`, a `TaskLock` or a `ReadWriteLock` raises it
+on acquire as is, not wrapped in `LockAcquireError`. A renewal raises
+`LockNotOwnedError` chained from it, so the lease counts as lost at once.
+Every other Lease name stays as it is.
+
+Rename one of them. A renamed lock takes another Lease, so a replica on the
+old name and one on the new name each hold their own lock. Stop every
+replica on the old name before one on the new name starts.
+
+```python
+from grelmicro.coordination import LeaderElection
+
+# Before: warns, both elections share the Lease leader-jobs-eu
+LeaderElection("jobs:eu")
+LeaderElection("jobs/eu")
+
+# After: each election has a Lease of its own, the same in 0.47.0
+LeaderElection("jobs:eu")
+LeaderElection("batch:eu")
 ```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
