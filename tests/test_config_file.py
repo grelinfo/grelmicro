@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import warnings
 from typing import TYPE_CHECKING
 
 import pytest
@@ -411,3 +412,22 @@ async def test_a_path_that_is_neither_file_nor_directory_reads_empty(
 
     # Assert
     assert loaded == {}
+
+
+async def test_a_utc_datetime_in_a_toml_file_warns_nothing(
+    tmp_path: Path,
+) -> None:
+    """Grelmicro owns the JSON a document gives, so a UTC datetime warns nothing."""
+    # Arrange
+    path = tmp_path / "config.toml"
+    path.write_text("[grel.outbox]\nsince = 2026-01-02T03:04:05Z\n")
+    adapter = FileConfigAdapter(path)
+
+    # Act
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = await adapter.load()
+
+    # Assert
+    assert loaded is not None
+    assert loaded["GREL_OUTBOX"] == '{"since":"2026-01-02T03:04:05+00:00"}'
