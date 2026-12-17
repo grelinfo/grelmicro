@@ -1,6 +1,6 @@
 [package]
 name = "grelmicro-core"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 license = "MIT"
 description = "Compiled hot paths for grelmicro"
@@ -21,6 +21,10 @@ pyo3 = { version = "0.30", features = ["extension-module"] }
 # build and claims no validation.
 jsonwebtoken = { version = "12", features = ["use_pem", "aws_lc_rs"] }
 serde_json = "1"
+serde = "1"
+# Already linked through jsonwebtoken, with the same engine. Decodes the
+# verified payload, so Python reads the claims once, with pydantic's parser.
+base64 = "0.23"
 # Already linked through jsonwebtoken. Used directly for the cache digest, so
 # a token is hashed with the accelerated implementation rather than through
 # Python, where the call overhead costs more than the hashing.

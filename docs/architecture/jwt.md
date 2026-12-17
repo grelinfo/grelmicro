@@ -426,15 +426,28 @@ because nothing would bound it.
 
 ## What stays in Python
 
-The Python layer costs 684 ns on top of the core, 5.9% of a full verification,
-of which 500 ns is building the claims object. Moving that to Rust would save
-nothing on a cache hit, because the hit returns the object already built. At a
-92.7% hit rate the saving is about 37 ns per request out of roughly 900 ns
-average. It is not worth a second claims representation, so configuration,
-claim wrapping, the cache and the error taxonomy stay in Python and the core
-does key selection, signature verification, registered claim checks and
-decoding.
+The core selects the key and checks the header and the signature. It then
+checks the payload without building the claims. `jsonwebtoken` reads the
+registered claims and refuses a payload that repeats `exp`, `nbf`, `sub`, `iss`
+or `aud`. A second read checks every value and keeps none, refusing a payload
+that is not one JSON object, holds a number out of range or nests too deep.
 
-Letting the core decode the JSON is worth keeping: handing back a JSON string
-for Python to parse costs 1,108 ns more per token, 8.0% on top of a
-verification.
+The claims are then built by `pydantic_core`, the parser pydantic validates
+JSON with, which the core calls on the payload bytes. The core checks the
+registered claims on that dict and returns it, all in one call. The claims a
+service gets are the values its own pydantic models would read from the same
+token: an integer of any size stays an exact `int`. The checks read the very
+objects the service gets, so no claim is checked in one reading and used in
+another.
+
+On a cache miss, against the core building the claims from its own parse:
+
+| Token | Core builds the claims | `pydantic_core` builds them |
+| --- | ---: | ---: |
+| HS256, 10 claims | 2,890 ns | 2,870 ns |
+| HS256, 1.6 KB of roles and groups | 14,980 ns | 11,890 ns |
+| RS256, 10 claims | 18,810 ns | 18,620 ns |
+| RS256, 1.6 KB of roles and groups | 31,260 ns | 27,790 ns |
+
+A cache hit returns the claims object already built, so it pays for neither.
+Configuration, claim wrapping, the cache and the error taxonomy stay in Python.

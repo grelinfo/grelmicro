@@ -15,6 +15,7 @@ import json
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import partial
 from logging import getLogger
 from math import floor
 from time import monotonic_ns, time, time_ns
@@ -41,6 +42,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import from_json
 from pydantic_settings import NoDecode
 from typing_extensions import Doc
 
@@ -770,6 +772,16 @@ _STRING_CLAIMS: Final = ("jti",)
 
 `sub` is not one of them: it is always required, and the core refuses one
 that is not a string as a missing claim.
+"""
+
+
+_read_claims: Final = partial(
+    from_json, cache_strings=False, allow_inf_nan=False
+)
+"""Read the verified payload the core hands over, the way pydantic reads JSON.
+
+The string cache stays off, so no key or value of one token can stand in for
+another's. `NaN` and `Infinity` are not JSON, and the core refuses them first.
 """
 
 
@@ -1518,7 +1530,8 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
                 leeway=config.leeway,
                 required=config.enforced_claims(),
                 token_type=config.token_type,
-            ).verify
+                reader=_read_claims,
+            ).verified_claims
         except ValueError as error:
             # The core names the failure without quoting the key, which is
             # what makes this safe to render and to log.

@@ -8,10 +8,12 @@ work belongs in Python. The token cache and the ban table were measured both
 ways and stayed there.
 
 What is here today is JWT verification, where a signature check is some twelve
-microseconds: selecting the key the token's `kid` names, verifying the
-signature, checking the registered claims, and decoding the claim set, all in
-one call. Configuration, the claim wrapper, the cache and the error taxonomy
-stay in Python.
+microseconds: selecting the key the token's `kid` names, checking the header
+and the signature, refusing a payload that is not one JSON object or that
+repeats a registered claim, and checking the registered claims on the dict
+grelmicro's reader builds from the payload, all in one call. grelmicro reads
+the claims with `pydantic_core`. Configuration, the claim wrapper, the cache
+and the error taxonomy stay in Python.
 
 Install it through grelmicro rather than on its own:
 
