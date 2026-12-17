@@ -52,7 +52,11 @@ from grelmicro.log import AccessLog, AccessLogConfig
 from grelmicro.resilience import RateLimiter
 from grelmicro.security import TrustedProxies
 
-pytestmark = pytest.mark.anyio
+# A source key still replaces a keyword argument until 0.47.0, and warns.
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning"),
+]
 
 DEFAULT_TTL = timedelta(seconds=60)
 """What the file below says a response is kept for."""

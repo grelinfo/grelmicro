@@ -531,6 +531,8 @@ class TestEnvironment:
 
         assert ClientBans(name="edge").config.failures == 2  # noqa: PLR2004
 
+    # A source key still replaces a keyword argument until 0.47.0, and warns.
+    @pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
     async def test_a_mounted_file_retunes_a_running_table(self) -> None:
         """Every threshold is live, and the next failure is judged by it."""
         table = ClientBans(failures=FAILURES, name="live")

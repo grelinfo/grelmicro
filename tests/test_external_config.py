@@ -44,7 +44,11 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import TracebackType
 
-pytestmark = [pytest.mark.timeout(5)]
+# A source key still replaces a keyword argument until 0.47.0, and warns.
+pytestmark = [
+    pytest.mark.timeout(5),
+    pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning"),
+]
 
 POLL_INTERVAL = 10.0
 """Poll interval, in virtual seconds."""
