@@ -7,6 +7,9 @@
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 
+### Deprecated
+* 🗑️ A circuit breaker stores a number for each half-open round, in a `ho_round` column on Postgres and SQLite and a `ho_round` field on Redis and Valkey. A probe still counts in the half-open round where it ends. A Postgres or SQLite store adds the column on start, and Postgres adds two stored functions that write it. With `auto_migrate=False`, a schema that misses either warns once with `Grelmicro047Warning`, at the line that built the store, and the warning gives the SQL to run. From 0.47.0 such a store raises `SettingsValidationError` at start, and a probe counts only in the round that admitted it. See the [migration guide](migration.md#0-46-circuit-breaker-round). ([#1553](https://github.com/grelinfo/grelmicro/issues/1553))
+
 ## 0.45.7 - 2026-12-17
 
 ### Added

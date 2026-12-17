@@ -20,7 +20,14 @@ from grelmicro.resilience import (
 from grelmicro.resilience.circuitbreaker.redis import RedisCircuitBreakerAdapter
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._redis_cluster import CLUSTERS, cluster_provider, unique_prefix
-from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
+from tests.resilience._rounds import (
+    ROUND_SCENARIOS,
+    ReadRound,
+    Scenario,
+    each_half_open_round_stores_a_larger_number,
+    rounds_never_repeat_across_a_close,
+    transitions_keep_the_round,
+)
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -440,7 +447,7 @@ async def test_lifetime_outlasts_the_cool_down(
 async def test_recovered_circuit_stores_nothing(
     backend: RedisCircuitBreakerAdapter,
 ) -> None:
-    """Closing on recovery deletes the key, since absence means CLOSED."""
+    """Closing on recovery keeps only the round, which reads as CLOSED."""
     strategy = _bind(
         backend,
         name="recover",
@@ -457,9 +464,13 @@ async def test_recovered_circuit_stores_nothing(
     snapshot = await strategy.record_outcome(success=True)
 
     assert snapshot.state is CircuitBreakerState.CLOSED
-    assert not await backend.provider.client.exists(
+    fields = await backend.provider.client.hkeys(
         f"{backend._key_prefix}recover"
     )
+    assert [
+        field.decode() if isinstance(field, bytes) else field
+        for field in fields
+    ] == ["ho_round"]
 
 
 @pytest.mark.integration
@@ -681,3 +692,59 @@ async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
         await asyncio.sleep(0.5)
 
     await scenario(backend, reset_timeout, wait_out)
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_each_half_open_round_stores_a_larger_number(
+    backend: RedisCircuitBreakerAdapter,
+) -> None:
+    """Every half-open round of a Redis circuit stores a larger number."""
+    reset_timeout = timedelta(milliseconds=100)
+
+    async def wait_out() -> None:
+        await asyncio.sleep(0.5)
+
+    async def read_round(name: str) -> int:
+        stored = await backend.provider.client.hget(
+            f"{backend._key_prefix}{name}", "ho_round"
+        )
+        return int(stored)
+
+    await each_half_open_round_stores_a_larger_number(
+        backend, reset_timeout, wait_out, read_round
+    )
+
+
+def _redis_round_reader(backend: RedisCircuitBreakerAdapter) -> ReadRound:
+    async def read_round(name: str) -> int:
+        stored = await backend.provider.client.hget(
+            f"{backend._key_prefix}{name}", "ho_round"
+        )
+        return int(stored)
+
+    return read_round
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_rounds_never_repeat_across_a_close(
+    backend: RedisCircuitBreakerAdapter,
+) -> None:
+    """A Redis circuit never repeats a round, a close between."""
+
+    async def step_clock() -> None:
+        pass
+
+    await rounds_never_repeat_across_a_close(
+        backend, _redis_round_reader(backend), step_clock
+    )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_transitions_keep_the_round(
+    backend: RedisCircuitBreakerAdapter,
+) -> None:
+    """A Redis circuit keeps its round through every other transition."""
+    await transitions_keep_the_round(backend, _redis_round_reader(backend))

@@ -161,6 +161,23 @@ def _resolve_state_ttl(reset_timeout: timedelta) -> timedelta:
     return max(_STATE_TTL, _STATE_TTL_RESET_FACTOR * reset_timeout)
 
 
+def _next_round(previous: int, now_us: int) -> int:
+    """Return the number of a half-open round that starts at `now_us`.
+
+    It is past `previous`, the last number given out, and never below the
+    clock in microseconds.
+    """
+    return max(previous + 1, now_us)
+
+
+_ROUND_COUNTER = "grelmicro:round"
+"""The row of a SQL table that holds the last half-open round number.
+
+Every breaker row is named with `cb:` in it, so no breaker takes this name.
+The row is `FORCED_CLOSED`, so no sweep or lifetime deletes it.
+"""
+
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
     from types import TracebackType
