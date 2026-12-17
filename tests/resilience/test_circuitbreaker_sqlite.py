@@ -1,13 +1,16 @@
 """Tests for SQLite Circuit Breaker Adapter."""
 
 import asyncio
+import inspect
 import logging
 import sqlite3
-from collections.abc import AsyncGenerator
+import warnings
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from time import time, time_ns
+from typing import Any
 
 import anyio
 import pytest
@@ -15,7 +18,11 @@ import pytest
 from grelmicro import _duration as duration_module
 from grelmicro._duration import microseconds, seconds_to_microseconds
 from grelmicro.clock import VirtualClock
-from grelmicro.errors import OutOfContextError, SettingsValidationError
+from grelmicro.errors import (
+    Grelmicro047Warning,
+    OutOfContextError,
+    SettingsValidationError,
+)
 from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.resilience import (
     CircuitBreaker,
@@ -23,12 +30,19 @@ from grelmicro.resilience import (
     CircuitBreakerStrategy,
     ConsecutiveCountConfig,
 )
+from grelmicro.resilience.circuitbreaker import sqlite as sqlite_module
 from grelmicro.resilience.circuitbreaker.sqlite import (
     SQLiteCircuitBreakerAdapter,
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
-from tests.resilience._rounds import ROUND_SCENARIOS, Scenario
+from tests.resilience._rounds import (
+    ROUND_SCENARIOS,
+    Scenario,
+    each_half_open_round_stores_a_larger_number,
+    rounds_never_repeat_across_a_close,
+    transitions_keep_the_round,
+)
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -521,8 +535,10 @@ SWEEP_SURVIVORS = 6
 
 
 async def _row_names(backend: SQLiteCircuitBreakerAdapter) -> list[str]:
+    """Name the breaker rows, leaving out the half-open round counter."""
     async with backend.provider.client.execute(
-        "SELECT name FROM grelmicro_circuit_breaker ORDER BY name;"
+        "SELECT name FROM grelmicro_circuit_breaker"
+        " WHERE name <> 'grelmicro:round' ORDER BY name;"
     ) as cursor:
         return [row[0] for row in await cursor.fetchall()]
 
@@ -1154,3 +1170,307 @@ async def test_an_outcome_counts_only_in_the_round_that_admitted_it(
         skipped += microseconds(reset_timeout) * 1_000
 
     await scenario(backend, reset_timeout, wait_out)
+
+
+_TABLE_0_45 = (
+    "CREATE TABLE grelmicro_circuit_breaker ("
+    "  name TEXT PRIMARY KEY,"
+    "  state TEXT NOT NULL DEFAULT 'CLOSED',"
+    "  opened_at REAL NOT NULL DEFAULT 0,"
+    "  cool_down REAL NOT NULL DEFAULT 0,"
+    "  cerr INTEGER NOT NULL DEFAULT 0,"
+    "  csucc INTEGER NOT NULL DEFAULT 0,"
+    "  ho_admit INTEGER NOT NULL DEFAULT 0,"
+    "  updated_at REAL NOT NULL DEFAULT 0"
+    ");"
+)
+"""The table as 0.45 created it, before the half-open round column."""
+
+_ADD_ROUND = (
+    "ALTER TABLE grelmicro_circuit_breaker "
+    "ADD COLUMN ho_round INTEGER NOT NULL DEFAULT 0;"
+)
+"""The statement the warning and the migration guide give."""
+
+
+def _skipping_clock(
+    monkeypatch: pytest.MonkeyPatch, reset_timeout: timedelta
+) -> Callable[[], Awaitable[None]]:
+    """Return a `wait_out` that jumps the wall clock past `reset_timeout`."""
+    skipped = 0
+    monkeypatch.setattr(duration_module, "time_ns", lambda: time_ns() + skipped)
+
+    async def wait_out() -> None:
+        nonlocal skipped
+        skipped += microseconds(reset_timeout) * 1_000
+
+    return wait_out
+
+
+async def _stored_round(provider: SQLiteProvider, name: str) -> int:
+    async with provider.client.execute(
+        "SELECT ho_round FROM grelmicro_circuit_breaker WHERE name = ?;",
+        (f"cb:{name}",),
+    ) as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+async def _has_round_column(provider: SQLiteProvider) -> bool:
+    async with provider.client.execute(
+        "SELECT count(*) FROM pragma_table_info('grelmicro_circuit_breaker')"
+        " WHERE name = 'ho_round';"
+    ) as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    return bool(row[0])
+
+
+async def test_each_half_open_round_stores_a_larger_number(
+    backend: SQLiteCircuitBreakerAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every half-open round of a SQLite circuit stores a larger number."""
+    reset_timeout = timedelta(seconds=30)
+
+    async def read_round(name: str) -> int:
+        return await _stored_round(backend.provider, name)
+
+    await each_half_open_round_stores_a_larger_number(
+        backend,
+        reset_timeout,
+        _skipping_clock(monkeypatch, reset_timeout),
+        read_round,
+    )
+
+
+async def test_auto_migrate_adds_the_round_column_to_a_0_45_table(
+    tmp_path: Path,
+) -> None:
+    """A 0.45 table gains the round column on start, once."""
+    # Arrange
+    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+        legacy.execute(_TABLE_0_45)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+
+    # Act
+    async with provider:
+        for _ in range(2):
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+            ):
+                pass
+
+        # Assert
+        assert await _has_round_column(provider)
+
+
+async def test_a_0_45_table_without_auto_migrate_warns_once_and_still_works(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 0.45 table runs as before, and its start warns once with the SQL."""
+    # Arrange
+    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+        legacy.execute(_TABLE_0_45)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+    reset_timeout = timedelta(seconds=30)
+    wait_out = _skipping_clock(monkeypatch, reset_timeout)
+
+    # Act
+    async with provider:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+                auto_migrate=False,
+            ) as adapter:
+                for scenario in ROUND_SCENARIOS:
+                    await scenario(adapter, reset_timeout, wait_out)
+
+        # Assert
+        assert not await _has_round_column(provider)
+    future = [w for w in caught if issubclass(w.category, Grelmicro047Warning)]
+    assert len(future) == 1
+    message = str(future[0].message)
+    assert "0.47.0" in message
+    assert _ADD_ROUND in message
+
+
+async def test_a_table_with_the_round_column_warns_nothing_without_auto_migrate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A table that has the round column gets it written, with no warning."""
+    # Arrange
+    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+        legacy.execute(_TABLE_0_45)
+        legacy.execute(_ADD_ROUND)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+    reset_timeout = timedelta(seconds=30)
+
+    # Act
+    async with provider:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Grelmicro047Warning)
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+                auto_migrate=False,
+            ) as adapter:
+
+                async def read_round(name: str) -> int:
+                    return await _stored_round(provider, name)
+
+                # Assert
+                await each_half_open_round_stores_a_larger_number(
+                    adapter,
+                    reset_timeout,
+                    _skipping_clock(monkeypatch, reset_timeout),
+                    read_round,
+                )
+
+
+async def test_a_table_created_after_start_never_warns_in_a_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 0.45 table that appears after start fails no call under `-W error`.
+
+    The table is read again during calls, so the start after it warns.
+    """
+    # Arrange
+    monkeypatch.setattr(sqlite_module, "_SCHEMA_RECHECK", 0.0)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+    reset_timeout = timedelta(seconds=30)
+    wait_out = _skipping_clock(monkeypatch, reset_timeout)
+
+    async with provider:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+                auto_migrate=False,
+            ) as adapter:
+                await provider.client.execute(_TABLE_0_45)
+                await provider.client.commit()
+
+                # Act and assert
+                for scenario in ROUND_SCENARIOS:
+                    await scenario(adapter, reset_timeout, wait_out)
+                    await adapter.bind(
+                        name="snapshot",
+                        config=ConsecutiveCountConfig(),
+                    ).get_snapshot()
+
+                assert not await _has_round_column(provider)
+
+
+async def test_a_round_column_added_after_start_is_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A column added while the adapter runs gets the round written."""
+    # Arrange
+    monkeypatch.setattr(sqlite_module, "_SCHEMA_RECHECK", 0.0)
+    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+        legacy.execute(_TABLE_0_45)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+    reset_timeout = timedelta(seconds=30)
+
+    async with provider:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Grelmicro047Warning)
+            async with SQLiteCircuitBreakerAdapter(
+                provider=provider,
+                cleanup_interval=None,
+                table_name="grelmicro_circuit_breaker",
+                auto_migrate=False,
+            ) as adapter:
+                await provider.client.execute(_ADD_ROUND)
+                await provider.client.commit()
+
+                async def read_round(name: str) -> int:
+                    return await _stored_round(provider, name)
+
+                # Act and assert
+                await each_half_open_round_stores_a_larger_number(
+                    adapter,
+                    reset_timeout,
+                    _skipping_clock(monkeypatch, reset_timeout),
+                    read_round,
+                )
+
+
+@pytest.mark.parametrize(
+    "step", [0, -3_600_000_000_000], ids=["frozen", "back"]
+)
+async def test_rounds_never_repeat_across_a_close(
+    backend: SQLiteCircuitBreakerAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+    step: int,
+) -> None:
+    """A SQLite circuit never repeats a round, with a frozen or a backward clock."""
+    now = time_ns()
+    monkeypatch.setattr(duration_module, "time_ns", lambda: now)
+
+    async def step_clock() -> None:
+        nonlocal now
+        now += step
+
+    async def read_round(name: str) -> int:
+        return await _stored_round(backend.provider, name)
+
+    await rounds_never_repeat_across_a_close(backend, read_round, step_clock)
+
+
+async def test_transitions_keep_the_round(
+    backend: SQLiteCircuitBreakerAdapter,
+) -> None:
+    """A SQLite circuit keeps its round through every other transition."""
+
+    async def read_round(name: str) -> int:
+        return await _stored_round(backend.provider, name)
+
+    await transitions_keep_the_round(backend, read_round)
+
+
+async def test_the_round_warning_names_the_line_that_built_the_store(
+    tmp_path: Path,
+) -> None:
+    """The warning points at the line that built the store, not at its start."""
+    # Arrange
+    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+        legacy.execute(_TABLE_0_45)
+    provider = SQLiteProvider(str(tmp_path / "cb.db"))
+    manual: dict[str, Any] = {
+        "provider": provider,
+        "cleanup_interval": None,
+        "table_name": "grelmicro_circuit_breaker",
+        "auto_migrate": False,
+    }
+    frame = inspect.currentframe()
+    assert frame is not None
+    built_at = frame.f_lineno + 1
+    adapter = SQLiteCircuitBreakerAdapter(**manual)
+
+    # Act
+    async with provider:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            async with adapter:
+                pass
+
+    # Assert
+    future = [w for w in caught if issubclass(w.category, Grelmicro047Warning)]
+    assert len(future) == 1
+    assert (future[0].filename, future[0].lineno) == (__file__, built_at)
+    assert "SettingsValidationError" in str(future[0].message)
