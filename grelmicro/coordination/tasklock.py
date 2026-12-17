@@ -65,6 +65,8 @@ from grelmicro.coordination.lock import validate_lock_name
 from grelmicro.errors import (
     SettingsValidationError,
     WouldBlockError,
+    _SharedLeaseError,
+    _SharedLeaseWarning,
 )
 
 logger = getLogger("grelmicro.coordination")
@@ -589,6 +591,10 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
                 token=token,
                 duration=duration,
             )
+        except _SharedLeaseWarning, _SharedLeaseError:
+            # A name that shares its Lease reaches the caller as itself.
+            self._metrics.attempt(ERROR)
+            raise
         except Exception as exc:
             self._metrics.attempt(ERROR)
             raise LockAcquireError(name=self._named) from exc

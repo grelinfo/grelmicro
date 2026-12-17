@@ -136,6 +136,69 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
+
+### Two names that share a Kubernetes Lease warn {#0-46-shared-lease}
+
+On Kubernetes, a lock lives in a Lease named after the lock. The Lease name
+is the lock name in lowercase, with each character other than a letter, a
+digit or a hyphen turned into a hyphen, and repeated hyphens merged. So
+`jobs:eu`, `jobs/eu`, `jobs.eu` and `Jobs-EU` all reach one Lease. Two locks
+on one Lease exclude each other when they should not: while `Lock("jobs:eu")`
+is held, `Lock("jobs/eu")` waits. Two leader elections on one Lease share a
+single leader.
+
+Each Lease now keeps the name of its holder, in the
+`coordination.grelmicro.io/name` annotation. An acquire under another name
+while the Lease is held warns with `Grelmicro047Warning` on the Kubernetes
+backend. The warning names both names and the Lease they share. Every
+replica reads the same Lease, so every replica warns the same, whatever
+process took it first. A free or expired Lease never warns, so after you
+rename one of the two locks, the other takes the Lease and writes its own
+name. Only an acquire checks the name, so a read, a release, a renewal under
+the same name or a reader that already reads never warns. Two names with the
+same worker, such as the pod name, still warn. A Lease written by 0.45 has
+no annotation and warns nothing, and the next acquire writes it. The warning
+reports the first line outside grelmicro that acquired the Lease, such as
+`async with lock:`. A leader election acquires its Lease from a background
+task, so its warning can report a line inside `asyncio`. The names in the
+message still tell which ones to rename. The same name on every replica
+warns nothing, and a name with a Lease of its own warns nothing. From 0.47.0
+an acquire under another name while the Lease is held raises
+`SettingsValidationError`, where 0.46 warns. A warning turned into an error
+does the same today. Unlike a name that reaches another lock's Redis key,
+which raises where the lock is built, this one raises on acquire, because
+the Lease name depends on the backend and its prefix. A leader election
+acquires in its background task, so the error ends the election, and
+`wait_for_leader()` raises a `CoordinationError` chained from it. Any other
+error that ends an election keeps `wait_for_leader()` waiting for a restart,
+as in 0.45. A `Lock`, a `TaskLock` or a `ReadWriteLock` raises it on acquire
+as is, not wrapped in `LockAcquireError`. On a renewal it raises
+`LockExtendError`, so a held lock counts as lost. Every other Lease name
+stays as it is.
+
+Rename one of them. A renamed lock takes another Lease, so a replica on the
+old name and one on the new name each hold their own lock. Stop every
+replica on the old name before one on the new name starts.
+
+```python
+from grelmicro.coordination import LeaderElection
+
+# Before: warns, both elections share the Lease leader-jobs-eu
+LeaderElection("jobs:eu")
+LeaderElection("jobs/eu")
+
+# After: each election has a Lease of its own, the same in 0.47.0
+LeaderElection("jobs:eu")
+LeaderElection("batch:eu")
+```
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}

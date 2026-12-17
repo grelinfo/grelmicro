@@ -226,6 +226,23 @@ class Grelmicro046Warning(GrelmicroFutureWarning):
     switch_in: ClassVar[str] = "0.46.0"
 
 
+class Grelmicro047Warning(GrelmicroFutureWarning):
+    """Warned for a change that lands in 0.47.0.
+
+    The change is a default, a read-back value, a check result, or a removed
+    name or value.
+
+    A filter on it promotes or silences every change that lands in 0.47.0
+    and leaves the other releases alone:
+
+    ```toml
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+    """
+
+    switch_in: ClassVar[str] = "0.47.0"
+
+
 class MiddlewarePlacementError(GrelmicroError, RuntimeError):
     """Raised when `micro.install(app)` cannot place a middleware that must run.
 
@@ -790,3 +807,19 @@ Below this the value is as likely to be a word in the surrounding sentence
 as it is to be the rejected input, and removing it would garble the message
 without protecting anything.
 """
+
+
+class _SharedLeaseWarning(Grelmicro047Warning):
+    """Warned when two lock names share one Kubernetes Lease.
+
+    A leader election ends on it when it is turned into an error, and keeps
+    retrying on any other error.
+    """
+
+
+class _SharedLeaseError(SettingsValidationError):
+    """Raised from 0.47.0 when two lock names share one Kubernetes Lease.
+
+    Nothing raises it before 0.47.0. A leader election ends on it, and keeps
+    retrying on any other `SettingsValidationError`.
+    """
