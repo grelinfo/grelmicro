@@ -7,9 +7,11 @@
 //!
 //! What is here today is JWT verification, where a signature check is some
 //! twelve microseconds and the crossing is rounding error. The Python layer
-//! owns configuration, error taxonomy and framework wiring. This crate owns
-//! key selection, base64 decode, signature verification, registered claim
-//! checks and claim materialisation, all in one call across the boundary.
+//! owns configuration, error taxonomy, framework wiring and the reader that
+//! builds the claims. This crate owns key selection, the header and
+//! signature checks, a read of the payload that refuses what is not one JSON
+//! object, and the registered claim checks on the claims the reader built,
+//! all in one call across the boundary.
 //!
 //! Verification releases the GIL for the work that touches no Python object.
 //!
@@ -33,7 +35,12 @@ use jsonwebtoken::{
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
+use std::fmt;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 create_exception!(
@@ -103,28 +110,31 @@ enum Parsed<T> {
 
 /// Read a `NumericDate` the way `jsonwebtoken` 11 reads `exp` and `nbf`.
 ///
-/// A non-negative integer is taken as is, and a finite non-negative float
-/// below `u64::MAX` is rounded. Anything else, `null` included, fails.
-fn numeric(claim: Option<&Value>) -> Parsed<u64> {
+/// A non-negative integer up to `u64::MAX` is taken as is, and a finite
+/// non-negative float below `u64::MAX` is rounded. Anything else, `null` and
+/// `true` included, fails.
+fn numeric(claim: Option<&Bound<'_, PyAny>>) -> Parsed<u64> {
     let Some(value) = claim else {
         return Parsed::Absent;
     };
-    let Value::Number(number) = value else {
+    if value.is_instance_of::<PyBool>() {
+        return Parsed::Failed;
+    }
+    if let Ok(integer) = value.cast::<PyInt>() {
+        return integer
+            .extract::<u64>()
+            .map_or(Parsed::Failed, Parsed::Value);
+    }
+    let Ok(float) = value.cast::<PyFloat>() else {
         return Parsed::Failed;
     };
-    if let Some(unsigned) = number.as_u64() {
-        return Parsed::Value(unsigned);
-    }
-    if number.is_i64() {
-        return Parsed::Failed;
-    }
-    match number.as_f64() {
+    match float.value() {
         #[allow(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss
         )]
-        Some(float) if float.is_finite() && float >= 0.0 && float < u64::MAX as f64 => {
+        float if float.is_finite() && float >= 0.0 && float < u64::MAX as f64 => {
             Parsed::Value(float.round() as u64)
         }
         _ => Parsed::Failed,
@@ -132,73 +142,82 @@ fn numeric(claim: Option<&Value>) -> Parsed<u64> {
 }
 
 /// Read `sub` the way `jsonwebtoken` 11 reads it, where `null` is absent.
-const fn text(claim: Option<&Value>) -> Parsed<&str> {
+fn text<'a, 'py>(claim: Option<&'a Bound<'py, PyAny>>) -> Parsed<&'a Bound<'py, PyString>> {
     match claim {
-        None | Some(Value::Null) => Parsed::Absent,
-        Some(Value::String(value)) => Parsed::Value(value.as_str()),
-        Some(_) => Parsed::Failed,
+        None => Parsed::Absent,
+        Some(value) if value.is_none() => Parsed::Absent,
+        Some(value) => value
+            .cast::<PyString>()
+            .map_or(Parsed::Failed, Parsed::Value),
     }
 }
 
 /// Read `iss` or `aud` the way `jsonwebtoken` 11 reads them.
 ///
 /// A string, or an array holding only strings, is a value. `null` is absent.
-fn names(claim: Option<&Value>) -> Parsed<&Value> {
+fn names<'a, 'py>(claim: Option<&'a Bound<'py, PyAny>>) -> Parsed<&'a Bound<'py, PyAny>> {
     match claim {
-        None | Some(Value::Null) => Parsed::Absent,
-        Some(value @ Value::String(_)) => Parsed::Value(value),
-        Some(value @ Value::Array(items)) if items.iter().all(Value::is_string) => {
-            Parsed::Value(value)
-        }
-        Some(_) => Parsed::Failed,
+        None => Parsed::Absent,
+        Some(value) if value.is_none() => Parsed::Absent,
+        Some(value) if value.is_instance_of::<PyString>() => Parsed::Value(value),
+        Some(value) => match value.cast::<PyList>() {
+            Ok(items) if items.iter().all(|item| item.is_instance_of::<PyString>()) => {
+                Parsed::Value(value)
+            }
+            _ => Parsed::Failed,
+        },
     }
 }
 
 /// The registered claims a token carries, each looked up once.
-struct Registered<'a> {
-    exp: Option<&'a Value>,
-    nbf: Option<&'a Value>,
-    sub: Option<&'a Value>,
-    iss: Option<&'a Value>,
-    aud: Option<&'a Value>,
+struct Registered<'py> {
+    exp: Option<Bound<'py, PyAny>>,
+    nbf: Option<Bound<'py, PyAny>>,
+    sub: Option<Bound<'py, PyAny>>,
+    iss: Option<Bound<'py, PyAny>>,
+    aud: Option<Bound<'py, PyAny>>,
 }
 
-impl<'a> Registered<'a> {
+impl<'py> Registered<'py> {
     /// Look up every registered claim `claims` carries.
-    fn of(claims: &'a Value) -> Self {
-        Self {
-            exp: claims.get("exp"),
-            nbf: claims.get("nbf"),
-            sub: claims.get("sub"),
-            iss: claims.get("iss"),
-            aud: claims.get("aud"),
-        }
+    fn of(claims: &Bound<'py, PyDict>) -> PyResult<Self> {
+        Ok(Self {
+            exp: claims.get_item("exp")?,
+            nbf: claims.get_item("nbf")?,
+            sub: claims.get_item("sub")?,
+            iss: claims.get_item("iss")?,
+            aud: claims.get_item("aud")?,
+        })
     }
 
     /// Return the claim one of the names in `SPEC_CLAIMS` stands for.
-    fn named(&self, name: &str) -> Option<&'a Value> {
+    fn named(&self, name: &str) -> Option<&Bound<'py, PyAny>> {
         match name {
-            "exp" => self.exp,
-            "nbf" => self.nbf,
-            "sub" => self.sub,
-            "iss" => self.iss,
-            _ => self.aud,
+            "exp" => self.exp.as_ref(),
+            "nbf" => self.nbf.as_ref(),
+            "sub" => self.sub.as_ref(),
+            "iss" => self.iss.as_ref(),
+            _ => self.aud.as_ref(),
         }
     }
+}
+
+/// Whether `name` is a string in the accepted set.
+fn accepts(name: &Bound<'_, PyAny>, accepted: &HashSet<String>) -> bool {
+    name.cast::<PyString>()
+        .ok()
+        .and_then(|text| text.to_str().ok())
+        .is_some_and(|text| accepted.contains(text))
 }
 
 /// Whether the names a claim carries meet the accepted set.
 ///
 /// A string must be accepted. An array must share a member with the set, so
 /// an empty array never does.
-fn meets(found: &Value, accepted: &HashSet<String>) -> bool {
-    match found {
-        Value::String(name) => accepted.contains(name.as_str()),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|name| accepted.contains(name)),
-        _ => false,
+fn meets(found: &Bound<'_, PyAny>, accepted: &HashSet<String>) -> bool {
+    match found.cast::<PyList>() {
+        Ok(items) => items.iter().any(|name| accepts(&name, accepted)),
+        Err(_) => accepts(found, accepted),
     }
 }
 
@@ -288,6 +307,66 @@ fn value_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     })
 }
 
+/// A JSON value read in full and kept nowhere.
+///
+/// Reading through `deserialize_any` checks what building a `Value` checks:
+/// every number in range, every string well formed, and the nesting limit.
+/// Nothing is allocated, because the claims are built once, in Python.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
+/// Visits a JSON value for `Checked`, descending into every array and object.
+struct CheckedVisitor;
+
+impl<'de> Visitor<'de> for CheckedVisitor {
+    type Value = Checked;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_unit<E>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Checked, A::Error> {
+        while items.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Checked, A::Error> {
+        while fields.next_key::<Checked>()?.is_some() {
+            fields.next_value::<Checked>()?;
+        }
+        Ok(Checked)
+    }
+}
+
 /// Registered claims `check_registered` reads with the crate's own rules.
 ///
 /// Every other required claim only has to be present and not `null`.
@@ -343,6 +422,7 @@ pub struct Verifier {
     audience: Option<HashSet<String>>,
     issuer: Option<HashSet<String>>,
     token_type: Option<String>,
+    reader: Option<Py<PyAny>>,
 }
 
 /// Check the `aud` claim, which RFC 7519 allows to be a string or an array.
@@ -360,19 +440,17 @@ pub struct Verifier {
 /// rather than left to the crate, because the crate reads a wrongly typed
 /// `aud` as absent and would let `aud: 1` through where it refuses
 /// `aud: "other"`.
-fn audience_matches(claim: Option<&Value>, accepted: Option<&HashSet<String>>) -> bool {
-    let matches = |name: &str| accepted.is_some_and(|names| names.contains(name));
+fn audience_matches(claim: Option<&Bound<'_, PyAny>>, accepted: Option<&HashSet<String>>) -> bool {
+    let matches = |name: &Bound<'_, PyAny>| accepted.is_some_and(|names| accepts(name, names));
     match claim {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => matches(value.as_str()),
-        Some(Value::Array(values)) => {
-            !values.is_empty()
-                && values.iter().all(|value| matches!(value, Value::String(_)))
-                && values
-                    .iter()
-                    .any(|value| value.as_str().is_some_and(&matches))
-        }
-        Some(_) => false,
+        None => true,
+        Some(value) if value.is_none() => true,
+        Some(value) if value.is_instance_of::<PyString>() => matches(value),
+        Some(value) => value.cast::<PyList>().is_ok_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|item| item.is_instance_of::<PyString>())
+                && items.iter().any(|item| matches(&item))
+        }),
     }
 }
 
@@ -381,10 +459,13 @@ fn audience_matches(claim: Option<&Value>, accepted: Option<&HashSet<String>>) -
 /// An array is not a valid issuer, so a token carrying one is refused rather
 /// than matched against its members. A wrongly typed `iss` is refused whether
 /// or not an issuer is configured, for the same reason the audience is.
-fn issuer_matches(claim: Option<&Value>, accepted: Option<&HashSet<String>>) -> bool {
+fn issuer_matches(claim: Option<&Bound<'_, PyAny>>, accepted: Option<&HashSet<String>>) -> bool {
     match claim {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => accepted.is_none_or(|names| names.contains(value.as_str())),
+        None => true,
+        Some(value) if value.is_none() => true,
+        Some(value) if value.is_instance_of::<PyString>() => {
+            accepted.is_none_or(|names| accepts(value, names))
+        }
         Some(_) => false,
     }
 }
@@ -424,26 +505,48 @@ impl Verifier {
         }
     }
 
-    fn claims_of(&self, token: &str) -> Result<Value, PyErr> {
+    /// Verify the signature of `token` and return its payload as JSON bytes.
+    ///
+    /// The crate reads the registered claims, and refuses a payload that
+    /// repeats `exp`, `nbf`, `sub`, `iss` or `aud`. `Checked` then reads every
+    /// value and keeps none, refusing a payload that is not one JSON object,
+    /// holds a number out of range or nests 127 levels or deeper. Each is
+    /// refused as `malformed`, as `verify` refuses it.
+    fn payload_of(&self, token: &str) -> Result<Vec<u8>, PyErr> {
         let (key, validation) = self.select(token)?;
-        let claims = decode::<Value>(token, key, validation)
-            .map(|data| data.claims)
+        decode::<Checked>(token, key, validation)
             .map_err(|error| rejected(reason_of(&error), error.to_string()))?;
-        // The signature has verified, so from here a refusal carries the
-        // subject, and every check the crate was told to skip runs here, in
-        // the order and with the reading the crate gives it.
-        let registered = Registered::of(&claims);
-        let subject = registered
-            .sub
-            .and_then(Value::as_str)
-            .filter(|found| !found.is_empty());
+        token
+            .split('.')
+            .nth(1)
+            .and_then(|segment| URL_SAFE_NO_PAD.decode(segment).ok())
+            .ok_or_else(|| rejected("malformed", "payload is not base64url".to_string()))
+    }
+
+    /// Check the claims of a token whose signature verified.
+    ///
+    /// Every check the crate was told to skip runs here, in the order and
+    /// with the reading the crate gives it, on the claims the caller gets.
+    /// A refusal carries the token's `sub`, which can be trusted now.
+    fn check(&self, claims: &Bound<'_, PyDict>) -> PyResult<()> {
+        let registered = Registered::of(claims)?;
+        let subject = match text(registered.sub.as_ref()) {
+            Parsed::Value(found) => {
+                Some(found.to_str()?.to_string()).filter(|found| !found.is_empty())
+            }
+            _ => None,
+        };
+        let subject = subject.as_deref();
         self.check_registered(&registered, subject)?;
         // A token carrying `cnf` (RFC 7800) is bound to a key, and is only
         // good together with proof that the caller holds that key. Nothing
         // here checks such a proof, so accepting the token would drop the
         // binding its issuer asked for. Null counts as absent, as it does
         // for every required claim.
-        if matches!(claims.get("cnf"), Some(value) if !value.is_null()) {
+        if claims
+            .get_item("cnf")?
+            .is_some_and(|value| !value.is_none())
+        {
             return Err(refused_with("binding", "token is bound to a key", subject));
         }
         for name in &self.extra_required {
@@ -452,7 +555,7 @@ impl Verifier {
             // so reading these any other way would make `required` a weaker
             // promise for the claims a caller adds than for the ones the
             // RFC names.
-            if !matches!(claims.get(name), Some(value) if !value.is_null()) {
+            if claims.get_item(name)?.is_none_or(|value| value.is_none()) {
                 return Err(refused_with(
                     "missing-claim",
                     &format!("missing required claim {name}"),
@@ -463,13 +566,13 @@ impl Verifier {
         // Run unconditionally. A token carrying a wrongly typed `aud` or
         // `iss` must be refused whether or not a policy names one, because
         // the crate reads such a claim as absent.
-        if !audience_matches(registered.aud, self.audience.as_ref()) {
+        if !audience_matches(registered.aud.as_ref(), self.audience.as_ref()) {
             return Err(refused_with("audience", "InvalidAudience", subject));
         }
-        if !issuer_matches(registered.iss, self.issuer.as_ref()) {
+        if !issuer_matches(registered.iss.as_ref(), self.issuer.as_ref()) {
             return Err(refused_with("issuer", "InvalidIssuer", subject));
         }
-        Ok(claims)
+        Ok(())
     }
 
     /// Run the registered claim checks `jsonwebtoken` 11 runs, in its order.
@@ -480,11 +583,7 @@ impl Verifier {
     /// of validity, the issuer and the audience. The leeway widens both time
     /// checks, and `nbf` is always checked, which the crate leaves off by
     /// default.
-    fn check_registered(
-        &self,
-        registered: &Registered<'_>,
-        subject: Option<&str>,
-    ) -> Result<(), PyErr> {
+    fn check_registered(&self, registered: &Registered<'_>, subject: Option<&str>) -> PyResult<()> {
         for name in &self.spec_required {
             let found = registered.named(name);
             let present = match name.as_str() {
@@ -499,8 +598,8 @@ impl Verifier {
                 ));
             }
         }
-        let expires = numeric(registered.exp);
-        let starts = numeric(registered.nbf);
+        let expires = numeric(registered.exp.as_ref());
+        let starts = numeric(registered.nbf.as_ref());
         if expires == Parsed::Failed {
             return Err(refused(
                 ErrorKind::InvalidClaimFormat("exp".to_string()),
@@ -525,12 +624,14 @@ impl Verifier {
                 return Err(refused(ErrorKind::ImmatureSignature, subject));
             }
         }
-        if let (Some(accepted), Parsed::Value(found)) = (&self.issuer, names(registered.iss)) {
+        if let (Some(accepted), Parsed::Value(found)) =
+            (&self.issuer, names(registered.iss.as_ref()))
+        {
             if !meets(found, accepted) {
                 return Err(refused(ErrorKind::InvalidIssuer, subject));
             }
         }
-        match (&self.audience, names(registered.aud)) {
+        match (&self.audience, names(registered.aud.as_ref())) {
             (None, Parsed::Value(_)) => Err(refused(ErrorKind::InvalidAudience, subject)),
             (Some(accepted), Parsed::Value(found)) if !meets(found, accepted) => {
                 Err(refused(ErrorKind::InvalidAudience, subject))
@@ -547,9 +648,11 @@ impl Verifier {
     /// A `kid` of `None` registers the key used for tokens with no `kid`
     /// header. PEM material is parsed here, never per verification.
     /// `token_type` requires every token to declare that type, such as
-    /// `at+jwt`, instead of accepting any access token type.
+    /// `at+jwt`, instead of accepting any access token type. `reader` turns
+    /// the verified payload bytes into a dict for `verified_claims`.
     #[new]
-    #[pyo3(signature = (keys, *, audience=None, issuer=None, leeway=0, required=None, token_type=None))]
+    #[pyo3(signature = (keys, *, audience=None, issuer=None, leeway=0, required=None, token_type=None, reader=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         keys: KeySpec,
         audience: Option<Vec<String>>,
@@ -557,6 +660,7 @@ impl Verifier {
         leeway: u64,
         required: Option<Vec<String>>,
         token_type: Option<String>,
+        reader: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         if keys.is_empty() {
             return Err(PyValueError::new_err("at least one key is required"));
@@ -598,7 +702,7 @@ impl Verifier {
             let key = decoding_key(algorithm, &material, &format)?;
             let mut validation = Validation::new(algorithm);
             // The crate checks the signature and the algorithm. Every claim
-            // is checked by `check_registered` once the signature verified.
+            // is checked by `check` once the signature verified.
             validation.validate_exp = false;
             validation.validate_nbf = false;
             validation.validate_aud = false;
@@ -619,16 +723,67 @@ impl Verifier {
             audience: accepted_audience,
             issuer: accepted_issuer,
             token_type,
+            reader,
         })
     }
 
-    /// Verify `token` and return its claims as a dict.
+    /// Verify `token` and return its claims as a dict, built by the core.
     ///
-    /// Raises `CoreVerificationError(reason, detail)` for a token that fails
-    /// any check.
+    /// Raises `CoreVerificationError(reason, detail, subject)` for a token
+    /// that fails any check. Kept for the grelmicro releases that read the
+    /// claims from here. Newer ones call `verified_claims`.
     fn verify(&self, py: Python<'_>, token: &str) -> PyResult<Py<PyAny>> {
-        let claims = py.detach(|| self.claims_of(token))?;
-        value_to_py(py, &claims)
+        let payload = py.detach(|| self.payload_of(token))?;
+        let value: Value = serde_json::from_slice(&payload)
+            .map_err(|error| rejected("malformed", error.to_string()))?;
+        let claims = value_to_py(py, &value)?.into_bound(py);
+        self.checked(claims).map(Bound::unbind)
+    }
+
+    /// Verify `token` and return the claims `reader` reads from its payload.
+    ///
+    /// The core checks the key, the algorithm, the declared type, the `crit`
+    /// header and the signature, and refuses a payload that is not one JSON
+    /// object or that repeats a registered claim. `reader` then builds the
+    /// claims from the payload bytes, and the claim policy is checked on
+    /// that dict, the one returned.
+    ///
+    /// Raises `CoreVerificationError(reason, detail, subject)` for a token
+    /// that fails any check, and `ValueError` when the verifier was built
+    /// without a `reader`.
+    fn verified_claims<'py>(&self, py: Python<'py>, token: &str) -> PyResult<Bound<'py, PyAny>> {
+        let reader = self
+            .reader
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("this verifier was built without a reader"))?;
+        let payload = py.detach(|| self.payload_of(token))?;
+        let claims = reader
+            .bind(py)
+            .call1((PyBytes::new(py, &payload),))
+            .map_err(|error| {
+                // Only a payload the reader refuses is malformed. Any other
+                // failure, such as running out of memory, is not the token's.
+                if error.is_instance_of::<PyValueError>(py) {
+                    rejected("malformed", "payload is not JSON".to_string())
+                } else {
+                    error
+                }
+            })?;
+        self.checked(claims)
+    }
+}
+
+impl Verifier {
+    /// Return `claims` once it is a dict that passes the claim policy.
+    fn checked<'py>(&self, claims: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let Ok(dict) = claims.cast::<PyDict>() else {
+            return Err(rejected(
+                "malformed",
+                "claims are not an object".to_string(),
+            ));
+        };
+        self.check(dict)?;
+        Ok(claims)
     }
 }
 

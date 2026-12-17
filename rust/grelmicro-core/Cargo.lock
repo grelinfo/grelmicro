@@ -125,12 +125,14 @@ dependencies = [
 
 [[package]]
 name = "grelmicro-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "jsonwebtoken",
  "pem",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 
