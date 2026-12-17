@@ -288,10 +288,9 @@ def _canonical(value: object) -> bytes:
     """Serialize a representation the same way on every replica.
 
     `sort_keys` so a dict built in another order hashes the same, compact
-    separators so whitespace never counts, and the standard library rather
-    than whichever JSON library is installed, because `orjson` and `json`
-    disagree on spacing and a mixed fleet would issue two entity tags for
-    one resource.
+    separators so whitespace never counts, and always the standard library,
+    so every replica writes the same bytes and one resource gets one entity
+    tag.
 
     Raises:
         TypeError: If the value does not serialize to JSON.

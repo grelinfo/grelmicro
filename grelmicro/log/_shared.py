@@ -60,7 +60,7 @@ def _log_json_default(obj: object) -> str:
 
 
 def _text_key(key: object) -> object:
-    """Return a dict key the standard library writes, the way orjson writes it.
+    """Return a dict key in a form the standard library writes.
 
     A string, a finite number, a bool and ``None`` are left alone. A NaN or
     infinite float becomes ``"null"``. A ``datetime``,
@@ -101,10 +101,10 @@ def stdlib_record_dumps(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
 
 
 def _compatible_json_default(obj: object) -> object:
-    """Encode a value a log record carried the way orjson wrote it, else as its ``repr``.
+    """Encode a value a log record carried as JSON data, else as its ``repr``.
 
     A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
-    text, an ``Enum`` its value, and a dataclass instance its fields. Any
+    text, an ``Enum`` its value, and a dataclass instance its public fields. Any
     other value is written as its ``repr``, so a record is never lost.
     """
     if isinstance(obj, datetime | date | time):
@@ -128,15 +128,16 @@ def _escaped(match: re.Match[str]) -> str:
 
 
 def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
-    """Serialize a log record the way orjson wrote it, with the standard library.
+    """Serialize a log record to compact UTF-8 JSON with the standard library.
 
-    Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
-    dict key JSON has no form for written as orjson wrote it. Only a record
-    that holds a non-finite float or an odd key pays for the second pass. A
-    lone surrogate, which UTF-8 cannot encode, is written escaped, and the
-    rest of the line stays UTF-8. Extra
-    keyword arguments, such as the ``default`` a renderer passes, are
-    ignored.
+    A NaN or infinite float is written as ``null``. A ``datetime``, ``date``
+    or ``time`` is written in ISO 8601, a ``UUID`` as its text, an ``Enum``
+    as its value and a dataclass as its public fields. Any other value is
+    written as its ``repr``, and a dict key JSON has no form for as text.
+    Only a record that holds a non-finite float or an odd key pays for the
+    second pass. A lone surrogate, which UTF-8 cannot encode, is written
+    escaped, and the rest of the line stays UTF-8. Extra keyword arguments,
+    such as the ``default`` a renderer passes, are ignored.
     """
     try:
         text = _compatible_dumps(obj)

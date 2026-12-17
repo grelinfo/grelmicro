@@ -159,7 +159,7 @@ rate = await cache.get("rate")  # 1.25
 
 A JSON value is `None`, `bool`, `int`, `float`, `str`, or a `list`, `tuple`, or `dict` with `str` keys holding those. It reads back as JSON gives it: an `int` stays an `int`, a `float` stays a `float`, and a tuple comes back as a list. A NaN or infinite float is written as `null`, a `UUID` as its text, an `Enum` as its value, and a dict key that is a number, a bool or `None` as a string. `bytes` reach the backend unchanged and come back as `bytes`. Any other value, such as a `datetime` or a Pydantic model, raises `TypeError` on `set`.
 
-JSON goes through the standard library `json` module. grelmicro stopped using orjson in 0.45.7, because of its [unpatched orjson advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
+JSON goes through the standard library `json` module.
 
 To cache other types, name the type or pass a serializer:
 
