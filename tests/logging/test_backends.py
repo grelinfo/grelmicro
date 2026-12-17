@@ -10,6 +10,7 @@ import logging
 import re
 import subprocess
 import sys
+import warnings
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import Enum
@@ -575,7 +576,11 @@ class TestConfigureLoggingJSONSerializer:
 
         # Act
         configure()
-        log_message(backend, "Odd value", **{field: value})
+        # A NaN key warns `Grelmicro047Warning`, which the test filters
+        # promote to an error.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            log_message(backend, "Odd value", **{field: value})
 
         # Assert
         out = capsys.readouterr().out

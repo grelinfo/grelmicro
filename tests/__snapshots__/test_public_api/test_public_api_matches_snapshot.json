@@ -36,6 +36,7 @@
     },
     "Grelmicro045Warning": null,
     "Grelmicro046Warning": null,
+    "Grelmicro047Warning": null,
     "GrelmicroConfigWarning": null,
     "GrelmicroError": null,
     "GrelmicroFutureWarning": null,
@@ -53,6 +54,7 @@
     "NoActiveAppError": {
       "()": "(message=None) -> 'None'"
     },
+    "OrjsonSerializerFutureWarning": null,
     "OrjsonSerializerWarning": null,
     "OutOfContextError": {
       "()": "(cls, method_name=None) -> None"

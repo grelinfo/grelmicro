@@ -226,6 +226,35 @@ class Grelmicro046Warning(GrelmicroFutureWarning):
     switch_in: ClassVar[str] = "0.46.0"
 
 
+class Grelmicro047Warning(GrelmicroFutureWarning):
+    """Warned for a change that lands in 0.47.0.
+
+    The change is a default, a read-back value, a check result, or a removed
+    name or value.
+
+    A filter on it promotes or silences every change that lands in 0.47.0
+    and leaves the other releases alone:
+
+    ```toml
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+    """
+
+    switch_in: ClassVar[str] = "0.47.0"
+
+
+class OrjsonSerializerFutureWarning(
+    Grelmicro047Warning, OrjsonSerializerWarning
+):
+    """`orjson` is set as the log JSON serializer, which 0.47.0 refuses.
+
+    Log records are written the way `auto` writes them until then. A filter
+    on `Grelmicro047Warning` or on `OrjsonSerializerWarning` matches it.
+    """
+
+    code: ClassVar[str] = "orjson-serializer"
+
+
 class MiddlewarePlacementError(GrelmicroError, RuntimeError):
     """Raised when `micro.install(app)` cannot place a middleware that must run.
 

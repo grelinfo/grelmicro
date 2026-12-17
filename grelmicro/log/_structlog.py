@@ -10,7 +10,6 @@ from grelmicro.errors import DependencyNotFoundError
 from grelmicro.log._queue import get_stream
 from grelmicro.log._shared import (
     _log_json_default,
-    compatible_record_dumps,
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
@@ -250,9 +249,7 @@ def configure(config: LogConfig | None = None) -> None:
                 serializer=stdlib_record_dumps, default=_log_json_default
             )
             if settings.json_serializer == "stdlib"
-            else structlog.processors.JSONRenderer(
-                serializer=compatible_record_dumps
-            )
+            else structlog.processors.JSONRenderer(serializer=json_dumps)
         )
         logger_factory: structlog.PrintLoggerFactory = (
             structlog.PrintLoggerFactory(file=get_stream())
