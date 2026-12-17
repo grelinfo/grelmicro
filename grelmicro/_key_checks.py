@@ -62,6 +62,19 @@ _CONVERSIONS = frozenset({"r", "s", "a"})
 """The conversions `str.format` takes, as in `{user_id!r}`."""
 
 
+def takes_self(func: Callable[..., Any]) -> bool:
+    """Return whether `func` receives an instance as its first argument.
+
+    Matches the parameter name rather than the enclosing class, because a
+    `staticmethod` carries no instance and a `classmethod` receives a class,
+    whose `repr()` is stable. Only an instance drags an unstable `repr()`
+    into the key.
+    """
+    parameters = iter(inspect.signature(func).parameters.values())
+    first = next(parameters, None)
+    return first is not None and first.name == "self"
+
+
 def template_fields(template: str, what: str) -> list[str]:
     """Return the parameter names a key template reads.
 

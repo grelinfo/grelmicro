@@ -586,6 +586,36 @@ def circuit_breaker_round(
     )
 
 
+SHIELD_METHOD_KEY = FutureChange(
+    change="`Shield` on a method with a cache and no `cache_key=` or "
+    "`key_template=` raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="key_template=",
+    remedy="Until then its default key holds `self`, so it depends on the "
+    "object's identity. Pass `key_template=` naming what identifies the "
+    "result.",
+)
+"""A Shield with a cache on a method that takes `self` needs a key."""
+
+
+def shield_method_key(*, method: str, template: str) -> FutureChange:
+    """Return `SHIELD_METHOD_KEY` worded for `method`.
+
+    `method` is the qualified name of the decorated method, and `template`
+    the key template the message offers in place of the default key.
+    """
+    return replace(
+        SHIELD_METHOD_KEY,
+        change=f"`Shield` on the method `{method}` with a cache and no "
+        "`cache_key=` or `key_template=` raises `TypeError`",
+        remedy="Until then its default key holds `self`, so it depends on "
+        f'the object\'s identity. Pass `key_template="{template}"` instead. '
+        "Add an attribute such as `{self.tenant}` when the result depends "
+        "on the object.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -598,5 +628,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
     CIRCUIT_BREAKER_ROUND,
+    SHIELD_METHOD_KEY,
 )
 """Every behavior change, rename and removal that currently warns."""
