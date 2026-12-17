@@ -531,6 +531,53 @@ def mounted_json(*, key: str) -> FutureChange:
     )
 
 
+JOB_END_ORDER = FutureChange(
+    change="A SQL job table without the `end_order` column raises "
+    "`SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="auto_migrate=True",
+    remedy="Add the column, or set `auto_migrate=True`.",
+)
+"""A SQL job table without the column that orders the ends is refused."""
+
+
+def job_end_order(
+    *, adapter: str, table: str, missing: str, sql: str
+) -> FutureChange:
+    """Return `JOB_END_ORDER` worded for `table`.
+
+    `adapter` is the call that built the store on `table`, `missing` what
+    the table lacks, such as "column 'end_order'", and `sql` the statements
+    that add it.
+    """
+    return replace(
+        JOB_END_ORDER,
+        change=f"`{adapter}` on the job table '{table}' "
+        f"with no {missing} raises `SettingsValidationError`",
+        remedy="Until then its `max_kept_succeeded` and `max_kept_failed` "
+        "caps keep the jobs with the latest end time, as 0.45 did. Run this "
+        f"SQL, or set `auto_migrate=True`:\n{sql}",
+    )
+
+
+def job_end_order_name_taken(
+    *, adapter: str, table: str, sequence: str
+) -> FutureChange:
+    """Return `JOB_END_ORDER` worded for a `sequence` name another relation takes.
+
+    `adapter` is the call that built the store on `table`.
+    """
+    return replace(
+        JOB_END_ORDER,
+        change=f"`{adapter}` on the job table '{table}' whose sequence name "
+        f"'{sequence}' another relation takes raises `SettingsValidationError`",
+        remedy="Until then its `max_kept_succeeded` and `max_kept_failed` "
+        "caps keep the jobs with the latest end time, as 0.45 did. Rename "
+        "the job table or that relation.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -541,5 +588,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     DEFAULT_FINGERPRINT_BODY,
     KEYWORD_OVERRIDDEN,
     MOUNTED_JSON,
+    JOB_END_ORDER,
 )
 """Every behavior change, rename and removal that currently warns."""
