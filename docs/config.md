@@ -271,6 +271,197 @@ so it has no environment namespace of its own. `Idempotency` does read
 `Timeout.seconds`, `Fallback.when`, and `Fallback.default` are required and have
 no default.
 
+## See where a value came from
+
+A value is not what you expected, and you want to know why.
+`micro.describe_config()` answers per field: the value in effect, and which
+source supplied it.
+
+```python
+--8<-- "config/where_from.py"
+```
+
+With `GREL_LOCK_CART_LEASE_DURATION=120` and `GREL_LOCK_LEASE_DURATION=90`
+set, the snippet prints this. A lock `worker` is a random id, so yours
+differs:
+
+```
+health/default
+  timeout    2.0   keyword
+  cache_ttl  PT1S  default
+
+lock/cart
+  worker          acefe366a24c67b3  default
+  lease_duration  PT2M              env GREL_LOCK_CART_LEASE_DURATION
+    not applied: GREL_LOCK_LEASE_DURATION (outranked)
+  retry_interval  0.1               default
+  retry_jitter    0.1               default
+
+lock/checkout
+  worker          c0b2f726a0bf966a  default
+  lease_duration  PT30S             keyword
+    not applied: GREL_LOCK_LEASE_DURATION (keyword)
+  retry_interval  0.1               default
+  retry_jitter    0.1               default
+```
+
+The report holds one `InstanceReport` per object, headed by its kind and its
+name. `report.of(cart)` returns the one for `cart`, a mapping from each field
+name to a `FieldReport`. Lookup goes by the object itself, so two locks with
+one name stay apart, and a name such as `cart.v2` needs no escaping. A field
+of a nested config adds its name after a dot, such as `backoff.base_delay`.
+
+`render()` writes a value as you would write it in a variable. A duration
+reads `PT2M` for 120 seconds. In a test, read `value` instead, which holds the
+Python value, such as `timedelta(seconds=120)`.
+
+### The sources
+
+| `source` | What supplied the value | Also set |
+|---|---|---|
+| `keyword` | A keyword argument, or a factory method such as `RateLimiter.sliding_window` | |
+| `env` | An environment variable | `variable` |
+| `external` | A key in an [`ExternalConfig`](configuration/reconfigure-from-configmap.md) source | `variable`, `location` |
+| `from_config` | A field you set on the config passed to `from_config` | |
+| `reconfigure` | A call to `reconfigure()` from your code | |
+| `default` | The field's default | |
+
+`variable` is the exact name that was read, such as
+`GREL_LOCK_CART_LEASE_DURATION`. It tells the instance address from the kind
+address `GREL_LOCK_LEASE_DURATION` and from an app-wide one such as
+`GREL_TIMEZONE`. `location` is the path or URL given to `ExternalConfig`,
+with credentials masked.
+
+An `ExternalConfig` source applies when the app opens and on each poll after
+that. Each key it carries replaces the value in effect, whatever supplied it,
+a keyword argument included. The field then reports `external`, and lists the
+value it replaced as not applied.
+
+A key removed from the source does not undo its value. The value stays in
+effect until the process restarts or the key comes back with a new one. The
+field still reports `external`, and its `key_removed` flag is `True`.
+
+A field left out of the config you pass to `from_config` holds the class
+default, so it reports `default`. A call to `reconfigure()` marks only the
+fields whose value it changed. The others keep the source they had.
+
+A nested model, such as the backoff of a `Retry`, is reported field by field.
+A nested field takes the source of the model only if the model was given it.
+`Retry("payments", ExponentialBackoff(base_delay=0.2), ...)` reports
+`backoff.base_delay` as `keyword` and `backoff.max_delay` as `default`.
+
+An algorithm is code. A rate limiter's `kind` always reports `keyword`,
+because the environment never chooses one.
+
+### A value that was set and not applied
+
+A value can be set and still lose. Each field lists them in `unapplied`, each
+an `Unapplied` with the `variable` that was set, the `reason` and the `source`
+the value came from. `variable` is `None` when the value that lost was set in
+code: its `source` is then `keyword`, `from_config` or `reconfigure`.
+
+| `reason` | Why it lost |
+|---|---|
+| `env-load-off` | `GREL_ENV_LOAD=0` turns the environment off. |
+| `keyword` | Code passed the field, and a keyword argument wins over a variable. |
+| `outranked` | A more specific variable is set too, such as the instance address over the kind address. |
+| `external` | An `ExternalConfig` key replaced the value. |
+| `reconfigure` | A call to `reconfigure()` replaced the value. |
+
+Only the names a field declares are looked up. A variable that names no field
+is never listed, so a Kubernetes service link such as `GREL_LOG_SERVICE_HOST`
+does not show up. The value of an unapplied variable is never read into the
+report.
+
+This is the question you ask when you already suspect a problem. The
+[`env-load-off`](diagnostics.md#env-load-off) warning still fires at startup on
+its own, so you hear about an ignored variable even when you do not ask.
+
+### Secrets stay masked
+
+A report never holds a credential, so printing it, logging it or dumping it
+cannot leak one. It shows a value only when it knows what the value is:
+
+- Plain data is shown as it is: text, numbers, booleans, `None`, enum members,
+  dates, times, durations, UUIDs, decimals and paths. So are the lists, tuples,
+  sets and dicts that hold only these, with plain keys.
+- A URL has its password replaced by `***`, whether it is text, such as a JWKS
+  URL or a token endpoint, or a pydantic URL type such as `HttpUrl` or
+  `PostgresDsn`. A `SecretUrl` is shown the same way.
+- A secret type, such as `SecretStr` or `SecretBytes`, reads `***`.
+- A grelmicro config is reported field by field, by these same rules. So is
+  a grelmicro config you pass as a value, such as a `Fallback` default, with
+  its secret marks kept. A `Match` filter is shown as it is.
+- Anything else is shown as its type name alone, never its content, other
+  grelmicro objects included. A model
+  or a dataclass of yours reads `<Credentials>`, and a dict with a key that is
+  not plain reads `<dict>`. So does any other object, and a value nested more
+  than 16 levels deep or holding itself.
+
+A value from the `secrets=` source of `ExternalConfig` reads `***`, whatever
+its type and field. The mark stays with the config object it is in, so it
+holds on any object you hand that config to, whatever the first object does
+later.
+
+grelmicro's own fields are masked by type, never by name. Every one that holds
+a credential is typed as a secret, and a test fails when a field named like a
+credential is not. A config grelmicro does not own, such as one of a component
+you wrote, comes with no such check. Its fields are masked by name as well: a
+value is masked when its field name contains `password`, `secret`, `token`,
+`credential`, `certificate`, `key` or `auth` anywhere, so `api_key`,
+`api_keys`, `apikey` and `authorization` all read `***`.
+
+Each masked or replaced value has its `sensitive` flag set to `True`.
+
+A variable name is shown, because it is yours and already appears in every
+error message. `micro.describe()` applies the same rule to the config of each
+component.
+
+### In a test
+
+The report is data. Look the object up and compare:
+
+```python title="fragment"
+report = micro.describe_config()
+
+lease = report.of(checkout)["lease_duration"]
+assert lease.source == "keyword"
+assert [(lost.variable, lost.reason) for lost in lease.unapplied] == [
+    ("GREL_LOCK_LEASE_DURATION", "keyword"),
+]
+```
+
+An `InstanceReport` is a `Mapping`, so `in`, `get()`, `len()` and `values()`
+work too. Each value is a `FieldReport`, with `name`, `value`, `source`,
+`variable`, `location`, `sensitive`, `key_removed` and `unapplied`. Import the
+types from `grelmicro.describe` to annotate them, along with `ConfigSource` and
+`UnappliedReason`, the choices `source` and `reason` take.
+
+### What it covers
+
+The report lists the providers, every registered component and every live
+pattern, such as `Lock("cart")`, the same set `ExternalConfig` reconfigures.
+A pattern is process-wide, so an app reports the patterns it did not build as
+well. A pattern built with `from_config` is not listed, because
+`ExternalConfig` does not reconfigure it either. `Log`, `Metrics` and `Trace`
+resolve their config when the app opens, so they appear inside
+`async with micro:`.
+
+A provider reports its connection `url`, with the password masked, and
+Postgres its `command_timeout`. It is headed by its own prefix: `redis/default`
+reads `REDIS_URL`, and `RedisProvider(env_prefix="CACHE_REDIS_")` reports as
+`redis/cache_redis`. A provider built from a client or an engine you pass
+reports what it knows: the `url` of a Postgres engine, as a `keyword`, and
+nothing for a client.
+
+The sources are recorded when each config resolves, so the report reads no
+environment when you call it. It adds nothing to a request.
+
+It is not served over HTTP. Masking covers every field grelmicro knows to be a
+credential, and the rest still maps your deployment: hosts, limits and key
+prefixes. Serve it yourself behind your own authentication if you need it
+remotely.
+
 ## Advanced
 
 The kwargs-and-env path covers most apps. When you need more, the

@@ -21,7 +21,11 @@ from grelmicro._config import (
     default_env_prefix,
     env_load_default,
     env_prefixes,
+    present_variables,
+    record_config,
     refuse_retired_env,
+    sources_from_env,
+    sources_gate_off,
     warn_ignored_env,
 )
 from grelmicro._key_checks import KeyTemplate
@@ -102,7 +106,7 @@ def _fill_from_env(
     read: Callable[[str], tuple[str, str] | None],
     *,
     cast: Callable[[str], Any] | None = None,
-) -> None:
+) -> str | None:
     """Take the caller's value, else the environment's, else leave unset.
 
     A keyword beats the environment, which is the same order
@@ -113,24 +117,32 @@ def _fill_from_env(
     variable that is set rather than the instance address, which may not
     be. The shape matches what `resolve_config` renders. `float()` reports
     the rejected string in its own message, so it never escapes.
+
+    Returns the variable whose value it applied, or `None`. A blank number
+    is skipped, so it is never reported as the source.
     """
     if passed is not None:
         kwargs[field] = passed
-        return
+        return None
     found = read(field.upper())
     if found is None:
-        return
+        return None
     env_key, value = found
     if cast is None:
         kwargs[field] = value
-        return
+        return env_key
     if value.strip() == "":
-        return
+        return None
     try:
         kwargs[field] = cast(value)
     except ValueError:
         msg = f"- {env_key}: input is not a valid number"
         raise SettingsValidationError(msg) from None
+    return env_key
+
+
+_ENV_FIELDS = frozenset({"when", "max_rate"})
+"""The fields a Shield reads from the environment. The rest come from code."""
 
 
 def _resolve_config_from_env(
@@ -169,8 +181,12 @@ def _resolve_config_from_env(
         return env_key, value
 
     kwargs: dict[str, Any] = {"kind": profile}
-    _fill_from_env(kwargs, "when", when, _env)
-    _fill_from_env(kwargs, "max_rate", max_rate, _env, cast=float)
+    applied = {
+        "when": _fill_from_env(kwargs, "when", when, _env),
+        "max_rate": _fill_from_env(
+            kwargs, "max_rate", max_rate, _env, cast=float
+        ),
+    }
     if cache is not None:
         kwargs["cache"] = cache
     if cache_key is not None:
@@ -179,7 +195,27 @@ def _resolve_config_from_env(
         kwargs["key_template"] = key_template
     if fallback is not None:
         kwargs["fallback"] = fallback
-    return _validate(cls, kwargs)
+    config = _validate(cls, kwargs)
+    passed = {"when": when, "max_rate": max_rate}
+    provided = {
+        field
+        for field in kwargs
+        if field not in passed or passed[field] is not None
+    }
+    # Only a field whose variable was applied, or that code passed, names
+    # its variables: the applied one wins, the rest are listed as not
+    # applied. A variable `_fill_from_env` skipped, such as a blank number,
+    # leaves its field at the default and is not reported.
+    used = {field for field, variable in applied.items() if variable}
+    read = {variable for variable in applied.values() if variable}
+    read |= present_variables(
+        cls, env_prefix, kind_prefix, _ENV_FIELDS & (provided | used)
+    )
+    record_config(
+        config,
+        sources_from_env(cls, provided, read, env_prefix, kind_prefix),
+    )
+    return config
 
 
 def _build_config(
@@ -223,19 +259,29 @@ def _build_config(
         kwargs["key_template"] = key_template
     if fallback is not None:
         kwargs["fallback"] = fallback
+    instance_prefix, kind_prefix = env_prefixes("SHIELD", name)
+    found: list[tuple[str, str]] = []
     if implicit:
         # R7: a variable that would have applied is never dropped in
         # silence. Shield resolves its own configuration, so it reports
         # through the same helper every other pattern reaches via
         # `resolve_config`.
-        instance_prefix, kind_prefix = env_prefixes("SHIELD", name)
-        warn_ignored_env(
-            cls,
-            instance_prefix,
-            kwargs,
-            kind_env_prefix=kind_prefix,
-        )
-    return _validate(cls, kwargs)
+        found = [
+            (field, variable)
+            for field, variable in warn_ignored_env(
+                cls,
+                instance_prefix,
+                kwargs,
+                kind_env_prefix=kind_prefix,
+            )
+            if field in _ENV_FIELDS
+        ]
+    config = _validate(cls, kwargs)
+    record_config(
+        config,
+        sources_gate_off(cls, set(kwargs), found, instance_prefix, kind_prefix),
+    )
+    return config
 
 
 @dataclass(frozen=True, slots=True)

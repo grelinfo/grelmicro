@@ -1,4 +1,4 @@
-"""Report models returned by `Grelmicro.describe()`.
+"""Report models returned by `Grelmicro.describe()` and `describe_config()`.
 
 A public home for the types `describe()` hands back, so a caller can annotate
 a report without reaching into a private module:
@@ -19,6 +19,8 @@ from `grelmicro` itself, so `import grelmicro` does not pay for them. The
 same reason `Grelmicro.describe` imports them lazily.
 """
 
+from grelmicro._config import ConfigSource, Unapplied, UnappliedReason
+from grelmicro._config_report import ConfigReport, FieldReport, InstanceReport
 from grelmicro._describe import (
     AppReport,
     CheckReport,
@@ -35,8 +37,14 @@ __all__ = [
     "CheckReport",
     "CheckStatus",
     "ComponentReport",
+    "ConfigReport",
+    "ConfigSource",
     "EndpointReport",
+    "FieldReport",
+    "InstanceReport",
     "ProviderReport",
     "TaskGate",
     "TaskReport",
+    "Unapplied",
+    "UnappliedReason",
 ]

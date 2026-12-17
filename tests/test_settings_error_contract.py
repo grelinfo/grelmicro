@@ -451,7 +451,7 @@ def test_reload_skips_a_validator_that_raises_outside_pydantic() -> None:
             raise TypeError(msg)
 
         with mock.patch.object(
-            grelmicro._config, "resolve_config_from_mapping", _explode
+            grelmicro._config, "_patch_from_mapping", _explode
         ):
             anyio.run(
                 reconfigure_all,

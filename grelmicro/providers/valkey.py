@@ -8,7 +8,9 @@ from pydantic import UrlConstraints
 from pydantic_core import MultiHostUrl
 from typing_extensions import Doc
 
+from grelmicro._config import provider_from_config, provider_source
 from grelmicro.providers.redis import (
+    _URL_FIELDS,
     RedisConfig,
     RedisProvider,
     _checked_prefix,
@@ -195,6 +197,13 @@ class ValkeyProvider(RedisProvider):
             env_prefix=env_prefix,
             env_load=env_load,
         )
+        self._sources = {
+            "url": provider_source(
+                passed=url is not None or host is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}URL", f"{env_prefix}HOST"),
+            )
+        }
         self._sentinel = None
         self._client = self._build_client(
             self._url,
@@ -270,7 +279,7 @@ class ValkeyProvider(RedisProvider):
 
         The config is treated as authoritative: no environment reads.
         """
-        return cls(
+        provider = cls(
             url=(
                 config.url.get_secret_value().unicode_string()
                 if config.url
@@ -291,6 +300,8 @@ class ValkeyProvider(RedisProvider):
             env_prefix=env_prefix,
             env_load=False,
         )
+        provider._sources = provider_from_config(config, _URL_FIELDS)
+        return provider
 
     @classmethod
     def from_client(
@@ -329,6 +340,7 @@ class ValkeyProvider(RedisProvider):
         self._sentinel = None
         self._client = client
         self._own = own
+        self._sources = {}
         return self
 
     @classmethod

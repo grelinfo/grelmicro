@@ -6,7 +6,7 @@ import asyncio
 import functools
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -26,11 +26,17 @@ from typing_extensions import Doc
 
 from grelmicro._async import is_async_callable
 from grelmicro._config import (
+    FieldSource,
     Reconfigurable,
+    Unapplied,
     _build_settings_cls,
+    capture_env,
     default_env_prefix,
     env_load_default,
     env_prefixes,
+    record_config,
+    sources_from_env,
+    sources_gate_off,
     warn_ignored_env,
 )
 from grelmicro._json import json_loads
@@ -168,23 +174,89 @@ def _resolve_config(
     if implicit:
         env_load = env_load_default()
     env_prefix, kind_prefix = env_prefixes("FALLBACK", name)
+    provided = frozenset(kwargs)
     if not env_load:
-        if implicit:
+        found = (
             warn_ignored_env(
                 FallbackConfig, env_prefix, kwargs, kind_env_prefix=kind_prefix
             )
-        return _validate(lambda: FallbackConfig.model_validate(kwargs))
+            if implicit
+            else []
+        )
+        config = _validate(lambda: FallbackConfig.model_validate(kwargs))
+        record_config(
+            config,
+            sources_gate_off(
+                FallbackConfig, provided, found, env_prefix, kind_prefix
+            ),
+        )
+        return config
 
-    _load_default_from_env(kwargs, env_prefix, kind_prefix)
+    read = _load_default_from_env(kwargs, env_prefix, kind_prefix)
     settings_cls = _build_settings_cls(
         FallbackConfig, env_prefix, kind_env_prefix=kind_prefix
     )
-    return _validate(lambda: settings_cls(**kwargs))
+    with capture_env() as seen:
+        config = _validate(lambda: settings_cls(**kwargs))
+    # `default` read from its variable above reaches the settings class as a
+    # keyword, so only what code passed counts as one. Its source is the
+    # variable that lookup read, by the very same lookup.
+    sources = sources_from_env(
+        FallbackConfig, provided, seen, env_prefix, kind_prefix
+    )
+    if read is not None:
+        names = _default_variables(env_prefix, kind_prefix)
+        sources = replace(
+            sources,
+            fields={
+                **sources.fields,
+                "default": FieldSource(
+                    "env",
+                    variable=read,
+                    unapplied=tuple(
+                        Unapplied(name, "outranked", "env")
+                        for name in names[names.index(read) + 1 :]
+                    ),
+                ),
+            },
+        )
+    record_config(config, sources)
+    return config
+
+
+def _default_variables(env_prefix: str, kind_prefix: str | None) -> list[str]:
+    """Return the variables `default` is read from that are set, most specific first.
+
+    Each is looked up by its exact name, then in any case, the one lookup
+    `_load_default_from_env` and the report share. A name comes back upper
+    case, as a report spells it.
+    """
+    upper = {key.upper(): key for key in os.environ}
+    candidates = [f"{env_prefix}DEFAULT"]
+    if kind_prefix is not None:
+        candidates.append(f"{kind_prefix}DEFAULT")
+    return [
+        name.upper()
+        for name in candidates
+        if name in os.environ or name.upper() in upper
+    ]
+
+
+def _environ_value(name: str) -> str | None:
+    """Return the value of variable `name`, by exact name, then in any case."""
+    value = os.environ.get(name)
+    if value is not None:
+        return value
+    wanted = name.upper()
+    return next(
+        (item for key, item in os.environ.items() if key.upper() == wanted),
+        None,
+    )
 
 
 def _load_default_from_env(
     kwargs: dict[str, Any], env_prefix: str, kind_prefix: str | None = None
-) -> None:
+) -> str | None:
     """Pre-parse the ``DEFAULT`` env var as JSON before BaseSettings reads it.
 
     `default` accepts any value, so pydantic-settings would pass an env
@@ -193,18 +265,24 @@ def _load_default_from_env(
     ``=null`` into ``None``. The instance variable wins, then the
     kind-wide one under `kind_prefix`. Strings that fail to parse are kept
     verbatim. Direct ``default=...`` kwargs are never reinterpreted.
+
+    A variable is matched by its exact name, then in any case, as the
+    settings class matches it. Returns the variable read, upper case, or
+    `None` when none was.
     """
     if "default" in kwargs:
-        return
-    raw = os.environ.get(f"{env_prefix}DEFAULT")
-    if raw is None and kind_prefix is not None:
-        raw = os.environ.get(f"{kind_prefix}DEFAULT")
-    if raw is None:
-        return
+        return None
+    names = _default_variables(env_prefix, kind_prefix)
+    if not names:
+        return None
+    raw = _environ_value(names[0])
+    if raw is None:  # pragma: no cover
+        return None
     try:
         kwargs["default"] = json_loads(raw)
     except Exception:  # noqa: BLE001
         kwargs["default"] = raw
+    return names[0]
 
 
 class FallbackResult[T]:
