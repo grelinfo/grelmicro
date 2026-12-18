@@ -161,13 +161,16 @@ def json_loads_document(data: bytes) -> JSONDecodable:
     """Deserialize a JSON document fetched from the network.
 
     The bytes are read as UTF-8, UTF-16 or UTF-32, with or without a byte
-    order mark, as RFC 8259 and the standard library allow. A lone surrogate
-    escape, which is not valid Unicode, and nesting deeper than
-    ``pydantic_core`` reads are refused.
+    order mark, as RFC 8259 and the standard library allow. A document
+    ``pydantic_core`` refuses, such as one holding a lone surrogate escape
+    or nested deeper than it reads, reads as the standard library reads it.
 
     Raises:
         ValueError: `data` is not a JSON document.
     """
-    return from_json(
-        data.decode(json.detect_encoding(data)), cache_strings=False
-    )
+    try:
+        return from_json(
+            data.decode(json.detect_encoding(data)), cache_strings=False
+        )
+    except ValueError, TypeError:
+        return json.loads(data)
