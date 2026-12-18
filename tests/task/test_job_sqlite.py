@@ -1,8 +1,11 @@
 """Test what only the SQLite job backend promises."""
 
+import asyncio
+import inspect
 import sqlite3
-from collections.abc import AsyncGenerator
-from contextlib import closing
+import warnings
+from collections.abc import AsyncGenerator, Generator
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -11,7 +14,11 @@ import pytest
 
 from grelmicro import Grelmicro
 from grelmicro.coordination import Coordination
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import (
+    Grelmicro047Warning,
+    GrelmicroFutureWarning,
+    SettingsValidationError,
+)
 from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import JobStatus
 from grelmicro.task._protocol import Beat, JobBackend
@@ -378,3 +385,478 @@ async def test_job_sqlite_tables_keep_their_jobs_apart(
     # Assert
     assert read is None
     assert claimed == []
+
+
+_TABLE_BEFORE_END_ORDER = (
+    """
+    CREATE TABLE grelmicro_jobs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        owner TEXT,
+        status TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0,
+        total INTEGER,
+        result TEXT,
+        error TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        payload TEXT,
+        context TEXT,
+        keep_ms INTEGER,
+        max_run_ms INTEGER,
+        max_kept_succeeded INTEGER,
+        max_kept_failed INTEGER,
+        runner TEXT,
+        started_at_submit INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        due_at INTEGER,
+        run_by INTEGER,
+        expires_at INTEGER
+    );
+    """,
+    """
+    CREATE INDEX grelmicro_jobs_kept_idx
+        ON grelmicro_jobs (name, (status = 'succeeded'), finished_at, seq)
+        WHERE finished_at IS NOT NULL
+          AND CASE WHEN status = 'succeeded' THEN max_kept_succeeded
+              ELSE max_kept_failed END IS NOT NULL;
+    """,
+    """
+    INSERT INTO grelmicro_jobs (
+        id, name, status, version, max_kept_succeeded, created_at,
+        finished_at
+    )
+    VALUES ('before', 'app:job', 'succeeded', 2, 5, 1, 2);
+    """,
+)
+"""A job table as releases before `end_order` created it, with one job."""
+
+
+async def _table_before_end_order(provider: SQLiteProvider) -> None:
+    """Create the job table as it was before `end_order`."""
+    for sql in _TABLE_BEFORE_END_ORDER:
+        await provider.client.execute(sql)
+    await provider.client.commit()
+
+
+async def _indexes(provider: SQLiteProvider) -> set[str]:
+    """Return the indexes of the job table."""
+    rows = await provider.client.execute_fetchall(
+        "SELECT name FROM sqlite_master "
+        "WHERE type = 'index' AND tbl_name = 'grelmicro_jobs';"
+    )
+    return {row[0] for row in rows}
+
+
+async def _end(backend: JobBackend, job_id: str, **overrides: Any) -> None:  # noqa: ANN401
+    """Store a job and end it `succeeded`."""
+    await backend.submit(**_submit_args(job_id, start_as="r", **overrides))
+    await backend.settle(
+        name=NAME,
+        job_id=job_id,
+        runner="r",
+        status=JobStatus.SUCCEEDED,
+        error=None,
+        result=None,
+        progress=None,
+    )
+
+
+async def _ids(provider: SQLiteProvider) -> list[str]:
+    """Return the ids of the stored jobs, oldest submitted first."""
+    rows = await provider.client.execute_fetchall(
+        "SELECT id FROM grelmicro_jobs ORDER BY seq;"
+    )
+    return [row[0] for row in rows]
+
+
+async def test_job_sqlite_end_order_reads_its_index(
+    provider: SQLiteProvider,
+) -> None:
+    """An end reads the last end order from its index, not the whole table."""
+    async with provider.job_backend() as backend:
+        # Arrange
+        await _end(backend, "first")
+
+        # Act
+        plan = await provider.client.execute_fetchall(
+            f"EXPLAIN QUERY PLAN {backend._sql['settle']}",
+            {
+                "id": "first",
+                "status": "succeeded",
+                "error": None,
+                "result": None,
+                "done": 0,
+                "total": None,
+                "now": 0,
+            },
+        )
+
+    # Assert
+    details = [row[-1] for row in plan]
+    assert any("grelmicro_jobs_end_order_idx" in line for line in details)
+    assert not any(line.startswith("SCAN grelmicro_jobs") for line in details)
+
+
+async def test_job_sqlite_first_job_call_adds_end_order_to_an_older_table(
+    provider: SQLiteProvider,
+) -> None:
+    """The first job call widens a table created before `end_order`."""
+    # Arrange
+    await _table_before_end_order(provider)
+
+    async with provider.job_backend() as backend:
+        # Act
+        await _end(backend, "after", max_kept_succeeded=5)
+        before = await backend.get(name=NAME, job_id="before", owner=None)
+
+        # Assert
+        indexes = await _indexes(provider)
+        rows = await provider.client.execute_fetchall(
+            "SELECT id, end_order FROM grelmicro_jobs ORDER BY seq;"
+        )
+    assert before is not None
+    assert [tuple(row) for row in rows] == [("before", None), ("after", 1)]
+    assert {"grelmicro_jobs_kept_idx", "grelmicro_jobs_end_order_idx"} <= (
+        indexes
+    )
+    assert "grelmicro_jobs_kept_order_idx" not in indexes
+
+
+_FUTURE = """
+    INSERT INTO grelmicro_jobs (
+        id, name, status, version, max_kept_succeeded, created_at,
+        finished_at
+    )
+    VALUES ('future', 'app:job', 'succeeded', 2, 1, 1, 99999999999999);
+"""
+"""A job that ended last by its end time, though it has no `end_order`."""
+
+_SQL_FROM = "`auto_migrate=True`:\n"
+"""What precedes the SQL in the warning on a table without `end_order`."""
+
+
+@contextmanager
+def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
+    """Record the future warnings the body emits, each once per line."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default", GrelmicroFutureWarning)
+        found: list[warnings.WarningMessage] = []
+        yield found
+    found.extend(
+        warning
+        for warning in caught
+        if issubclass(warning.category, GrelmicroFutureWarning)
+    )
+
+
+def _line() -> int:
+    """Return the line of the caller that calls this."""
+    return inspect.stack()[1].lineno
+
+
+async def _every_call(backend: JobBackend) -> None:
+    """Make every job call that ends a job or reads the table."""
+    await _end(backend, "settled", max_kept_succeeded=1, max_kept_failed=1)
+    await backend.submit(**_submit_args("queued", max_kept_failed=1))
+    await backend.cancel(name=NAME, job_id="queued", owner=None)
+    await backend.submit(**_submit_args("lost", max_kept_failed=1))
+    await backend.claim(
+        slots={NAME: 1}, runner="r", lease=timedelta(milliseconds=1)
+    )
+    await asyncio.sleep(0.01)
+    assert await backend.reap(limit=10) == 1
+    await backend.get(name=NAME, job_id="settled", owner=None)
+    await backend.purge(limit=10)
+
+
+async def test_job_sqlite_auto_migrate_off_warns_once_on_a_table_without_end_order(
+    provider: SQLiteProvider,
+) -> None:
+    """With `auto_migrate=False`, the first job call warns once.
+
+    It warns at the line that built the store, and names the column and the
+    SQL that adds it.
+    """
+    # Arrange
+    await _table_before_end_order(provider)
+
+    backends = [provider.job_backend(auto_migrate=False) for _ in range(2)]
+    built_at = _line() - 1
+
+    # Act
+    with _future_warnings() as caught:
+        for backend in backends:
+            async with backend:
+                await backend.purge(limit=1)
+                await backend.purge(limit=1)
+
+    # Assert
+    assert len(caught) == 1
+    assert caught[0].category is Grelmicro047Warning
+    assert (caught[0].filename, caught[0].lineno) == (__file__, built_at)
+    message = str(caught[0].message)
+    assert message.startswith(
+        "`SQLiteJobAdapter(auto_migrate=False)` on the job table "
+        "'grelmicro_jobs' with no column 'end_order' raises "
+        "`SettingsValidationError` from 0.47.0."
+    )
+    assert message.endswith(
+        "`auto_migrate=True`:\n"
+        "ALTER TABLE grelmicro_jobs ADD COLUMN end_order INTEGER;\n"
+        "CREATE INDEX IF NOT EXISTS grelmicro_jobs_end_order_idx "
+        "ON grelmicro_jobs (end_order) WHERE end_order IS NOT NULL;"
+    )
+
+
+async def test_job_sqlite_auto_migrate_off_keeps_the_old_order_without_end_order(
+    provider: SQLiteProvider,
+) -> None:
+    """Without `end_order`, a cap keeps the jobs that ended last by end time.
+
+    Only the first job call warns, so no later one raises under an error
+    filter.
+    """
+    # Arrange
+    await _table_before_end_order(provider)
+    await provider.client.execute(_FUTURE)
+    await provider.client.commit()
+    backend = provider.job_backend(auto_migrate=False)
+    with _future_warnings():
+        await backend.purge(limit=1)
+
+    # Act
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await _every_call(backend)
+        await _end(backend, "newest", max_kept_succeeded=1)
+
+    # Assert
+    assert await _ids(provider) == ["future", "lost"]
+
+
+async def test_job_sqlite_auto_migrate_off_raises_at_open_under_an_error_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the provider open at start, an error filter fails the open.
+
+    The open closes the provider it opened.
+    """
+    # Arrange
+    path = tmp_path / "jobs.db"
+    async with SQLiteProvider(path) as setup:
+        await _table_before_end_order(setup)
+    monkeypatch.setenv("JOBS_SQLITE_PATH", str(path))
+    backend = SQLiteJobAdapter(env_prefix="JOBS_SQLITE_", auto_migrate=False)
+
+    # Act
+    with pytest.raises(Grelmicro047Warning):
+        await backend.__aenter__()
+
+    # Assert
+    assert backend.provider._is_open() is False
+
+
+async def test_job_sqlite_auto_migrate_off_opens_while_another_process_writes(
+    tmp_path: Path,
+) -> None:
+    """Reading the schema at open takes no write lock.
+
+    So a store opens while another connection holds a write transaction.
+    """
+    # Arrange
+    path = tmp_path / "jobs.db"
+    async with SQLiteProvider(path) as provider:
+        await _table_before_end_order(provider)
+        backend = provider.job_backend(auto_migrate=False)
+        with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE;")
+            writer.execute("DELETE FROM grelmicro_jobs WHERE id = 'none';")
+
+            # Act
+            async with asyncio.timeout(2):
+                with _future_warnings() as caught:
+                    await backend.__aenter__()
+            writer.execute("ROLLBACK;")
+
+    # Assert
+    assert len(caught) == 1
+    assert backend._ordered is False
+
+
+async def test_job_sqlite_auto_migrate_off_warns_at_open_with_an_open_provider(
+    provider: SQLiteProvider,
+) -> None:
+    """A store on an open provider warns when it opens, not at a job call."""
+    # Arrange
+    await _table_before_end_order(provider)
+    backend = provider.job_backend(auto_migrate=False)
+
+    # Act
+    with _future_warnings() as opened:
+        await backend.__aenter__()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        purged = await backend.purge(limit=1)
+
+    # Assert
+    assert len(opened) == 1
+    assert purged == 0
+
+
+async def test_job_sqlite_auto_migrate_off_raises_once_when_entered_first(
+    tmp_path: Path,
+) -> None:
+    """Entered before its provider, the store reads the table at its first call.
+
+    Under an error filter that call raises, and the next ones run in the
+    old order.
+    """
+    # Arrange
+    path = tmp_path / "jobs.db"
+    async with SQLiteProvider(path) as setup:
+        await _table_before_end_order(setup)
+    provider = SQLiteProvider(path)
+    backend = provider.job_backend(auto_migrate=False)
+
+    async with backend, provider:
+        # Act
+        with pytest.raises(Grelmicro047Warning):
+            await backend.purge(limit=1)
+        purged = await backend.purge(limit=1)
+
+    # Assert
+    assert purged == 0
+    assert backend._ordered is False
+
+
+@pytest.mark.parametrize("auto_migrate", [True, False])
+async def test_job_sqlite_enters_before_its_provider(
+    tmp_path: Path,
+    auto_migrate: bool,  # noqa: FBT001
+) -> None:
+    """A store that borrows its provider opens before the provider does."""
+    # Arrange
+    provider = SQLiteProvider(tmp_path / "jobs.db")
+    backend = provider.job_backend(auto_migrate=auto_migrate)
+
+    # Act
+    async with backend, provider:
+        tables = await _tables(provider)
+
+    # Assert
+    assert tables == set()
+
+
+async def test_job_sqlite_auto_migrate_off_orders_ends_once_the_sql_ran(
+    provider: SQLiteProvider,
+) -> None:
+    """The SQL the warning names is all a table without `end_order` needs."""
+    # Arrange
+    await _table_before_end_order(provider)
+    await provider.client.execute(_FUTURE)
+    await provider.client.commit()
+    with _future_warnings() as caught:
+        async with provider.job_backend(auto_migrate=False) as first:
+            await first.purge(limit=1)
+    for sql in str(caught[0].message).partition(_SQL_FROM)[2].splitlines():
+        await provider.client.execute(sql)
+    await provider.client.commit()
+
+    async with provider.job_backend(auto_migrate=False) as backend:
+        # Act
+        await _every_call(backend)
+        await _end(backend, "newest", max_kept_succeeded=1)
+
+        # Assert
+        ids = await _ids(provider)
+    assert ids == ["lost", "newest"]
+
+
+async def test_job_sqlite_auto_migrate_off_opens_with_no_table(
+    provider: SQLiteProvider,
+) -> None:
+    """With `auto_migrate=False` and no job table yet, opening warns nothing."""
+    # Act
+    async with provider.job_backend(auto_migrate=False):
+        pass
+
+    # Assert
+    assert "grelmicro_jobs" not in await _tables(provider)
+
+
+async def test_job_sqlite_auto_migrate_off_reads_a_table_made_after_it_opened(
+    provider: SQLiteProvider,
+) -> None:
+    """A table made after the store opened is read at the next job call.
+
+    One with `end_order` orders the ends, and one without keeps the old
+    order. Neither warns.
+    """
+    # Arrange
+    async with provider.job_backend(auto_migrate=False) as backend:
+        async with provider.job_backend() as creator:
+            await creator.purge(limit=1)
+        await provider.client.execute(_FUTURE)
+        await provider.client.commit()
+
+        # Act
+        await _end(backend, "newest", max_kept_succeeded=1)
+
+        # Assert
+        ids = await _ids(provider)
+    assert ids == ["newest"]
+
+
+async def test_job_sqlite_auto_migrate_off_keeps_the_old_order_on_a_table_made_after(
+    provider: SQLiteProvider,
+) -> None:
+    """A table made without `end_order` after the store opened warns once.
+
+    The first job call that finds it warns, and the store keeps the old
+    order.
+    """
+    # Arrange
+    async with provider.job_backend(auto_migrate=False) as backend:
+        await _table_before_end_order(provider)
+        await provider.client.execute(_FUTURE)
+        await provider.client.commit()
+
+        # Act
+        with _future_warnings() as caught:
+            await _end(backend, "newest", max_kept_succeeded=1)
+
+        # Assert
+        ids = await _ids(provider)
+    assert len(caught) == 1
+    assert ids == ["future"]
+
+
+async def test_job_sqlite_cap_ranks_ends_without_end_order_oldest(
+    provider: SQLiteProvider,
+) -> None:
+    """A job ended with no `end_order`, by an older replica, ranks oldest.
+
+    Among such jobs, the one that finished last ranks newest, then the one
+    submitted last.
+    """
+    async with provider.job_backend() as backend:
+        # Arrange
+        for job_id in ("numbered", "finished_last", "finished_first"):
+            await _end(backend, job_id, max_kept_succeeded=10)
+        await provider.client.execute(
+            "UPDATE grelmicro_jobs SET end_order = NULL, finished_at = "
+            "CASE id WHEN 'finished_last' THEN 2 ELSE 1 END "
+            "WHERE id IN ('finished_last', 'finished_first');"
+        )
+        await provider.client.commit()
+
+        # Act
+        await _end(backend, "newest", max_kept_succeeded=3)
+
+        # Assert
+        ids = await _ids(provider)
+    assert ids == ["numbered", "finished_last", "newest"]

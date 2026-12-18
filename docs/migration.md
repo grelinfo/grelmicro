@@ -135,6 +135,76 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `Grelmicro047Warning: ... on the job table '...' with no column 'end_order'` on startup or on the first job call, `with no sequence` or `with no USAGE on sequence` | 0.46 | [Add the column](#0-46-job-end-order) |
+
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
+
+### Job tables take an `end_order` column {#0-46-job-end-order}
+
+A Postgres or SQLite job store records the order jobs end in, and its
+`max_kept_*` caps keep the jobs that ended last. With `auto_migrate` on, the
+default, the store adds the column on its first job call. The column is
+nullable with no default, so adding it rewrites no row and the table lock
+stays short. Nothing else changes. On Postgres, the store also creates the
+sequence that numbers the ends.
+
+On Postgres, the migration waits at most 5 seconds for a table lock, so it
+never holds up the writers of a busy table. When the lock is not granted,
+the store logs a warning and tries again on a job call a minute later. Until
+then it numbers its ends when another replica already added the column, and
+keeps the jobs with the latest end time, as 0.45 did, otherwise. No job call
+fails.
+
+On Postgres, the role the app connects as needs `USAGE` on that sequence.
+The role that creates it has it. Without it, the first job call warns with
+`Grelmicro047Warning`, and the store keeps the jobs with the latest end
+time, as 0.45 did. The warning gives the `GRANT` to run.
+
+With `auto_migrate=False`, a store on a table without the column warns once
+with `Grelmicro047Warning` when it opens. A store entered before its
+provider warns at its first job call instead. The warning reports the line
+that built the store. Under a filter that turns it into an error, the open
+fails, or that first job call does and the next ones run. The store then runs as before: its caps keep the jobs with
+the latest end time, as 0.45 did. From 0.47.0 the store raises
+`SettingsValidationError` on such a table. On Postgres the store also needs
+the sequence, and `USAGE` on it for the role the app connects as. A store
+without either warns the same way.
+
+The warning holds the SQL for your table and the role the app connects as.
+For the default table on Postgres, with `app_role` for that role:
+
+```sql
+ALTER TABLE grelmicro_jobs ADD COLUMN IF NOT EXISTS end_order BIGINT;
+CREATE SEQUENCE IF NOT EXISTS grelmicro_jobs_end_order
+    OWNED BY grelmicro_jobs.end_order;
+GRANT USAGE ON SEQUENCE grelmicro_jobs_end_order TO app_role;
+```
+
+On SQLite:
+
+```sql
+ALTER TABLE grelmicro_jobs ADD COLUMN end_order INTEGER;
+CREATE INDEX IF NOT EXISTS grelmicro_jobs_end_order_idx
+    ON grelmicro_jobs (end_order) WHERE end_order IS NOT NULL;
+```
+
+No other index changes. A cap reads the ended jobs of one name and kind from
+the index the table already has, and sorts those few by end order.
+
+A store that runs without the column takes it up on its next start.
+
+A job that ended before the upgrade, or on a replica still on 0.45 during a
+rolling deploy, has no `end_order`. A cap counts it as older than every job
+with one, and orders such jobs by their end time, as 0.45 did. So during a
+rolling deploy, a cap may forget a job a 0.45 replica ended before an older
+job a 0.46 replica ended. Move every
+replica to 0.46, with the column, before any moves to 0.47.0.
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
 ## 0.45
 
