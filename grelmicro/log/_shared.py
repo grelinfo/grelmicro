@@ -1,28 +1,37 @@
 """Shared logging utilities."""
 
+import collections
+import contextlib
+import functools
+import ipaddress
 import json
 import math
 import os
+import pathlib
 import re
 import sys
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import is_dataclass
-from datetime import date, datetime, time, tzinfo
+from datetime import date, datetime, time, timedelta, tzinfo
+from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple, TypeIs, get_args
+from typing import Any, Final, Literal, NamedTuple, TypeIs, cast, get_args
 from uuid import UUID
 
-from pydantic import ValidationError
+import pydantic.networks
+import pydantic.types
+from pydantic import AnyUrl, BaseModel, SecretBytes, SecretStr, ValidationError
+from pydantic_core import MultiHostUrl, PydanticSerializationError, Url, to_json
 
 from grelmicro._config import resolve_config
 from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
-from grelmicro._json import finite, public_fields
+from grelmicro._json import elided, finite, public_fields
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
-    OrjsonSerializerWarning,
     SettingsValidationError,
 )
 from grelmicro.log.config import (
@@ -59,103 +68,129 @@ def _log_json_default(obj: object) -> str:
     return repr(obj)
 
 
-def _text_key(key: object) -> object:
-    """Return a dict key the standard library writes, the way orjson writes it.
-
-    A string, a finite number, a bool and ``None`` are left alone. A NaN or
-    infinite float becomes ``"null"``. A ``datetime``,
-    ``date`` or ``time`` becomes ISO 8601, an ``Enum`` its value, and any
-    other key its ``str``.
-    """
-    if isinstance(key, float) and not math.isfinite(key):
-        return "null"
-    if key is None or isinstance(key, str | int | float | bool):
-        return key
-    if isinstance(key, datetime | date | time):
-        return key.isoformat()
-    if isinstance(key, Enum):
-        return _text_key(key.value)
-    return str(key)
-
-
-def _text_keys(obj: object) -> object:
-    """Return ``obj`` with every dict key the standard library refuses written as text."""
-    if isinstance(obj, dict):
-        return {_text_key(key): _text_keys(value) for key, value in obj.items()}
-    if isinstance(obj, list | tuple):
-        return [_text_keys(value) for value in obj]
-    return obj
-
-
 def stdlib_record_dumps(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
     """Serialize a log record with the standard library, keeping the line on odd keys.
 
     A dict key the standard library refuses, such as a ``UUID``, is written
-    as text, so the record is never lost. Only a record that holds such a
-    key pays for the second pass. ``kwargs`` reaches ``json.dumps``.
+    as text, and a dict, list or tuple met again inside itself as ``{...}``
+    or ``[...]``, so the record is never lost. Only a record that holds such a
+    key pays for the second pass, which walks without recursion. A field too
+    deep for ``json`` to write is written as ``"<unserializable>"``.
+    ``kwargs`` reaches ``json.dumps``.
     """
     try:
         return json.dumps(obj, **kwargs)
-    except TypeError:
-        return json.dumps(_text_keys(obj), **kwargs)
+    except TypeError, ValueError, RecursionError:
+        pass
 
+    def dumps(value: object) -> str:
+        return json.dumps(rebuilt(value, keys=True), **kwargs)
 
-def _compatible_json_default(obj: object) -> object:
-    """Encode a value a log record carried the way orjson wrote it, else as its ``repr``.
-
-    A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
-    text, an ``Enum`` its value, and a dataclass instance its fields. Any
-    other value is written as its ``repr``, so a record is never lost.
-    """
-    if isinstance(obj, datetime | date | time):
-        return obj.isoformat()
-    if isinstance(obj, UUID):
-        return str(obj)
-    if isinstance(obj, Enum):
-        return finite(obj.value)
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return finite(public_fields(obj))
-    return repr(obj)
-
-
-_SURROGATE: Final = re.compile("[\ud800-\udfff]")
-"""A lone surrogate, which UTF-8 cannot encode."""
-
-
-def _escaped(match: re.Match[str]) -> str:
-    """Return a lone surrogate as the JSON escape that keeps it."""
-    return f"\\u{ord(match[0]):04x}"
-
-
-def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
-    """Serialize a log record the way orjson wrote it, with the standard library.
-
-    Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
-    dict key JSON has no form for written as orjson wrote it. Only a record
-    that holds a non-finite float or an odd key pays for the second pass. A
-    lone surrogate, which UTF-8 cannot encode, is written escaped, and the
-    rest of the line stays UTF-8. Extra
-    keyword arguments, such as the ``default`` a renderer passes, are
-    ignored.
-    """
     try:
-        text = _compatible_dumps(obj)
-    except TypeError, ValueError:
-        text = _compatible_dumps(finite(_text_keys(obj)))
-    if text.isascii() or _SURROGATE.search(text) is None:
-        return text
-    return _SURROGATE.sub(_escaped, text)
+        return dumps(obj)
+    except RecursionError:
+        return dumps(shortened(obj, dumps))
 
 
-def _compatible_dumps(obj: object, *, ensure_ascii: bool = False) -> str:
-    """Serialize ``obj`` compact, refusing a non-finite float."""
-    return json.dumps(
-        obj,
-        separators=(",", ":"),
-        ensure_ascii=ensure_ascii,
-        allow_nan=False,
-        default=_compatible_json_default,
-    )
+_UNSERIALIZABLE: Final = "<unserializable>"
+"""Written for a field too deep for `json`.
+
+A `repr` could show a private dataclass field, so no part of it is written.
+"""
+
+
+def shortened(obj: object, dumps: Callable[[object], str]) -> object:
+    """Return `obj` with each top-level field `dumps` cannot write replaced.
+
+    A field too deep to write is replaced by `_UNSERIALIZABLE`, so the line
+    and every other field are kept.
+    """
+    if not isinstance(obj, dict):
+        return _UNSERIALIZABLE
+    kept: dict[object, object] = {}
+    for key, value in obj.items():
+        try:
+            dumps({key: value})
+        except RecursionError:
+            kept[key] = _UNSERIALIZABLE
+        else:
+            kept[key] = value
+    return kept
+
+
+def rebuilt(
+    root: object,
+    *,
+    keys: bool = False,
+    finite_floats: bool = False,
+    dataclasses: bool = False,
+    fields_of: Callable[[Any], dict[str, object]] = public_fields,
+) -> object:
+    """Return `root` rebuilt without recursion, however deep it is.
+
+    Each dict, list and tuple is rebuilt, a tuple as a list, and one met
+    again inside itself is written as ``{...}`` or ``[...]``. With `keys`,
+    a dict key the standard library refuses is written as text. With
+    `finite_floats`, a NaN or infinite float becomes ``None``. With
+    `dataclasses`, a dataclass becomes its public fields, read with
+    `fields_of`, and one inside itself its class name and ``(...)``. A
+    dataclass that is also a dict, list, tuple or one of `_NOT_AS_FIELDS`
+    is kept as that type. Any other value is kept.
+    """
+    holder: list[object] = [None]
+    path: set[int] = set()
+    stack: list[tuple[object, Any, object] | tuple[int]] = [(root, holder, 0)]
+    while stack:
+        entry = stack.pop()
+        if len(entry) == 1:
+            path.discard(entry[0])
+            continue
+        value, target, slot = entry
+        marker = id(value)
+        if isinstance(value, dict | list | tuple):
+            if marker in path:
+                target[slot] = elided(value)
+                continue
+        elif (
+            dataclasses
+            and is_dataclass(value)
+            and not isinstance(value, (type, *_NOT_AS_FIELDS))
+        ):
+            if marker in path:
+                target[slot] = f"{type(value).__name__}(...)"
+                continue
+            value = fields_of(value)
+        else:
+            if (
+                finite_floats
+                and isinstance(value, float)
+                and not math.isfinite(value)
+            ):
+                value = None
+            target[slot] = value
+            continue
+        path.add(marker)
+        stack.append((marker,))
+        if isinstance(value, dict):
+            items = [
+                (_text_key(key) if keys else key, item)
+                for key, item in value.items()
+            ]
+            new_dict: dict[object, object] = dict.fromkeys(
+                key for key, _ in items
+            )
+            target[slot] = new_dict
+            stack.extend((item, new_dict, key) for key, item in reversed(items))
+        else:
+            # Iterated, never sized, as 0.45.7 copied a list.
+            children = [item for item in value]  # noqa: C416
+            new_list: list[object] = [None] * len(children)
+            target[slot] = new_list
+            stack.extend(
+                (item, new_list, index)
+                for index, item in reversed(list(enumerate(children)))
+            )
+    return holder[0]
 
 
 def _stdlib_json_dumps(obj: object) -> str:
@@ -607,6 +642,214 @@ def render_pretty_lines(
 
 
 # ---------------------------------------------------------------------------
+# JSON log lines, written with pydantic_core
+# ---------------------------------------------------------------------------
+#
+# A record is walked once before `pydantic_core.to_json` writes it, for two
+# rules that stay: a dataclass is written as its public fields, as 0.45.7
+# wrote it, and a container met again inside itself is elided. The walk calls
+# into the transitional section at the end of this module at each place
+# marked "Transitional", which keeps the line 0.45.7 wrote.
+
+
+_PLAIN: Final = frozenset({str, int, bool, type(None)})
+"""Types written as they are, with nothing inside to walk."""
+
+_NOT_AS_FIELDS: Final = (str, int, float, datetime, date, time, UUID, Enum)
+"""Types written as themselves, even when they are also a dataclass."""
+
+
+class _Walk(set[int]):
+    """The containers being walked, and the dataclass fields read so far.
+
+    The fields of each dataclass are read once per record, and every writer
+    of that record reuses them.
+    """
+
+    __slots__ = ("_fields",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._fields: dict[int, tuple[object, dict[str, object]]] = {}
+
+    def fields_of(self, value: Any) -> dict[str, object]:  # noqa: ANN401
+        """Return the public fields of the dataclass `value`, read once."""
+        read = self._fields.get(id(value))
+        if read is None:
+            read = (value, public_fields(value))
+            self._fields[id(value)] = read
+        return read[1]
+
+
+def record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
+    """Serialize a log record to one compact JSON line with pydantic_core.
+
+    UTF-8, a NaN or infinite float as `null`, and a value pydantic_core has
+    no form for as its `repr`. A dataclass is written as its public fields.
+    A dict, list or tuple met again inside itself is written as `{...}` or
+    `[...]`, and a dataclass as its class name and `(...)`. An iterator is
+    written as its `repr` and never consumed. Extra keyword arguments, such
+    as the `default` a renderer passes, are ignored.
+
+    Each line is the one 0.45.7's `auto` wrote: a record pydantic_core
+    cannot write the same, or cannot write at all, is written by
+    `compatible_record_dumps`.
+    """
+    walk = _Walk()
+    try:
+        return to_json(
+            _prepare(obj, walk), fallback=repr, inf_nan_mode="null"
+        ).decode()
+    # Transitional, removed in 0.48.0: the 0.45.7 writer takes any record
+    # pydantic_core cannot write the same, so no line is lost. A type the
+    # walk cannot look up, such as one with an unhashable metaclass, raises
+    # `TypeError` and is written by it too.
+    except _UseLegacy, PydanticSerializationError, RecursionError, TypeError:
+        _warn_every_kind(obj, walk.fields_of)
+        return compatible_record_dumps(obj, fields_of=walk.fields_of)
+
+
+def _prepare(value: object, path: _Walk) -> object:  # noqa: PLR0911
+    """Return `value` ready for `to_json`.
+
+    `path` holds the containers being walked, to find one inside itself.
+    """
+    if type(value) in _PLAIN:
+        return value
+    convert = _BY_TYPE.get(type(value))
+    if convert is not None:
+        return convert(value, path)
+    kind = type(value)
+    if issubclass(kind, dict):
+        return _prepare_dict(cast("dict[Any, Any]", value), path)
+    if issubclass(kind, list | tuple):
+        return _prepare_list(cast("list[Any]", value), path)
+    # Transitional, removed in 0.48.0: a value whose `__class__` claims a
+    # container or a float, such as a weak proxy or a mock, is written by
+    # the 0.45.7 writer, which opened it when the record held a NaN.
+    if isinstance(value, _CLAIMED_TYPES):
+        raise _UseLegacy
+    if isinstance(value, Enum):
+        return _prepare_enum(value, path)
+    if is_dataclass(value) and not isinstance(value, type):
+        if isinstance(value, _NOT_AS_FIELDS):
+            return _prepare_scalar(value)
+        return _prepare_dataclass(value, path)
+    if isinstance(value, Iterator):
+        return repr(value)
+    # Transitional: returns `value` from 0.48.0.
+    return _legacy_value(value)
+
+
+def _prepare_enum(value: Enum, path: _Walk) -> object:
+    """Return an Enum member as 0.45.7 wrote it.
+
+    A member that is also a `str`, an `int`, a `float`, a `datetime`, a
+    `date` or a `time` is written as that scalar, even when its value
+    differs. Any other member is written as its value.
+    """
+    if issubclass(type(value), _JSON_SCALARS):
+        return _prepare_scalar(value)
+    if isinstance(value, datetime | date | time):
+        return value.isoformat()
+    return _prepare(value.value, path)
+
+
+_CLAIMED_TYPES: Final = (dict, list, tuple, float)
+"""Types the 0.45.7 writer found by `isinstance` when it rewrote a record.
+
+Removed in 0.48.0.
+"""
+
+_JSON_SCALARS: Final = (str, int, float)
+"""Types JSON writes natively, checked on the real type of a value."""
+
+
+def _prepare_scalar(value: object) -> object:
+    """Return a dataclass that is also a scalar as that scalar.
+
+    A `str`, an `int` or a `float` is written as that builtin, a
+    `datetime`, `date` or `time` by `isoformat`, and a `UUID` as its text.
+    The builtins are found by the real type of `value`, never its
+    `__class__`.
+    """
+    kind = type(value)
+    scalar: Any = value
+    if issubclass(kind, str):
+        return str.__str__(scalar)
+    if issubclass(kind, int):
+        return int.__int__(scalar)
+    if issubclass(kind, float):
+        return _float(float.__float__(scalar), None)
+    if isinstance(value, datetime | date | time):
+        return value.isoformat()
+    return str(value)
+
+
+def _prepare_dict(value: dict[Any, Any], path: _Walk) -> object:
+    """Return a dict with each item prepared, or `{...}` inside itself."""
+    marker = id(value)
+    if marker in path:
+        return elided(value)
+    path.add(marker)
+    prepared = {
+        # Transitional: a key that is not a `str` is left to `to_json`
+        # from 0.48.0.
+        (item if type(item) is str else _legacy_key(item)): (
+            entry
+            if type(entry) in _PLAIN
+            else _BY_TYPE.get(type(entry), _prepare)(entry, path)
+        )
+        for item, entry in value.items()
+    }
+    path.discard(marker)
+    return prepared
+
+
+def _prepare_list(value: list[Any] | tuple[Any, ...], path: _Walk) -> object:
+    """Return a list with each item prepared, or `[...]` inside itself."""
+    marker = id(value)
+    if marker in path:
+        return elided(value)
+    path.add(marker)
+    prepared = [
+        entry
+        if type(entry) in _PLAIN
+        else _BY_TYPE.get(type(entry), _prepare)(entry, path)
+        for entry in value
+    ]
+    path.discard(marker)
+    return prepared
+
+
+def _prepare_dataclass(value: Any, path: _Walk) -> object:  # noqa: ANN401
+    """Return the public fields of a dataclass instance, prepared.
+
+    A field named with a leading `_` is left out, as 0.45.7 wrote it.
+    pydantic_core writes every field, so the fields are read here. A
+    dataclass inside itself is written as its class name and `(...)`.
+    """
+    marker = id(value)
+    if marker in path:
+        return f"{type(value).__name__}(...)"
+    path.add(marker)
+    prepared = _prepare_dict(path.fields_of(value), path)
+    path.discard(marker)
+    return prepared
+
+
+_BY_TYPE: Final[dict[type, Callable[[Any, _Walk], object]]] = {
+    dict: _prepare_dict,
+    list: _prepare_list,
+    tuple: _prepare_list,
+}
+"""The preparation of each common exact type, found in one lookup.
+
+The transitional section at the end of this module adds its own types.
+"""
+
+
+# ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
@@ -662,22 +905,19 @@ def load_settings(
         )
 
     if settings.json_serializer == "orjson":
+        from grelmicro._deprecation import (  # noqa: PLC0415
+            ORJSON_SERIALIZER_REFUSED,
+        )
+
         warnings.warn(
-            diagnostic(
-                ORJSON_SERIALIZER,
-                "The orjson log serializer is set, but grelmicro no longer "
-                "uses orjson, which has unpatched advisories. Log records "
-                "are written the way orjson wrote them, with the standard "
-                "library. Remove GREL_LOG_JSON_SERIALIZER=orjson or "
-                'json_serializer="orjson".',
-            ),
-            OrjsonSerializerWarning,
+            diagnostic(ORJSON_SERIALIZER, ORJSON_SERIALIZER_REFUSED.message),
+            ORJSON_SERIALIZER_REFUSED.category,
             skip_file_prefixes=(_PACKAGE_DIR,),
         )
     json_dumps: Callable[[Mapping[str, Any]], str] = (
         _stdlib_json_dumps
         if settings.json_serializer == "stdlib"
-        else compatible_record_dumps
+        else record_dumps
     )
 
     if settings.otel_enabled and not has_opentelemetry():
@@ -704,3 +944,576 @@ def load_settings(
         json_dumps=json_dumps,
         colors=colors,
     )
+
+
+# ---------------------------------------------------------------------------
+# Transitional, removed in 0.48.0 (see the map issue #1561)
+# ---------------------------------------------------------------------------
+#
+# Everything below keeps each `auto` line byte-identical to the one 0.45.7
+# wrote. Each docstring names the release that switches or removes it: the
+# warned values take their pydantic_core form in 0.47.0, and the rest goes
+# in 0.48.0.
+
+
+class _UseLegacy(Exception):  # noqa: N818
+    """Raised to write the whole record with `compatible_record_dumps`.
+
+    Removed in 0.48.0.
+    """
+
+
+# ---------------------------------------------------------------------------
+# The 0.45.7 writer, used for a record pydantic_core cannot write the same.
+# Removed in 0.48.0.
+# ---------------------------------------------------------------------------
+
+
+def _text_key(key: object) -> object:
+    """Return a dict key the standard library writes, the way orjson writes it.
+
+    A string, a finite number, a bool and ``None`` are left alone. A NaN or
+    infinite float becomes ``"null"``. A ``datetime``,
+    ``date`` or ``time`` becomes ISO 8601, an ``Enum`` its value, and any
+    other key its ``str``.
+
+    Removed in 0.48.0.
+    """
+    if isinstance(key, float) and not math.isfinite(key):
+        return "null"
+    if key is None or isinstance(key, str | int | float | bool):
+        return key
+    if isinstance(key, datetime | date | time):
+        return key.isoformat()
+    if isinstance(key, Enum):
+        return _text_key(key.value)
+    return str(key)
+
+
+def _compatible_json_default(
+    obj: object,
+    fields_of: Callable[[Any], dict[str, object]] = public_fields,
+) -> object:
+    """Encode a value a log record carried the way orjson wrote it, else as its ``repr``.
+
+    A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
+    text, an ``Enum`` its value, and a dataclass instance its public fields,
+    read with `fields_of`. Any other value is written as its ``repr``, so a
+    record is never lost.
+
+    Removed in 0.48.0.
+    """
+    if isinstance(obj, datetime | date | time):
+        return obj.isoformat()
+    if isinstance(obj, UUID):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return finite(obj.value)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return finite(fields_of(obj))
+    return repr(obj)
+
+
+_LONE_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+"""A lone surrogate, which UTF-8 cannot encode."""
+
+
+def _escaped(match: re.Match[str]) -> str:
+    """Return a lone surrogate as the JSON escape that keeps it.
+
+    Removed in 0.48.0.
+    """
+    return f"\\u{ord(match[0]):04x}"
+
+
+def compatible_record_dumps(
+    obj: object,
+    *,
+    fields_of: Callable[[Any], dict[str, object]] = public_fields,
+    **_: Any,  # noqa: ANN401
+) -> str:
+    """Serialize a log record the way 0.45.7's `auto` did, with the standard library.
+
+    Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
+    dict key JSON has no form for written as orjson wrote it. A dict, list
+    or tuple met again inside itself is written as ``{...}`` or ``[...]``,
+    and a dataclass as its class name and ``(...)``.
+    A lone surrogate, which UTF-8 cannot encode, is written escaped, and the
+    rest of the line stays UTF-8. The fields of a dataclass are read with
+    `fields_of`. Other keyword arguments are ignored.
+
+    Removed in 0.48.0.
+    """
+    default = functools.partial(_compatible_json_default, fields_of=fields_of)
+    try:
+        text = _compatible_dumps(obj, default)
+    except TypeError, ValueError, RecursionError:
+
+        def dumps(value: object) -> str:
+            return _compatible_dumps(
+                rebuilt(
+                    value,
+                    keys=True,
+                    finite_floats=True,
+                    dataclasses=True,
+                    fields_of=fields_of,
+                ),
+                default,
+            )
+
+        try:
+            text = dumps(obj)
+        except RecursionError:
+            text = dumps(shortened(obj, dumps))
+    if text.isascii() or _LONE_SURROGATE.search(text) is None:
+        return text
+    return _LONE_SURROGATE.sub(_escaped, text)
+
+
+def _compatible_dumps(obj: object, default: Callable[[Any], object]) -> str:
+    """Serialize ``obj`` compact, refusing a non-finite float.
+
+    Removed in 0.48.0.
+    """
+    return json.dumps(
+        obj,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=default,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Values written as 0.45.7 wrote them. Removed in 0.48.0.
+# ---------------------------------------------------------------------------
+
+
+def _isoformat(value: datetime | date | time, _: object) -> str:
+    """Return `value` in ISO 8601 as `isoformat` writes it.
+
+    A UTC offset stays `+00:00` and an offset in seconds keeps its seconds.
+    Removed in 0.48.0.
+    """
+    return value.isoformat()
+
+
+def _same(value: object, _: object) -> object:
+    """Return `value`, which pydantic_core writes as 0.45.7 did.
+
+    Removed in 0.48.0.
+    """
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Values pydantic_core writes differently: old form and a warning.
+# Switched in 0.47.0.
+# ---------------------------------------------------------------------------
+
+_LOG_JSON_WARNED: set[str] = set()
+"""The kinds that warned in this process.
+
+Switched in 0.47.0.
+"""
+
+_LOG_JSON_BECOMES: Final[dict[str, str]] = {
+    "`set`": "as a JSON array",
+    "`frozenset`": "as a JSON array",
+    "`deque`": "as a JSON array",
+    "`bytes`": "as its UTF-8 text",
+    "`bytearray`": "as its UTF-8 text",
+    "pydantic model": "as a JSON object of its fields, with secret fields masked",
+    "`None` dict key": 'as `"None"`, not `"null"`',
+    "NaN or infinite dict key": 'as `pydantic_core` writes it, not as `"null"`',
+}
+"""How pydantic_core writes each kind, by kind."""
+
+
+def _warn(kind: str, *, key: bool = False) -> None:
+    """Warn once per process that `kind` takes its pydantic_core form in 0.47.0.
+
+    A warning cannot fail a log call: an error from the warning, such as a
+    warning turned into an error by a filter or a `showwarning` that
+    raises, is dropped, and the kind counts as warned. Switched in 0.47.0.
+    """
+    if kind in _LOG_JSON_WARNED:
+        return
+    _LOG_JSON_WARNED.add(kind)
+    becomes = _LOG_JSON_BECOMES.get(kind) or (
+        "as `pydantic_core` writes it, not as its `str`"
+        if key
+        else "as `pydantic_core` writes it, not as its `repr`"
+    )
+    with contextlib.suppress(Exception):
+        from grelmicro._deprecation import log_json_value  # noqa: PLC0415
+
+        log_json_value(kind=kind, becomes=becomes).warn(outside=True)
+
+
+def _float(value: float, _: object) -> float:
+    """Return `value`, or raise `_UseLegacy` for one pydantic_core writes differently.
+
+    `value` is an exact `float`: a subclass is converted with
+    `float.__float__` first, so none of its methods are called. Python
+    writes a finite float below `1e-4` or from `1e16` up in exponent
+    notation, such as `1.2e-05` or `1e+22`, and pydantic_core writes
+    exponents in a form that changes between its versions. Such a float
+    raises `_UseLegacy`. The number is the same, so it warns nothing, and
+    a request duration in an access log stays quiet. Removed in 0.48.0.
+    """
+    if _in_exponent_form(value):
+        raise _UseLegacy
+    return value
+
+
+def _in_exponent_form(value: float) -> bool:
+    """Return whether Python writes the finite float `value` with an exponent.
+
+    True below `1e-4` and from `1e16` up, except for zero. `value` is an
+    exact `float`. Removed in 0.48.0.
+    """
+    size = abs(value)
+    return 0 < size < 1e-4 or 1e16 <= size < math.inf  # noqa: PLR2004
+
+
+_SAME_AS_JSON: Final = (str, int, float)
+"""Builtins whose subclasses pydantic_core writes as 0.45.7 did.
+
+A float is checked for its notation first. Switched in 0.47.0.
+"""
+
+_NATIVE_TYPES: Final = (
+    set,
+    frozenset,
+    collections.deque,
+    bytes,
+    bytearray,
+    complex,
+    Decimal,
+    Fraction,
+    pathlib.Path,
+    re.Pattern,
+    timedelta,
+    ipaddress.IPv4Address,
+    ipaddress.IPv6Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Network,
+    ipaddress.IPv4Interface,
+    ipaddress.IPv6Interface,
+    Url,
+    MultiHostUrl,
+    BaseModel,
+    getattr(pydantic.networks, "_BaseUrl", AnyUrl),
+    getattr(pydantic.networks, "_BaseMultiHostUrl", AnyUrl),
+    getattr(pydantic.types, "_SecretBase", SecretStr),
+    SecretBytes,
+)
+"""The types pydantic_core writes natively, where 0.45.7 wrote their `repr`.
+
+Checked with `isinstance`, so a value is never read to find its kind. The
+pydantic URL and secret bases are private, so a missing one falls back to a
+public type. A test probes every public type of pydantic, pydantic_core and
+these standard modules, and fails when one is missing. Switched in 0.47.0.
+"""
+
+
+_DIFFERING_KEYS: Final = (
+    tuple,
+    frozenset,
+    bytes,
+    bytearray,
+    complex,
+    Iterator,
+    re.Pattern,
+)
+"""Dict key types pydantic_core writes differently from 0.45.7, or refuses.
+
+A test probes every public type of pydantic, pydantic_core and the standard
+modules the values table covers, and fails when one is missing. Switched
+in 0.47.0.
+"""
+
+_SAME_KEY_TEXT: Final = (
+    UUID,
+    Decimal,
+    Fraction,
+    pathlib.Path,
+    ipaddress.IPv4Address,
+    ipaddress.IPv6Address,
+    ipaddress.IPv4Network,
+    ipaddress.IPv6Network,
+    ipaddress.IPv4Interface,
+    ipaddress.IPv6Interface,
+    Url,
+    MultiHostUrl,
+    datetime,
+    date,
+    time,
+)
+"""Key types with their own `str` that keep their 0.45.7 text.
+
+pydantic_core writes these as 0.45.7 did. A `datetime`, `date` or `time`
+key keeps its 0.45.7 form until 0.48.0, as its value does. Switched in
+0.47.0.
+"""
+
+
+def _key_differs(key: object) -> bool:
+    """Return whether pydantic_core writes the dict key `key` differently from 0.45.7.
+
+    0.45.7 wrote an odd key as its `str`, and pydantic_core writes its
+    `repr`, so a type with its own `__str__` differs unless it is in
+    `_SAME_KEY_TEXT`. A subclass of `str` is written as its text by both.
+    A `None`, a NaN or infinite float and a type in
+    `_DIFFERING_KEYS` differ too. An `Enum` key is decided by the type of
+    its value. Decided from types alone. Switched in 0.47.0.
+    """
+    if isinstance(key, Enum):
+        value = key.value
+        return (
+            type(value) is not str
+            and not _key_kept(value)
+            and _key_differs(value)
+        )
+    if isinstance(key, str):
+        return False
+    if key is None or (isinstance(key, float) and not math.isfinite(key)):
+        return True
+    if isinstance(key, _DIFFERING_KEYS):
+        return True
+    if isinstance(key, _SAME_KEY_TEXT):
+        return False
+    return type(key).__str__ is not object.__str__
+
+
+def _kind(value: object) -> str:
+    """Return the kind a warning names for `value`, never the value itself.
+
+    Switched in 0.47.0.
+    """
+    if isinstance(value, BaseModel):
+        return "pydantic model"
+    return f"`{type(value).__name__}`"
+
+
+def _legacy_value(value: object) -> object:
+    """Return a value of a type the walk does not know, in its 0.45.7 form.
+
+    A float in exponent notation raises `_UseLegacy`. A `datetime`, `date`
+    or `time` is written by `isoformat`, and a `UUID` as its `str`. A
+    subclass of `str` or `int` is returned as is. A type in
+    `_NATIVE_TYPES`, such as a `set`, a `SecretStr` or a pydantic model,
+    warns and raises `_UseLegacy`. A `float`, a `str`, an `int` and a
+    native type are found by the real type of `value`, never its
+    `__class__`, as the standard library's JSON encoder does. The value
+    itself is never read. Any other value is returned for `to_json`
+    to write as its `repr`. Switched in 0.47.0.
+    """
+    kind = type(value)
+    if issubclass(kind, float):
+        number: Any = value
+        return _float(float.__float__(number), None)
+    if isinstance(value, datetime | date | time):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if issubclass(kind, _SAME_AS_JSON):
+        return value
+    if issubclass(kind, _NATIVE_TYPES):
+        _warn(_kind(value))
+        raise _UseLegacy
+    return value
+
+
+def _key_kind(key: object) -> str:
+    """Return the kind a warning names for a dict key.
+
+    Switched in 0.47.0.
+    """
+    if key is None:
+        return "`None` dict key"
+    if isinstance(key, float) and not math.isfinite(key):
+        return "NaN or infinite dict key"
+    return f"`{type(key).__name__}` dict key"
+
+
+def _key_kept(key: object) -> bool:
+    """Return whether `to_json` writes the dict key `key` as 0.45.7 did.
+
+    True for an `int`, a `bool` and a finite `float` Python writes without
+    an exponent. Switched in 0.47.0.
+    """
+    return (
+        type(key) is int
+        or type(key) is bool
+        or (
+            type(key) is float
+            and math.isfinite(key)
+            and not _in_exponent_form(key)
+        )
+    )
+
+
+def _legacy_key(key: object) -> object:
+    """Return a dict key that is not a `str`, or raise `_UseLegacy`.
+
+    An `int`, a `bool` and a finite `float` are returned as is. Any other
+    key raises `_UseLegacy`, because 0.45.7 rewrote the keys of the whole
+    record, and two keys could then merge. A key `_key_differs` finds
+    also warns. The key is never serialized to decide. Switched in 0.47.0.
+    """
+    if _key_kept(key):
+        return key
+    if _key_differs(key):
+        _warn(_key_kind(key), key=True)
+    raise _UseLegacy
+
+
+_SCAN_LIMIT: Final = 100_000
+"""The most values `_warn_every_kind` reads in one record."""
+
+
+def _warn_every_kind(
+    record: object,
+    fields_of: Callable[[Any], dict[str, object]] = public_fields,
+) -> None:
+    """Warn for each kind in `record` that pydantic_core writes differently.
+
+    The walk stops at the first value that sends the record to the 0.45.7
+    writer, so this reads the whole record again, and a kind after that
+    value warns too. It looks at types only, reads each container once and
+    the fields of a dataclass with `fields_of`. It stops after reading
+    `_SCAN_LIMIT` values that hold something or warn, so empty containers
+    and plain values do not use up the scan. A value that raises while it
+    is read, such as one whose
+    type cannot be hashed, is skipped and the rest is read. No error
+    escapes, so the line is still written. Switched in 0.47.0.
+    """
+    with contextlib.suppress(Exception):
+        stack = [record]
+        # Holds each container read, so a temporary dict made for a
+        # dataclass stays alive and its id is not reused.
+        seen: dict[int, object] = {}
+        budget = _SCAN_LIMIT
+        while stack and budget:
+            try:
+                counted = _scan(stack.pop(), stack, seen, fields_of)
+            except Exception:  # noqa: BLE001
+                counted = True
+            if counted:
+                budget -= 1
+
+
+def _scan(
+    value: object,
+    stack: list[object],
+    seen: dict[int, object],
+    fields_of: Callable[[Any], dict[str, object]],
+) -> bool:
+    """Warn if `value` is a kind that changes, and push what it holds.
+
+    The items of a `set`, `frozenset` or `deque` are read after it warns.
+    Types are found by the real type of `value`, never its `__class__`.
+    Items are found by iteration, never by length or truth. Return whether
+    `value` held something or warned. Follows the order of `_prepare`.
+    Switched in 0.47.0.
+    """
+    held = _held(value, fields_of)
+    warned = held is None and _warn_native(value)
+    if warned and issubclass(type(value), _HOLDING_NATIVE_TYPES):
+        held = cast("Collection[object]", value)
+    if held is None or id(value) in seen:
+        return warned
+    seen[id(value)] = value
+    held_any = False
+    for item in held:
+        held_any = True
+        try:
+            if type(item) in _NOTHING_TO_SCAN:
+                continue
+        except TypeError:
+            pass
+        stack.append(item)
+    if issubclass(type(value), dict):
+        for key in cast("dict[object, object]", value):
+            if type(key) is not str:
+                _warn_key(key)
+    return warned or held_any
+
+
+def _warn_key(key: object) -> None:
+    """Warn if pydantic_core writes the dict key `key` differently.
+
+    A key whose type cannot be checked is skipped. Switched in 0.47.0.
+    """
+    try:
+        differs = not _key_kept(key) and _key_differs(key)
+    except Exception:  # noqa: BLE001
+        return
+    if differs:
+        _warn(_key_kind(key), key=True)
+
+
+def _warn_native(value: object) -> bool:
+    """Warn and return True if `value` is in `_NATIVE_TYPES`.
+
+    Switched in 0.47.0.
+    """
+    if isinstance(value, Iterator) or not issubclass(
+        type(value), _NATIVE_TYPES
+    ):
+        return False
+    _warn(_kind(value))
+    return True
+
+
+_HOLDING_NATIVE_TYPES: Final = (set, frozenset, collections.deque)
+"""Types in `_NATIVE_TYPES` whose items the scan reads too.
+
+Switched in 0.47.0.
+"""
+
+
+def _held(
+    value: object, fields_of: Callable[[Any], dict[str, object]]
+) -> Collection[object] | None:
+    """Return the values `value` holds, or `None` for a value that holds none.
+
+    Switched in 0.47.0.
+    """
+    kind = type(value)
+    if issubclass(kind, dict):
+        return cast("dict[object, object]", value).values()
+    if issubclass(kind, list | tuple):
+        return cast("list[object]", value)
+    if (
+        isinstance(value, Enum)
+        and not issubclass(kind, _JSON_SCALARS)
+        and not isinstance(value, datetime | date | time)
+    ):
+        return (value.value,)
+    if is_dataclass(value) and not isinstance(value, (type, *_NOT_AS_FIELDS)):
+        return (fields_of(value),)
+    return None
+
+
+_LEGACY_BY_TYPE: Final[dict[type, Callable[[Any, Any], object]]] = {
+    float: _float,
+    datetime: _isoformat,
+    date: _isoformat,
+    time: _isoformat,
+    UUID: _same,
+}
+"""The conversion of each common exact type, so the walk skips `_legacy_value`.
+
+Removed in 0.48.0.
+"""
+
+_BY_TYPE.update(_LEGACY_BY_TYPE)
+
+_NOTHING_TO_SCAN: Final = _PLAIN | _LEGACY_BY_TYPE.keys()
+"""Exact types `_scan` skips: they hold nothing and keep their form.
+
+Switched in 0.47.0.
+"""

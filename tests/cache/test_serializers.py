@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pickle
+import weakref
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
@@ -34,6 +36,15 @@ T = TypeVar("T")
 class _User(BaseModel):
     id: int
     name: str
+
+
+class _Items(list[object]):
+    """A list that a weak reference can point to."""
+
+
+@dataclass
+class _Holder:
+    items: object
 
 
 class TestCacheSerializerProtocol:
@@ -121,6 +132,19 @@ class TestJsonSerializer:
         result = serializer.loads(serializer.dumps(obj))
 
         assert result == obj
+
+    def test_dataclass_holding_a_weak_proxy_is_written(self) -> None:
+        """A weak proxy to a list in a dataclass is written as the list it points to."""
+        # Arrange
+        items = _Items([1, {"a": float("nan")}])
+        holder = _Holder(weakref.proxy(items))
+        value: Any = {"h": holder}
+
+        # Act
+        result = JsonSerializer().dumps(value)
+
+        # Assert
+        assert result == b'{"h":{"items":[1,{"a":null}]}}'
 
     def test_output_is_bytes(self) -> None:
         """Test that dumps returns bytes."""

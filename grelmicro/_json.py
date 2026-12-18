@@ -104,6 +104,14 @@ def finite(obj: object, _seen: frozenset[int] = frozenset()) -> object:
     return obj
 
 
+def elided(obj: dict[Any, Any] | list[Any] | tuple[Any, ...]) -> str:
+    """Return the text `repr` writes for a container met again inside itself.
+
+    `{...}` for a dict and `[...]` for a list or a tuple.
+    """
+    return "{...}" if isinstance(obj, dict) else "[...]"
+
+
 def _dumps(obj: object, **options: Any) -> str:  # noqa: ANN401
     """Serialize to compact JSON, writing a non-finite float as `null`.
 

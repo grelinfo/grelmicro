@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+* ⚡️ JSON log lines are written with `pydantic_core` on every backend, about a third faster per record, and each line stays the one 0.45.7 wrote. `GREL_LOG_JSON_SERIALIZER=stdlib` keeps the standard library. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+
+### Deprecated
+* 🗑️ A value in a JSON log record that `pydantic_core` writes differently, such as a `set`, `bytes`, a pydantic model, a `SecretStr`, a pydantic URL or a `None` dict key, is still written as before and warns with `Grelmicro047Warning` once per kind. From 0.47.0 it takes the `pydantic_core` form, such as a JSON array for a `set`. `GREL_LOG_JSON_SERIALIZER=stdlib` keeps the standard library's text. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+* 🗑️ `GREL_LOG_JSON_SERIALIZER=orjson` warns with `OrjsonSerializerFutureWarning`, both a `Grelmicro047Warning` and an `OrjsonSerializerWarning`, so a filter on either matches it. From 0.47.0 the value raises `SettingsValidationError`. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+
+### Fixed
+* 🐛 A JSON log record that holds itself, such as a dict or a dataclass inside itself, is written with the repeat as `{...}`, `[...]` or the class name and `(...)`. Before, the line was lost to a `RecursionError`, or to a `ValueError` with `GREL_LOG_JSON_SERIALIZER=stdlib`. ([#1563](https://github.com/grelinfo/grelmicro/pull/1563))
+
 ## 0.45.8 - 2026-12-18
 
 ### Changed
