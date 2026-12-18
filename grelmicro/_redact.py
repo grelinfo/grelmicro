@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from collections import abc
+from datetime import date, datetime, time, timedelta, tzinfo
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
+from typing import Any, Final
 from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlencode
+from uuid import UUID
 
+from pydantic.networks import (
+    _BaseMultiHostUrl,
+    _BaseUrl,
+)
 from pydantic_core import MultiHostUrl, Url
 
 MASK = "***"
@@ -489,3 +499,253 @@ def _redact_url_fully(url: str, *, multi_host: bool = False) -> str:
     # original once more. The substitution is a no-op when there is
     # genuinely nothing to redact, which keeps the input string intact.
     return _redact_unparsed_url(swept, multi_host=multi_host)
+
+
+def _is_secret_type(value: object) -> bool:
+    """Return whether `value` is one of pydantic's secret types."""
+    from pydantic import Secret, SecretBytes, SecretStr  # noqa: PLC0415
+
+    return isinstance(value, (Secret, SecretStr, SecretBytes))
+
+
+MAX_DEPTH: Final = 16
+"""How deep a value is opened before it is shown as its type alone."""
+
+_PLAIN_SCALARS: Final = (
+    str,
+    int,
+    float,
+    bool,
+    type(None),
+    Enum,
+    date,
+    time,
+    datetime,
+    timedelta,
+    tzinfo,
+    UUID,
+    Decimal,
+    PurePath,
+)
+"""Values shown as they are: plain data that cannot hide anything else."""
+
+_PLAIN_CONTAINERS: Final = (list, tuple, set, frozenset, dict)
+"""Containers opened when exactly one of these types, never a subclass."""
+
+
+def placeholder(value: object) -> str:
+    """Return what a value no rule shows becomes: its type name, no content."""
+    return f"<{type(value).__name__}>"
+
+
+SECRET_HINTS = frozenset(
+    {
+        "auth",
+        "certificate",
+        "credential",
+        "key",
+        "password",
+        "secret",
+        "token",
+    }
+)
+"""Fragments that make a field name read as a credential, in a config grelmicro does not own.
+
+Matched anywhere in the name, as 0.45 did, so `api_keys`, `apikey`,
+`refresh_tokens` and `authorization` are all masked. grelmicro types every
+credential of its own as a secret, and a contract test keeps it so, so its
+fields are masked by type only. A config written elsewhere comes with no
+such promise, and is never masked less than it was in 0.45.
+"""
+
+
+def names_a_secret(name: str) -> bool:
+    """Return whether `name` holds one of `SECRET_HINTS`, in any case."""
+    lowered = name.lower()
+    return any(hint in lowered for hint in SECRET_HINTS)
+
+
+def is_own_config(config: object) -> bool:
+    """Return whether `config` is a grelmicro config, whose types are checked."""
+    return type(config).__module__.split(".", 1)[0] == "grelmicro"
+
+
+def _is_url(value: object) -> bool:
+    """Return whether `value` is one of pydantic's URL types.
+
+    Checked by type only, never by the attributes an object happens to
+    carry.
+    """
+    return isinstance(value, (Url, MultiHostUrl, _BaseUrl, _BaseMultiHostUrl))
+
+
+def _redact_scalar(value: str | object) -> object:
+    """Return a string or a pydantic URL with its credentials masked.
+
+    The very object comes back when it holds nothing to mask.
+    """
+    if isinstance(value, str):
+        text, multi_host = value, True
+    else:
+        text, multi_host = str(value), hasattr(value, "hosts")
+    if "://" not in text:
+        return value
+    redacted = redact_url(text, multi_host=multi_host)
+    return value if redacted == text else redacted
+
+
+def mask_setting(
+    value: object,
+    *,
+    name: str | None = None,
+    own: bool = True,
+    secret: bool = False,
+) -> tuple[object, bool]:
+    """Return a setting as it may be shown, and whether it was masked.
+
+    The one rule `describe()` and `describe_config()` share, deny by
+    default:
+
+    - Plain data is shown as it is: text, numbers, booleans, `None`, enum
+      members, dates, times, durations, UUIDs, decimals and paths, and the
+      lists, tuples, sets, frozen sets and dicts that hold only these.
+    - A URL, as text or as a pydantic URL type, is shown with its password
+      masked. A `SecretUrl` shows that redacted form too.
+    - A grelmicro config model is opened field by field, by these rules,
+      and a field a secret source set in it reads `***`.
+    - A grelmicro value type `_shown_value_types` lists, such as `Match`,
+      is shown as it is.
+    - A secret type reads `***`.
+    - Anything else, such as a model or a dataclass of yours or any other
+      object, is shown as its type name alone, such as `<UserCreds>`. So is
+      a container nested deeper than `MAX_DEPTH` or one that holds itself.
+
+    `secret` says the value came from a source that holds secrets, such as
+    the `secrets=` source of `ExternalConfig`, and masks it whatever it is.
+    A field of a config grelmicro does not own is masked as well when its
+    `name` reads as a credential, as 0.45 masked it: pass `own=False`.
+
+    A container comes back as a new one, built now, so the result shares
+    nothing the config can still change, and never holds a secret object
+    that could be unwrapped. The flag says whether anything was masked.
+    """
+    if secret or (not own and name is not None and names_a_secret(name)):
+        return MASK, True
+    return _shown(value, 0, frozenset())
+
+
+def _shown(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return `value` as a report may show it, and whether it changed."""
+    leaf = _shown_leaf(value)
+    if leaf is not None:
+        return leaf
+    if depth >= MAX_DEPTH or id(value) in path:
+        return placeholder(value), True
+    return _shown_container(value, depth, path | {id(value)})
+
+
+def _shown_value_types() -> tuple[type, ...]:
+    """Return the grelmicro value types a report shows as they are.
+
+    Each is immutable and holds no credential. Any other grelmicro object
+    that is not a config model is shown as its type, as any object is.
+    """
+    from grelmicro.resilience._match import Match  # noqa: PLC0415
+
+    return (Match,)
+
+
+def _shown_leaf(value: object) -> tuple[object, bool] | None:
+    """Return a value no walk opens as a report shows it, `None` otherwise."""
+    from pydantic import BaseModel  # noqa: PLC0415
+
+    from grelmicro.types import SecretUrl  # noqa: PLC0415
+
+    if _is_secret_type(value):
+        return (str(value) if isinstance(value, SecretUrl) else MASK), True
+    if isinstance(value, str) or _is_url(value):
+        shown = _redact_scalar(value)
+        return shown, shown is not value
+    if isinstance(value, _PLAIN_SCALARS) or type(value) in _shown_value_types():
+        return value, False
+    if type(value) in _PLAIN_CONTAINERS or (
+        isinstance(value, BaseModel) and is_own_config(value)
+    ):
+        return None
+    return placeholder(value), True
+
+
+def _shown_container(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return a plain container or a grelmicro model as a report shows it.
+
+    Always a new container, built now, so a report never shares an object
+    the config can still change. A grelmicro model becomes a dict, each
+    field a secret source set masked, by the marks of that very model. A
+    dict with a key that is not a plain scalar is shown as its type.
+    """
+    from pydantic import BaseModel  # noqa: PLC0415
+
+    from grelmicro._config import secret_fields  # noqa: PLC0415
+
+    if isinstance(value, BaseModel):
+        marked = secret_fields(value)
+        return _shown_pairs(
+            (
+                (name, _SECRET if name in marked else getattr(value, name))
+                for name in type(value).model_fields
+            ),
+            depth,
+            path,
+        )
+    if isinstance(value, dict):
+        if all(isinstance(key, _PLAIN_SCALARS) for key in value):
+            return _shown_pairs(value.items(), depth, path)
+        return placeholder(value), True
+    return _shown_members(value, depth, path)
+
+
+def _shown_members(
+    value: object, depth: int, path: frozenset[int]
+) -> tuple[object, bool]:
+    """Return a list, a tuple or a set as a report shows it, as a new one."""
+    if not isinstance(value, (list, tuple, set, frozenset)):  # pragma: no cover
+        return placeholder(value), True
+    members = [_shown(item, depth + 1, path) for item in value]
+    changed = any(masked for _, masked in members)
+    items = [shown for shown, _ in members]
+    if isinstance(value, tuple):
+        return tuple(items), changed
+    if isinstance(value, (set, frozenset)):
+        try:
+            return (
+                frozenset(items) if isinstance(value, frozenset) else set(items)
+            ), changed
+        except TypeError:
+            return items, changed
+    return items, changed
+
+
+def _shown_pairs(
+    pairs: abc.Iterable[tuple[object, object]],
+    depth: int,
+    path: frozenset[int],
+) -> tuple[object, bool]:
+    """Return a dict or a model as a new dict, and whether a part changed."""
+    shown: dict[object, object] = {}
+    changed = False
+    for key, item in pairs:
+        new_key, key_changed = _shown(key, depth + 1, path)
+        new_item, item_changed = (
+            (MASK, True) if item is _SECRET else _shown(item, depth + 1, path)
+        )
+        shown[new_key] = new_item
+        changed = changed or key_changed or item_changed
+    return shown, changed
+
+
+_SECRET: Final = object()
+"""Stands for a field a secret source set, while a model is opened."""

@@ -12,6 +12,7 @@ from typing_extensions import Doc
 
 from grelmicro._config import reconfigure_all
 from grelmicro._discovery import load_adapter
+from grelmicro._redact import redact_url
 from grelmicro.clock._seam import sleep
 from grelmicro.config.file import FileConfigAdapter
 from grelmicro.errors import SettingsValidationError
@@ -72,6 +73,20 @@ def _coerce_source(value: ConfigBackend | str | PathLike[str]) -> ConfigBackend:
             return FileConfigAdapter(text)
         return load_adapter("config", scheme)(text)
     return value
+
+
+def _location(value: ConfigBackend | str | PathLike[str] | None) -> str | None:
+    """Return where a source reads from, as a report may show it.
+
+    A path as given, a URL with its credentials masked, or the class name
+    of a `ConfigBackend` passed as an object, which names no place.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        text = os.fspath(value)
+        return redact_url(text, multi_host=True) if "://" in text else text
+    return type(value).__name__
 
 
 class ExternalConfig:
@@ -181,6 +196,8 @@ class ExternalConfig:
         self._secrets_src = (
             _coerce_source(secrets) if secrets is not None else None
         )
+        self._config_location = _location(config)
+        self._secrets_location = _location(secrets)
         self._interval = reload_interval
         self._config_data: Mapping[str, str] | None = None
         self._secrets_data: Mapping[str, str] | None = None
@@ -240,7 +257,23 @@ class ExternalConfig:
             merged = await self._load_merged()
             if merged is None:
                 return
-            await reconfigure_all(merged)
+            await reconfigure_all(merged, origins=self._origins(), origin=self)
+
+    def _origins(self) -> dict[str, tuple[str | None, bool]]:
+        """Return the source each loaded key comes from, secrets last.
+
+        Secrets override config on a collision, so a key both hold is
+        reported where its value came from: the secrets source.
+        """
+        origins: dict[str, tuple[str | None, bool]] = dict.fromkeys(
+            self._config_data or {}, (self._config_location, False)
+        )
+        origins.update(
+            dict.fromkeys(
+                self._secrets_data or {}, (self._secrets_location, True)
+            )
+        )
+        return origins
 
     async def _poll(self) -> None:
         """Re-apply the sources on every interval until cancelled."""
