@@ -383,16 +383,26 @@ class TestReadsAFetchedDocument:
     @pytest.mark.parametrize(
         "document",
         [
-            b'{"a":"\\ud800"}',
-            b"[" * 300 + b"]" * 300,
-            b'{"a":1}x',
-            b"\xff\xfe\xfd",
+            b'{"keys":[],"x":"\\ud800"}',
+            b'{"keys":[],"x":' + b"[" * 300 + b"]" * 300 + b"}",
+            b'{"keys":[],"x":"\xed\xa0\x80"}',
         ],
-        ids=["lone-surrogate", "deep", "trailing", "not-text"],
+        ids=["lone-surrogate", "deep", "raw-surrogate-bytes"],
     )
-    def test_a_document_it_refuses_raises_value_error(
+    def test_a_document_pydantic_core_refuses_reads_as_before(
         self, document: bytes
     ) -> None:
-        """A lone surrogate escape, deep nesting and broken text are refused."""
+        """A lone surrogate escape or deep nesting reads as 0.45.7 read it."""
+        assert json_loads_document(document) == json.loads(document)
+
+    @pytest.mark.parametrize(
+        "document",
+        [b'{"a":1}x', b"\xff\xfe\xfd"],
+        ids=["trailing", "not-text"],
+    )
+    def test_a_document_that_is_not_json_raises_value_error(
+        self, document: bytes
+    ) -> None:
+        """Text that is not one JSON document is refused."""
         with pytest.raises(ValueError):  # noqa: PT011
             json_loads_document(document)
