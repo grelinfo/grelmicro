@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import stat
 import tomllib
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Self, cast
 
@@ -12,7 +13,7 @@ from typing_extensions import Doc
 from grelmicro._config import env_segment
 from grelmicro._json import json_dumps_str, json_loads
 from grelmicro.config._protocol import ConfigBackend
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import Grelmicro047Warning, SettingsValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -263,14 +264,17 @@ def _segment(key: object) -> str | None:
 def _encoded(value: object) -> str | None:
     """Return the mapping as JSON, or `None` when it does not encode.
 
-    A date or a time is written as ISO 8601. A document may hold another
-    value JSON has no form for. That reading is simply not offered, and
-    walking the mapping as a level still is.
+    A date or a time is written as ISO 8601. grelmicro owns this text, so
+    a value it writes differently from 0.47.0 warns nothing. A document may
+    hold another value JSON has no form for. That reading is simply not
+    offered, and walking the mapping as a level still is.
     """
-    try:
-        return json_dumps_str(cast("JSONEncodable", value))
-    except TypeError:
-        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Grelmicro047Warning)
+        try:
+            return json_dumps_str(cast("JSONEncodable", value))
+        except TypeError:
+            return None
 
 
 def _stringify(value: object) -> str:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import enum
 import inspect
-import json
 import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from typing_extensions import Doc
 from grelmicro._caller import is_authenticated, subject_of
 from grelmicro._config import build_config
 from grelmicro._discovery import load_integration
+from grelmicro._json import json_dumps_bytes
 from grelmicro._paths import (
     PathPatterns,
     as_patterns,
@@ -2225,7 +2225,7 @@ def _resource_metadata(
         paths=frozenset({served, route}),
         url=url,
         pointer=f'resource_metadata="{url}"'.encode("ascii"),
-        body=json.dumps(document, separators=(",", ":")).encode(),
+        body=json_dumps_bytes(document),
     )
 
 

@@ -5,7 +5,6 @@ import contextlib
 import contextvars
 import functools
 import inspect
-import json
 import logging
 import math
 import random
@@ -32,6 +31,7 @@ from typing import (
     overload,
 )
 
+from pydantic_core import to_json
 from typing_extensions import Doc
 
 from grelmicro._async import (
@@ -791,7 +791,7 @@ async def _write_meta(
     cache: TTLCache, key: str, written: float, delta: float
 ) -> None:
     """Store the XFetch ``(written, delta)`` sidecar next to a value."""
-    raw = json.dumps({"w": written, "d": delta}).encode()
+    raw = to_json({"w": written, "d": delta})
     await cache._get_backend().set(  # noqa: SLF001
         key=f"{_stored_key(key)}{_XFETCH_SUFFIX}",
         value=raw,

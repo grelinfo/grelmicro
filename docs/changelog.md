@@ -4,8 +4,12 @@
 
 ### Changed
 * ♻️ grelmicro reads JSON with `pydantic_core`, the parser pydantic uses: cached values, outbox payloads, jobs, coordination records, config files and JSON in the environment. Every value reads as before, including a lone surrogate escape an earlier release wrote. A JWKS, an OpenID metadata document or a token response is still read as UTF-8, UTF-16 or UTF-32, with or without a byte order mark. One that holds a lone surrogate escape, which is not valid Unicode, or that nests deeper than 200 levels is refused as not JSON. ([#1555](https://github.com/grelinfo/grelmicro/pull/1555))
+* ♻️ grelmicro writes JSON with `pydantic_core`, the serializer pydantic uses: cached values, outbox payloads, job arguments, context and results, config values, health and error bodies, and the protected resource metadata. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. ([#1543](https://github.com/grelinfo/grelmicro/issues/1543))
 * ♻️ `JWTVerifier` reads a token's claims with `pydantic_core`, the JSON parser pydantic uses, so a claim reads as your pydantic models read it. An integer claim larger than 64 bits stays an exact `int`, where it became a float before. A token whose signed payload is a JSON array is refused as `malformed`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
 * ⬆️ `grelmicro[jwt]` requires `grelmicro-core` 0.1.7, which checks the claims grelmicro reads with `pydantic_core`. ([#1552](https://github.com/grelinfo/grelmicro/pull/1552))
+
+### Deprecated
+* 🗑️ A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are written to JSON as before and warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them: `Z` for UTC, the offset cut to whole minutes, `"None"` for the key, and the dataclass as its `model_dump_json()`. A dataclass field named with a leading `_` is never written. ([#1543](https://github.com/grelinfo/grelmicro/issues/1543))
 
 ## 0.45.7 - 2026-12-17
 

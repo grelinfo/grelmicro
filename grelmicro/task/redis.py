@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, ClassVar, Self, cast
 
+from pydantic_core import to_json
 from typing_extensions import Doc
 
 from grelmicro._duration import MICROSECOND, MILLISECOND, round_up
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 from grelmicro.providers.redis import RedisProvider, kind_prefix
 from grelmicro.task._protocol import (
     CLAIM_CATCH_UP,
@@ -54,13 +54,13 @@ _LUA_JOB = (
     local base = string.sub(deadlines, 1, #deadlines - #'deadlines')
     local expiries = base .. 'expires'
     local JOB_LOST = """
-    + json.dumps(JOB_LOST)
+    + to_json(JOB_LOST).decode()
     + """
     local JOB_NOT_STARTED = """
-    + json.dumps(JOB_NOT_STARTED)
+    + to_json(JOB_NOT_STARTED).decode()
     + """
     local JOB_TIMED_OUT = """
-    + json.dumps(JOB_TIMED_OUT)
+    + to_json(JOB_TIMED_OUT).decode()
     + """
 
     local function us(value)
@@ -806,7 +806,7 @@ class RedisJobAdapter(JobBackend):
                 name,
                 *_optional_arg(owner),
                 payload,
-                json.dumps(dict(context)),
+                json_dumps_str(dict(context)),
                 -1 if max_queued is None else max_queued,
                 -1 if max_wait is None else round_up(max_wait, MICROSECOND),
                 "" if keep is None else _keep_ms(keep),

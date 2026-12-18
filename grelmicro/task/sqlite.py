@@ -7,7 +7,6 @@ clock.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 from contextlib import asynccontextmanager, closing
@@ -25,7 +24,7 @@ from typing import (
 from typing_extensions import Doc
 
 from grelmicro._duration import MILLISECOND, round_up
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 from grelmicro.coordination.sqlite import _immediate
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -578,7 +577,7 @@ class SQLiteJobAdapter(JobBackend):
                     JobStatus.QUEUED if runner is None else JobStatus.RUNNING
                 ).value,
                 payload=payload,
-                context=json.dumps(dict(context)),
+                context=json_dumps_str(dict(context)),
                 keep=None if keep is None else _ms(keep),
                 max_run=max_run_ms,
                 max_kept_succeeded=max_kept_succeeded,

@@ -135,6 +135,38 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `Grelmicro047Warning` that names a `datetime`, a `time`, a `None` key or a pydantic dataclass written as JSON | 0.46 | [Write plain JSON data](#0-46-json-writes) |
+
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- grelmicro writes JSON with `pydantic_core`: cached values, outbox payloads, job data, config values, health and error bodies. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before.
+- A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
+
+### A value written as JSON reads back differently in 0.47.0 {#0-46-json-writes}
+
+grelmicro writes the JSON it stores and sends with `pydantic_core`, the
+serializer pydantic uses. Four kinds of value would read back differently,
+so 0.46 still writes them as before and warns with `Grelmicro047Warning` at
+the line that wrote them. From 0.47.0 they are written as the table says.
+
+| Value | Reads back in 0.46 | Reads back from 0.47.0 | What to do |
+| --- | --- | --- | --- |
+| A `datetime` or `time` at UTC | `"2026-01-02T00:00:00+00:00"` | `"2026-01-02T00:00:00Z"` | Compare it as a parsed `datetime`, or write `value.isoformat()` yourself to keep `+00:00` |
+| A `datetime` or `time` whose UTC offset has seconds | the full offset, such as `+00:00:30` | the offset cut to whole minutes | Convert it to UTC before writing it |
+| A `None` dict key | `"null"` | `"None"` | Use a str key |
+| A pydantic dataclass | its fields by name, excluded fields included, computed fields left out | what its `model_dump_json()` writes | Write a dict of the fields you want |
+
+A dataclass field named with a leading `_` is never written, in 0.46 and
+after. A value that warns nothing reads back the same in 0.47.0. To find every
+place before upgrading, turn the warning into an error in your tests:
+
+```toml
+filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+```
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
 ## 0.45
 
