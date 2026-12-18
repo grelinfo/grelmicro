@@ -614,13 +614,17 @@ class CronTask(Task):
         Returns True when it became the leader, and False when the delay
         ran out or `stop` was set first. Leadership won and lost again
         before it is checked keeps the wait going until the delay ends.
+
+        Raises:
+            BaseException: The error that ended the election loop, once.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + delay
         while (remaining := deadline - loop.time()) > 0:
-            waiters: list[asyncio.Future[object]] = [
-                asyncio.ensure_future(leader.wait_for_leader())
-            ]
+            leading: asyncio.Future[object] = asyncio.ensure_future(
+                leader.wait_for_leader()
+            )
+            waiters: list[asyncio.Future[object]] = [leading]
             if stop is not None:
                 waiters.append(asyncio.ensure_future(stop.wait()))
             try:
@@ -632,6 +636,10 @@ class CronTask(Task):
             finally:
                 for waiter in waiters:
                     waiter.cancel()
+            if leading.done() and not leading.cancelled():
+                failure = leading.exception()
+                if failure is not None:
+                    raise failure
             if stop is not None and stop.is_set():
                 return False
             if leader.is_leader():

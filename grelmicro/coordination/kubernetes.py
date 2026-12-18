@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from types import TracebackType
-from typing import Annotated, ClassVar, Self, cast
+from typing import Annotated, ClassVar, Final, Self, cast
 
 from lightkube import AsyncClient, KubeConfig
 from lightkube.core.exceptions import ApiError
@@ -102,6 +102,170 @@ def _sanitize_lease_name(name: str) -> str:
         msg = f"Name produces an empty Kubernetes resource name: {name!r}"
         raise SettingsValidationError(msg)
     return sanitized
+
+
+type _LeaseUser = tuple[str, str, str]
+"""What takes a Lease, as the adapter prefix, the lock name and the adapter."""
+
+_OWNER_ANNOTATION: Final = "coordination.grelmicro.io/name"
+"""The annotation that keeps the name a Lease was last taken under.
+
+It sits outside the `grelmicro.io/` prefix, so a leader election never reads
+it back as metadata, and a read-write lock keeps its readers apart from it.
+It holds a lock name, which is not secret.
+"""
+
+_PATTERNS: Final = {
+    ("KubernetesLockAdapter", "lock"): "Lock",
+    ("KubernetesLockAdapter", "tasklock"): "TaskLock",
+    ("KubernetesReadWriteLockAdapter", "rwlock"): "ReadWriteLock",
+    ("KubernetesLeaderElectionAdapter", "leader"): "LeaderElection",
+}
+"""The class that builds each name, by adapter and by the name's first segment."""
+
+
+def _owner(user: _LeaseUser) -> dict[str, str]:
+    """Return the annotation that records `user` on the Lease it takes."""
+    prefix, name, adapter = user
+    value = {"adapter": adapter, "name": name, "prefix": prefix}
+    return {_OWNER_ANNOTATION: json.dumps(value, separators=(",", ":"))}
+
+
+def _kept_owner(lease: Lease | None) -> dict[str, str]:
+    """Return the owner annotation `lease` carries, to write it back as is."""
+    annotations = (
+        lease.metadata.annotations if lease and lease.metadata else None
+    ) or {}
+    if _OWNER_ANNOTATION in annotations:
+        return {_OWNER_ANNOTATION: annotations[_OWNER_ANNOTATION]}
+    return {}
+
+
+def _stored_owner(lease: Lease | None) -> _LeaseUser | None:
+    """Return the name `lease` was last taken under.
+
+    Returns `None` for a Lease without the annotation, such as one an
+    earlier release or another tool wrote, and for an annotation that does
+    not read back.
+    """
+    return _read_owner(_kept_owner(lease).get(_OWNER_ANNOTATION))
+
+
+def _read_owner(raw: str | None) -> _LeaseUser | None:
+    """Return the name an owner value records, or `None` if it does not read."""
+    if raw is None:
+        return None
+    try:
+        value = json_loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    fields = (value.get("prefix"), value.get("name"), value.get("adapter"))
+    if not all(isinstance(field, str) for field in fields):
+        return None
+    prefix, name, adapter = cast("tuple[str, str, str]", fields)
+    return prefix, name, adapter
+
+
+_READER_NAMES_ANNOTATION: Final = "coordination.grelmicro.io/reader-names"
+"""The name of each live reader that joined under another name than the owner.
+
+A read-write lock keeps it so that, once the last reader under the owner's
+name leaves, a remaining reader's name becomes the owner.
+"""
+
+
+def _reader_names(lease: Lease | None) -> dict[str, str]:
+    """Return the owner value of each reader that joined under another name."""
+    annotations = (
+        lease.metadata.annotations if lease and lease.metadata else None
+    ) or {}
+    raw = annotations.get(_READER_NAMES_ANNOTATION)
+    if raw is None:
+        return {}
+    try:
+        value = json_loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        token: owner
+        for token, owner in value.items()
+        if isinstance(token, str) and isinstance(owner, str)
+    }
+
+
+def _promoted(
+    owner: dict[str, str], names: dict[str, str], readers: dict[str, float]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return the owner and the reader names that hold for live `readers`.
+
+    Names of readers that left are dropped. Once every live reader joined
+    under another name than the owner, the first one's name becomes the
+    owner.
+    """
+    names = {token: value for token, value in names.items() if token in readers}
+    if readers and all(token in names for token in readers):
+        promoted = names[next(iter(readers))]
+        return {_OWNER_ANNOTATION: promoted}, {
+            token: value for token, value in names.items() if value != promoted
+        }
+    return owner, names
+
+
+def _named(user: _LeaseUser) -> tuple[str, str]:
+    """Return what took `user` and its name, such as `Lock` and `jobs:eu`."""
+    _prefix, name, adapter = user
+    word, _, rest = name.partition(":")
+    pattern = _PATTERNS.get((adapter, word))
+    if pattern and rest:
+        return pattern, rest
+    return f"`{adapter}`", name
+
+
+def _describe(user: _LeaseUser) -> str:
+    """Return how a warning names `user`, such as `Lock('jobs:eu')`."""
+    kind, name = _named(user)
+    described = (
+        f"`{kind}({name!r})`"
+        if not kind.startswith("`")
+        else f"the {kind} name {name!r}"
+    )
+    if user[0]:
+        return f"{described} under the prefix {user[0]!r}"
+    return described
+
+
+def _check_owner(
+    lease: Lease | None,
+    user: _LeaseUser,
+    lease_name: str,
+    *,
+    other: _LeaseUser | None = None,
+) -> None:
+    """Check `user` before it acquires `lease`, read from the API server.
+
+    Warns with `Grelmicro047Warning` when the Lease was last taken under
+    another name, prefix or adapter. Every replica reads the same Lease, so
+    every replica warns alike. The warning names both and reports the first
+    line outside grelmicro. A Lease without the annotation warns nothing.
+    `other` replaces the name the annotation keeps, such as the name a
+    reader joined under.
+    """
+    other = other or _stored_owner(lease)
+    if other is None or other == user:
+        return
+    from grelmicro._deprecation import colliding_lease_name  # noqa: PLC0415
+
+    kind, named = _named(user)
+    colliding_lease_name(
+        named,
+        kind=kind,
+        shared=f"the Lease {lease_name!r} with {_describe(other)}",
+        prefix=user[0],
+    ).warn(outside=True)
 
 
 def _annotations_to_metadata(
@@ -208,10 +372,17 @@ class KubernetesLockAdapter(LockBackend):
             await self._client.close()
             self._client = None
 
+    def _user(self, name: str) -> _LeaseUser:
+        """Return what takes the Lease of `name`."""
+        return self._prefix, name, "KubernetesLockAdapter"
+
     async def acquire(
         self, *, name: str, token: str, duration: timedelta
     ) -> int | None:
-        """Acquire a lock, returning the fencing token or `None`."""
+        """Acquire a lock, returning the fencing token or `None`.
+
+        Warns when the Lease was last taken under another name.
+        """
         if not self._client:
             raise OutOfContextError(self, "acquire")
 
@@ -226,17 +397,27 @@ class KubernetesLockAdapter(LockBackend):
         except ApiError as error:
             if error.status.code != HTTPStatus.NOT_FOUND:
                 raise
-            return await self._create_lease(lease_name, token, seconds)
+            return await self._create_lease(
+                lease_name, token, seconds, owner=_owner(self._user(name))
+            )
 
         current_expire_at = _get_expire_at(lease)
         current_holder = lease.spec.holderIdentity if lease.spec else None
         live = current_expire_at is not None and current_expire_at >= now
+        if live:
+            _check_owner(lease, self._user(name), lease_name)
 
         if live and current_holder != token:
             return None
 
+        renewing = live and current_holder == token
         return await self._replace_lease(
-            lease, token, seconds, live=live, holder=current_holder
+            lease,
+            token,
+            seconds,
+            live=live,
+            holder=current_holder,
+            owner=_kept_owner(lease) if renewing else _owner(self._user(name)),
         )
 
     async def release(self, *, name: str, token: str) -> bool:
@@ -322,6 +503,8 @@ class KubernetesLockAdapter(LockBackend):
         lease_name: str,
         token: str,
         seconds: int,
+        *,
+        owner: dict[str, str],
     ) -> int | None:
         """Create a new Lease resource, returning fencing token `1`."""
         assert self._client  # noqa: S101
@@ -335,6 +518,7 @@ class KubernetesLockAdapter(LockBackend):
                 labels={
                     _LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE,
                 },
+                annotations=owner,
             ),
             spec=LeaseSpec(
                 holderIdentity=token,
@@ -362,6 +546,7 @@ class KubernetesLockAdapter(LockBackend):
         *,
         live: bool,
         holder: str | None,
+        owner: dict[str, str],
     ) -> int | None:
         """Replace an existing Lease using optimistic concurrency.
 
@@ -392,6 +577,7 @@ class KubernetesLockAdapter(LockBackend):
                 labels={
                     _LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE,
                 },
+                annotations=owner,
             ),
             spec=LeaseSpec(
                 holderIdentity=token,
@@ -434,6 +620,7 @@ class KubernetesLockAdapter(LockBackend):
                 labels={
                     _LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE,
                 },
+                annotations=_kept_owner(existing_lease),
             ),
             spec=LeaseSpec(
                 holderIdentity=None,
@@ -571,6 +758,10 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
         """Return the Lease name for a lock name."""
         return _sanitize_lease_name(f"{self._prefix}{name}")
 
+    def _user(self, name: str) -> _LeaseUser:
+        """Return what takes the Lease of `name`."""
+        return self._prefix, name, "KubernetesReadWriteLockAdapter"
+
     async def _read(self, lease_name: str) -> Lease | None:
         """Return the Lease, or `None` when it does not exist yet."""
         client = self._require_client("read")
@@ -611,6 +802,8 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
         transitions: int,
         readers: dict[str, float],
         intents: dict[str, float],
+        owner: dict[str, str],
+        reader_names: dict[str, str] | None = None,
     ) -> bool:
         """Write the Lease back, returning `False` on a conflict.
 
@@ -620,12 +813,24 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
         touches readers or intents passes the stored writer back verbatim.
         Rebuilding it would push a live writer's lease out, and dropping an
         expired one would lose the poison the next writer needs to see.
+
+        `reader_names` defaults to the names `lease` keeps. Once every live
+        reader joined under another name than the owner, the first one's
+        name becomes the owner.
         """
         client = self._require_client("write")
+        owner, names = _promoted(
+            owner,
+            _reader_names(lease) if reader_names is None else reader_names,
+            readers,
+        )
         annotations = {
+            **owner,
             _READERS_ANNOTATION: json.dumps(readers),
             _INTENTS_ANNOTATION: json.dumps(intents),
         }
+        if names:
+            annotations[_READER_NAMES_ANNOTATION] = json.dumps(names)
         metadata = ObjectMeta(
             name=lease_name,
             namespace=self._namespace,
@@ -694,7 +899,10 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     async def acquire_read(
         self, *, name: str, token: str, duration: timedelta
     ) -> int | None:
-        """Acquire a read lease, returning the generation or `None`."""
+        """Acquire a read lease, returning the generation or `None`.
+
+        Warns when the Lease was last taken under another name.
+        """
         lease_name = self._lease_name(name)
         for _ in range(_CONFLICT_RETRIES):
             lease = await self._read(lease_name)
@@ -711,8 +919,34 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
             )
             _holder, writing = self._writer(lease, now)
             generation = self._generation(lease)
+            user = self._user(name)
+            owner, names = _promoted(
+                _kept_owner(lease), _reader_names(lease), readers
+            )
+            current = _read_owner(owner.get(_OWNER_ANNOTATION))
+            joining = token not in readers and bool(readers or writing)
+            if joining:
+                _check_owner(lease, user, lease_name, other=current)
+            elif token in readers:
+                # A renewal under the same name finds its own name. A read
+                # under another name with the same token is a collision.
+                _check_owner(
+                    lease,
+                    user,
+                    lease_name,
+                    other=_read_owner(names.get(token)) or current,
+                )
             if token not in readers and (writing or intents):
                 return None
+            # Only a reader that finds the Lease empty takes it. One that
+            # joins under another name is kept apart, to take over the
+            # owner's name once the owner's readers leave.
+            if readers or writing:
+                if joining and current is not None and current != user:
+                    names[token] = _owner(user)[_OWNER_ANNOTATION]
+            else:
+                owner = _owner(user)
+                names = {}
             readers[token] = (now + duration).timestamp()
             if await self._write(
                 lease_name,
@@ -721,6 +955,8 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 transitions=generation,
                 readers=readers,
                 intents=intents,
+                owner=owner,
+                reader_names=names,
             ):
                 return generation
         return None
@@ -728,7 +964,10 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     async def acquire_write(
         self, *, name: str, token: str, duration: timedelta, intent: bool = True
     ) -> WriteGrant | None:
-        """Acquire the write lease, returning the grant or `None`."""
+        """Acquire the write lease, returning the grant or `None`.
+
+        Warns when the Lease was last taken under another name.
+        """
         seconds = _lease_seconds(duration)
         lease_name = self._lease_name(name)
         for _ in range(_CONFLICT_RETRIES):
@@ -746,6 +985,16 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
             )
             holder, writing = self._writer(lease, now)
             generation = self._generation(lease)
+            if writing or readers:
+                owner, _names = _promoted(
+                    _kept_owner(lease), _reader_names(lease), readers
+                )
+                _check_owner(
+                    lease,
+                    self._user(name),
+                    lease_name,
+                    other=_read_owner(owner.get(_OWNER_ANNOTATION)),
+                )
 
             if writing and holder == token:
                 acquired = (
@@ -765,6 +1014,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                     transitions=generation,
                     readers=readers,
                     intents=intents,
+                    owner=_kept_owner(lease),
                 ):
                     return WriteGrant(fencing_token=generation, poisoned=False)
                 continue
@@ -780,6 +1030,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                     transitions=generation,
                     readers=readers,
                     intents=intents,
+                    owner=_kept_owner(lease),
                 ):
                     return None
                 continue
@@ -797,6 +1048,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 transitions=generation + 1,
                 readers=readers,
                 intents=intents,
+                owner=_owner(self._user(name)),
             ):
                 return WriteGrant(
                     fencing_token=generation + 1, poisoned=holder is not None
@@ -826,6 +1078,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 transitions=self._generation(lease),
                 readers=readers,
                 intents=intents,
+                owner=_kept_owner(lease),
             ):
                 return True
         raise _conflicts_exhausted(lease_name)
@@ -856,6 +1109,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 transitions=self._generation(lease),
                 readers=self._live_holders(lease, _READERS_ANNOTATION, now),
                 intents=self._live_holders(lease, _INTENTS_ANNOTATION, now),
+                owner=_kept_owner(lease),
             ):
                 return True
         raise _conflicts_exhausted(lease_name)
@@ -883,6 +1137,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
                 transitions=generation,
                 readers=readers,
                 intents=self._live_holders(lease, _INTENTS_ANNOTATION, now),
+                owner=_kept_owner(lease),
             ):
                 return generation
         raise _conflicts_exhausted(lease_name)
@@ -1042,13 +1297,18 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         duration: timedelta,
         metadata: Mapping[str, str] | None = None,
     ) -> LeaderRecord:
-        """Acquire or renew the lease, returning the resulting record."""
+        """Acquire or renew the lease, returning the resulting record.
+
+        Warns when the Lease was last taken under another name.
+        """
         if not self._client:
             raise OutOfContextError(self, "acquire_or_renew")
 
         seconds = _lease_seconds(duration)
         lease_name = _sanitize_lease_name(f"{self._prefix}{name}")
         meta = dict(metadata or {})
+        user = (self._prefix, name, "KubernetesLeaderElectionAdapter")
+        owner = _owner(user)
 
         try:
             lease = await self._client.get(
@@ -1057,9 +1317,12 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         except ApiError as error:
             if error.status.code != HTTPStatus.NOT_FOUND:
                 raise
-            return await self._create(lease_name, token, seconds, meta)
+            return await self._create(lease_name, token, seconds, meta, owner)
 
-        return await self._replace(lease, token, seconds, meta)
+        current = _lease_to_record(lease)
+        if current is not None and _is_live(current, datetime.now(tz=UTC)):
+            _check_owner(lease, user, lease_name)
+        return await self._replace(lease, token, seconds, meta, owner)
 
     async def release(self, *, name: str, token: str) -> bool:
         """Release the lease when held by `token`.
@@ -1098,6 +1361,7 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
                 namespace=self._namespace,
                 resourceVersion=lease.metadata.resourceVersion,
                 labels={_LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE},
+                annotations=_kept_owner(lease),
             ),
             spec=LeaseSpec(leaseTransitions=record.transitions),
         )
@@ -1138,6 +1402,7 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         token: str,
         seconds: int,
         metadata: dict[str, str],
+        owner: dict[str, str],
     ) -> LeaderRecord:
         """Create a new Lease for a fresh election.
 
@@ -1160,7 +1425,7 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
                 name=lease_name,
                 namespace=self._namespace,
                 labels={_LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE},
-                annotations=_metadata_to_annotations(metadata),
+                annotations={**_metadata_to_annotations(metadata), **owner},
             ),
             spec=LeaseSpec(
                 holderIdentity=record.holder,
@@ -1186,6 +1451,7 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         token: str,
         seconds: int,
         metadata: dict[str, str],
+        owner: dict[str, str],
     ) -> LeaderRecord:
         """Compute the next state of an existing Lease and write it back.
 
@@ -1204,6 +1470,8 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
         if current is not None and _is_live(current, now):
             if current.holder != token:
                 return current
+            # A renewal keeps the name the leader took the Lease under.
+            owner = _kept_owner(lease)
             acquired_at = current.acquired_at
             transitions = current.transitions
         else:
@@ -1227,7 +1495,7 @@ class KubernetesLeaderElectionAdapter(LeaderElectionBackend):
                 namespace=self._namespace,
                 resourceVersion=lease.metadata.resourceVersion,
                 labels={_LABEL_MANAGED_BY: _LABEL_MANAGED_BY_VALUE},
-                annotations=_metadata_to_annotations(metadata),
+                annotations={**_metadata_to_annotations(metadata), **owner},
             ),
             spec=LeaseSpec(
                 holderIdentity=record.holder,

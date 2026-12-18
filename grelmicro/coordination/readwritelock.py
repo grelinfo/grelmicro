@@ -57,6 +57,8 @@ from grelmicro.coordination.lock import LockConfig, validate_lock_name
 from grelmicro.errors import (
     LockTimeoutError,
     WouldBlockError,
+    _SharedLeaseError,
+    _SharedLeaseWarning,
 )
 
 if TYPE_CHECKING:
@@ -788,6 +790,11 @@ class ReadMode(_Mode):
                 duration=duration,
             )
         except Exception as exc:
+            if error is LockAcquireError and isinstance(
+                exc, _SharedLeaseWarning | _SharedLeaseError
+            ):
+                # A name that shares its Lease reaches the caller as itself.
+                raise
             raise error(name=self.name) from exc
 
     async def do_extend(self, guard: ReadGuard) -> None:
@@ -1263,6 +1270,11 @@ class WriteMode(_Mode):
                 intent=intent,
             )
         except Exception as exc:
+            if error is LockAcquireError and isinstance(
+                exc, _SharedLeaseWarning | _SharedLeaseError
+            ):
+                # A name that shares its Lease reaches the caller as itself.
+                raise
             raise error(name=self.name) from exc
 
     async def do_extend(self, guard: WriteGuard) -> None:

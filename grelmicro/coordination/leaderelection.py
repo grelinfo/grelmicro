@@ -39,8 +39,14 @@ from grelmicro.coordination._protocol import (
     Seconds,
 )
 from grelmicro.coordination._tokens import resolve_worker
+from grelmicro.coordination.errors import CoordinationError
 from grelmicro.coordination.lock import validate_lock_name
-from grelmicro.errors import OutOfContextError, WouldBlockError
+from grelmicro.errors import (
+    OutOfContextError,
+    WouldBlockError,
+    _SharedLeaseError,
+    _SharedLeaseWarning,
+)
 from grelmicro.metrics import _emit
 
 logger = getLogger("grelmicro.leader_election")
@@ -434,6 +440,8 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
 
         self._service_running = False
         self._state_change_condition: asyncio.Condition = asyncio.Condition()
+        self._runs = 0
+        self._failure: tuple[int, Exception] | None = None
         self._is_leader: bool = False
         self._state_updated_at: float = monotonic()
         # Monotonic timestamp of the last backend response that
@@ -559,9 +567,25 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         return (monotonic() - self._last_confirmed_at) <= max_age
 
     async def wait_for_leader(self) -> None:
-        """Wait until the current worker is the leader."""
-        while not self.is_leader():
-            async with self._state_change_condition:
+        """Wait until the current worker is the leader.
+
+        Raises:
+            CoordinationError: When a run that was going, or that starts
+                while this waits, ends before this worker leads because its
+                name shares a Kubernetes Lease with another name. The error
+                is chained from the one that ended the run. Any other error
+                that ends a run keeps this waiting for a restart. An error
+                from an earlier run is not raised.
+        """
+        since = self._runs if self._service_running else self._runs + 1
+        async with self._state_change_condition:
+            while not self.is_leader():
+                if self._failure is not None and self._failure[0] >= since:
+                    msg = (
+                        f"Leader Election {self.name} ended on an error "
+                        "before this worker led"
+                    )
+                    raise CoordinationError(msg) from self._failure[1]
                 await self._state_change_condition.wait()
 
     async def wait_lose_leader(self) -> None:
@@ -667,6 +691,8 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             logger.warning("Leader Election already running: %s", self.name)
             return
         self._service_running = True
+        self._runs += 1
+        shared = False
         logger.info("Leader Election started: %s", self.name)
         try:
             while True:
@@ -682,14 +708,26 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         except asyncio.CancelledError:
             logger.info("Leader Election stopped: %s", self.name)
             raise
-        except BaseException:
+        except BaseException as error:
             logger.exception("Leader Election crashed: %s", self.name)
+            if isinstance(error, _SharedLeaseWarning | _SharedLeaseError):
+                # Only a shared Lease ends the waiters. Any other crash
+                # keeps them waiting for a restart, as in 0.45.
+                shared = True
+                self._failure = (self._runs, error)
+                async with self._state_change_condition:
+                    self._state_change_condition.notify_all()
             raise
         finally:
             self._service_running = False
             # The lock is released on the backend before the loop
-            # unwinds, through every cancellation delivered meanwhile.
-            await run_to_completion(self._release())
+            # unwinds, through every cancellation delivered meanwhile. An
+            # election that did not lead and ends on a shared Lease leaves
+            # it to the name that holds it, which may share its token.
+            leading = self._is_leader
+            await run_to_completion(
+                self._release(on_backend=leading or not shared)
+            )
 
     async def _update_state(
         self, *, is_leader: bool, reason_if_no_more_leader: str
@@ -737,6 +775,11 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
                     duration=config.lease_duration,
                     metadata=self._metadata,
                 )
+        except _SharedLeaseWarning, _SharedLeaseError:
+            # A name that shares its Lease, refused or with the warning turned
+            # into an error, fails every retry the same way, so it ends the
+            # election.
+            raise
         except Exception:
             if self._check_error_interval(config):
                 logger.exception(
@@ -824,8 +867,11 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         """Validate the immutable `worker` field before publishing `new_config`."""
         assert_worker_unchanged(self._config, new_config)
 
-    async def _release(self) -> None:
-        """Give up leadership here, then release the lease on the backend."""
+    async def _release(self, *, on_backend: bool = True) -> None:
+        """Give up leadership here, then release the lease on the backend.
+
+        With `on_backend` false, only this worker's own state is given up.
+        """
         # Leadership is given up before the backend is asked, whether or
         # not it answers, so the gauge reads 0 from here. A stopped
         # election that kept reporting 1 makes a handover look like a
@@ -836,6 +882,8 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         _emit.observe(
             "grelmicro.leader_election.leading", 0, self._metric_attrs
         )
+        if not on_backend:
+            return
         try:
             backend = self.backend
         except OutOfContextError:

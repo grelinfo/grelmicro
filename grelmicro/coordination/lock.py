@@ -65,6 +65,8 @@ from grelmicro.errors import (
     LockTimeoutError,
     SettingsValidationError,
     WouldBlockError,
+    _SharedLeaseError,
+    _SharedLeaseWarning,
 )
 
 logger = getLogger("grelmicro.coordination")
@@ -898,6 +900,13 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
                 duration=duration,
             )
         except Exception as exc:
+            if error is LockAcquireError and isinstance(
+                exc, _SharedLeaseWarning | _SharedLeaseError
+            ):
+                # A name that shares its Lease reaches the caller as itself.
+                # A renewal reports it as a failed extend, so the lease is
+                # treated as lost.
+                raise
             raise error(name=self._name) from exc
 
     async def do_release(self, token: str) -> bool:
