@@ -308,6 +308,9 @@ grelmicro-core = { path = "rust/grelmicro-core" }
 
 [tool.uv]
 exclude-newer = "3 days"
+# grelmicro-core is released from this repository, right before grelmicro, so
+# it is exempt from the waiting period that guards against third-party uploads.
+exclude-newer-package = { grelmicro-core = false }
 # Rebuild the local install when a commit or tag changes its version.
 cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 # multidict 7.2.0 breaks Litestar's `Headers` (aio-libs/multidict#1824). This
