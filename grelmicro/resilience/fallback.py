@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     Self,
     TypeVar,
     cast,
@@ -31,6 +32,7 @@ from grelmicro._config import (
     default_env_prefix,
     env_load_default,
     env_prefixes,
+    remember_keywords,
     warn_ignored_env,
 )
 from grelmicro._json import json_loads
@@ -69,6 +71,9 @@ class FallbackConfig(BaseModel, frozen=True, extra="forbid"):
 
     Read more in the [Fallback](../resilience/fallback.md) docs.
     """
+
+    _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"default"})
+    """Fields whose variable, or mounted key, is read as JSON first."""
 
     when: Annotated[
         OutcomeFilter,
@@ -168,18 +173,21 @@ def _resolve_config(
     if implicit:
         env_load = env_load_default()
     env_prefix, kind_prefix = env_prefixes("FALLBACK", name)
+    passed = tuple(kwargs)
     if not env_load:
         if implicit:
             warn_ignored_env(
                 FallbackConfig, env_prefix, kwargs, kind_env_prefix=kind_prefix
             )
-        return _validate(lambda: FallbackConfig.model_validate(kwargs))
+        return remember_keywords(
+            _validate(lambda: FallbackConfig.model_validate(kwargs)), passed
+        )
 
     _load_default_from_env(kwargs, env_prefix, kind_prefix)
     settings_cls = _build_settings_cls(
         FallbackConfig, env_prefix, kind_env_prefix=kind_prefix
     )
-    return _validate(lambda: settings_cls(**kwargs))
+    return remember_keywords(_validate(lambda: settings_cls(**kwargs)), passed)
 
 
 def _load_default_from_env(

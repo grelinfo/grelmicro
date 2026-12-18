@@ -72,7 +72,7 @@ Prefix: `GREL_FALLBACK_{NAME_UPPER}_`. The default instance drops the name segme
 | `GREL_FALLBACK_{NAME_UPPER}_WHEN` | `when` | CSV or JSON list of FQN strings (e.g. `httpx.HTTPError`). Coerced to `Match.exception(...)`. Predicate forms cannot come from env. | required |
 | `GREL_FALLBACK_{NAME_UPPER}_DEFAULT` | `default` | JSON value (`[]`, `null`, `42`, ...). Strings that fail to parse are kept verbatim (`hello` stays `"hello"`). Mutually exclusive with `factory=`. | mutually exclusive with factory |
 
-The JSON parse runs only on env values. A `default="[1,2,3]"` passed in code stays a string. The `factory` callable cannot come from env. Use `default` for env-driven configs, or build the `FallbackConfig` in code.
+The JSON parse runs only on env values. A `default="[1,2,3]"` passed in code stays a string. The same key in a file read through `ExternalConfig` applies as text until 0.47.0, and warns when JSON reads it as another value. [Read more in the migration guide](../migration.md#0-46-mounted-json). The `factory` callable cannot come from env. Use `default` for env-driven configs, or build the `FallbackConfig` in code.
 
 ```python
 --8<-- "resilience/fallback_environmental.py"

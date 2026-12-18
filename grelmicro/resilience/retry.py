@@ -12,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    Final,
     Literal,
     Self,
     TypeVar,
@@ -34,6 +35,7 @@ from grelmicro._async import is_async_callable
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    filled_in,
     resolve_config,
 )
 from grelmicro._wrapping import refuse_registered
@@ -61,6 +63,20 @@ __all__ = [
 logger = getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+
+class _LeftOut(int):
+    """An `attempts` a factory caller left out.
+
+    It equals the default and reads as it, so the signature shows `3`. Its
+    type tells it apart from the same number passed in.
+    """
+
+    __slots__ = ()
+
+
+_DEFAULT_ATTEMPTS: Final = _LeftOut(3)
+"""What a factory passes for an `attempts` its caller left out."""
 
 
 class RetryConfig(BaseModel, frozen=True, extra="forbid"):
@@ -680,7 +696,7 @@ class Retry(Reconfigurable[RetryConfig]):
         attempts: Annotated[
             PositiveInt,
             Doc("Total calls including the first."),
-        ] = 3,
+        ] = _DEFAULT_ATTEMPTS,
         max_seconds: Annotated[
             PositiveFloat | None,
             Doc(
@@ -714,7 +730,8 @@ class Retry(Reconfigurable[RetryConfig]):
         backoff = ExponentialBackoff(
             base_delay=base_delay, max_delay=max_delay, jitter=jitter
         )
-        return cls(
+        return _from_factory(
+            cls,
             name,
             backoff,
             when=when,
@@ -735,7 +752,7 @@ class Retry(Reconfigurable[RetryConfig]):
         attempts: Annotated[
             PositiveInt,
             Doc("Total calls including the first."),
-        ] = 3,
+        ] = _DEFAULT_ATTEMPTS,
         max_seconds: Annotated[
             PositiveFloat | None,
             Doc(
@@ -759,7 +776,8 @@ class Retry(Reconfigurable[RetryConfig]):
         and forwards to the constructor.
         """
         backoff = ConstantBackoff(delay=delay)
-        return cls(
+        return _from_factory(
+            cls,
             name,
             backoff,
             when=when,
@@ -824,6 +842,33 @@ class Retry(Reconfigurable[RetryConfig]):
 
 
 # --- Module-level decorator factory --------------------------------------
+
+
+def _from_factory[R: Retry](
+    cls: type[R],
+    name: str,
+    backoff: RetryBackoffConfig,
+    *,
+    when: WhenInput,
+    attempts: int | None,
+    max_seconds: float | None,
+    env_load: bool | None,
+) -> R:
+    """Build `cls` for a factory.
+
+    A left-out `attempts` is passed as the default, as before, and is left
+    out of the record of values passed in code.
+    """
+    left_out = ("attempts",) if isinstance(attempts, _LeftOut) else ()
+    with filled_in(*left_out):
+        return cls(
+            name,
+            backoff,
+            when=when,
+            attempts=attempts,
+            max_seconds=max_seconds,
+            env_load=env_load,
+        )
 
 
 def _decorator(

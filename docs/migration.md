@@ -136,6 +136,79 @@ raises](#0-42-raising).
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
 
+## 0.46
+
+### Changes that do not raise {#0-46-silent}
+
+- A key in an `ExternalConfig` source that sets a field passed as a keyword argument still replaces it once the app opens, and now warns with `Grelmicro047Warning`. From 0.47.0 the keyword argument wins. [Keep one of the two](#0-46-keyword-over-file).
+- A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as text, and now warns with `Grelmicro047Warning` when JSON reads it as another value. From 0.47.0 it is read as JSON. [Check the value](#0-46-mounted-json).
+
+### A keyword argument wins over a file key in 0.47.0 {#0-46-keyword-over-file}
+
+The [configuration page](config.md#how-a-value-is-resolved) puts a keyword
+argument before a file read through `ExternalConfig`. Until 0.46, a key in the
+file replaced the keyword argument when the app opened, with no warning.
+
+Such a key now warns with `Grelmicro047Warning` once per component and field,
+at the line that built the component. The warning names the field, the key and
+the component. The file value still applies. A key that holds the same
+value as the keyword argument warns nothing. From 0.47.0 the keyword argument
+wins and the key is ignored for that field.
+
+```python
+from grelmicro import ExternalConfig, Grelmicro
+from grelmicro.coordination import Lock
+
+# Before: app.env holds GREL_LOCK_CART_LEASE_DURATION=30.
+# Warns, and the lease is 30 seconds once the app opens.
+# From 0.47.0 the lease stays 60 seconds.
+lock = Lock("cart", lease_duration=60)
+
+# After: the file sets the lease, the same in 0.47.0
+lock = Lock("cart")
+
+micro = Grelmicro(uses=[ExternalConfig("app.env")])
+```
+
+To keep the value in code, remove the key from the file instead.
+
+A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
+
+Under a filter that turns `Grelmicro047Warning` into an error, the app fails
+to open once every component has the file values. A reload in the background
+logs the error and keeps polling.
+
+### A mounted fallback default is read as JSON in 0.47.0 {#0-46-mounted-json}
+
+The `GREL_FALLBACK_{NAME}_DEFAULT` variable is read as JSON. The same key in a
+file read through `ExternalConfig` applies as the text it holds, so `false`
+gives the text `"false"` from a file and the bool `False` from the
+environment.
+
+Such a key now warns with `Grelmicro047Warning` once, when JSON reads it as
+another value. The text still applies. Text that is not JSON, such as
+`sold out`, reads the same both ways and warns nothing. From 0.47.0 the key is
+read as JSON, as the variable is.
+
+```text
+# app.env, read through ExternalConfig
+GREL_FALLBACK_PRICES_DEFAULT=[]
+```
+
+Until 0.47.0 this key warns, and the default is the text `[]` once the app
+opens. From 0.47.0 the default is an empty list. A key meant as text is written
+as a JSON string from 0.47.0:
+
+```text
+# app.env, read through ExternalConfig: the default stays the text []
+GREL_FALLBACK_PRICES_DEFAULT='"[]"'
+```
+
+A `.env` file strips one pair of quotes around a value, so the JSON quotes go
+inside single quotes.
+
+Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}

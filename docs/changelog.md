@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Deprecated
+* 🗑️ A key in an `ExternalConfig` source that sets a field passed as a keyword argument still replaces it once the app opens, and now warns with `Grelmicro047Warning` once per component and field, at the line that built the component. From 0.47.0 the keyword argument wins, as the configuration page says. Remove the key or the keyword argument. ([#1568](https://github.com/grelinfo/grelmicro/issues/1568))
+* 🗑️ A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as the text it holds, and now warns with `Grelmicro047Warning` once when JSON reads it as another value. From 0.47.0 the key is read as JSON, as the variable is: `false` applies as the bool and `[1, 2]` as a list. Text that is not JSON applies as text in both. ([#1568](https://github.com/grelinfo/grelmicro/issues/1568))
+
 ## 0.45.8 - 2026-12-18
 
 ### Changed

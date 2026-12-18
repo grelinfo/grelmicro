@@ -20,6 +20,7 @@ from grelmicro._unset import CallSite
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroFutureWarning,
 )
 
@@ -28,7 +29,11 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
-    for category in (Grelmicro045Warning, Grelmicro046Warning)
+    for category in (
+        Grelmicro045Warning,
+        Grelmicro046Warning,
+        Grelmicro047Warning,
+    )
 }
 """The `GrelmicroFutureWarning` subclass of each switching release, by release."""
 
@@ -468,6 +473,64 @@ def default_fingerprint_body(owner: str) -> FutureChange:
     )
 
 
+KEYWORD_OVERRIDDEN = FutureChange(
+    change="A value passed in code wins over an `ExternalConfig` source key "
+    "that sets the same field",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="field=",
+    remedy="Until then the key replaces the value passed in code. Remove "
+    "the key, or the value from the code.",
+)
+"""A value passed in code wins over a source key that sets the same field.
+
+Passed in code means written in the call, by keyword or by position, or
+named by the factory called. A value a factory fills in for a field its
+caller left out does not count.
+"""
+
+
+def keyword_overridden(*, component: str, field: str, key: str) -> FutureChange:
+    """Return `KEYWORD_OVERRIDDEN` worded for one field.
+
+    `component` is the class that took the value of `field` in code, and
+    `key` the source key that replaces it, each named as the message names
+    it.
+    """
+    return replace(
+        KEYWORD_OVERRIDDEN,
+        change=f"The `{field}` value passed in code to `{component}` wins "
+        f"over the `{key}` key of an `ExternalConfig` source",
+        remedy="Until then the key replaces the value passed in code. "
+        f"Remove the `{key}` key, or the `{field}` value from the code.",
+    )
+
+
+MOUNTED_JSON = FutureChange(
+    change="An `ExternalConfig` source key that the environment variable "
+    "reads as JSON is read as JSON",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="field=",
+    remedy="Until then the key applies as the text it holds. Check that "
+    "the JSON value is the one you want.",
+)
+"""A mounted key is read as JSON where its environment variable is.
+
+Such as `GREL_FALLBACK_{NAME}_DEFAULT`, where `false` is the text until
+0.47.0 and the bool from it.
+"""
+
+
+def mounted_json(*, key: str) -> FutureChange:
+    """Return `MOUNTED_JSON` worded for the source key `key`."""
+    return replace(
+        MOUNTED_JSON,
+        change=f"The `{key}` key of an `ExternalConfig` source is read as "
+        "JSON, as the environment variable is",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -476,5 +539,7 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INHERITED_OUTBOX_TOPIC,
     GENERIC_OUTBOX_TOPIC,
     DEFAULT_FINGERPRINT_BODY,
+    KEYWORD_OVERRIDDEN,
+    MOUNTED_JSON,
 )
 """Every behavior change, rename and removal that currently warns."""

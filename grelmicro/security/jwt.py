@@ -48,6 +48,7 @@ from typing_extensions import Doc
 
 from grelmicro._config import (
     Reconfigurable,
+    carry_keywords,
     env_prefixes,
     parse_csv_or_json,
     resolve_config,
@@ -1427,7 +1428,9 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
             )
             raise SettingsValidationError(msg)
         if audience is None:
-            config = config.model_copy(update={"audience": None})
+            config = carry_keywords(
+                config, config.model_copy(update={"audience": None}), "audience"
+            )
         return config, env_prefix
 
     @classmethod

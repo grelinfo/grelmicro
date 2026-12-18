@@ -156,6 +156,8 @@ RELOADED = [
 ]
 
 
+# A source key still replaces a keyword argument until 0.47.0, and warns.
+@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
 @pytest.mark.parametrize(
     ("build", "prefix", "retired", "tuning", "replacement"), RELOADED
 )
