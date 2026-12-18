@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.45.8 - 2026-12-18
 
 ### Changed
 * ♻️ grelmicro reads JSON with `pydantic_core`, the parser pydantic uses: cached values, outbox payloads, jobs, coordination records, config files and JSON in the environment. Every value reads as before, including a lone surrogate escape an earlier release wrote. A JWKS, an OpenID metadata document or a token response is still read as UTF-8, UTF-16 or UTF-32, with or without a byte order mark. One that holds a lone surrogate escape, which is not valid Unicode, or that nests deeper than 200 levels is refused as not JSON. ([#1555](https://github.com/grelinfo/grelmicro/pull/1555))
