@@ -363,9 +363,9 @@ timestamps on UTC under a service that schedules on local time.
 
 ### Which serializer you get
 
-grelmicro writes JSON logs with the standard library. It stopped using orjson in 0.45.7, because orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
+grelmicro writes JSON logs with the standard library.
 
-The default, `auto`, writes a record the way orjson wrote it, so a deployment that logged through orjson sees the same lines. `stdlib` writes what the standard library writes on its own. Pin it when a downstream parser matches on the exact bytes:
+The default, `auto`, writes compact UTF-8 JSON that a strict reader accepts. `stdlib` writes what the standard library writes on its own. Pin it when a downstream parser matches on the exact bytes:
 
 | Value in `extra={...}` | `auto` | `stdlib` |
 |---|---|---|
@@ -381,7 +381,7 @@ export GREL_LOG_JSON_SERIALIZER=stdlib
 
 Bare `NaN` is not valid JSON, so a strict reader rejects the `stdlib` line where it accepts the `null` of `auto`. With either setting, any other value JSON has no form for is written as its `repr`, and a dict key JSON has no key for, such as a `UUID`, is written as text. No record is lost to a value or a key.
 
-`orjson` is still accepted, so a deployment that sets it keeps starting. It warns `OrjsonSerializerWarning` and writes the way `auto` does. Remove the setting.
+`orjson` is deprecated and will be refused in a later minor. It warns `OrjsonSerializerWarning` and writes the way `auto` does. Remove the setting.
 
 ## JSON Record Structure
 

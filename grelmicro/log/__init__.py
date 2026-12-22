@@ -57,9 +57,12 @@ def configure(  # noqa: PLR0913
     json_serializer: Annotated[
         LogSerializer | None,
         Doc(
-            "JSON serializer. Default: `auto`, which writes a record the "
-            "way orjson wrote it. `stdlib` writes what the standard "
-            "library writes. `orjson` warns `OrjsonSerializerWarning`."
+            "JSON serializer. Default: `auto`, which writes compact UTF-8 "
+            "JSON, `null` for a NaN or infinite float, a `UUID` as its "
+            "text, a `date` or `time` in ISO 8601, an `Enum` as its value "
+            "and a dataclass as its public fields. `stdlib` writes what "
+            "the standard library writes on its own. `orjson` is still "
+            "accepted, warns `OrjsonSerializerWarning` and writes as `auto`."
         ),
     ] = None,
     caller_enabled: Annotated[

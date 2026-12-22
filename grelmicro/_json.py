@@ -55,8 +55,7 @@ _CIRCULAR: Final = "Circular reference"
 def public_fields(obj: DataclassInstance) -> dict[str, object]:
     """Return the fields of a dataclass instance, without those named with a leading ``_``.
 
-    orjson leaves those out, so a private field such as a lock or a token is
-    never written.
+    A private field, such as a lock or a token, is never written.
     """
     return {
         field.name: getattr(obj, field.name)
@@ -71,10 +70,10 @@ def _finite_plain_default(obj: object) -> object:
 
 
 def json_default(obj: object) -> object:
-    """Encode the values orjson writes natively, else raise ``TypeError``.
+    """Encode a date, a time, a ``UUID``, an ``Enum`` or a dataclass, else raise ``TypeError``.
 
     A ``datetime``, ``date`` or ``time`` becomes ISO 8601, a ``UUID`` its
-    text, an ``Enum`` its value, and a dataclass instance its fields.
+    text, an ``Enum`` its value, and a dataclass instance its public fields.
     """
     if isinstance(obj, datetime | date | time):
         return obj.isoformat()
