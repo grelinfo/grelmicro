@@ -271,6 +271,290 @@ so it has no environment namespace of its own. `Idempotency` does read
 `Timeout.seconds`, `Fallback.when`, and `Fallback.default` are required and have
 no default.
 
+## See where a value came from
+
+A value is not what you expected, and you want to know why.
+`micro.describe_config()` answers per field: the value in effect, and which
+source supplied it.
+
+```python
+--8<-- "config/where_from.py"
+```
+
+With `GREL_LOCK_CART_LEASE_DURATION=120` and `GREL_LOCK_LEASE_DURATION=90`
+set, the snippet prints this. A lock `worker` is a random id, so yours
+differs:
+
+```
+health/default
+  timeout    2.0   keyword
+  cache_ttl  PT1S  default
+
+lock/cart
+  worker          acefe366a24c67b3  default
+  lease_duration  PT2M              env GREL_LOCK_CART_LEASE_DURATION
+    not applied: env GREL_LOCK_LEASE_DURATION (outranked)
+  retry_interval  0.1               default
+  retry_jitter    0.1               default
+
+lock/checkout
+  worker          c0b2f726a0bf966a  default
+  lease_duration  PT30S             keyword
+    not applied: env GREL_LOCK_LEASE_DURATION (keyword)
+  retry_interval  0.1               default
+  retry_jitter    0.1               default
+```
+
+The report holds one `InstanceReport` per object, headed by its kind and its
+name. `report.of(cart)` returns the one for `cart`, a mapping from each field
+name to a `FieldReport`. Lookup goes by the object itself, so two locks with
+one name stay apart, and a name such as `cart.v2` needs no escaping. A field
+of a nested config adds its name after a dot, such as `backoff.base_delay`.
+
+`render()` writes a value as you would write it in a variable. A duration
+reads `PT2M` for 120 seconds. In a test, read `value` instead, which holds the
+Python value, such as `timedelta(seconds=120)`.
+
+### The sources
+
+| `source` | What supplied the value | Also set |
+|---|---|---|
+| `keyword` | A keyword argument, or a factory method such as `RateLimiter.sliding_window` | |
+| `env` | An environment variable | `variable` |
+| `external` | A key in an [`ExternalConfig`](configuration/reconfigure-from-configmap.md) source | `variable`, `location` |
+| `from_config` | A field you set on the config passed to `from_config` | |
+| `reconfigure` | A call to `reconfigure()` from your code | |
+| `default` | The field's default | |
+
+`variable` is the exact name that was read, such as
+`GREL_LOCK_CART_LEASE_DURATION`, spelled as the environment holds it. A
+variable set as `grel_lock_cart_lease_duration` is reported in lower case. It tells the instance address from the kind
+address `GREL_LOCK_LEASE_DURATION` and from an app-wide one such as
+`GREL_TIMEZONE`. `location` is the path or URL given to `ExternalConfig`,
+with credentials masked.
+
+An `ExternalConfig` source applies when the app opens and on each poll after
+that. Each key it carries replaces the value in effect, whatever supplied it,
+a keyword argument included. The field then reports `external`, and lists the
+value it replaced as not applied.
+
+A key removed from the source does not undo its value. The value stays in
+effect until the process restarts or the key comes back with a new one. The
+field still reports `external`, and its `key_removed` flag is `True`.
+
+A field left out of the config you pass to `from_config` holds the class
+default, so it reports `default`. An argument passed with its default value,
+such as `exclude=()` on `AuthenticatedRequests`, can report `default` as
+well, since the value is the default either way. A call to `reconfigure()` marks only the
+fields whose value it changed. The others keep the source they had.
+
+A nested model, such as the backoff of a `Retry`, is reported field by field.
+A nested field takes the source of the model only if the model was given it.
+`Retry("payments", ExponentialBackoff(base_delay=0.2), ...)` reports
+`backoff.base_delay` as `keyword` and `backoff.max_delay` as `default`.
+
+An algorithm is code. A rate limiter's `kind` always reports `keyword`,
+because the environment never chooses one.
+
+### A value that was set and not applied
+
+A value can be set and still lose. Each field lists them in `unapplied`, each
+an `Unapplied` with the `variable` that was set, the `reason` and the `source`
+the value came from. `variable` is `None` when the value that lost was set in
+code: its `source` is then `keyword`, `from_config` or `reconfigure`.
+
+`render()` writes each one on its own line, under the field. A variable is
+written after its source, `env` or `external`, and the reason follows in
+parentheses: `not applied: env GREL_LOCK_LEASE_DURATION (outranked)`.
+
+| `reason` | Why it lost |
+|---|---|
+| `env-load-off` | `GREL_ENV_LOAD=0` turns the environment off. |
+| `keyword` | Code passed the field, and a keyword argument wins over a variable. |
+| `outranked` | A more specific variable is set too, such as the instance address over the kind address. |
+| `external` | An `ExternalConfig` key replaced the value. |
+| `reconfigure` | A call to `reconfigure()` replaced the value. |
+
+Only the names a field declares are looked up. A variable that names no field
+is never listed, so a Kubernetes service link such as `GREL_LOG_SERVICE_HOST`
+does not show up. The value of an unapplied variable is never read into the
+report. Of the variables OpenTelemetry reads on its own, only the OTLP endpoint
+is reported: a service name or headers it takes from an `OTEL_*` variable do
+not show.
+
+This is the question you ask when you already suspect a problem. The
+[`env-load-off`](diagnostics.md#env-load-off) warning still fires at startup on
+its own, so you hear about an ignored variable even when you do not ask.
+
+### Secrets stay masked
+
+A report never holds a credential, so printing it, logging it or dumping it
+cannot leak one. Pickling a report keeps its rows and leaves out the objects,
+so `of()` finds none in a report read back. It shows a value only when it knows what the value is:
+
+- Plain data is shown as it is: text, numbers, booleans, `None`, dates,
+  times, durations, time zones and their names, UUIDs, decimals and paths. A subclass of one
+  of these is not plain data. So are the lists, tuples, sets and dicts that
+  hold only these, with plain keys. An enum member is shown as its value,
+  when that value is plain data.
+- A URL has its password replaced by `***`, whether it is text, such as a JWKS
+  URL or a token endpoint, or a pydantic URL type such as `HttpUrl` or
+  `PostgresDsn`. Text is masked by the rule under
+  [A password in text](#a-password-in-text). A `SecretUrl` is shown the same
+  way, and one that holds anything other than text or a pydantic URL reads
+  `***`.
+- A secret type, such as `SecretStr` or `SecretBytes`, reads `***`.
+- Two dict keys masked into the same text both stay, the second with a
+  ` (2)` suffix.
+- A grelmicro config is reported field by field, by these same rules. So is
+  a grelmicro config you pass as a value, such as a `Fallback` default, with
+  its secret marks kept.
+- A `Match` filter keeps its shape, and each value it holds is shown by these
+  same rules: `Match.result("redis://app:pass@db")` reads
+  `Match.result('redis://app:***@db')`, and `Match.result(creds)` reads
+  `Match.result(<Credentials>)`.
+- Anything else is shown as its type name alone, never its content. That
+  includes other grelmicro models, such as a `JobInfo`, and a subclass of a
+  grelmicro config. A model
+  or a dataclass of yours reads `<Credentials>`, and a dict with a key that is
+  not plain reads `<dict>`. So does any other object, and a value nested more
+  than 16 levels deep or holding itself. A class of yours that takes the
+  name and module of a grelmicro config is still yours.
+- A type is read from the value itself, never from its `__class__`, so an
+  object that claims another type shows as its own. A field that cannot be
+  read, such as one a `model_construct()` call left out, reads
+  `<unreadable>`. A value that fails to render never stops the report.
+
+A value from the `secrets=` source of `ExternalConfig` reads `***`, whatever
+its type and field. The mark stays with the config object it is in, so it
+holds on any object you hand that config to, whatever the first object does
+later. A copy made with `model_copy()` is a new object and carries no mark, so
+its values show as their type says.
+
+grelmicro's own fields are masked by type, never by name. Every one that holds
+a credential is typed as a secret, and a test fails when a field named like a
+credential is not. A config grelmicro does not own, such as one of a component
+you wrote, comes with no such check. Its fields are masked by name as well: a
+value is masked when its field name contains `password`, `secret`, `token`,
+`credential`, `certificate`, `key` or `auth` anywhere, so `api_key`,
+`api_keys`, `apikey` and `authorization` all read `***`.
+
+Each masked or replaced value has its `sensitive` flag set to `True`.
+
+A variable name is shown, because it is yours and already appears in every
+error message. `micro.describe()` applies the same rule to the config of each
+component, and to the value a field serializer writes.
+
+#### A password in text
+
+A password stands between a `:` and an `@`. It may hold any character: a
+space, a quote, a bracket, `/`, `#`, `?`, `@`, `:` or a whole URL. So a text
+is never split into URLs. One span is masked, from where the first password
+may begin to the last `@` of the whole text:
+
+- The span begins after the first `:` of the text. The `://` after a scheme
+  name is skipped once, when it holds that first `:`. The span then begins
+  after the next `:`.
+- The user name before that `:` is kept when it holds only ASCII letters,
+  digits, `-`, `.`, `_` and `~`. Any other user name is masked too. A user
+  name begins after the `://` of the scheme, after a `//` that comes first,
+  or at the start of the text.
+- Text before the URL is kept when it is printable ASCII with no `%`.
+  Otherwise the span begins at the start of the text.
+- With no `:` to begin the span, a user name alone is kept by the same rule.
+  Anything else before the last `@` is masked, in a text that holds a `://`.
+- A text with no `://` and no `:` before its last `@` holds no password, and
+  is kept as it is.
+- Every character outside the masked parts is kept as written.
+
+No character between that `:` and the last `@` is ever shown. So no part of
+a password shows, whatever it holds and however a driver would read the text.
+
+| Text | Shown |
+|---|---|
+| `postgres://user:pass@host:5432/db` | `postgres://user:***@host:5432/db` |
+| `redis://:p@ss)w0rd@cache:6379/0` | `redis://:***@cache:6379/0` |
+| `postgresql://user:pass@h1:5432,h2:5432/db` | `postgresql://user:***@h1:5432,h2:5432/db` |
+| `https://u:p#ss)word@host/x` | `https://u:***@host/x` |
+| `user:pass@host:repo.git` | `user:***@host:repo.git` |
+| `//user:pass@host/path` | `//user:***@host/path` |
+| `https://user%3Apass@host/x` | `https://***@host/x` |
+| `https://example.org/?next=https://user:pass@host/x` | `https://***` |
+| `redis://user:p?ss@cache:6379/0` | `redis://user:***@cache:6379/0` |
+| `redis://a:pass@h1,redis://b:pass@h2/0` | `redis://a:***@h2/0` |
+| `see user:pass@host` | `***@host` |
+| `https://user@host/path` | `https://user@host/path` |
+| `git@github.com:org/repo.git` | `git@github.com:org/repo.git` |
+| `Ops <ops@example.com>` | `Ops <ops@example.com>` |
+| `/data/team@v2/app.db` | `/data/team@v2/app.db` |
+
+The rule masks more than a password when it cannot tell them apart:
+
+- A text with several URLs shows the start of the first and the host of the
+  last. Put each URL in its own list item to keep them all.
+- A URL with a port and an `@` in its path or query, such as
+  `https://host:8443/@scope`, is masked from the port to that `@`.
+- A text whose last `@` stands after a `?` or a `#` shows nothing after the
+  span when that query or fragment carries a credential, such as
+  `https://host/cb?token=a@b`, or a tab or a line break.
+- A query or a fragment that holds a tab or a line break is masked whole
+  when the text holds a password before it.
+- A text with no `@` is shown as it is.
+
+A name followed by `://` that holds the first `:` of the text is read as a
+URL scheme. It is never read as a user of that name whose password starts
+with `//`.
+
+A credential in a query or a fragment, such as `?password=` or `#token=`, is
+masked by its parameter name.
+
+### In a test
+
+The report is data. Look the object up and compare:
+
+```python title="fragment"
+report = micro.describe_config()
+
+lease = report.of(checkout)["lease_duration"]
+assert lease.source == "keyword"
+assert [(lost.variable, lost.reason) for lost in lease.unapplied] == [
+    ("GREL_LOCK_LEASE_DURATION", "keyword"),
+]
+```
+
+An `InstanceReport` is a `Mapping`, so `in`, `get()`, `len()` and `values()`
+work too. Each value is a `FieldReport`, with `name`, `value`, `source`,
+`variable`, `location`, `sensitive`, `key_removed` and `unapplied`. Import the
+types from `grelmicro.describe` to annotate them, along with `ConfigSource` and
+`UnappliedReason`, the choices `source` and `reason` take.
+
+### What it covers
+
+The report lists the providers, every registered component and every live
+pattern, such as `Lock("cart")`, the same set `ExternalConfig` reconfigures.
+A pattern is process-wide, so an app reports the patterns it did not build as
+well. A pattern built with `from_config` is not listed, because
+`ExternalConfig` does not reconfigure it either. `Log`, `Metrics` and `Trace`
+resolve their config when the app opens, so they appear inside
+`async with micro:`.
+
+A provider reports its connection `url`, with the password masked, and
+Postgres its `command_timeout`. It is headed by its own prefix: `redis/default`
+reads `REDIS_URL`, and `RedisProvider(env_prefix="CACHE_REDIS_")` reports as
+`redis/cache_redis`. A provider built from a client or an engine you pass
+reports what it knows: the `url` of a Postgres engine, as a `keyword`, and
+nothing for a client. A SQLite provider reports its `path` and its
+`synchronous` mode. The memory provider reads no setting and reports none.
+
+Each config keeps what it was resolved from when it is built, so the report
+reads no environment when you call it. That costs a construction a few
+microseconds, and adds nothing to a request.
+
+It is not served over HTTP. Masking covers every field grelmicro knows to be a
+credential, and the rest still maps your deployment: hosts, limits and key
+prefixes. Serve it yourself behind your own authentication if you need it
+remotely.
+
 ## Advanced
 
 The kwargs-and-env path covers most apps. When you need more, the

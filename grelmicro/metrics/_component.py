@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
 
 from typing_extensions import Doc
 
-from grelmicro._config import resolve_config
+from grelmicro._config import (
+    EnvFallbacks,
+    new_from_config,
+    otlp_endpoint_fallback,
+    resolve_config,
+)
 from grelmicro.errors import DependencyNotFoundError
 from grelmicro.metrics import _hub
 from grelmicro.metrics.config import (
@@ -176,6 +181,7 @@ class Metrics:
         self._kwargs = kwargs
         self._env_load = env_load
         self._resolved: MetricsConfig | None = None
+        self._env_fallbacks: tuple[MetricsConfig, EnvFallbacks] | None = None
         self._entered: bool = False
         self._provider: Any = None
         self._prior_provider: Any = None
@@ -206,7 +212,7 @@ class Metrics:
         ] = "default",
     ) -> Self:
         """Construct a `Metrics` from a pre-built `MetricsConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             name=name, config=config, kwargs={}, env_load=None
         )
@@ -281,6 +287,14 @@ class Metrics:
                 kwargs=self._kwargs,
                 env_prefix="GREL_METRICS_",
                 env_load=self._env_load,
+            )
+            self._env_fallbacks = (
+                self._resolved,
+                otlp_endpoint_fallback(
+                    self._resolved,
+                    _resolve_exporter_type(self._resolved),
+                    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                ),
             )
         return self._resolved
 

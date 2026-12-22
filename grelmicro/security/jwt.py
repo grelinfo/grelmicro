@@ -48,7 +48,9 @@ from typing_extensions import Doc
 
 from grelmicro._config import (
     Reconfigurable,
+    copy_with_keywords,
     env_prefixes,
+    new_from_config,
     parse_csv_or_json,
     resolve_config,
 )
@@ -1427,7 +1429,7 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
             )
             raise SettingsValidationError(msg)
         if audience is None:
-            config = config.model_copy(update={"audience": None})
+            config = copy_with_keywords(config, {"audience": None})
         return config, env_prefix
 
     @classmethod
@@ -1460,7 +1462,7 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
             SettingsValidationError: If the core cannot read a key.
             TypeError: If `fetch` is given for keys held in code.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, fetch=fetch, name=name)  # noqa: SLF001
         return instance
 

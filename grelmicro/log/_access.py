@@ -25,6 +25,7 @@ from grelmicro._config import (
     Reconfigurable,
     build_config,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._paths import (
@@ -550,7 +551,7 @@ class AccessLog(Reconfigurable[AccessLogConfig]):
         environment variable is read, and the instance is not registered
         for live reload.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, name=name)  # noqa: SLF001
         return instance
 

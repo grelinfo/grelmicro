@@ -14,6 +14,7 @@ from grelmicro._async import is_async_callable
 from grelmicro._config import (
     Reconfigurable,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._wrapping import refuse_generator, refuse_registered
@@ -145,7 +146,7 @@ class Timeout(Reconfigurable[TimeoutConfig]):
         The config is taken as-is: no environment variable is read, and
         the instance is not registered for live reconfiguration.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config)  # noqa: SLF001
         return instance
 

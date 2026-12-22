@@ -29,6 +29,7 @@ from grelmicro._config import (
     Reconfigurable,
     default_env_prefix,
     match_case,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._current_app import _current_micro
@@ -422,7 +423,7 @@ class HealthChecks(Reconfigurable[HealthChecksConfig]):
             SettingsValidationError: If `provider_checks` names no mode.
         """
         mode = _resolve_provider_checks(provider_checks)
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             config, name=name, provider_checks=mode, liveness=liveness
         )

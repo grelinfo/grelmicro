@@ -41,6 +41,7 @@ from grelmicro._config import (
     Reconfigurable,
     build_config,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._deprecation import default_fingerprint_body
@@ -1909,7 +1910,7 @@ class IdempotentRequests(
         for live reload. The store, the key function and the skip predicate
         are passed here, next to the config.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         store = _source_store(source, key=key, cache=cache, skip=skip)
         with unrecorded():
             idempotency = (

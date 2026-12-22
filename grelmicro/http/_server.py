@@ -33,7 +33,11 @@ from pydantic import (
 )
 from typing_extensions import Doc
 
-from grelmicro._config import default_env_prefix, resolve_config
+from grelmicro._config import (
+    default_env_prefix,
+    new_from_config,
+    resolve_config,
+)
 from grelmicro._endpoints import (
     HTTP_METHOD_NOT_ALLOWED,
     HTTP_NOT_FOUND,
@@ -394,7 +398,7 @@ class OpsServer:
         ] = "default",
     ) -> Self:
         """Construct an `OpsServer` from a pre-built `OpsServerConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, name=name)  # noqa: SLF001
         return instance
 

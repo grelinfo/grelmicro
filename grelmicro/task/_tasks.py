@@ -12,6 +12,7 @@ from typing_extensions import Doc
 from grelmicro._config import (
     Reconfigurable,
     default_env_prefix,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._task import Task
@@ -195,7 +196,7 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
         ] = None,
     ) -> Self:
         """Construct a `Tasks` from a pre-built `TasksConfig`."""
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(config, auto_start=auto_start, tasks=tasks)  # noqa: SLF001
         return instance
 

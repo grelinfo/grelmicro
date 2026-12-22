@@ -303,6 +303,26 @@ Returns ``True`` when the outcome should engage the strategy.
 """
 
 
+class _Literal:
+    """A value a filter compares with, apart from the text around it."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+
+Part = str | _Literal
+"""One piece of a filter's `repr`: text, or a value the caller passed."""
+
+
+def _relabelled(
+    parts: tuple[Part, ...], old: str, new: str
+) -> tuple[Part, ...]:
+    """Return `parts` with the name that opens them replaced."""
+    return (cast("str", parts[0]).replace(old, new, 1), *parts[1:])
+
+
 class Match:
     """Outcome filter that resilience strategies consume.
 
@@ -313,12 +333,22 @@ class Match:
     Read more in the [Retry filtering](../resilience/retry.md#filtering-outcomes-with-match) docs.
     """
 
-    __slots__ = ("_matcher", "_raised", "_repr")
+    __slots__ = ("_matcher", "_parts", "_raised", "_repr")
 
     def __init__(self, matcher: Matcher, repr_: str) -> None:
         self._matcher = matcher
         self._repr = repr_
+        self._parts: tuple[Part, ...] = (repr_,)
         self._raised: _ClassTest | None = None
+
+    @classmethod
+    def _of_parts(
+        cls, matcher: Matcher, repr_: str, parts: tuple[Part, ...]
+    ) -> Match:
+        """Build a filter whose `repr` is made of `parts`."""
+        match = cls(matcher, repr_)
+        match._parts = parts
+        return match
 
     @classmethod
     def _of_classes(
@@ -326,9 +356,12 @@ class Match:
         matcher: Matcher,
         repr_: str,
         test: _ClassTest | None,
+        parts: tuple[Part, ...] | None = None,
     ) -> Match:
         """Build a filter carrying the classes `test` names, if any."""
         match = cls(matcher, repr_)
+        if parts is not None:
+            match._parts = parts
         match._raised = test
         return match
 
@@ -405,15 +438,17 @@ class Match:
             lambda outcome: self(outcome) or other(outcome),
             f"any({self._repr}, {other._repr})",
             test,
+            ("any(", *self._parts, ", ", *other._parts, ")"),
         )
 
     def __and__(self, other: Match) -> Match:
         """Return a Match that engages when both sides engage."""
         if not is_instance(other, Match):
             return NotImplemented
-        return Match(
+        return Match._of_parts(
             lambda outcome: self(outcome) and other(outcome),
             f"all({self._repr}, {other._repr})",
+            ("all(", *self._parts, ", ", *other._parts, ")"),
         )
 
     @classmethod
@@ -511,7 +546,11 @@ class Match:
         def _check_value(outcome: Outcome[Any]) -> bool:
             return not outcome.raised and _equals(outcome.result, value)
 
-        return cls(_check_value, f"result({_describe_value(value)})")
+        return cls._of_parts(
+            _check_value,
+            f"result({_describe_value(value)})",
+            ("result(", _Literal(value), ")"),
+        )
 
     @classmethod
     def exception_message(
@@ -554,8 +593,10 @@ class Match:
                 message = _message_of(exception)
                 return message is not None and needle in message
 
-            return cls(
-                _check_contains, f"exception_message(contains={needle!r})"
+            return cls._of_parts(
+                _check_contains,
+                f"exception_message(contains={needle!r})",
+                ("exception_message(contains=", _Literal(needle), ")"),
             )
 
         # ``regex`` is non-None on this branch (mutual-exclusion check above).
@@ -568,8 +609,10 @@ class Match:
             message = _message_of(exception)
             return message is not None and pattern.search(message) is not None
 
-        return cls(
-            _check_regex, f"exception_message(regex={pattern.pattern!r})"
+        return cls._of_parts(
+            _check_regex,
+            f"exception_message(regex={pattern.pattern!r})",
+            ("exception_message(regex=", _Literal(pattern.pattern), ")"),
         )
 
     @classmethod
@@ -712,6 +755,7 @@ class Match:
             None
             if positive_test is None
             else _ClassTest(positive_test.types, negated=True),
+            _relabelled(twin._parts, "exception(", "not_exception("),  # noqa: SLF001
         )
 
     @classmethod
@@ -734,7 +778,11 @@ class Match:
         def _check(outcome: Outcome[Any]) -> bool:
             return not outcome.raised and not positive(outcome)
 
-        return cls(_check, label)
+        return cls._of_parts(
+            _check,
+            label,
+            _relabelled(twin._parts, "result(", "not_result("),  # noqa: SLF001
+        )
 
     @classmethod
     def not_exception_message(
@@ -760,7 +808,15 @@ class Match:
         def _check(outcome: Outcome[Any]) -> bool:
             return outcome.raised and not positive(outcome)
 
-        return cls(_check, label)
+        return cls._of_parts(
+            _check,
+            label,
+            _relabelled(
+                twin._parts,  # noqa: SLF001
+                "exception_message(",
+                "not_exception_message(",
+            ),
+        )
 
     @classmethod
     def not_exception_cause(
@@ -839,6 +895,25 @@ def matches_raised_type(match: Match, exception_type: type) -> bool | None:
         raise
     except BaseException:  # noqa: BLE001
         return None
+
+
+def match_parts(match: Match) -> tuple[str | object, ...]:
+    """Return the pieces of the `repr` of `match`, after its `Match.` prefix.
+
+    Each piece is text, or the value a `match_literal` call unwraps: one
+    the caller passed, such as the value `Match.result` compares with.
+    """
+    return match._parts  # noqa: SLF001
+
+
+def is_match_literal(part: object) -> bool:
+    """Return whether a piece of a filter is a value the caller passed."""
+    return type(part) is _Literal
+
+
+def match_literal(part: object) -> object:
+    """Return the value a piece of a filter holds."""
+    return cast("_Literal", part).value
 
 
 def named_classes(match: Match) -> tuple[type[Exception], ...] | None:

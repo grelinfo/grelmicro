@@ -21,6 +21,8 @@ from typing_extensions import Doc
 
 from grelmicro._config import (
     any_case,
+    provider_from_config,
+    provider_source,
     refuse_link_shaped_port,
     settings_sources,
 )
@@ -264,6 +266,18 @@ class PostgresProvider(Provider):
         self._command_timeout = _resolve_command_timeout(
             command_timeout, env_prefix=env_prefix, env_load=env_load
         )
+        self._sources = {
+            "url": provider_source(
+                passed=url is not None or host is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}URL", f"{env_prefix}HOST"),
+            ),
+            "command_timeout": provider_source(
+                passed=command_timeout is not None,
+                env_load=env_load,
+                variables=(f"{env_prefix}COMMAND_TIMEOUT",),
+            ),
+        }
         self._table_names = resolve_table_names(table_names)
         self._pool: Pool | None = None
         self._engine: AsyncEngine | None = None
@@ -283,7 +297,7 @@ class PostgresProvider(Provider):
 
         The config is treated as authoritative: no environment reads.
         """
-        return cls(
+        provider = cls(
             url=(
                 config.url.get_secret_value().unicode_string()
                 if config.url
@@ -301,6 +315,11 @@ class PostgresProvider(Provider):
             env_prefix=env_prefix,
             env_load=False,
         )
+        provider._sources = provider_from_config(
+            config,
+            {"url": ("url", "host"), "command_timeout": ("command_timeout",)},
+        )
+        return provider
 
     @classmethod
     def from_client(
@@ -346,6 +365,7 @@ class PostgresProvider(Provider):
         self._engine = None
         self._own = own
         self._from_client = True
+        self._sources = {}
         return self
 
     @classmethod
@@ -415,6 +435,9 @@ class PostgresProvider(Provider):
         self._pool = cast("Pool", EnginePool(validated))
         self._engine = validated
         self._own = own
+        self._sources = {
+            "url": provider_source(passed=True, env_load=False, variables=())
+        }
         return self
 
     @property

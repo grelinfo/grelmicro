@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+* ✨ `micro.describe_config()` reports every configuration value in effect and where it came from: a keyword argument, an environment variable by name, an `ExternalConfig` key, a `from_config` object, a `reconfigure()` call or the default. It covers providers, components and live patterns, looked up by object with `report.of(lock)`. It lists each value that was set and not applied, with the reason, and masks every credential. `Trace` and `Metrics` report the OTLP endpoint they read from `OTEL_EXPORTER_OTLP_ENDPOINT` with that variable as its source. `ConfigReport`, `InstanceReport`, `FieldReport`, `Unapplied`, `ConfigSource` and `UnappliedReason` are exported from `grelmicro.describe`. See [See where a value came from](config.md#see-where-a-value-came-from). ([#664](https://github.com/grelinfo/grelmicro/issues/664))
+
+### Changed
+* ♻️ `micro.describe()` masks a component's config by the rule `describe_config()` uses. grelmicro's own config fields are masked by type, and no longer by name: a value of a secret type is masked, a mapping of `SecretStr` included. A config grelmicro does not own, such as one of your components, keeps the name masking of 0.45 as well, so `api_key`, `api_keys` and `authorization` still read `***`. A value from the `secrets=` source of `ExternalConfig` is masked in `describe()` too. A URL keeps its password masked, as text or as a pydantic URL type such as `HttpUrl`. Text is masked from the first `:` after the scheme to the last `@`, so a password shows no character whatever it holds, and a text with several URLs shows the host of the last one only. A text with no `://` and no `:` before its last `@`, such as an email address or a path, is shown as it is. A masked URL keeps every other character as written, in a `SecretUrl` too. A value a `Match` holds, such as the one `Match.result` compares with, is masked by the same rule. In grelmicro's own configs, fields that only name a credential are shown now: `key_header`, `key_mode`, `key_template`, `require_key`, `cache_key`, `max_keys`, `token_type`, `token_endpoint`, `authorization_servers` and `basic_auth_username`. Every grelmicro field that holds a credential is typed as a secret, and a test keeps it so. ([#664](https://github.com/grelinfo/grelmicro/issues/664))
+
 ## 0.45.8 - 2026-12-18
 
 ### Changed

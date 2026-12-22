@@ -25,6 +25,7 @@ from grelmicro._config import (
     Reconfigurable,
     default_env_prefix,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._guards import is_instance
@@ -318,7 +319,7 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         is not addressable by `ExternalConfig` and stays on the config it
         was built with.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(name, config, backend)  # noqa: SLF001
         return instance
 

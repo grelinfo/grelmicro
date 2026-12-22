@@ -33,7 +33,9 @@ from grelmicro._config import (
     Live,
     Reconfigurable,
     build_config,
+    copy_with_keywords,
     env_prefixes,
+    new_from_config,
     resolve_config,
 )
 from grelmicro._duration import Duration, check_duration, read_duration
@@ -1784,7 +1786,7 @@ class CachedResponses(AnswersAtRoute, Reconfigurable[CachedResponsesConfig]):
             # Written by the caller rather than left out, and a `None`
             # keyword reads as absent to `resolve_config`, so it is put
             # back over whatever a variable said.
-            config = config.model_copy(update={"vary_by_query": None})
+            config = copy_with_keywords(config, {"vary_by_query": None})
         self._setup(
             config,
             name=name,
@@ -1836,7 +1838,7 @@ class CachedResponses(AnswersAtRoute, Reconfigurable[CachedResponsesConfig]):
         for live reload. The store and the two callables stay here rather
         than in the config, because they are objects rather than values.
         """
-        instance = cls.__new__(cls)
+        instance = new_from_config(cls, config)
         instance._setup(  # noqa: SLF001
             config,
             name=name,
