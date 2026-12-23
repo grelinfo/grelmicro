@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+* ♻️ grelmicro writes JSON with `pydantic_core`, the serializer pydantic uses: cached values, outbox payloads, job arguments, context and results, config values, health and error bodies, and the protected resource metadata. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. The written text can differ where it reads back the same. A small float such as `1e-05` is written as `0.00001`, a DEL character is written as is, not escaped, and job arguments and results are written without spaces. An int with more than 4300 digits, which raised before, is now written. ([#1543](https://github.com/grelinfo/grelmicro/issues/1543))
+
+### Deprecated
+* 🗑️ A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are written to JSON as before and warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them: `Z` for UTC, the offset cut to whole minutes, `"None"` for the key, and the dataclass as its `model_dump_json()`. A dataclass field named with a leading `_` is never written, except in what a computed field or a serializer of a pydantic object returns, which is written as pydantic writes it. ([#1543](https://github.com/grelinfo/grelmicro/issues/1543))
+
 ## 0.45.8 - 2026-12-18
 
 ### Changed
