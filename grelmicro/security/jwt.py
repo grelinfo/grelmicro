@@ -61,6 +61,7 @@ from grelmicro._duration import (
     nanoseconds_from_seconds,
 )
 from grelmicro._json import json_loads_document
+from grelmicro._redact import redact_url
 from grelmicro._unset import UNSET, Unset
 from grelmicro.clock._seam import monotonic, sleep
 from grelmicro.errors import (
@@ -608,7 +609,8 @@ class JWKSConfig(JWTPolicy, _KeyPublishing):
         str,
         Doc(
             "The JWKS endpoint. Must be `https`, because the keys it serves"
-            " decide who is believed."
+            " decide who is believed. `httpx` logs the URL it requests, so"
+            " put no credential in the query."
         ),
     ]
 
@@ -620,6 +622,20 @@ class JWKSConfig(JWTPolicy, _KeyPublishing):
             msg = "url must be an https URL"
             raise ValueError(msg)
         return value
+
+
+def _is_plain_https_url(value: str) -> bool:
+    """Return whether `value` is an `https` URL with no query or fragment."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.netloc)
+        and not parts.query
+        and not parts.fragment
+    )
 
 
 class DiscoveryConfig(JWTPolicy, _KeyPublishing):
@@ -637,13 +653,7 @@ class DiscoveryConfig(JWTPolicy, _KeyPublishing):
         if len(self.issuer) != 1:
             msg = "issuer must name exactly one issuer to discover"
             raise ValueError(msg)
-        parts = urlsplit(self.issuer[0])
-        if (
-            parts.scheme != "https"
-            or not parts.netloc
-            or parts.query
-            or parts.fragment
-        ):
+        if not _is_plain_https_url(self.issuer[0]):
             msg = "issuer must be an https URL with no query or fragment"
             raise ValueError(msg)
         return self
@@ -1725,14 +1735,14 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
             try:
                 document = await self._fetched(url, source)
             except SigningKeysUnavailableError as error:
-                failures.append(f"{url}: {error}")
+                failures.append(f"{redact_url(url)}: {error}")
                 continue
             try:
                 jwks_uri = _jwks_uri_of(document, issuer)
             except _UnusableMetadataError as error:
                 # Nothing a document that fails here names is ever used, so
                 # passing it over for the next one gives nothing away.
-                failures.append(f"{url}: {error}")
+                failures.append(f"{redact_url(url)}: {error}")
                 continue
             self._metadata_url = url
             self._discovered = (monotonic_ns(), jwks_uri)
@@ -1779,8 +1789,13 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
             # A fetcher of the caller's own can fail in its own way. Left
             # unwrapped, that error would stop the app at startup and end the
             # background refresh for good, which only this one is handled for.
-            msg = f"{url} could not be fetched: {type(error).__name__}"
-            raise SigningKeysUnavailableError(msg) from error
+            shown = redact_url(url)
+            msg = f"{shown} could not be fetched: {type(error).__name__}"
+            refused = SigningKeysUnavailableError(msg)
+            if shown == url:
+                raise refused from error
+        # Raised out of the handler: the cause may quote the credentials.
+        raise refused
 
     async def __aenter__(self) -> Self:
         """Load the published keys, then keep them fresh until exit.
@@ -2108,7 +2123,7 @@ def _jwks_uri_of(document: bytes, issuer: str) -> str:
         unnamed = "names no issuer"
         raise _UnusableMetadataError(unnamed)
     if named != issuer:
-        other = f"answers for another issuer than {issuer}"
+        other = f"answers for another issuer than {redact_url(issuer)}"
         raise _UnusableMetadataError(other)
     jwks_uri = parsed.get("jwks_uri")
     if jwks_uri is None:

@@ -169,7 +169,8 @@ RedisProvider.cluster(
 ```
 
 `safe_url` and `repr()` redact the password for every scheme, including
-the multi-host forms.
+the multi-host forms. When more than one host names a password, only the
+last host stays readable.
 
 ### Failover on Sentinel
 

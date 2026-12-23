@@ -75,6 +75,7 @@ from grelmicro._duration import (
     nanoseconds_from_seconds,
 )
 from grelmicro._json import json_loads_document
+from grelmicro._redact import redact_url
 from grelmicro.errors import (
     DependencyNotFoundError,
     GrelmicroError,
@@ -84,7 +85,12 @@ from grelmicro.errors import (
 from grelmicro.metrics import _emit
 from grelmicro.security._events import encoded
 from grelmicro.security._events import logger as security_events
-from grelmicro.security.jwks import _UNENCODED, _httpx, _read_limited
+from grelmicro.security.jwks import (
+    _UNENCODED,
+    _httpx,
+    _read_limited,
+    url_and_auth,
+)
 from grelmicro.security.jwt import _core, _metadata_urls, _UnusableMetadataError
 from grelmicro.security.principal import VerifiedToken
 from grelmicro.types import _InputHidingModel
@@ -1552,7 +1558,7 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
             asyncio.timeout(config.timeout),
             self._client.stream(
                 "POST",
-                url,
+                **url_and_auth(self._httpx, url),
                 data=form,
                 headers=headers | _UNENCODED,
                 timeout=config.timeout,
@@ -1581,7 +1587,7 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
             asyncio.timeout(config.timeout),
             self._client.stream(
                 "GET",
-                url,
+                **url_and_auth(self._httpx, url),
                 headers={"Accept": "application/json"} | _UNENCODED,
                 timeout=config.timeout,
             ) as response,
@@ -1779,28 +1785,32 @@ class OAuthClient(Reconfigurable[OAuthClientConfig]):
         module = self._httpx
         failures: list[str] = []
         for url in _metadata_urls(issuer, first=None):
+            # The URL is built from a part of the issuer, which may end in the
+            # middle of a password. Only the whole issuer tells.
+            public = redact_url(issuer) == issuer
+            shown = url if public else redact_url(issuer)
             try:
                 status, body = await self._get(url)
             except (module.HTTPError, module.InvalidURL) as error:
-                failures.append(f"{url}: {type(error).__name__}")
+                failures.append(f"{shown}: {type(error).__name__}")
                 continue
             except _Oversized:
                 failures.append(
-                    f"{url}: larger than {self._config.max_bytes} bytes"
+                    f"{shown}: larger than {self._config.max_bytes} bytes"
                 )
                 continue
             except TimeoutError:
                 failures.append(
-                    f"{url}: no answer within {self._config.timeout} seconds"
+                    f"{shown}: no answer within {self._config.timeout} seconds"
                 )
                 continue
             if status != 200:  # noqa: PLR2004
-                failures.append(f"{url}: answered {status}")
+                failures.append(f"{shown}: answered {status}")
                 continue
             try:
                 endpoint, methods = _token_endpoint_of(body, issuer)
             except _UnusableMetadataError as error:
-                failures.append(f"{url}: {error}")
+                failures.append(f"{shown}: {error}")
                 continue
             self._token_endpoint = endpoint
             self._auth_methods = methods
@@ -2732,7 +2742,7 @@ def _token_endpoint_of(
                 " tenant by its ID"
             )
             raise _UnusableMetadataError(placeholder)
-        other = f"answers for another issuer than {issuer}"
+        other = f"answers for another issuer than {redact_url(issuer)}"
         raise _UnusableMetadataError(other)
     endpoint = parsed.get("token_endpoint")
     if not isinstance(endpoint, str) or not _is_https_url(endpoint):

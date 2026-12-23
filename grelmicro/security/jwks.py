@@ -82,7 +82,9 @@ async def fetch_with_httpx(
             httpx.AsyncClient(
                 timeout=timeout, follow_redirects=False
             ) as client,
-            client.stream("GET", url, headers=_UNENCODED) as response,
+            client.stream(
+                "GET", headers=_UNENCODED, **url_and_auth(httpx, url)
+            ) as response,
         ):
             if response.status_code != httpx.codes.OK:
                 answered = f"endpoint answered {response.status_code}"
@@ -95,6 +97,25 @@ async def fetch_with_httpx(
     except httpx.HTTPError as error:
         msg = f"endpoint could not be reached: {type(error).__name__}"
         raise SigningKeysUnavailableError(msg) from error
+    except httpx.InvalidURL:
+        # Its message quotes the part of the URL it could not read.
+        msg = "endpoint could not be reached: InvalidURL"
+    raise SigningKeysUnavailableError(msg)
+
+
+def url_and_auth(httpx: Any, url: str) -> dict[str, Any]:  # noqa: ANN401
+    """Return the `url` and `auth` arguments that request `url`.
+
+    The username and password in `url` go in `auth`, as `httpx` would send
+    them itself. It logs each URL it requests, so none is left in it.
+    """
+    parsed = httpx.URL(url)
+    if not (parsed.username or parsed.password):
+        return {"url": url}
+    return {
+        "url": parsed.copy_with(userinfo=b""),
+        "auth": (parsed.username, parsed.password),
+    }
 
 
 _UNENCODED = {"Accept-Encoding": "identity"}
