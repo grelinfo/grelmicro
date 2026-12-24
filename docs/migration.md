@@ -592,7 +592,13 @@ replays it until it expires.
 From 0.45.9, only the master name and the database index can follow the hosts
 of a `redis+sentinel://` or `valkey+sentinel://` URL. One with a `?` query, a
 `#` fragment or an `@` there raises `SettingsValidationError` when the provider
-is built. Before, that text was read as part of the master name.
+is built.
+
+Before, it depended on where the `?` or the `#` stood:
+
+- After the master name, the text was read as part of the name.
+- Between the hosts and the `/`, the text was dropped and the URL worked.
+- After the database index, the URL was already refused.
 
 ```python
 from grelmicro.providers.redis import RedisProvider

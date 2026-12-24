@@ -180,6 +180,7 @@ _NESTED_FORMS = [
     "https://h1/a#{}",
     "https://h1/go/{}",
     "https://h1/a?region=eu;next={}",
+    "https://h1/a?next%3D{}",
     "{}",
 ]
 """Each place a percent-encoded URL can sit inside another one."""
@@ -222,6 +223,8 @@ def _urls(seed: int, count: int) -> Iterator[str]:
             yield form.replace("{}", quote(inner, safe=""))
             yield form.replace("{}", quote(quote(inner, safe=""), safe=""))
             yield form.replace("{}", quote(inner, safe="?#&"))
+            yield form.replace("{}", quote(inner, safe="="))
+            yield form.replace("{}", quote(inner, safe="?#&="))
             yield form.replace(
                 "{}", quote(quote(inner, safe="?#&"), safe="?#&")
             )
@@ -582,6 +585,14 @@ def test_a_query_names_no_cluster_host() -> None:
         ),
         ("https://h1/a?https%3A%2F%2Fu%3A12&xj%40h2", "https://h1/a?***"),
         (
+            "https://h1/a?next%3Dhttps%3A%2F%2Fu%3Aqzxj=zq%3Aq%40h2",
+            "https://h1/a?***",
+        ),
+        (
+            "https://h1/a?x=1&next%3Dhttps%3A%2F%2Fu%3Aqzxj=zq%3Aq%40h2",
+            "https://h1/a?x=1&***",
+        ),
+        (
             "https://h1/go/https%3A%2F%2Fu%3Aqz#xj%40h2",
             "https://h1/go/https***",
         ),
@@ -592,6 +603,13 @@ def test_a_raw_delimiter_in_an_encoded_credential_ends_no_mask(
 ) -> None:
     """What comes after the raw character is part of the credential too."""
     assert redact_url(url) == shown
+
+
+def test_a_host_and_port_before_an_encoded_at_sign_is_masked() -> None:
+    """`h2:8443/back&login_hint=me` can be a user and a password, so it hides."""
+    url = "https://h1/a?next=https%3A%2F%2Fh2%3A8443%2Fback&login_hint=me%40h3"
+
+    assert redact_url(url) == "https://h1/a?next=***"
 
 
 @pytest.mark.parametrize(

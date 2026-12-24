@@ -137,8 +137,8 @@ def _redact_parameters(text: str, *, inspect_nested: bool = True) -> str:
         redacted = _redact_assignment_segment(
             segment, inspect_nested=inspect_nested
         )
-        if redacted == segment and end < last_at:
-            redacted = _redact_open_password(segment)
+        if redacted == segment and start < last_at:
+            redacted = _redact_split_password(segment, last_at - start)
         if redacted != segment:
             return f"{text[:start]}{redacted}"
         if following is None:
@@ -151,19 +151,19 @@ def _last_encoded_at(text: str) -> int:
     return max((at.start() for at in _ENCODED_AT.finditer(text)), default=-1)
 
 
-def _redact_open_password(segment: str) -> str:
-    """Mask an encoded URL whose password goes on past the end of `segment`.
+def _redact_split_password(segment: str, at: int) -> str:
+    """Mask an encoded URL whose password a raw `=`, `?`, `#` or `&` splits.
 
-    Use it when an encoded `@` comes after `segment`. The password then
-    holds the raw `?`, `#` or `&` that ends `segment`.
+    `at` is where the last encoded `@` is, from the start of `segment` and
+    maybe past its end. The password goes on up to it.
     """
     nested = _NESTED_USERNAME.search(segment)
-    if nested is None:
+    if nested is None or nested.end() > at:
         return segment
     assignment = _ASSIGNMENT_SEPARATOR.search(segment, 0, nested.start())
     if assignment is None:
         return MASK
-    return f"{_shown_key(segment[: assignment.start()])}={MASK}"
+    return _masked(segment[: assignment.start()])
 
 
 def _redact_assignment_segment(
@@ -182,7 +182,7 @@ def _redact_assignment_segment(
         and _nested_url_has_credentials(raw_value)
     )
     if direct_credential or nested_credential:
-        return f"{_shown_key(key)}={MASK}"
+        return _masked(key)
     if inspect_nested and _nested_url_has_credentials(key):
         return MASK
     encoded = _ASSIGNMENT_SEPARATOR.search(segment)
@@ -194,6 +194,12 @@ def _redact_assignment_segment(
         )
         if redacted is not None:
             return redacted
+    return _redact_embedded_assignment(segment)
+
+
+def _redact_embedded_assignment(segment: str) -> str:
+    """Mask the first credential after an encoded or `;` delimiter."""
+    key, separator, _value = segment.partition("=")
     boundaries = tuple(_PARAMETER_BOUNDARY.finditer(segment))
     for index, boundary in enumerate(boundaries):
         field_end = (
@@ -207,12 +213,12 @@ def _redact_assignment_segment(
             continue
         embedded_key = field[: assignment.start()]
         if _is_credential_query_key(embedded_key):
+            before = segment[: boundary.end()]
+            if _NESTED_USERNAME.search(before) is not None:
+                return MASK
             if assignment.group(0) != "=" and separator:
                 return f"{key}={MASK}"
-            return (
-                f"{segment[: boundary.start()]}{boundary.group(0)}"
-                f"{_shown_key(embedded_key)}={MASK}"
-            )
+            return f"{before}{_masked(embedded_key)}"
     return segment
 
 
@@ -229,12 +235,19 @@ def _redact_encoded_assignment(
     )
     if not _is_credential_query_key(key) and not nested:
         return None
-    return f"{_shown_key(key)}={MASK}"
+    return _masked(key)
 
 
-def _shown_key(key: str) -> str:
-    """Return the name of a masked parameter, decoded once and encoded again."""
-    return quote_plus(unquote_plus(key), safe="*", errors="replace")
+def _masked(key: str) -> str:
+    """Return the parameter `key` with its value masked.
+
+    The name is decoded once and encoded again. One that holds the start of
+    an encoded URL can hold a part of its password, so it is masked too.
+    """
+    if _NESTED_USERNAME.search(key) is not None:
+        return MASK
+    shown = quote_plus(unquote_plus(key), safe="*", errors="replace")
+    return f"{shown}={MASK}"
 
 
 def _nested_url_has_credentials(value: str) -> bool:
@@ -352,8 +365,8 @@ def redact_url(url: str, *, rewritten: bool = False) -> str:
 
     A query or fragment is masked from the value of the first parameter
     whose name reads as a credential to the end, and so is one that holds
-    an encoded URL with a password, even when a raw `?`, `#` or `&` splits
-    that password. An encoded value is decoded at most
+    an encoded URL with a password, even when a raw `=`, `?`, `#` or `&`
+    splits that password. An encoded value is decoded at most
     twice, and one that still holds an escape then is masked.
 
     A URL with nothing to mask is returned as it came in. A username with
