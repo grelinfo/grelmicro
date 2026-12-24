@@ -30,10 +30,13 @@ import warnings
 # Imported at runtime, not under `TYPE_CHECKING`: both appear in the
 # annotations of `resolve_config` and `defer_report`, which
 # `typing.get_type_hints` has to resolve from module globals.
-from collections import abc, deque
-from collections.abc import Callable, Mapping
+from collections import OrderedDict, abc, deque
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from functools import lru_cache
+from pathlib import Path
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
@@ -41,6 +44,7 @@ from typing import (
     Any,
     ClassVar,
     Final,
+    NamedTuple,
     Self,
     TypeVar,
     Union,
@@ -48,7 +52,7 @@ from typing import (
     get_args,
     get_origin,
 )
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ValidationError
 
@@ -58,7 +62,7 @@ from grelmicro.errors import EnvLoadOffWarning, SettingsValidationError
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from pydantic_settings import (
         BaseSettings,
@@ -570,13 +574,15 @@ def resolve_config[C: BaseModel](
                     sibling,
                     kind_env_prefix,
                 )
-            return config_cls.model_validate(provided)
-
-        refuse_retired_env(config_cls, (env_prefix, kind_env_prefix))
-        _reject_cross_arm_env(config_cls, sibling, env_prefix, kind_env_prefix)
-        return _resolve_from_env(
-            config_cls, provided, env_prefix, shared_env, kind_env_prefix
-        )
+            config = config_cls.model_validate(provided)
+        else:
+            refuse_retired_env(config_cls, (env_prefix, kind_env_prefix))
+            _reject_cross_arm_env(
+                config_cls, sibling, env_prefix, kind_env_prefix
+            )
+            config = _resolve_from_env(
+                config_cls, provided, env_prefix, shared_env, kind_env_prefix
+            )
     except ValidationError as error:
         # Never let the raw pydantic error escape: it carries `input_value`,
         # and the value came from the environment, where a credential can
@@ -584,6 +590,64 @@ def resolve_config[C: BaseModel](
         # and the reason without the input. The reload path already
         # redacts, so this makes both directions of the same layer agree.
         raise SettingsValidationError(error) from None
+    return remember_keywords(config, provided.keys() - _filled_in.get())
+
+
+_keywords_by_config: dict[int, tuple[ref[BaseModel], frozenset[str]]] = {}
+"""The fields each config took as keyword arguments, by the config's id.
+
+`resolve_config` records them and `_track_reconfigure` reads them for the
+component that holds the config. An entry leaves with its config.
+"""
+
+
+_filled_in: ContextVar[frozenset[str]] = ContextVar(
+    "grelmicro_filled_in", default=frozenset()
+)
+"""Fields a factory fills in for its caller, left out of the keyword record."""
+
+
+@contextmanager
+def filled_in(*fields: str) -> Generator[None]:
+    """Leave `fields` out of the keyword record of a config built inside.
+
+    A factory that forwards its own default for a field the caller left out
+    wraps the constructor call in it, so only what the caller wrote counts
+    as passed in code.
+    """
+    token = _filled_in.set(frozenset(fields))
+    try:
+        yield
+    finally:
+        _filled_in.reset(token)
+
+
+def remember_keywords[M: BaseModel](config: M, fields: Iterable[str]) -> M:
+    """Record `fields` as passed to `config` as keyword arguments, and return it.
+
+    `resolve_config` calls it. A component that builds its config another way
+    calls it too, before `_track_reconfigure`, so a source key that replaces
+    one of them warns.
+    """
+    recorded = frozenset(fields)
+    if recorded:
+        key = id(config)
+        _keywords_by_config[key] = (
+            ref(config, lambda _: _keywords_by_config.pop(key, None)),
+            recorded,
+        )
+    return config
+
+
+def carry_keywords[M: BaseModel](source: BaseModel, copy: M, *also: str) -> M:
+    """Record on `copy` the keyword fields of `source`, plus `also`, and return it.
+
+    For a config replaced by a copy between `resolve_config` and
+    `_track_reconfigure`, such as one that puts back a `None` keyword.
+    """
+    entry = _keywords_by_config.get(id(source))
+    fields = entry[1] if entry is not None and entry[0]() is source else ()
+    return remember_keywords(copy, (*fields, *also))
 
 
 def _resolve_from_env[C: BaseModel](
@@ -963,6 +1027,21 @@ class Reconfigurable[ConfigT: BaseModel]:
     _config: ConfigT
     _reconfigure_lock: asyncio.Lock
     _env_prefix: str | None = None
+    _keywords: dict[str, object] | None = None
+    """The value of each field passed as a keyword argument, by field.
+
+    A field leaves once a source key replaced it and it warned, so the value
+    is not kept alive.
+    """
+    _built_at: tuple[str, int, str] | None = None
+    """The file, line and module name of the line that built it.
+
+    A replaced keyword argument warns there. Kept as plain values, so a
+    component built with keyword arguments loads no warning module and
+    still pickles.
+    """
+    _warned_keywords: set[str]
+    """The keyword fields a source key replaced that have warned already."""
 
     _IMMUTABLE_RECONFIGURE_FIELDS: ClassVar[frozenset[str]] = frozenset()
     """Field names a live reconfigure must never patch from external config.
@@ -998,13 +1077,28 @@ class Reconfigurable[ConfigT: BaseModel]:
         static.
 
         Only the instance prefix. The kind prefix is a fallback at
-        construction, where a keyword argument still wins over it, and a
-        reload has no record of what was passed in code. Reading it here
-        would let one broadcast key overwrite a value the code pinned,
-        which is the one thing the resolution order never allows.
+        construction, where a keyword argument still wins over it. Reading
+        it here would let one broadcast key overwrite a value the code
+        pinned, which is the one thing the resolution order never allows.
+
+        Also records the value of each field passed as a keyword argument
+        and the line that built the component. A source key that replaces
+        one warns there with `Grelmicro047Warning`, once per field.
         """
         self._env_prefix = env_prefix
         _reconfigurables.add(self)
+        config = self._config
+        entry = _keywords_by_config.get(id(config))
+        if entry is None or entry[0]() is not config:
+            return
+        fields = type(config).model_fields
+        self._keywords = {
+            field: getattr(config, field)
+            for field in entry[1]
+            if field in fields
+        }
+        self._built_at = _outside_line()
+        self._warned_keywords = set()
 
     async def reconfigure(self, new_config: ConfigT) -> None:
         """Atomically swap to `new_config`.
@@ -1034,17 +1128,36 @@ class Reconfigurable[ConfigT: BaseModel]:
                 f"got {type(new_config).__name__}"
             )
             raise TypeError(msg)
-        if new_config == current:
+        if same_config(new_config, current):
             return
         async with self._reconfigure_lock:
             # Double-checked locking. A concurrent caller can win the lock
             # first and install the same `new_config`; this re-read avoids
             # rebinding twice. Not deterministically reachable from a
             # single-event-loop test, so coverage is excluded by design.
-            if new_config == self._config:  # pragma: no cover
+            if same_config(new_config, self._config):  # pragma: no cover
                 return
             await self._apply_reconfigure(new_config)
             self._config = new_config
+            self._forget_replaced_keywords(new_config)
+
+    def _forget_replaced_keywords(self, new_config: ConfigT) -> None:
+        """Drop the kept value of each keyword field `new_config` changed.
+
+        The running value no longer comes from the code, so the value passed
+        in code is not kept alive, and a later source key does not warn for it.
+        A field `new_config` holds as an equal object keeps that object, so the
+        value passed in code is not kept alive either.
+        """
+        keywords = self._keywords
+        if not keywords:
+            return
+        for field, value in list(keywords.items()):
+            current = getattr(new_config, field, value)
+            if differs(current, value):
+                del keywords[field]
+            elif current is not value:
+                keywords[field] = current
 
     async def _apply_reconfigure(self, new_config: ConfigT) -> None:
         """Rebuild cached derived state for `new_config`.
@@ -1121,7 +1234,7 @@ def resolve_config_from_mapping[C: BaseModel](
                 current,
                 env_prefix,
                 field,
-                _decode_external(fields[field].annotation, value)
+                _decode_mounted(cls, field, value)
                 if field in fields
                 else value,
             )
@@ -1143,7 +1256,7 @@ def resolve_config_from_mapping[C: BaseModel](
     if not overrides:
         return current
     decoded = {
-        field: _decode_external(fields[field].annotation, value)
+        field: _decode_mounted(cls, field, value)
         for field, value in overrides.items()
     }
     return cls.model_validate({**current.model_dump(), **decoded})
@@ -1196,6 +1309,76 @@ def _is_container(annotation: object) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, BaseModel)
 
 
+def _decode_mounted(cls: type[BaseModel], field: str, value: str) -> object:
+    """Decode the mounted `value` of `field` the way its variable is read.
+
+    A config lists in `_JSON_FIELDS` a field whose variable is JSON-parsed
+    before validation, such as a fallback `default`. Its mounted value stays
+    the text until 0.47.0, as before, and `_json_switched` warns when JSON
+    reads it otherwise. Any other field goes through `_decode_external`.
+    """
+    if field in getattr(cls, "_JSON_FIELDS", ()):
+        return value
+    return _decode_external(cls.model_fields[field].annotation, value)
+
+
+_warned_mounted_json: set[str] = set()
+"""Mounted keys already reported by `_json_switched`, once per process."""
+
+
+def _json_switched(
+    instance: Reconfigurable[Any],
+    env_prefix: str,
+    mapping: Mapping[str, str],
+) -> list[str]:
+    """Return each key of `mapping` that 0.47.0 reads as JSON to another value.
+
+    Only a field the config lists in `_JSON_FIELDS`, whose mounted value
+    applies as text until 0.47.0 and as JSON from it, as its variable does.
+    Text that is not JSON reads the same both ways. A key reported already
+    is left out.
+    """
+    cls = type(instance._config)  # noqa: SLF001
+    json_fields = getattr(cls, "_JSON_FIELDS", frozenset())
+    if not json_fields:
+        return []
+    immutable = instance._IMMUTABLE_RECONFIGURE_FIELDS  # noqa: SLF001
+    prefix_upper = env_prefix.upper()
+    # The last key of a field wins, whatever its case, as it does on apply.
+    applied: dict[str, tuple[str, str]] = {}
+    for key, value in mapping.items():
+        upper = key.upper()
+        if upper.startswith(prefix_upper):
+            applied[upper[len(prefix_upper) :].lower()] = (upper, value)
+    switched = []
+    for field, (upper, value) in applied.items():
+        if (
+            field not in json_fields
+            or field in immutable
+            or upper in _warned_mounted_json
+        ):
+            continue
+        try:
+            decoded: object = json_loads(value)
+        except Exception:  # noqa: BLE001
+            decoded = value
+        if differs(decoded, value):
+            switched.append(upper)
+    return switched
+
+
+def _warn_json_switched(key: str) -> None:
+    """Warn that 0.47.0 reads the mounted `key` as JSON.
+
+    Marks the key first, so a filter that turns the warning into an error
+    still reports it once.
+    """
+    from grelmicro._deprecation import mounted_json  # noqa: PLC0415
+
+    _warned_mounted_json.add(key)
+    mounted_json(key=key).warn(outside=True)
+
+
 def _decode_external(annotation: object, value: str) -> object:
     """Decode one mounted value the way the environment source decodes it.
 
@@ -1224,7 +1407,8 @@ def _decode_external(annotation: object, value: str) -> object:
         return value
     try:
         return json_loads(text)
-    except ValueError:
+    except ValueError, RecursionError:
+        # Nested too deep to parse raises `RecursionError`.
         return value
 
 
@@ -1303,7 +1487,17 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
 
     Validation failures log only field locations and error types, never the
     offending value, so a secret patched from a mounted source cannot leak.
+
+    A key that replaces a field passed as a keyword argument still applies,
+    and warns with `Grelmicro047Warning` once per component and field, at
+    the line that built the component. A mounted key that 0.47.0 reads as
+    JSON to another value warns with it once. Every warning is emitted after every
+    instance is reconfigured, so a filter that turns one into an error
+    leaves no instance half applied.
     """
+    keys = {key.upper() for key in mapping}
+    replaced: list[_Replaced] = []
+    switched: list[str] = []
     for instance in list(_reconfigurables):
         env_prefix = instance._env_prefix  # noqa: SLF001
         if env_prefix is None:  # pragma: no cover
@@ -1331,7 +1525,10 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
                 _redact_validation_error(exc),
             )
             continue
-        except (ValueError, TypeError) as exc:
+        except Warning:
+            # A warning a filter turned into an error is the caller's to see.
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
             # A validator can raise something pydantic does not convert into
             # a `ValidationError`, and a `TypeError` in particular is never
             # converted. Uncaught it aborts the loop, so one bad key in a
@@ -1344,14 +1541,226 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
                 type(exc).__name__,
             )
             continue
+        # Found before `reconfigure`, which drops the kept value of each
+        # keyword field the new config changes. Each one found is kept until
+        # its own warning is emitted, so a warning a filter turns into an
+        # error leaves the others to the next pass.
+        found = _replaced_keywords(instance, env_prefix, new_config, keys)
+        keywords = instance._keywords or {}  # noqa: SLF001
+        kept = {entry.field: keywords[entry.field] for entry in found}
         try:
             await instance.reconfigure(new_config)
-        except (ValueError, TypeError) as exc:
+            keywords.update(kept)
+            replaced.extend(found)
+            switched.extend(_json_switched(instance, env_prefix, mapping))
+        except Warning:
+            raise
+        except (ValueError, TypeError, RecursionError) as exc:
             # Only the class name, for the reason the handler above gives:
-            # the message belongs to a `reconfigure` implementation and may
-            # name the value it rejected.
+            # the message belongs to a `reconfigure` implementation, or to a
+            # value whose comparison raises, and may name the value. Any
+            # other error is a bug, and propagates.
             logger.warning(
                 "External config rejected for %s: %s",
                 env_prefix,
                 type(exc).__name__,
             )
+    _warn_all(replaced, switched)
+
+
+def _warn_all(replaced: list[_Replaced], switched: list[str]) -> None:
+    """Warn for each replaced keyword argument, then each key read as JSON."""
+    for entry in replaced:
+        _warn_replaced_keyword(entry)
+    for key in dict.fromkeys(switched):
+        _warn_json_switched(key)
+
+
+class _Replaced(NamedTuple):
+    """A keyword argument that a source key replaced."""
+
+    instance: Reconfigurable[Any]
+    field: str
+    key: str
+    built_at: tuple[str, int, str]
+
+
+def _replaced_keywords(
+    instance: Reconfigurable[Any],
+    env_prefix: str,
+    config: BaseModel,
+    keys: set[str],
+) -> list[_Replaced]:
+    """Return each keyword argument of `instance` a key in `keys` replaced.
+
+    A key whose value equals the keyword argument replaces nothing, and a
+    field that warned already is left out.
+    """
+    keywords = instance._keywords  # noqa: SLF001
+    built_at = instance._built_at  # noqa: SLF001
+    if not keywords or built_at is None:
+        return []
+    immutable = instance._IMMUTABLE_RECONFIGURE_FIELDS  # noqa: SLF001
+    warned = instance._warned_keywords  # noqa: SLF001
+    replaced = []
+    for field, value in keywords.items():
+        key = f"{env_prefix}{field}".upper()
+        if (
+            key in keys
+            and field not in immutable
+            and field not in warned
+            and differs(getattr(config, field), value)
+        ):
+            replaced.append(_Replaced(instance, field, key, built_at))
+    return replaced
+
+
+def _warn_replaced_keyword(replaced: _Replaced) -> None:
+    """Warn that a source key replaced a keyword argument.
+
+    Marks the field first and drops its kept value, so a filter that turns
+    the warning into an error still reports it once and the value passed in
+    code is freed. The warning reports the line that built the component.
+    """
+    from grelmicro._deprecation import keyword_overridden  # noqa: PLC0415
+    from grelmicro._unset import CallSite  # noqa: PLC0415
+
+    instance = replaced.instance
+    instance._warned_keywords.add(replaced.field)  # noqa: SLF001
+    (instance._keywords or {}).pop(replaced.field, None)  # noqa: SLF001
+    filename, lineno, module_name = replaced.built_at
+    module = sys.modules.get(module_name)
+    registry = (
+        vars(module).setdefault("__warningregistry__", {})
+        if module is not None
+        else _orphan_registry
+    )
+    keyword_overridden(
+        component=type(instance).__name__,
+        field=replaced.field,
+        key=replaced.key,
+    ).warn_at(CallSite(filename, lineno, module_name, registry))
+
+
+_orphan_registry: dict[Any, Any] = {}
+"""The warning registry of a build line whose module is no longer loaded."""
+
+
+def differs(left: object, right: object) -> bool:
+    """Return whether `left` and `right` differ.
+
+    A comparison that raises anything, a warning a filter promotes
+    included, or answers something other than a bool, as a numpy array
+    does, counts as a difference. It only decides a notice, so it never
+    stops a reload.
+    """
+    try:
+        return not _same(left, right)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def same_config(left: BaseModel, right: BaseModel) -> bool:
+    """Return whether two configs hold the same values.
+
+    Equal by `==`, and with a bool, an int and a float of the same number
+    kept apart in every field, at any depth, so `True` never stands for a
+    field that holds `1`.
+
+    The same object, or the same value in a field, is the same without a
+    comparison, as pydantic reads it. A comparison that raises anything
+    reads as a change, so a value that cannot compare never stops a reload.
+    """
+    if left is right:
+        return True
+    try:
+        return _equal(left, right) and _same(_fields(left), _fields(right))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _number_kind(value: object) -> type | None:
+    """Return `bool`, `int` or `float` for a number of that kind, else `None`."""
+    if isinstance(value, bool):
+        return bool
+    if isinstance(value, int):
+        return int
+    if isinstance(value, float):
+        return float
+    return None
+
+
+def _same(left: object, right: object) -> bool:
+    """Return whether `left` and `right` are the same value.
+
+    Like `==`, but a bool, an int and a float are never the same, and a
+    list and a tuple are never the same, at any depth. A tuple subclass,
+    such as a named tuple, is the same as an equal tuple. Two `OrderedDict`
+    are the same only in the same order.
+    """
+    if left is right:
+        return True
+    kind = _number_kind(left)
+    if kind is not None or _number_kind(right) is not None:
+        return kind is _number_kind(right) and _equal(left, right)
+    if isinstance(left, list | tuple) and isinstance(right, list | tuple):
+        return (
+            isinstance(left, tuple) is isinstance(right, tuple)
+            and len(left) == len(right)
+            and all(_same(a, b) for a, b in zip(left, right, strict=True))
+        )
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        # Two `OrderedDict` are equal only in the same order, as their `==`.
+        ordered = isinstance(left, OrderedDict) and isinstance(
+            right, OrderedDict
+        )
+        keys_match = (
+            list(left) == list(right)
+            if ordered
+            else left.keys() == right.keys()
+        )
+        return keys_match and all(_same(left[key], right[key]) for key in left)
+    if isinstance(left, BaseModel) and isinstance(right, BaseModel):
+        return _equal(left, right) and _same(_fields(left), _fields(right))
+    return _equal(left, right)
+
+
+def _fields(model: BaseModel) -> dict[str, object]:
+    """Return the value of each declared field of `model`, by name.
+
+    Read by name, because a model with a field named `keys` cannot be read
+    as a mapping.
+    """
+    return {name: getattr(model, name) for name in type(model).model_fields}
+
+
+def _equal(left: object, right: object) -> bool:
+    """Return whether `left == right` answers a real `True`.
+
+    Any other answer, such as a numpy array or `[False]`, is not read as
+    true, so it counts as a difference.
+    """
+    result = left == right
+    return isinstance(result, bool) and result
+
+
+_PACKAGE_DIR: Final = f"{Path(__file__).parent}{os.sep}"
+"""Frames under this directory are passed over by `_outside_line`."""
+
+
+def _outside_line() -> tuple[str, int, str]:
+    """Return the file, line and module name of the first line outside grelmicro.
+
+    Kept here rather than in `grelmicro._unset`, so building a component
+    loads no module of its own for it.
+    """
+    frame = sys._getframe(1)  # noqa: SLF001
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(
+        _PACKAGE_DIR
+    ):
+        frame = frame.f_back
+    return (
+        frame.f_code.co_filename,
+        frame.f_lineno,
+        frame.f_globals.get("__name__", "<unknown>"),
+    )

@@ -33,6 +33,7 @@ from grelmicro._config import (
     Live,
     Reconfigurable,
     build_config,
+    carry_keywords,
     env_prefixes,
     resolve_config,
 )
@@ -1784,7 +1785,11 @@ class CachedResponses(AnswersAtRoute, Reconfigurable[CachedResponsesConfig]):
             # Written by the caller rather than left out, and a `None`
             # keyword reads as absent to `resolve_config`, so it is put
             # back over whatever a variable said.
-            config = config.model_copy(update={"vary_by_query": None})
+            config = carry_keywords(
+                config,
+                config.model_copy(update={"vary_by_query": None}),
+                "vary_by_query",
+            )
         self._setup(
             config,
             name=name,

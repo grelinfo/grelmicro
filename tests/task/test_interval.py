@@ -878,6 +878,8 @@ async def test_interval_task_cancel_survives_a_claim_lost_on_release(
     assert handle.cancelled()
 
 
+# A source key still replaces a keyword argument until 0.47.0, and warns.
+@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
 async def test_interval_task_unnamed_gate_reloads_under_its_task() -> None:
     """An unnamed gate lock takes external config under its task name."""
     first, second = (
