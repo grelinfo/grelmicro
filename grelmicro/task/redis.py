@@ -407,23 +407,39 @@ class RedisJobAdapter(JobBackend):
         _LUA_JOB
         + """
         local runner, lease = ARGV[1], tonumber(ARGV[2])
-        local replies = {}
+        local replies, beats, ended = {}, {}, {}
+        for index = 1, (#KEYS - 1) / 3 do
+            local at = 2 + 5 * (index - 1)
+            local job = redis.call(
+                'HMGET', KEYS[3 * index - 1], 'n', 'ca', 's', 'rn', 'e'
+            )
+            if job[1] == ARGV[at + 1] then
+                beats[#beats + 1] = {tonumber(job[2]), index}
+                if job[3] == 'failed' and not job[4] then
+                    ended[index] = job[5]
+                end
+            end
+        end
+        table.sort(beats, function(a, b)
+            if a[1] ~= b[1] then
+                return a[1] < b[1]
+            end
+            return a[2] < b[2]
+        end)
+        for _, beat in ipairs(beats) do
+            local index = beat[2]
+            local id = ARGV[2 + 5 * (index - 1) + 2]
+            ended[index] = catch_up(
+                KEYS[3 * index - 1], id, KEYS[3 * index], KEYS[3 * index + 1]
+            ) or ended[index]
+        end
         for index = 1, (#KEYS - 1) / 3 do
             local key = KEYS[3 * index - 1]
-            local queue, waiting = KEYS[3 * index], KEYS[3 * index + 1]
             local at = 2 + 5 * (index - 1)
             local name, id = ARGV[at + 1], ARGV[at + 2]
-            local held, flag, err = 0, 0, ''
+            local held, flag, err = 0, 0, ended[index] or ''
             if redis.call('HGET', key, 'n') == name then
-                local ended = catch_up(key, id, queue, waiting)
-                local job = redis.call(
-                    'HMGET', key, 's', 'rn', 'c', 'd', 't', 'e'
-                )
-                if ended then
-                    err = ended
-                elseif job[1] == 'failed' and not job[2] then
-                    err = job[6]
-                end
+                local job = redis.call('HMGET', key, 's', 'rn', 'c', 'd', 't')
                 if job[1] == 'running' and job[2] == runner then
                     hold(key, id, lease)
                     local done, total = ARGV[at + 4], ARGV[at + 5]
@@ -447,8 +463,9 @@ class RedisJobAdapter(JobBackend):
 
     KEYS: deadlines, then job, queue and waiting of each beat. ARGV: runner,
     lease in us, then name, id, has progress, done and total ('': unknown) of
-    each beat. Each reply is held, flag, and the error the store ended the job
-    with ('': none).
+    each beat. The overdue jobs end first, in the order of their creation
+    time. Each reply is held, flag, and the error the store ended the job with
+    ('': none), also when a cap forgot the job.
     """
 
     _LUA_SETTLE = (

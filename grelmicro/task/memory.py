@@ -294,11 +294,21 @@ class MemoryJobAdapter(JobBackend):
     ) -> builtins.list[BeatReply]:
         """Extend each held job's lease, write its progress, read its flag."""
         replies: builtins.list[BeatReply] = []
+        now = monotonic()
+        # Read before any job ends: a cap can forget a job, not its error.
+        rows = {
+            row.id: row
+            for beat in beats
+            if (row := self._rows.get(beat.job_id)) is not None
+            and (row.expires_at is None or row.expires_at > now)
+        }
+        # In submission order, so a cap keeps the jobs submitted last.
+        for row in sorted(rows.values(), key=_seq):
+            self._catch_up(row)
         for beat in beats:
-            running = _running(self._rows.get(beat.job_id))
             row = self._held(beat.name, beat.job_id, runner)
             if row is None:
-                stored = self._rows.get(beat.job_id) or running
+                stored = rows.get(beat.job_id)
                 replies.append(
                     BeatReply(
                         beat.name,
