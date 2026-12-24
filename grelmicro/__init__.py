@@ -51,6 +51,7 @@ if _typing.TYPE_CHECKING:
         RoutesNotDeclaredWarning,
         SentinelPasswordWarning,
         SettingsValidationError,
+        SplitTablesWarning,
         UngatedCronWarning,
         UnknownEnvironmentWarning,
     )
@@ -96,6 +97,7 @@ __all__ = [
     "RoutesNotDeclaredWarning",
     "SentinelPasswordWarning",
     "SettingsValidationError",
+    "SplitTablesWarning",
     "UngatedCronWarning",
     "UnknownEnvironmentWarning",
     "Usable",
@@ -143,6 +145,7 @@ _LAZY: dict[str, str] = {
     "RoutesNotDeclaredWarning": "grelmicro.errors",
     "SentinelPasswordWarning": "grelmicro.errors",
     "SettingsValidationError": "grelmicro.errors",
+    "SplitTablesWarning": "grelmicro.errors",
     "UngatedCronWarning": "grelmicro.errors",
     "UnknownEnvironmentWarning": "grelmicro.errors",
     "Usable": "grelmicro._component",

@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 type Attributes = Mapping[str, Any] | None
 
+_SCOPE = "grelmicro.metrics"
+"""The instrumentation scope of every metric grelmicro emits."""
+
 
 def record_duration(
     name: str,
@@ -40,7 +43,9 @@ def record_duration(
         return
     histogram: Histogram = _hub.get_instrument(
         name,
-        lambda: component.histogram(name, unit="s"),
+        lambda: component._sdk_meter(_SCOPE).create_histogram(  # noqa: SLF001
+            name, unit="s"
+        ),
     )
     histogram.record(seconds, attributes=attributes)
 
@@ -65,7 +70,9 @@ def incr(
         return
     counter: Counter = _hub.get_instrument(
         name,
-        lambda: component.counter(name, unit=unit),
+        lambda: component._sdk_meter(_SCOPE).create_counter(  # noqa: SLF001
+            name, unit=unit
+        ),
     )
     counter.add(amount, attributes=attributes)
 
@@ -89,7 +96,9 @@ def observe(
         return
     gauge = _hub.get_instrument(
         name,
-        lambda: component.gauge(name, unit=unit),
+        lambda: component._sdk_meter(_SCOPE).create_gauge(  # noqa: SLF001
+            name, unit=unit
+        ),
     )
     gauge.set(amount, attributes=attributes)
 
@@ -111,6 +120,8 @@ def add_up_down(
         return
     udc: UpDownCounter = _hub.get_instrument(
         name,
-        lambda: component.up_down_counter(name, unit=unit),
+        lambda: component._sdk_meter(_SCOPE).create_up_down_counter(  # noqa: SLF001
+            name, unit=unit
+        ),
     )
     udc.add(amount, attributes=attributes)

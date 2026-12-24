@@ -75,6 +75,13 @@ hands, and any metadata the holder attached. The shape follows the Kubernetes
 `record` is `None` until the first acquire/renew completes, then updates on every
 renew loop iteration.
 
+A metadata key takes 1 to 63 characters: letters, digits, `-`, `_` and `.`,
+starting and ending with a letter or a digit. This is the rule for a Kubernetes
+annotation name. `LeaderElection` checks it on every backend, so the same keys
+work on all of them. A key such as `pod name` or `deployment/region` warns with
+`Grelmicro047Warning` when the election is built. From 0.47.0 it raises
+`SettingsValidationError`.
+
 ## Leader election backends
 
 Pick the backend that matches your deployment.

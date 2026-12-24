@@ -12,7 +12,7 @@ from grelmicro import (
     BackendScopeError,
     BackendScopeWarning,
     Grelmicro,
-    Grelmicro046Warning,
+    SettingsValidationError,
 )
 from grelmicro.coordination import Coordination
 from grelmicro.coordination.errors import CoordinationBackendError
@@ -23,7 +23,6 @@ from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import JobStatus, Progress, Tasks
 from grelmicro.task.memory import MemoryJobAdapter
 from grelmicro.types import BackendScope, Environment
-from tests._future import DEFAULT_TABLE_NAMES
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -200,7 +199,6 @@ async def test_job_requiring_the_host_offers_sqlite() -> None:
 
 
 @pytest.mark.parametrize("environment", STRICT_ENVIRONMENTS)
-@DEFAULT_TABLE_NAMES
 async def test_job_on_sqlite_is_refused_unless_it_requires_the_host(
     environment: Environment, tmp_path: Path
 ) -> None:
@@ -224,7 +222,6 @@ async def test_job_on_sqlite_is_refused_unless_it_requires_the_host(
 
 
 @pytest.mark.parametrize("environment", STRICT_ENVIRONMENTS)
-@DEFAULT_TABLE_NAMES
 async def test_job_on_sqlite_requiring_the_host_runs_in_a_strict_environment(
     environment: Environment, tmp_path: Path
 ) -> None:
@@ -254,16 +251,11 @@ async def test_job_on_sqlite_requiring_the_host_runs_in_a_strict_environment(
     assert read.status is JobStatus.SUCCEEDED
 
 
-def test_job_requirement_naming_no_scope_is_passed_over() -> None:
-    """A typo in `requires=` warns, and does not crash startup until 0.46.0."""
-    # Arrange
+def test_job_requirement_naming_no_scope_raises() -> None:
+    """A typo in `requires=` raises, naming the value."""
     tasks = Tasks()
-    with pytest.warns(Grelmicro046Warning, match="'clustr'") as caught:
+    with pytest.raises(SettingsValidationError, match="'clustr'"):
         tasks.job(name="report", requires=cast("Any", "clustr"))(_noop)
-    assert [warning.filename for warning in caught] == [__file__]
-
-    # Act and assert
-    Grelmicro(uses=[tasks]).check_backends()
 
 
 @pytest.mark.parametrize("environment", STRICT_ENVIRONMENTS)

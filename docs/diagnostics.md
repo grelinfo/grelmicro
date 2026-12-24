@@ -73,6 +73,7 @@ configuration it names. Each entry below says which.
 | `sentinel-password` | `SentinelPasswordWarning` | none | A Sentinel password is set but the URL scheme cannot apply it. |
 | `leader-not-running` | `LeaderNotRunningWarning` | none | A task is gated on a leader election that does not run, so it skips every fire. |
 | `ungated-cron` | `UngatedCronWarning` | none | A cron task with no `gate=` runs each fire on every worker, although a schedule backend is registered. |
+| `split-tables` | `SplitTablesWarning` | none | A store left at its default table name opens beside its table from before 0.46.0, such as `locks`, so replicas may be split across the two. |
 | `gate-backend` | none | none | A gated task resolves no backend to claim through, so every fire runs nothing. Reported by `grelmicro check` and `micro.describe()`. |
 | `health-not-served` | `HealthNotServedWarning` | none | A `HealthChecks` is registered but nothing serves its endpoints, so probes get 404. |
 | `orjson-serializer` | `OrjsonSerializerFutureWarning` | none | The orjson log serializer is set, but grelmicro no longer uses orjson, so logs are written the way `auto` writes them. |
@@ -193,6 +194,15 @@ schedule backend registered, a task that leaves `gate=` out is reported each
 time it starts. Pass `gate="claim"` to run each fire on one worker, or `gate=None` to
 keep every worker. Quiet in `development` and `test`. `python -m grelmicro
 check` shows the same check. See [Run on one worker](task.md#run-on-one-worker).
+
+### `split-tables`
+
+A lock, read-write lock or schedule store left at its default table name
+found both its table, such as `grelmicro_locks`, and the one it used before
+0.46.0, such as `locks`. It uses the new one. A replica still on the old
+table does not share its state. Give every replica the same `table_names=`
+on its provider, then drop the table none of them uses. See [the 0.46
+migration notes](migration.md#0-46-table-prefix).
 
 ### `gate-backend`
 

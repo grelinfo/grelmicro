@@ -154,6 +154,16 @@ class UngatedCronWarning(GrelmicroConfigWarning):
     code: ClassVar[str] = "ungated-cron"
 
 
+class SplitTablesWarning(GrelmicroConfigWarning):
+    """A store left at its default table opens beside its table from before 0.46.0.
+
+    The store uses its new table, such as `grelmicro_locks`. A replica that
+    still uses the old one, such as `locks`, does not share its state.
+    """
+
+    code: ClassVar[str] = "split-tables"
+
+
 class GrelmicroFutureWarning(FutureWarning):
     """Warned when a default or a name changes in a coming minor release.
 
@@ -170,7 +180,7 @@ class GrelmicroFutureWarning(FutureWarning):
     ```
 
     Each switching release also has its own subclass, such as
-    `Grelmicro046Warning` for every change that lands in 0.46.0. The
+    `Grelmicro047Warning` for every change that lands in 0.47.0. The
     `switch_in` attribute is that release.
     """
 
@@ -221,6 +231,9 @@ class Grelmicro046Warning(GrelmicroFutureWarning):
     ```toml
     filterwarnings = ["error::grelmicro.Grelmicro046Warning"]
     ```
+
+    Every change it announced has landed, so grelmicro no longer emits it.
+    It stays importable, so a filter that names it keeps loading.
     """
 
     switch_in: ClassVar[str] = "0.46.0"

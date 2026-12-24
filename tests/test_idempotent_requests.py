@@ -50,7 +50,7 @@ from grelmicro import (
 from grelmicro.cache import Cache, TTLCache
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.cache.serializers import JsonSerializer
-from grelmicro.errors import Grelmicro046Warning, SettingsValidationError
+from grelmicro.errors import SettingsValidationError
 from grelmicro.http import (
     CachedResponses,
     IdempotencyMiddleware,
@@ -381,10 +381,9 @@ def test_a_hand_added_middleware_defaults_to_what_the_component_defaults_to() ->
 ):
     """Both doors answer the same way when nothing is passed."""
     # Act
-    with pytest.warns(Grelmicro046Warning):
-        middleware = IdempotencyMiddleware(
-            FastAPI(), idempotency=Idempotency("http")
-        )
+    middleware = IdempotencyMiddleware(
+        FastAPI(), idempotency=Idempotency("http")
+    )
 
     # Assert
     assert middleware._live.state.config == IdempotentRequestsConfig()

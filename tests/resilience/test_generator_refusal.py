@@ -3,37 +3,51 @@
 A generator runs its body while it is iterated, not when it is called,
 so a pattern around the call would protect building the generator and
 nothing else. The patterns that refuse one share one guard and one
-message.
+message. `Retry` and `Fallback`, and `CircuitBreaker` on a sync generator,
+warn until 0.47.0, then refuse.
 """
 
 import asyncio
 import functools
 import inspect
+import re
 import types
+import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
 
+from grelmicro._deprecation import (
+    GENERATOR_FUNCTION,
+    PENDING,
+    generator_function,
+)
 from grelmicro._wrapping import (
     generator_message,
     is_generator,
     refuse_generator,
 )
+from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.metrics._naming import callable_name
 from grelmicro.resilience import (
     Bulkhead,
     CircuitBreaker,
+    Fallback,
     MemoryRateLimiterAdapter,
     RateLimiter,
+    Retry,
     Shield,
     Stack,
     Timeout,
+    fallback,
+    retry,
     shield,
 )
 from grelmicro.resilience.circuitbreaker.memory import (
     MemoryCircuitBreakerAdapter,
 )
+from tests._future import assert_future_warning
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -316,10 +330,11 @@ def test_circuit_breaker_refuses_an_async_generator(
 
 
 async def test_circuit_breaker_still_wraps_a_sync_generator() -> None:
-    """A sync generator runs from a worker thread today, so it is still taken."""
+    """A sync generator runs from a worker thread until 0.47.0, so it is still taken."""
     backend = MemoryCircuitBreakerAdapter()
     breaker = CircuitBreaker("cb", backend=backend)
-    wrapped = breaker(sync_gen)
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = breaker(sync_gen)
 
     async with backend:
         assert await asyncio.to_thread(lambda: list(wrapped())) == [1]
@@ -353,3 +368,145 @@ def test_only_an_async_generator_is_detected_without_sync() -> None:
     assert not is_generator(SyncGenClient(), sync=False)
     assert not is_generator(functools.partial(SyncGenClient()), sync=False)
     refuse_generator(sync_gen, "CircuitBreaker 'cb'", sync=False)
+
+
+_SYNC_GENERATORS = [
+    entry
+    for entry in _generators()
+    if entry[0].startswith(("sync", "partial-of-sync"))
+]
+"""Every spelling of a sync generator function."""
+
+
+@pytest.mark.parametrize("wrap", ["decorator", "keyed"])
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    _SYNC_GENERATORS,
+    ids=[kind for kind, _ in _SYNC_GENERATORS],
+)
+def test_circuit_breaker_warns_on_a_sync_generator_until_0_47(
+    wrap: str, kind: str, target: Callable[..., Any]
+) -> None:
+    """A sync generator is still wrapped, and the decorator warns."""
+    breaker = _breaker()
+    apply = breaker if wrap == "decorator" else breaker.keyed("tenant")
+    by = (
+        "CircuitBreaker 'cb:tenant'"
+        if wrap == "keyed"
+        else "CircuitBreaker 'cb'"
+    )
+
+    with pytest.warns(
+        Grelmicro047Warning,
+        match=re.escape(generator_function(target, by).message),
+    ):
+        wrapped = apply(target)
+
+    assert callable(wrapped)
+    assert kind
+
+
+def _warning() -> list[tuple[str, str, Callable[[Any], Any]]]:
+    """Return every pattern that warns on a generator function until 0.47.0.
+
+    Each entry is a label, the name the message opens with, and a way to
+    apply the pattern.
+    """
+    return [
+        ("Retry", "Retry 'r'", Retry("r", when=Exception)),
+        ("@retry", "@retry", retry(when=Exception)),
+        ("@retry.constant", "@retry", retry.constant(when=Exception)),
+        ("@retry.exponential", "@retry", retry.exponential(when=Exception)),
+        ("Fallback", "Fallback 'f'", Fallback("f", when=Exception, default=0)),
+        ("@fallback", "@fallback", fallback(when=Exception, default=0)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("label", "by", "apply"),
+    _warning(),
+    ids=[label for label, _, _ in _warning()],
+)
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    _generators(),
+    ids=[kind for kind, _ in _generators()],
+)
+def test_retry_and_fallback_warn_on_a_generator_until_0_47(
+    label: str,
+    by: str,
+    apply: Callable[[Any], Any],
+    kind: str,
+    target: Callable[..., Any],
+) -> None:
+    """The generator is still wrapped, and the decorator warns once."""
+    assert_future_warning(
+        generator_function(target, by),
+        default=lambda: apply(target),
+        explicit=lambda: apply(coroutine_function),
+    )
+    assert label
+    assert kind
+
+
+@pytest.mark.parametrize(
+    ("label", "by", "apply"),
+    _warning(),
+    ids=[label for label, _, _ in _warning()],
+)
+def test_the_generator_warning_points_at_the_decorated_line(
+    label: str, by: str, apply: Callable[[Any], Any]
+) -> None:
+    """The warning reports the line that applied the decorator."""
+    with pytest.warns(Grelmicro047Warning) as caught:
+        apply(async_gen)
+
+    assert [warning.filename for warning in caught] == [__file__]
+    assert by in str(caught[0].message)
+    assert label
+
+
+def test_the_generator_warning_says_what_changes_and_what_to_wrap() -> None:
+    """The message names the pattern, the function, the release and the fix."""
+    assert generator_function(async_gen, "Retry 'db'").message == (
+        "Retry 'db' refuses the generator function async_gen with "
+        "`TypeError` from 0.47.0. A generator runs its body while it is "
+        "iterated and not when it is called, so Retry 'db' only wraps "
+        "building the generator and protects nothing. Wrap the function "
+        "that consumes it, or the call inside the body."
+    )
+
+
+def test_the_generator_change_is_pending_for_0_47() -> None:
+    """The warning is listed, under the 0.47.0 category."""
+    assert GENERATOR_FUNCTION in PENDING
+    assert GENERATOR_FUNCTION.category is Grelmicro047Warning
+
+
+def test_a_stack_with_retry_refuses_rather_than_warns() -> None:
+    """A Stack refuses a generator, whatever patterns it holds."""
+    stack = Stack("s", patterns=[Retry("r", when=Exception)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError, match=re.escape("Stack 's' does not")):
+            stack(async_gen)
+
+
+@pytest.mark.parametrize(
+    ("label", "by", "apply"),
+    [
+        *_warning(),
+        ("CircuitBreaker", "CircuitBreaker 'cb'", _breaker()),
+    ],
+)
+def test_a_generator_marked_as_a_coroutine_is_wrapped_silently(
+    label: str, by: str, apply: Callable[[Any], Any]
+) -> None:
+    """A generator marked as a coroutine function is async, so nothing warns."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GrelmicroFutureWarning)
+        assert callable(apply(marked_coroutine))
+
+    assert label
+    assert by

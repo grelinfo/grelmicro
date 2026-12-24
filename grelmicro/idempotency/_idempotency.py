@@ -29,7 +29,7 @@ from grelmicro._environment import (
     record,
     required_scope,
 )
-from grelmicro._wrapping import named
+from grelmicro._wrapping import method_descriptor, named
 from grelmicro.cache._stampede import (
     IN_PROCESS_LOCK,
     AsyncStampedeGuard,
@@ -81,9 +81,6 @@ _OLD_FINGERPRINT_SUFFIX = "\x1ffp"
 
 `TTLCache` never stores a value under a key that ends with it.
 """
-
-_OLD_FINGERPRINT_MARGIN = timedelta(seconds=1)
-"""How much longer 0.45.3 keeps a fingerprint than the response it guards."""
 
 _RECORD_VERSION = 1
 """The first byte of a record, which names its layout."""
@@ -972,16 +969,19 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         `replayed`, `result()`, and `store(...)`.
 
         Raises:
-            TypeError: If `key` is a function, as when the instance
+            TypeError: If `key` is a function, or a `classmethod`,
+                `staticmethod` or `property` object, as when the instance
                 decorates one. `@idempotent(idem, key_template=...)` does
                 that.
             IdempotencyStateError: If this `Idempotency` has a `backend=`.
                 Use `within` instead.
         """
-        if callable(key):
+        descriptor = method_descriptor(key)
+        if callable(key) or descriptor is not None:
+            function = key if descriptor is None else descriptor[1]
             msg = (
                 f"Idempotency({self._name!r}) takes a key, got the function "
-                f"{named(key)}. To make a function idempotent, decorate it "
+                f"{named(function)}. To make a function idempotent, decorate it "
                 "with `@idempotent(idem, key_template=...)`, which renders "
                 "the idempotency key from the call's arguments."
             )
@@ -1254,27 +1254,15 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
         fingerprint: str | None,
         ttl: timedelta,
     ) -> None:
-        """Store the response and the optional fingerprint as one record under `ttl`.
-
-        The fingerprint and the response are written first, as 0.45.3
-        stores them, so a replica still on 0.45.3 replays the response and
-        checks the fingerprint. That pair can be dropped in 0.46. The
-        record is written last, so it expires after the pair and a replay
-        never falls back to a response that outlived its fingerprint.
-        """
+        """Store the response and the optional fingerprint as one record under `ttl`."""
         scoped = self._scoped(key)
         cache = self._get_cache()
         response_raw = cache._serialize(response)  # noqa: SLF001
-        record_key, fingerprint_key, response_key = _record_keys(scoped)
-        records: dict[str, tuple[bytes, timedelta]] = {}
-        if fingerprint is not None:
-            records[fingerprint_key] = (
-                fingerprint.encode(),
-                ttl + _OLD_FINGERPRINT_MARGIN,
-            )
-        records[response_key] = (response_raw, ttl)
-        records[record_key] = (_encode_record(fingerprint, response_raw), ttl)
-        await cache._store_records(scoped, records)  # noqa: SLF001
+        record_key, _, _ = _record_keys(scoped)
+        await cache._store_records(  # noqa: SLF001
+            scoped,
+            {record_key: (_encode_record(fingerprint, response_raw), ttl)},
+        )
 
 
 async def _produce(factory: Callable[[], object]) -> object:

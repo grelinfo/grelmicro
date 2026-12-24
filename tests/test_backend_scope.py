@@ -2,7 +2,6 @@
 
 import gc
 import logging
-import re
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -16,7 +15,6 @@ from grelmicro import (
     GrelmicroConfigWarning,
 )
 from grelmicro._config import flush_ignored_env_reports
-from grelmicro._deprecation import unknown_requires
 from grelmicro._environment import (
     Binding,
     recorded_bindings,
@@ -39,7 +37,7 @@ from grelmicro.coordination.memory import (
 )
 from grelmicro.coordination.redis import RedisLockAdapter
 from grelmicro.coordination.sqlite import SQLiteLockAdapter
-from grelmicro.errors import Grelmicro046Warning, GrelmicroFutureWarning
+from grelmicro.errors import GrelmicroFutureWarning, SettingsValidationError
 from grelmicro.http import IdempotentRequests, IdempotentRequestsConfig
 from grelmicro.idempotency import Idempotency, IdempotencyConfig
 from grelmicro.outbox import Outbox, OutboxConfig
@@ -834,16 +832,6 @@ def test_a_coordination_only_built_does_not_answer_for_a_lock() -> None:
     del lock
 
 
-def test_a_requirement_naming_no_scope_is_passed_over() -> None:
-    """A typo in `requires=` warns and does not crash startup until 0.46.0."""
-    with pytest.warns(Grelmicro046Warning):
-        idem = Idempotency("orders", requires=cast("Any", "clustr"))
-
-    Grelmicro(uses=[Cache(MemoryCacheAdapter())]).check_backends()
-
-    del idem
-
-
 _UNKNOWN: Any = "clustr"
 """A `requires=` value that names no scope."""
 
@@ -908,23 +896,18 @@ _UNKNOWN: Any = "clustr"
         ),
     ],
 )
-def test_a_requirement_naming_no_scope_warns_at_the_line_that_built_it(
+def test_a_requirement_naming_no_scope_raises(
     build: Callable[[Any], object],
 ) -> None:
-    """Each `requires=` warns once, at the user's line, and keeps the value."""
+    """Each `requires=` that names no scope raises, naming the value."""
     # Act
-    with pytest.warns(
-        Grelmicro046Warning, match=re.escape(unknown_requires(_UNKNOWN).message)
+    with pytest.raises(
+        SettingsValidationError, match=r"`requires='clustr'` names no scope"
     ) as caught:
-        component = build(_UNKNOWN)
+        build(_UNKNOWN)
 
     # Assert
-    ours = [w for w in caught if issubclass(w.category, Grelmicro046Warning)]
-    others = [
-        (w.category.__name__, w.filename) for w in caught if w not in ours
-    ]
-    assert [warning.filename for warning in ours] == [__file__], others
-    assert cast("Any", component).requires == "clustr"
+    assert '"process"' in str(caught.value)
 
 
 def test_a_requirement_in_any_case_warns_nothing() -> None:
@@ -938,14 +921,18 @@ def test_a_requirement_in_any_case_warns_nothing() -> None:
     assert cache.requires == "cluster"
 
 
-def test_an_empty_requirement_warns_and_reads_as_the_default() -> None:
-    """`requires=""` names no scope, and reads as the default until 0.46.0."""
-    # Act
-    with pytest.warns(Grelmicro046Warning, match="reads as the default"):
-        cache = Cache(MemoryCacheAdapter(), requires=cast("Any", ""))
+def test_an_empty_requirement_raises() -> None:
+    """`requires=""` names no scope, so it raises."""
+    with pytest.raises(SettingsValidationError, match="names no scope"):
+        Cache(MemoryCacheAdapter(), requires=cast("Any", ""))
 
-    # Assert
-    assert cache.requires == Cache.default_requires
+
+def test_a_requirement_naming_no_scope_no_longer_warns() -> None:
+    """The 0.45 warning is gone: the value raises before anything warns."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GrelmicroFutureWarning)
+        with pytest.raises(SettingsValidationError):
+            Cache(MemoryCacheAdapter(), requires=_UNKNOWN)
 
 
 async def test_idempotent_requests_built_in_an_open_app_is_not_recorded() -> (
@@ -1173,13 +1160,7 @@ async def test_idempotency_declaring_a_local_reach_needs_no_lock_backend() -> (
         pass
 
 
-async def test_a_requirement_that_is_not_a_string_warns_and_opens() -> None:
-    """A list as `requires=` warns, and the app still opens until 0.46.0."""
-    # Arrange
-    with pytest.warns(Grelmicro046Warning):
-        cache = Cache(MemoryCacheAdapter(), requires=cast("Any", ["cluster"]))
-    micro = Grelmicro(uses=[cache], environment="production")
-
-    # Act and assert
-    async with micro:
-        pass
+def test_a_requirement_that_is_not_a_string_raises() -> None:
+    """A list as `requires=` names no scope, so it raises."""
+    with pytest.raises(SettingsValidationError, match="names no scope"):
+        Cache(MemoryCacheAdapter(), requires=cast("Any", ["cluster"]))

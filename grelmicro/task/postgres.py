@@ -35,7 +35,7 @@ from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
 from grelmicro._json import json_loads
-from grelmicro._unset import caller_site
+from grelmicro._unset import call_site
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
@@ -811,7 +811,7 @@ class PostgresJobAdapter(JobBackend):
         self._env_prefix = env_prefix
         self._table_name = table_name
         self._migrated = not auto_migrate
-        self._site = caller_site()
+        self._site = call_site()
         self._ordered: bool | None = None
         self._sql = self._statements(ordered=False)
         self._migrate_after = 0.0

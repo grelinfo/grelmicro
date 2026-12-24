@@ -13,7 +13,7 @@ import pytest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
-from grelmicro.metrics import _hub
+from grelmicro.metrics import _component, _hub, _proxy
 from grelmicro.metrics._component import Metrics
 
 if TYPE_CHECKING:
@@ -62,6 +62,20 @@ class MetricsHarness:
     def points(self, name: str) -> list[tuple[float, dict[str, Any]]]:
         """Return recorded data points for `name`, or an empty list."""
         return self.collect().get(name, [])
+
+
+@pytest.fixture(autouse=True)
+def permanent_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> _proxy.PermanentMeterProvider:
+    """Give each test a permanent proxy provider of its own, with no run.
+
+    Each test also starts with no warning given yet.
+    """
+    fresh = _proxy.PermanentMeterProvider()
+    monkeypatch.setattr(_proxy, "PROVIDER", fresh)
+    monkeypatch.setattr(_component, "_process", _component._Process())
+    return fresh
 
 
 @pytest.fixture

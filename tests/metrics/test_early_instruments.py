@@ -14,7 +14,7 @@ from opentelemetry import metrics as otel_metrics
 from opentelemetry.metrics import Observation
 from opentelemetry.sdk.metrics import MeterProvider
 
-from grelmicro import Grelmicro
+from grelmicro import Grelmicro, Grelmicro047Warning
 from grelmicro.metrics import Metrics, _early
 
 if TYPE_CHECKING:
@@ -171,7 +171,7 @@ async def test_stop_releases_the_proxy(proxy: Any) -> None:  # noqa: ANN401
     counter: Any = meter.create_counter("early.calls")
 
     async with _app():
-        assert type(counter._real_instrument).__module__.startswith(
+        assert type(counter._real_instrument._real).__module__.startswith(
             "opentelemetry.sdk"
         )
 
@@ -208,8 +208,9 @@ async def test_installed_provider_keeps_the_proxy(
     monkeypatch.setattr(otel_internal, "_METER_PROVIDER", installed)
     proxy.on_set_meter_provider(installed)
 
-    async with _app():
-        assert proxy._real_meter_provider is installed
+    with pytest.warns(Grelmicro047Warning):
+        async with _app():
+            assert proxy._real_meter_provider is installed
     assert proxy._real_meter_provider is installed
     installed.shutdown()
 
@@ -470,6 +471,7 @@ class _Interrupt(BaseException):
 
 async def test_an_interrupted_binding_leaves_state_as_before(
     proxy: Any,  # noqa: ANN401
+    permanent_provider: Any,  # noqa: ANN401
 ) -> None:
     """An interrupt while binding undoes it and leaves no global installed."""
     counter: Any = _early_counter()
@@ -487,6 +489,7 @@ async def test_an_interrupted_binding_leaves_state_as_before(
 
     assert otel_internal._METER_PROVIDER is None
     assert proxy._real_meter_provider is None
+    assert not permanent_provider.runs(permanent_provider.inner)
     assert not type(counter._real_instrument).__module__.startswith(
         "opentelemetry.sdk"
     )
