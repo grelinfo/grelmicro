@@ -531,8 +531,11 @@ a patch or above the newest supported Python minus two. It also needs a
 green nightly on `main` and a green dry run of `release.yml` for this
 version at `HEAD`. It fails a tree with uncommitted changes, a `HEAD` that
 is not `main` on GitHub, and a version that is already tagged or not above
-the newest release. Missing evidence fails too, such as no earlier release
-tag or a GitHub answer it cannot read. It ends with READY or NOT READY.
+the newest release. It asks the public [OSV](https://osv.dev) database about
+every declared minimum version and every locked Python and Rust package, and
+fails on any known advisory. Raise the minimum or update the lock to clear
+one. Missing evidence fails too, such as no earlier release tag, or an answer
+from GitHub or OSV it cannot read. It ends with READY or NOT READY.
 
 ### Cutting a release
 

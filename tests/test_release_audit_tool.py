@@ -8,8 +8,13 @@ three versions, and the CI checks read the GitHub answers they are given.
 """
 
 import datetime as dt
+import http.client
+import io
+import json
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -718,7 +723,7 @@ def test_python_floor_reads_a_version_specifier(
     assert release_audit.python_floor(requires) == expected
 
 
-CHECKS = 6
+CHECKS = 7
 """The number of checks the audit report holds, before its summary."""
 
 AUDITED = "0.45.3"
@@ -758,6 +763,11 @@ def _audit_git(
     monkeypatch.setattr(release_audit, "_git", git)
 
 
+def _no_advisory(queries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Answer as OSV does when it knows nothing about any package."""
+    return {"results": [{} for _ in queries]}
+
+
 def _audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -766,6 +776,7 @@ def _audit(
     released_on: str,
     files: dict[str, str],
     listed: bool = True,
+    ask: Any = None,  # noqa: ANN401
 ) -> tuple[int, str]:
     """Run the whole audit for a patch and return its exit code and report."""
     _patch_changelog(
@@ -785,7 +796,7 @@ def _audit(
             REMOTE_TAGS: _tags("0.45.1", RELEASED),
         }
     )
-    code = release_audit.audit(AUDITED, fetch)
+    code = release_audit.audit(AUDITED, fetch, ask or _no_advisory)
     return code, capsys.readouterr().out
 
 
@@ -816,7 +827,7 @@ def test_audit_reports_every_check_of_a_clean_patch(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A clean patch at main's commit prints six checks and READY."""
+    """A clean patch at main's commit prints seven checks and READY."""
     code, report = _audit(
         tmp_path, monkeypatch, capsys, released_on="2026-11-25", files={}
     )
@@ -1196,7 +1207,7 @@ def test_audit_reports_an_unreadable_changelog_as_one_failure(
             REMOTE_TAGS: _tags("0.45.1", RELEASED),
         }
     )
-    code = release_audit.audit(AUDITED, fetch)
+    code = release_audit.audit(AUDITED, fetch, _no_advisory)
     report = capsys.readouterr().out
     assert code == 1
     assert len(_statuses(report)) == CHECKS + 1
@@ -1619,3 +1630,254 @@ def test_audit_is_not_ready_when_git_cannot_list_the_tags(
     assert code == 1
     assert _statuses(report)[:4] == ["FAIL"] * 4
     assert "git could not list the tags" in report
+
+
+PROJECT = """
+[build-system]
+requires = ["builder>=1,<2"]
+
+[project]
+dependencies = ["Web_Kit>=2.1"]
+
+[project.optional-dependencies]
+db = ["driver[fast]>=3.0; sys_platform != 'win32'", "core>=0.1"]
+
+[dependency-groups]
+dev = ["core", "pinned==4.2", "close~=5.1", {include-group = "docs"}]
+docs = ["pages>=6"]
+
+[tool.uv.sources]
+core = { path = "core" }
+"""
+
+UV_LOCK = """
+[[package]]
+name = "web-kit"
+version = "2.5"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "project"
+source = { editable = "." }
+"""
+
+CARGO_LOCK = """
+[[package]]
+name = "crate"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "core"
+version = "0.1.0"
+"""
+
+
+def _knows(**advisories: str) -> Any:  # noqa: ANN401
+    """Answer as OSV does, with an advisory for `<name>_<version>` keys."""
+
+    def ask(queries: list[dict[str, Any]]) -> dict[str, Any]:
+        keys = [
+            f"{query['package']['name']}_{query['version']}".replace(
+                "-", "_"
+            ).replace(".", "_")
+            for query in queries
+        ]
+        return {
+            "results": [
+                {"vulns": [{"id": advisories[key]}]}
+                if key in advisories
+                else {}
+                for key in keys
+            ]
+        }
+
+    return ask
+
+
+def test_declared_minimums_reads_every_table() -> None:
+    """Dependencies, extras, groups and the build system all count."""
+    minimums, missing = release_audit.declared_minimums(PROJECT)
+
+    assert {(each.name, each.version) for each in minimums} == {
+        ("builder", "1"),
+        ("web-kit", "2.1"),
+        ("driver", "3.0"),
+        ("core", "0.1"),
+        ("pinned", "4.2"),
+        ("close", "5.1"),
+        ("pages", "6"),
+    }
+    assert missing == []
+
+
+def test_locked_packages_reads_both_registries() -> None:
+    """A package built from the repository is in no registry."""
+    found = release_audit.locked_packages(UV_LOCK, CARGO_LOCK)
+
+    assert {(each.ecosystem, each.name, each.version) for each in found} == {
+        ("PyPI", "web-kit", "2.5"),
+        ("crates.io", "crate", "1.2.3"),
+    }
+
+
+def test_advisory_check_passes_with_no_advisory() -> None:
+    """The report says how many versions were asked about."""
+    check = release_audit.advisory_check(
+        PROJECT, UV_LOCK, CARGO_LOCK, _no_advisory
+    )
+
+    assert check.status == "PASS"
+    assert check.lines == [
+        "- Asked OSV about 7 minimums.",
+        "- Asked OSV about 2 locked versions.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("known", "failure"),
+    [
+        (
+            {"web_kit_2_1": "GHSA-1"},
+            "the minimum web-kit 2.1 (PyPI) has GHSA-1",
+        ),
+        (
+            {"web_kit_2_5": "GHSA-2"},
+            "the locked version web-kit 2.5 (PyPI) has GHSA-2",
+        ),
+        (
+            {"crate_1_2_3": "RUSTSEC-3"},
+            "the locked version crate 1.2.3 (crates.io) has RUSTSEC-3",
+        ),
+        ({"pages_6": "GHSA-4"}, "the minimum pages 6 (PyPI) has GHSA-4"),
+    ],
+    ids=["minimum", "locked-python", "locked-rust", "group"],
+)
+def test_advisory_check_fails_a_version_with_an_advisory(
+    known: dict[str, str], failure: str
+) -> None:
+    """One advisory on a declared or a locked version blocks the release."""
+    check = release_audit.advisory_check(
+        PROJECT, UV_LOCK, CARGO_LOCK, _knows(**known)
+    )
+
+    assert check.failures == [failure]
+
+
+def test_advisory_check_fails_a_requirement_with_no_minimum() -> None:
+    """With no minimum every old version is allowed."""
+    check = release_audit.advisory_check(
+        PROJECT.replace("driver[fast]>=3.0", "driver<9"),
+        UV_LOCK,
+        CARGO_LOCK,
+        _no_advisory,
+    )
+
+    assert len(check.failures) == 1
+    assert "driver<9" in check.failures[0]
+    assert "no minimum" in check.failures[0]
+
+
+def test_advisory_check_fails_a_lock_with_no_package() -> None:
+    """Nothing asked is not nothing found."""
+    check = release_audit.advisory_check(
+        PROJECT, "package = []", "package = []", _no_advisory
+    )
+
+    assert check.failures == ["no locked version was read, so none was checked"]
+
+
+@pytest.mark.parametrize(
+    "answer", [None, [], {}, {"results": []}, {"results": [{}]}]
+)
+def test_advisory_check_fails_an_answer_that_is_not_complete(
+    answer: object,
+) -> None:
+    """An answer short of one package proves nothing about it."""
+    check = release_audit.advisory_check(
+        PROJECT, UV_LOCK, CARGO_LOCK, lambda _queries: answer
+    )
+
+    assert len(check.failures) == 2  # noqa: PLR2004
+    assert all("does not cover" in failure for failure in check.failures)
+
+
+def test_advisory_check_fails_an_answer_with_more_pages() -> None:
+    """A page left unread may hold an advisory."""
+    check = release_audit.advisory_check(
+        PROJECT,
+        UV_LOCK,
+        CARGO_LOCK,
+        lambda queries: {
+            "results": [{"next_page_token": "x"} for _ in queries]
+        },
+    )
+
+    assert check.status == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError("no route"),
+        TimeoutError("timed out"),
+        http.client.IncompleteRead(b""),
+        ValueError("not JSON"),
+    ],
+    ids=["unreachable", "timeout", "cut-off", "not-json"],
+)
+def test_audit_fails_when_osv_cannot_be_reached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    """No answer is a failure, and the other checks still run."""
+
+    def refuse(*_args: object, **_options: object) -> None:
+        raise error
+
+    monkeypatch.setattr(release_audit.urllib.request, "urlopen", refuse)
+
+    code, report = _audit(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        released_on="2026-11-25",
+        files={},
+        ask=release_audit.osv,
+    )
+
+    assert code == 1
+    assert _statuses(report)[-2:] == ["FAIL", "NOT READY"]
+    assert "could not ask OSV about each minimum: unreachable" in report
+    assert "could not ask OSV about each locked version" in report
+
+
+def test_osv_posts_the_queries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only names and versions are sent."""
+    sent: list[Any] = []
+
+    def answer(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        assert timeout > 0
+        assert isinstance(request.data, bytes)
+        sent.append((request.full_url, json.loads(request.data)))
+        return io.BytesIO(b'{"results": [{}]}')
+
+    monkeypatch.setattr(release_audit.urllib.request, "urlopen", answer)
+    query = release_audit.Package("PyPI", "web-kit", "2.1").query()
+
+    assert release_audit.osv([query]) == {"results": [{}]}
+    assert sent == [(release_audit.OSV, {"queries": [query]})]
+
+
+def test_every_requirement_of_this_project_has_a_minimum() -> None:
+    """A requirement with none would allow every old version."""
+    text = (release_audit.ROOT / release_audit.PYPROJECT).read_text(
+        encoding="utf-8"
+    )
+
+    minimums, missing = release_audit.declared_minimums(text)
+
+    assert minimums
+    assert missing == []

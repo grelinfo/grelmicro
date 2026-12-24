@@ -185,8 +185,9 @@ release version:
 
 # One Markdown report to read before approving a release: the changelog
 # against the patch policy, the public API diff since the last tag, the
-# deprecations due, and the nightly and dry-run CI results. It reaches
-# GitHub through its public API with no token, so it runs in a sandbox.
+# deprecations due, the nightly and dry-run CI results, and the known
+# advisories of every declared minimum and locked package. It reaches GitHub
+# and OSV through their public APIs with no token, so it runs in a sandbox.
 [doc("Print the pre-release report to read before approving a release")]
 release-audit version:
     @uv run python tools/release_audit.py "{{version}}"

@@ -10,6 +10,9 @@ resolution-markers = [
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P3D"
 
+[options.exclude-newer-package]
+grelmicro-core = false
+
 [manifest]
 constraints = [{ name = "multidict", specifier = "!=7.2.0" }]
 
@@ -839,7 +842,7 @@ mutation = [
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", marker = "extra == 'sqlite'", specifier = ">=0.20.0" },
-    { name = "anyio", specifier = ">=4.0.0" },
+    { name = "anyio", specifier = ">=4.14.2" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.31.0" },
     { name = "fast-depends", specifier = ">=3.0.5" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.142.1" },
@@ -847,13 +850,13 @@ requires-dist = [
     { name = "grelmicro-core", marker = "extra == 'jwt'", directory = "rust/grelmicro-core" },
     { name = "lightkube", marker = "extra == 'kubernetes'", specifier = ">=1.0.0" },
     { name = "litestar", marker = "extra == 'litestar'", specifier = ">=2.24.0" },
-    { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = ">=1.45.0" },
-    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'opentelemetry'", specifier = ">=1.44.0" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'opentelemetry'", specifier = ">=1.44.0" },
-    { name = "opentelemetry-exporter-prometheus", marker = "extra == 'opentelemetry'", specifier = ">=0.65b0" },
-    { name = "opentelemetry-instrumentation-asyncpg", marker = "extra == 'instrumentation'", specifier = ">=0.65b0" },
-    { name = "opentelemetry-instrumentation-redis", marker = "extra == 'instrumentation'", specifier = ">=0.65b0" },
-    { name = "opentelemetry-sdk", marker = "extra == 'opentelemetry'", specifier = ">=1.44.0" },
+    { name = "opentelemetry-api", marker = "extra == 'opentelemetry'", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'opentelemetry'", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'opentelemetry'", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-prometheus", marker = "extra == 'opentelemetry'", specifier = ">=0.66b2" },
+    { name = "opentelemetry-instrumentation-asyncpg", marker = "extra == 'instrumentation'", specifier = ">=0.66b2" },
+    { name = "opentelemetry-instrumentation-redis", marker = "extra == 'instrumentation'", specifier = ">=0.66b2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'opentelemetry'", specifier = ">=1.45.2" },
     { name = "prometheus-client", marker = "extra == 'opentelemetry'", specifier = ">=0.19.0" },
     { name = "pydantic", specifier = ">=2.12.4" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
@@ -884,13 +887,13 @@ dev = [
     { name = "litestar", specifier = ">=2.24.0" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "mypy", specifier = ">=2.4.0" },
-    { name = "opentelemetry-api", specifier = ">=1.45.0" },
-    { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.44.0" },
-    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.44.0" },
-    { name = "opentelemetry-exporter-prometheus", specifier = ">=0.65b0" },
-    { name = "opentelemetry-instrumentation-asyncpg", specifier = ">=0.65b0" },
-    { name = "opentelemetry-instrumentation-redis", specifier = ">=0.65b0" },
-    { name = "opentelemetry-sdk", specifier = ">=1.44.0" },
+    { name = "opentelemetry-api", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.45.2" },
+    { name = "opentelemetry-exporter-prometheus", specifier = ">=0.66b2" },
+    { name = "opentelemetry-instrumentation-asyncpg", specifier = ">=0.66b2" },
+    { name = "opentelemetry-instrumentation-redis", specifier = ">=0.66b2" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45.2" },
     { name = "pre-commit", specifier = ">=4.6.2" },
     { name = "prometheus-client", specifier = ">=0.19.0" },
     { name = "pytest", specifier = ">=9.1.1" },
@@ -915,10 +918,10 @@ dev = [
 docs = [
     { name = "griffe-typingdoc", specifier = ">=0.2.7" },
     { name = "mdx-include", specifier = ">=1.4.2" },
-    { name = "mkdocs-material", specifier = ">=9.5.44" },
+    { name = "mkdocs-material", specifier = ">=9.7.7" },
     { name = "mkdocs-redirects", specifier = ">=1.2.2" },
     { name = "mkdocstrings", extras = ["python"], specifier = ">=1.0.6" },
-    { name = "pygments", specifier = ">=2.18.0" },
+    { name = "pygments", specifier = ">=2.20.0" },
     { name = "pymdown-extensions", specifier = ">=12.1" },
 ]
 mutation = [{ name = "mutmut", specifier = ">=3" }]
