@@ -22,6 +22,7 @@ from grelmicro.errors import (
     Grelmicro046Warning,
     Grelmicro047Warning,
     GrelmicroFutureWarning,
+    OrjsonSerializerFutureWarning,
 )
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
@@ -578,6 +579,47 @@ def job_end_order_name_taken(
     )
 
 
+LOG_JSON_VALUE = FutureChange(
+    change="A value in a JSON log record that `pydantic_core` writes "
+    "differently, such as a `set`, is written as `pydantic_core` writes it",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="GREL_LOG_JSON_SERIALIZER=auto",
+    verb="Set",
+    remedy="Until then it is written as before. This warns once per kind "
+    "of value per process. To write it another way, log it in that form, "
+    "such as `sorted(tags)` for a set.",
+)
+"""A JSON log line writes each value the way `pydantic_core` writes it."""
+
+
+def log_json_value(*, kind: str, becomes: str) -> FutureChange:
+    """Return `LOG_JSON_VALUE` worded for `kind`.
+
+    `kind` names the type, such as "`set`", never the value, and `becomes`
+    says how pydantic_core writes it, such as "as a JSON array".
+    """
+    return replace(
+        LOG_JSON_VALUE,
+        change=f"A {kind} in a JSON log record is written {becomes}",
+    )
+
+
+ORJSON_SERIALIZER_REFUSED = FutureChange(
+    change='`GREL_LOG_JSON_SERIALIZER=orjson` and `json_serializer="orjson"` '
+    "raise `SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="GREL_LOG_JSON_SERIALIZER=auto",
+    verb="Set",
+    narrow=OrjsonSerializerFutureWarning,
+    remedy="grelmicro no longer uses orjson, which has unpatched advisories. "
+    "Until then log records are written the way `auto` writes them. Remove "
+    "the setting, or set `GREL_LOG_JSON_SERIALIZER=auto`.",
+)
+"""The orjson log serializer, warned since 0.45.7, is refused."""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -589,5 +631,7 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     KEYWORD_OVERRIDDEN,
     MOUNTED_JSON,
     JOB_END_ORDER,
+    LOG_JSON_VALUE,
+    ORJSON_SERIALIZER_REFUSED,
 )
 """Every behavior change, rename and removal that currently warns."""

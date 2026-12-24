@@ -54,6 +54,7 @@
     "NoActiveAppError": {
       "()": "(message=None) -> 'None'"
     },
+    "OrjsonSerializerFutureWarning": null,
     "OrjsonSerializerWarning": null,
     "OutOfContextError": {
       "()": "(cls, method_name=None) -> None"

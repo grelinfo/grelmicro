@@ -142,6 +142,7 @@ with more than a master name and a database index after its hosts, and
 | `safe_url` or a log line shows less of a URL than before | 0.45.9 | [Nothing to change](#0-45-9-safe-url) |
 | The installer finds no version of `anyio`, `pyyaml` or an OpenTelemetry package that fits | 0.45.9 | [Raise the pin](#0-45-9-minimum-versions) |
 | `Grelmicro047Warning: ... on the job table '...' with no column 'end_order'` on startup or on the first job call, `with no sequence` or `with no USAGE on sequence` | 0.46 | [Add the column](#0-46-job-end-order) |
+| `Grelmicro047Warning: A ... in a JSON log record is written ...` | 0.46 | [Keep or take the pydantic_core form](#0-46-log-json-values) |
 
 ## 0.46
 
@@ -150,6 +151,8 @@ with more than a master name and a database index after its hosts, and
 - A key in an `ExternalConfig` source that sets a field passed as a keyword argument still replaces it once the app opens, and now warns with `Grelmicro047Warning`. From 0.47.0 the keyword argument wins. [Keep one of the two](#0-46-keyword-over-file).
 - A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as text, and now warns with `Grelmicro047Warning` when JSON reads it as another value. From 0.47.0 it is read as JSON. [Check the value](#0-46-mounted-json).
 - A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
+- A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
+- `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 
 ### A keyword argument wins over a file key in 0.47.0 {#0-46-keyword-over-file}
 
@@ -324,6 +327,57 @@ with one, and orders such jobs by their end time, as 0.45 did. So during a
 rolling deploy, a cap may forget a job a 0.45 replica ended before an older
 job a 0.46 replica ended. Move every
 replica to 0.46, with the column, before any moves to 0.47.0.
+
+### A log value pydantic_core writes differently takes its form in 0.47.0 {#0-46-log-json-values}
+
+JSON log lines are written with pydantic_core, the serializer pydantic
+uses. With `GREL_LOG_JSON_SERIALIZER` left at `auto`, every line is the one
+0.45.7 wrote. A value pydantic_core writes differently keeps that form and
+warns with `Grelmicro047Warning` once per kind of value. The warning names
+the kind, such as `set`, and how pydantic_core writes it. From 0.47.0 the
+value takes that form.
+
+A log call must never lose its line, so the error filter
+`error::grelmicro.Grelmicro047Warning` does not catch this warning: the line
+is written as before and the warning is dropped. With the default filter, it
+prints once per kind of value. To see it in a test run that uses the error
+filter, run once with `-W default::grelmicro.Grelmicro047Warning`, or wrap the
+first log call of that kind in `pytest.warns(Grelmicro047Warning)`.
+
+| Value in `extra={...}` | Until 0.47.0 | From 0.47.0 |
+|---|---|---|
+| `{1, 2}` or a `frozenset` | `"{1, 2}"` | `[1,2]` |
+| `deque([1, 2])`, with pydantic 2.14 or later | `"deque([1, 2])"` | `[1,2]` |
+| `b"abc"` or a `bytearray` | `"b'abc'"` | `"abc"` |
+| a pydantic model | its `repr` | its fields, with a `SecretStr` masked |
+| a `None` dict key | `"null"` | `"None"` |
+| a `Decimal`, a `Path`, a `timedelta` or an IP address | its `repr` | its text, such as `"1.5"` or `"PT1S"` |
+| a `SecretStr`, a `SecretBytes`, a pydantic URL such as `AnyUrl`, or a `complex` | its `repr` | its text, such as `"**********"`, `"https://a.example/x"` or `"1+2j"` |
+| any other type `pydantic_core` writes natively | its `repr` | as `pydantic_core` writes it |
+
+A parser that reads the JSON fields reads the new forms as values. A
+parser or an alert that matches the exact text of such a field, in Loki,
+Elastic or Datadog for example, needs the new text.
+
+- To take the new form now, log the value in it, such as `sorted(tags)`
+  for a set or `model.model_dump(mode="json")` for a model.
+- To keep the standard library's text after 0.47.0, set
+  `GREL_LOG_JSON_SERIALIZER=stdlib`. It also writes `NaN`, escaped
+  non-ASCII text and a `repr` for a `UUID`, as [the serializer
+  table](logging/index.md#which-serializer-you-get) shows.
+
+```python
+import logging
+
+logger = logging.getLogger(__name__)
+tags = {"beta", "eu"}
+
+# Before: warns, and writes ["beta","eu"] in place of "{'beta', 'eu'}" in 0.47.0
+logger.info("signup", extra={"tags": tags})
+
+# After: a JSON array now, the same in 0.47.0
+logger.info("signup", extra={"tags": sorted(tags)})
+```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
 

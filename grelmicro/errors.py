@@ -106,7 +106,7 @@ class SentinelPasswordWarning(GrelmicroConfigWarning):
 class OrjsonSerializerWarning(GrelmicroConfigWarning):
     """`orjson` is set as the log JSON serializer, which grelmicro no longer uses.
 
-    Log records are written with the standard library instead.
+    Log records are written as with `auto` instead.
     """
 
     code: ClassVar[str] = "orjson-serializer"
@@ -241,6 +241,18 @@ class Grelmicro047Warning(GrelmicroFutureWarning):
     """
 
     switch_in: ClassVar[str] = "0.47.0"
+
+
+class OrjsonSerializerFutureWarning(
+    Grelmicro047Warning, OrjsonSerializerWarning
+):
+    """`orjson` is set as the log JSON serializer, which 0.47.0 refuses.
+
+    Log records are written the way `auto` writes them until then. A filter
+    on `Grelmicro047Warning` or on `OrjsonSerializerWarning` matches it.
+    """
+
+    code: ClassVar[str] = "orjson-serializer"
 
 
 class MiddlewarePlacementError(GrelmicroError, RuntimeError):

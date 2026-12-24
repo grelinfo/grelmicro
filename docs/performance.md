@@ -47,7 +47,7 @@ See [Cache](reference/cache.md) for the full list.
 
 ## Pick a fast logging backend
 
-Logging runs on every request. `GREL_LOG_JSON_SERIALIZER` defaults to `auto`, which uses the standard library. So the lever here is the backend:
+Logging runs on every request. `GREL_LOG_JSON_SERIALIZER` defaults to `auto`, which writes with `pydantic_core` and needs no tuning. So the lever here is the backend:
 
 ```bash
 export GREL_LOG_BACKEND=structlog

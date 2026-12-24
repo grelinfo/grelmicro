@@ -60,7 +60,7 @@ the standard library writing JSON:
 | loguru | 126,845 | 65.6% |
 
 For a high-throughput service, run the `structlog` backend. grelmicro writes
-JSON logs with the standard library. It stopped using orjson in 0.45.7, because
+JSON logs with pydantic_core. It stopped using orjson in 0.45.7, because
 orjson has [unpatched advisories](https://osv.dev/list?ecosystem=PyPI&q=orjson).
 [Logging](logging/index.md#which-serializer-you-get) covers what each
 serializer setting writes.
