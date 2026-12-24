@@ -47,6 +47,7 @@ from grelmicro.task._protocol import (
     ProgressUpdate,
     Settled,
     Submitted,
+    kept_trims,
     page_of,
     read_cursor,
     scan_limit,
@@ -130,7 +131,7 @@ _CAPPED = (
 )
 """Whether an ended job carries a cap of its kind, so a cap counts it."""
 
-_ENDED = "name, status = 'succeeded', max_kept_failed"
+_ENDED = "name, status = 'succeeded', max_kept_failed, seq"
 """What a move to `failed` returns for the cap of each job it ended."""
 
 
@@ -358,6 +359,11 @@ class PostgresJobAdapter(JobBackend):
                       AND finished_at IS NOT NULL
                       AND {capped}
                       AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+                      AND (
+                          $5::bigint IS NULL
+                          OR (finished_at, seq)
+                              <= ($3::timestamptz, $5::bigint)
+                      )
                     ORDER BY finished_at DESC, seq DESC
                     OFFSET $4::bigint
                 ))
@@ -448,7 +454,7 @@ class PostgresJobAdapter(JobBackend):
             RETURNING name, status = 'succeeded', CASE
                 WHEN status = 'succeeded' THEN max_kept_succeeded
                 ELSE max_kept_failed
-            END;
+            END, seq;
             """
         ),
         "cancel_queued": (
@@ -814,7 +820,7 @@ class PostgresJobAdapter(JobBackend):
                 cancelled = await conn.fetchrow(
                     self._sql["cancel_queued"], job_id, now
                 )
-                await self._trim(conn, now, [tuple(cancelled)[-3:]])
+                await self._trim(conn, now, [tuple(cancelled)[-4:]])
                 return _record(cancelled)
             if (
                 record.status is JobStatus.RUNNING
@@ -938,8 +944,8 @@ class PostgresJobAdapter(JobBackend):
     ) -> builtins.list[tuple[Any, ...]]:
         """Run a catch-up write at `now`, and return the jobs it ended.
 
-        Each is the job's name, whether it succeeded, and the cap of its
-        kind, for `_trim`.
+        Each is the job's name, whether it succeeded, the cap of its kind
+        and its submission order, for `_trim`.
         """
         rows = await conn.fetch(
             self._sql[key],
@@ -1023,18 +1029,19 @@ class PostgresJobAdapter(JobBackend):
     ) -> None:
         """Forget the oldest ended jobs past the cap of each job that ended.
 
-        Each item of `ended` is a job's name, whether it succeeded, and the
-        cap of its kind, `None` for no cap. Names are locked in order, with
-        the advisory lock `max_queued` takes, so two ends of one name never
-        both see room under its cap. The delete skips a job another call
+        Each item of `ended` is a job's name, whether it succeeded, the cap
+        of its kind, `None` for no cap, and its submission order. The jobs
+        ended at `now`, and each applies its cap in turn. Names are locked
+        in order, with the advisory lock `max_queued` takes, so two ends of
+        one name never both see room under its cap. The delete skips a job another call
         holds at that moment, so it never waits on a row while it holds a
         name.
         """
-        for name, succeeded, cap in sorted(
-            {tuple(row) for row in ended if row[2] is not None}
-        ):
+        for name, succeeded, cap, seq in kept_trims(ended):
             await conn.execute(self._sql["lock_name"], name)
-            await conn.execute(self._sql["trim"], name, succeeded, now, cap)
+            await conn.execute(
+                self._sql["trim"], name, succeeded, now, cap, seq
+            )
 
     async def _find(
         self,

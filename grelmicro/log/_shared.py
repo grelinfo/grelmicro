@@ -11,7 +11,16 @@ from dataclasses import is_dataclass
 from datetime import date, datetime, time, tzinfo
 from enum import Enum
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple, TypeIs, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    TypeIs,
+    cast,
+    get_args,
+)
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -29,6 +38,9 @@ from grelmicro.log.config import (
     LogConfig,
     LogFormat,
 )
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 try:
     from opentelemetry import trace
@@ -78,26 +90,51 @@ def _text_key(key: object) -> object:
     return str(key)
 
 
-def _text_keys(obj: object) -> object:
-    """Return ``obj`` with every dict key the standard library refuses written as text."""
+def _plain(
+    obj: object, *, opened: bool, _above: frozenset[int] = frozenset()
+) -> object:
+    """Return ``obj`` as containers the standard library can write.
+
+    A dict key it refuses becomes text. A container met again inside itself
+    becomes ``{...}``, ``[...]``, or the class name and ``(...)``. With
+    ``opened``, a dataclass instance becomes its public fields and an
+    ``Enum`` its value.
+    """
+    while opened and isinstance(obj, Enum):
+        obj = obj.value
+    fields = opened and is_dataclass(obj) and not isinstance(obj, type)
+    if not fields and not isinstance(obj, dict | list | tuple):
+        return obj
+    if id(obj) in _above:
+        if fields:
+            return f"{type(obj).__name__}(...)"
+        return "{...}" if isinstance(obj, dict) else "[...]"
+    above = _above | {id(obj)}
+    if fields:
+        obj = public_fields(cast("DataclassInstance", obj))
     if isinstance(obj, dict):
-        return {_text_key(key): _text_keys(value) for key, value in obj.items()}
-    if isinstance(obj, list | tuple):
-        return [_text_keys(value) for value in obj]
-    return obj
+        return {
+            _text_key(key): _plain(value, opened=opened, _above=above)
+            for key, value in obj.items()
+        }
+    return [
+        _plain(value, opened=opened, _above=above)
+        for value in cast("list[object] | tuple[object, ...]", obj)
+    ]
 
 
 def stdlib_record_dumps(obj: object, **kwargs: Any) -> str:  # noqa: ANN401
     """Serialize a log record with the standard library, keeping the line on odd keys.
 
     A dict key the standard library refuses, such as a ``UUID``, is written
-    as text, so the record is never lost. Only a record that holds such a
-    key pays for the second pass. ``kwargs`` reaches ``json.dumps``.
+    as text, and a container met again inside itself as ``{...}`` or
+    ``[...]``, so the record is never lost. Only a record that holds one
+    pays for the second pass. ``kwargs`` reaches ``json.dumps``.
     """
     try:
         return json.dumps(obj, **kwargs)
-    except TypeError:
-        return json.dumps(_text_keys(obj), **kwargs)
+    except TypeError, ValueError:
+        return json.dumps(_plain(obj, opened=False), **kwargs)
 
 
 def _compatible_json_default(obj: object) -> object:
@@ -131,8 +168,10 @@ def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
     """Serialize a log record the way orjson wrote it, with the standard library.
 
     Compact, UTF-8, a NaN or infinite float as ``null``, and a value or a
-    dict key JSON has no form for written as orjson wrote it. Only a record
-    that holds a non-finite float or an odd key pays for the second pass. A
+    dict key JSON has no form for written as orjson wrote it. A container met
+    again inside itself is written as ``{...}``, ``[...]`` or the class name
+    and ``(...)``. Only a record that holds a non-finite float, an odd key or
+    such a container pays for the second pass. A
     lone surrogate, which UTF-8 cannot encode, is written escaped, and the
     rest of the line stays UTF-8. Extra
     keyword arguments, such as the ``default`` a renderer passes, are
@@ -141,7 +180,7 @@ def compatible_record_dumps(obj: object, **_: Any) -> str:  # noqa: ANN401
     try:
         text = _compatible_dumps(obj)
     except TypeError, ValueError:
-        text = _compatible_dumps(finite(_text_keys(obj)))
+        text = _compatible_dumps(finite(_plain(obj, opened=True)))
     if text.isascii() or _SURROGATE.search(text) is None:
         return text
     return _SURROGATE.sub(_escaped, text)

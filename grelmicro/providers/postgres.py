@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
-from asyncpg import Pool, create_pool
+from asyncpg import InterfaceError, Pool, create_pool
 from pydantic import (
+    BeforeValidator,
     ConfigDict,
     PostgresDsn,
     SecretStr,
@@ -30,7 +31,14 @@ from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
 from grelmicro.providers._sqlalchemy import EnginePool, validate_engine
 from grelmicro.providers._table_names import resolve_table_names
-from grelmicro.providers._url import validate_url
+from grelmicro.providers._url import (
+    ResolvedUrl,
+    composed,
+    escape_postgres_commas,
+    quote_credential,
+    resolve_url,
+    resolved,
+)
 from grelmicro.types import SecretUrl, TableNames, _InputHidingModel
 
 if TYPE_CHECKING:
@@ -63,6 +71,12 @@ __all__ = [
 ]
 
 
+_PostgresAnyDsn = Annotated[
+    PostgresDsn, BeforeValidator(escape_postgres_commas)
+]
+"""Every Postgres URL the provider understands, a comma in the password kept."""
+
+
 class PostgresConfig(_InputHidingModel):
     """Postgres connection settings.
 
@@ -76,7 +90,7 @@ class PostgresConfig(_InputHidingModel):
 
     model_config = ConfigDict(hide_input_in_errors=True)
 
-    url: SecretUrl[PostgresDsn] | None = None
+    url: SecretUrl[_PostgresAnyDsn] | None = None
     host: str | None = None
     port: int = 5432
     database: str | None = None
@@ -103,7 +117,7 @@ class _PostgresEnvSettings(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore", hide_input_in_errors=True)
 
-    url: SecretUrl[PostgresDsn] | None = None
+    url: SecretUrl[_PostgresAnyDsn] | None = None
     host: str | None = None
     port: int = 5432
     db: str | None = None
@@ -251,7 +265,7 @@ class PostgresProvider(Provider):
     ) -> None:
         """Initialize the provider and resolve the connection URL."""
         self._env_prefix = env_prefix
-        self._url = _resolve_url(
+        self._url, self._safe_url = _resolve_url(
             url=url,
             host=host,
             port=port,
@@ -284,11 +298,8 @@ class PostgresProvider(Provider):
         The config is treated as authoritative: no environment reads.
         """
         return cls(
-            url=(
-                config.url.get_secret_value().unicode_string()
-                if config.url
-                else None
-            ),
+            # Passed whole, so the provider shows the URL as it was written.
+            url=cast("str | None", config.url),
             host=config.host,
             port=config.port,
             database=config.database,
@@ -339,7 +350,7 @@ class PostgresProvider(Provider):
         """
         self = cls.__new__(cls)
         self._env_prefix = "POSTGRES_"
-        self._url = ""
+        self._url = self._safe_url = ""
         self._command_timeout = None
         self._table_names = resolve_table_names(table_names)
         self._pool = client
@@ -410,6 +421,7 @@ class PostgresProvider(Provider):
         # connection of its own here, so holding the application's
         # credential would add a place for it to leak from and nothing else.
         self._url = _normalize_scheme(validated.url.render_as_string())
+        self._safe_url = redact_url(self._url)
         self._command_timeout = None
         self._table_names = resolve_table_names(table_names)
         self._pool = cast("Pool", EnginePool(validated))
@@ -442,7 +454,7 @@ class PostgresProvider(Provider):
         Safe to log or include in operator-facing diagnostics. The
         password is replaced with `***` whenever present.
         """
-        return redact_url(self._url, multi_host=True)
+        return self._safe_url
 
     def __repr__(self) -> str:
         """Return a safe representation that never exposes the password."""
@@ -634,10 +646,23 @@ class PostgresProvider(Provider):
                 "new provider from a new client."
             )
             raise OutOfContextError(msg)
-        self._pool = await create_pool(
-            self._url, command_timeout=self._command_timeout
-        )
-        return self
+        try:
+            self._pool = await create_pool(
+                self._url, command_timeout=self._command_timeout
+            )
+        except ValueError as error:
+            # An `@` in the query can be the end of an unescaped password.
+            hidden = "@" in self._url.partition("?")[2]
+            if isinstance(error, InterfaceError) and not hidden:
+                raise
+            # Its message quotes the part of the URL it could not read.
+            refused = (
+                "asyncpg cannot read the query or the hosts of the URL. Check "
+                "both, and percent-encode the password."
+            )
+        else:
+            return self
+        raise SettingsValidationError(refused)
 
     async def __aexit__(
         self,
@@ -699,7 +724,7 @@ def _resolve_url(
     password: str | None,
     env_prefix: str,
     env_load: bool,
-) -> str:
+) -> ResolvedUrl:
     """Resolve the connection URL from kwargs and (optionally) the environment.
 
     A URL passed here is validated against `_PostgresEnvSettings.url`, the same
@@ -712,12 +737,10 @@ def _resolve_url(
 
     if url is not None:
         try:
-            validated = validate_url(
-                str(url), settings_cls=_PostgresEnvSettings
-            )
+            given = resolve_url(url, settings_cls=_PostgresEnvSettings)
         except ValidationError as error:
             raise SettingsValidationError(error) from None
-        return _normalize_scheme(validated)
+        return _normalize(given)
 
     if host is not None:
         return _compose_url(
@@ -745,9 +768,7 @@ def _resolve_url(
         msg = f"set either {env_prefix}URL or {env_prefix}HOST, not both"
         raise SettingsValidationError(msg)
     if settings.url is not None:
-        return _normalize_scheme(
-            settings.url.get_secret_value().unicode_string()
-        )
+        return _normalize(resolved(settings.url))
     if settings.host is not None:
         # A kwarg passed beside the env host wins over its env variable.
         return _compose_url(
@@ -780,6 +801,13 @@ _DRIVER_PREFIX = f"{_POSTGRESQL_SCHEME}+"
 """Prefix marking a SQLAlchemy driver-qualified scheme."""
 
 
+def _normalize(resolved: ResolvedUrl) -> ResolvedUrl:
+    """Drop a SQLAlchemy driver suffix from the URL and from its shown text."""
+    return ResolvedUrl(
+        _normalize_scheme(resolved.url), _normalize_scheme(resolved.shown)
+    )
+
+
 def _normalize_scheme(url: str) -> str:
     """Drop a SQLAlchemy driver suffix from the URL scheme.
 
@@ -808,16 +836,18 @@ def _compose_url(
     database: str | None,
     user: str | None,
     password: str | None,
-) -> str:
+) -> ResolvedUrl:
     """Compose a `postgresql://` URL from decomposed parts."""
-    return MultiHostUrl.build(
-        scheme="postgresql",
-        username=user,
-        password=password,
-        host=host,
-        port=port,
-        path=database,
-    ).unicode_string()
+    return composed(
+        lambda: MultiHostUrl.build(
+            scheme="postgresql",
+            username=quote_credential(user),
+            password=quote_credential(password),
+            host=host,
+            port=port,
+            path=database,
+        )
+    )
 
 
 _IDENTIFIER_MAX = 63

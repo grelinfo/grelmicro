@@ -10,15 +10,17 @@ from __future__ import annotations
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from pydantic_core import MultiHostUrl
 
 from grelmicro._redact import (
     MASK,
-    _redact_query,
     _redact_query_values,
-    _redact_url_fully,
     redact_url,
 )
+
+
+def _redact_query(query: str) -> str:
+    """Return `query` as a URL shows it."""
+    return redact_url(f"?{query}").removeprefix("?")
 
 
 def _postgres_url(value: str) -> str:
@@ -30,33 +32,33 @@ def _postgres_url(value: str) -> str:
     ("query", "expected"),
     [
         pytest.param("page=2&sort=asc", "page=2&sort=asc", id="nothing"),
-        pytest.param("token=abc&page=2", "token=***&page=2", id="token"),
+        pytest.param("token=abc&page=2", "token=***", id="token"),
         pytest.param("TOKEN=abc", "TOKEN=***", id="upper-case"),
         pytest.param("a=1&api_key=x", "a=1&api_key=***", id="not-first"),
         pytest.param("mytoken=x", "mytoken=x", id="not-a-credential-key"),
         pytest.param(
             "refresh_token=x&id_token=y",
-            "refresh_token=***&id_token=***",
+            "refresh_token=***",
             id="token-suffixes",
         ),
         pytest.param(
             "X-Amz-Credential=x&X-Amz-Signature=y&X-Amz-Security-Token=z",
-            "X-Amz-Credential=***&X-Amz-Signature=***&X-Amz-Security-Token=***",
+            "X-Amz-Credential=***",
             id="aws-signed-url",
         ),
         pytest.param(
             "db_password=a&x-api-key=b&private_key=c",
-            "db_password=***&x-api-key=***&private_key=***",
+            "db_password=***",
             id="qualified-credentials",
         ),
         pytest.param(
             "accessToken=a&clientSecret=b",
-            "accessToken=***&clientSecret=***",
+            "accessToken=***",
             id="camel-case-credentials",
         ),
         pytest.param(
             "db.password=a&client.secret=b&auth[token]=c",
-            "db.password=***&client.secret=***&auth%5Btoken%5D=***",
+            "db.password=***",
             id="structured-credentials",
         ),
         pytest.param(
@@ -64,26 +66,23 @@ def _postgres_url(value: str) -> str:
             "sslmode=verify-full&sslpassword=***",
             id="libpq-ssl-password",
         ),
-        pytest.param("code=x&sig=y", "code=***&sig=***", id="oauth-and-sas"),
+        pytest.param("code=x&sig=y", "code=***", id="oauth-and-sas"),
         pytest.param("*_token=x", "*_token=***", id="asterisk-in-key"),
         pytest.param("token", "token=***", id="no-value"),
-        # A percent escape decodes to a key the raw text does not show, so
-        # the fast path never answers for one.
         pytest.param("%74oken=secret", "token=***", id="percent-encoded"),
         pytest.param("a=%41&b=2", "a=%41&b=2", id="percent-but-innocent"),
     ],
 )
-def test_a_query_reads_the_same_parsed_or_probed(
+def test_a_query_masks_from_its_first_credential(
     query: str, expected: str
 ) -> None:
-    """The probe and the parse agree, whichever one answers."""
+    """Nothing after a credential is known to be outside its value."""
     assert _redact_query(query) == expected
 
 
 def test_nothing_to_redact_is_returned_as_it_came() -> None:
     """An empty query is not worth reading at all."""
     assert _redact_query("") == ""
-    assert _redact_query(None) is None
     assert _redact_query_values("") == ""
     assert _redact_query_values(None) is None
 
@@ -107,10 +106,7 @@ def test_access_log_redaction_keeps_a_parameter_with_a_blank_value() -> None:
 def test_multi_host_url_redacts_fragment_credential() -> None:
     """Structured multi-host rebuilding masks an OAuth-style fragment."""
     assert (
-        redact_url(
-            "postgresql://host/db#access_token=sensitive",
-            multi_host=True,
-        )
+        redact_url("postgresql://host/db#access_token=sensitive")
         == "postgresql://host/db#access_token=***"
     )
 
@@ -158,7 +154,7 @@ def test_embedded_credential_masks_its_ambiguous_encoded_continuation() -> None:
             "https://example.test/?state=ok%26access_token="
             "FIRST%3bpart=SECOND&visible=yes"
         )
-        == "https://example.test/?state=ok%26access_token=***&visible=yes"
+        == "https://example.test/?state=ok%26access_token=***"
     )
 
 
@@ -184,7 +180,7 @@ def test_embedded_credential_masks_its_ambiguous_encoded_continuation() -> None:
             ),
             (
                 "https://example.test/?redirect=callback%3Fstate=ok"
-                "%26access_token=***&visible=yes"
+                "%26access_token=***"
             ),
         ),
         (
@@ -216,7 +212,7 @@ def test_encoded_question_marks_start_nested_parameters(
     [
         (
             "postgresql://[::1]:5432,user:pw@db.example:5433/app",
-            "postgresql://[::1]:5432,user:***@db.example:5433/app",
+            "postgresql://[:***@db.example:5433/app",
         ),
         (
             "postgresql://user:SECRET@[::1]:5432,db.example:5433/app",
@@ -228,18 +224,17 @@ def test_encoded_question_marks_start_nested_parameters(
         ),
         (
             "postgresql://db.example:5433,user:SECRET@[2001:db8::1]:5432/app",
-            "postgresql://db.example:5433,user:***@[2001:db8::1]:5432/app",
+            "postgresql://db.example:***@[2001:db8::1]:5432/app",
         ),
     ],
 )
-def test_valid_ipv6_multi_host_urls_remain_structured(
+def test_ipv6_multi_host_urls_show_the_hosts_after_the_last_at_sign(
     url: str, expected: str
 ) -> None:
-    """Structured redaction preserves IPv6 hosts in every host position."""
-    rendered = redact_url(url, multi_host=True)
+    """An IPv6 host after the credentials shows as written."""
+    rendered = redact_url(url)
 
     assert rendered == expected
-    assert MultiHostUrl(rendered).hosts()
 
 
 @pytest.mark.parametrize(
@@ -271,19 +266,19 @@ def test_ambiguous_userinfo_masks_through_the_last_at_sign(
     [
         (
             "http:/user:PART1,PART2@bad host/path",
-            "http:/user:***@bad host/path",
+            "http:***@bad host/path",
         ),
         (
             "http:/user:PART1:PART2@PART3@bad host/path",
-            "http:/user:***@bad host/path",
+            "http:***@bad host/path",
         ),
         (
             "http:/user@realm:PWSECRET@bad host/path",
-            "http:/user@realm:***@bad host/path",
+            "http:***@bad host/path",
         ),
         (
             "http:/user:PART1,x:PART2@bad host/path",
-            "http:/user:***@bad host/path",
+            "http:***@bad host/path",
         ),
     ],
 )
@@ -293,24 +288,20 @@ def test_malformed_scheme_userinfo_is_redacted(url: str, expected: str) -> None:
 
 
 def test_malformed_multi_host_userinfo_is_redacted() -> None:
-    """Every malformed DSN authority is masked without hiding its hosts."""
+    """A malformed DSN shows only what comes after its last `@`."""
     assert (
         redact_url(
-            "postgresql:/u@realm:PART1@PART2@bad host,u2:OTHER@also bad/db",
-            multi_host=True,
+            "postgresql:/u@realm:PART1@PART2@bad host,u2:OTHER@also bad/db"
         )
-        == "postgresql:/u@realm:***@bad host,u2:***@also bad/db"
+        == "postgresql:***@also bad/db"
     )
 
 
 def test_comma_inside_malformed_multi_host_password_is_redacted() -> None:
     """An ambiguous comma cannot expose a malformed authority password."""
     assert (
-        redact_url(
-            "postgresql:/u:FIRST,SECOND@bad host,u2:OTHER@also bad/db",
-            multi_host=True,
-        )
-        == "postgresql:/u:***@bad host,u2:***@also bad/db"
+        redact_url("postgresql:/u:FIRST,SECOND@bad host,u2:OTHER@also bad/db")
+        == "postgresql:***@also bad/db"
     )
 
 
@@ -319,15 +310,15 @@ def test_comma_inside_malformed_multi_host_password_is_redacted() -> None:
     [
         (
             "postgresql:/u:SECRET1,part:SECRET2@bad host,host2/db",
-            "postgresql:/u:***,part:***@bad host,host2/db",
+            "postgresql:***@bad host,host2/db",
         ),
         (
             "postgresql:/u:SECRET1,a:b,c:d@bad host",
-            "postgresql:/u:***,a:***,c:***@bad host",
+            "postgresql:***@bad host",
         ),
         (
             "postgresql:/user@host1:5432,u:SECRET@bad host/db",
-            "postgresql:/user@host1:***,u:***@bad host/db",
+            "postgresql:***@bad host/db",
         ),
     ],
 )
@@ -335,26 +326,23 @@ def test_ambiguous_multi_host_segments_fail_closed(
     url: str, expected: str
 ) -> None:
     """Every password-shaped segment is masked when authority syntax is bad."""
-    assert redact_url(url, multi_host=True) == expected
+    assert redact_url(url) == expected
 
 
 @pytest.mark.parametrize("port", ["0", "5432", "9999", "65535", "00065535"])
-def test_unambiguous_multi_host_structure_stays_readable(port: str) -> None:
-    """Plain hosts and ports survive a malformed credential on another host."""
+def test_a_host_and_port_before_an_at_sign_is_masked(port: str) -> None:
+    """It reads as a username and a password that holds a comma as well."""
     assert (
-        redact_url(
-            f"postgresql:/host1:{port},u:SECRET@bad host/db",
-            multi_host=True,
-        )
-        == f"postgresql:/host1:{port},u:***@bad host/db"
+        redact_url(f"postgresql:/host1:{port},u:SECRET@bad host/db")
+        == "postgresql:***@bad host/db"
     )
 
 
-def test_a_one_letter_host_keeps_its_port() -> None:
-    """A single-letter host is still a plain host and its port stays readable."""
+def test_a_one_letter_host_before_an_at_sign_is_masked() -> None:
+    """A single-letter host reads as a username too."""
     assert (
-        redact_url("postgresql:/h:5432,u:SECRET@bad host/db", multi_host=True)
-        == "postgresql:/h:5432,u:***@bad host/db"
+        redact_url("postgresql:/h:5432,u:SECRET@bad host/db")
+        == "postgresql:***@bad host/db"
     )
 
 
@@ -371,33 +359,24 @@ def test_a_one_letter_host_keeps_its_port() -> None:
 def test_invalid_ambiguous_multi_host_ports_are_masked(port: str) -> None:
     """Out-of-range decimal material is not mistaken for a host port."""
     assert (
-        redact_url(
-            f"postgresql:/user:{port},other:SECOND_SECRET@bad host/db",
-            multi_host=True,
-        )
-        == "postgresql:/user:***,other:***@bad host/db"
+        redact_url(f"postgresql:/user:{port},other:SECOND_SECRET@bad host/db")
+        == "postgresql:***@bad host/db"
     )
 
 
 def test_numeric_multi_host_password_is_masked() -> None:
     """A numeric password directly followed by an authority marker is secret."""
     assert (
-        redact_url(
-            "postgresql:/user:5432@bad host,other:SECOND@also bad/db",
-            multi_host=True,
-        )
-        == "postgresql:/user:***@bad host,other:***@also bad/db"
+        redact_url("postgresql:/user:5432@bad host,other:SECOND@also bad/db")
+        == "postgresql:***@also bad/db"
     )
 
 
 def test_invalid_host_with_port_shaped_material_is_masked() -> None:
     """A valid port range does not rescue a malformed surrounding host."""
     assert (
-        redact_url(
-            "postgresql:/bad host:5432,other:SECOND@also bad/db",
-            multi_host=True,
-        )
-        == "postgresql:/bad host:***,other:***@also bad/db"
+        redact_url("postgresql:/bad host:5432,other:SECOND@also bad/db")
+        == "postgresql:***@also bad/db"
     )
 
 
@@ -405,7 +384,7 @@ def test_credential_before_fragment_question_mark_is_redacted() -> None:
     """A query-shaped fragment prefix cannot expose a credential."""
     assert (
         redact_url("https://example.test/#access_token=FRAGSECRET?state=x")
-        == "https://example.test/#access_token=***?state=x"
+        == "https://example.test/#access_token=***"
     )
 
 
@@ -469,7 +448,7 @@ def test_encoded_nested_url_credentials_mask_the_outer_value(
     """A nested URL is one outer value, so none of its continuation survives."""
     redacted = redact_url(f"https://outer.test/?redirect={nested}&state=ok")
 
-    assert redacted == "https://outer.test/?redirect=***&state=ok"
+    assert redacted == "https://outer.test/?redirect=***"
     assert "LEAKME" not in redacted
 
 
@@ -500,11 +479,7 @@ def test_innocent_encoded_nested_urls_are_preserved(nested: str) -> None:
 def test_innocent_encoded_nested_url_beside_a_credential_is_preserved(
     nested: str,
 ) -> None:
-    """A full redaction keeps a nested URL that carries no credential.
-
-    The credential beside it makes the redaction parse the whole query, so
-    the nested URL goes through the full path, not the shortcut.
-    """
+    """A nested URL that carries no credential stays beside one that does."""
     # Arrange
     url = f"https://outer.test/?redirect={nested}&token=LEAKME"
 
@@ -538,7 +513,7 @@ def test_a_value_still_encoded_after_two_decodes_is_masked_whole(
     the second decode, whatever it carries.
     """
     assert redact_url(f"https://outer.test/?q={value}&state=ok") == (
-        f"https://outer.test/?q={MASK}&state=ok"
+        f"https://outer.test/?q={MASK}"
     )
 
 
@@ -576,33 +551,30 @@ def test_a_value_decoded_within_two_decodes_is_kept_beside_a_credential(
 
 
 @pytest.mark.parametrize(
-    ("url", "multi_host", "expected"),
+    ("url", "expected"),
     [
         pytest.param(
             "https://user:pw@é.test/p",
-            False,
-            f"https://user:{MASK}@xn--9ca.test/p",
+            f"https://user:{MASK}@é.test/p",
             id="single-host-password",
         ),
         pytest.param(
             "https://user:pw@é.test,h2/p",
-            True,
-            f"https://user:{MASK}@xn--9ca.test,h2/p",
+            f"https://user:{MASK}@é.test,h2/p",
             id="multi-host-password",
         ),
         pytest.param(
             "https://é.test/p?token=x",
-            False,
-            f"https://xn--9ca.test/p?token={MASK}",
+            f"https://é.test/p?token={MASK}",
             id="no-userinfo",
         ),
     ],
 )
-def test_a_redacted_international_host_renders_in_punycode(
-    url: str, *, multi_host: bool, expected: str
+def test_an_international_host_shows_as_written(
+    url: str, expected: str
 ) -> None:
-    """A rebuilt URL shows an international host in its ASCII form."""
-    assert redact_url(url, multi_host=multi_host) == expected
+    """Masking changes nothing but the credential."""
+    assert redact_url(url) == expected
 
 
 @pytest.mark.parametrize(
@@ -663,7 +635,7 @@ def test_path_prefixed_fragment_credential_is_redacted() -> None:
         redact_url(
             "https://example.test/#/callback/token=FRAGMENT_VALUE?state=ok"
         )
-        == "https://example.test/#/callback/token=***?state=ok"
+        == "https://example.test/#/callback/token=***"
     )
 
 
@@ -704,7 +676,7 @@ def test_innocent_fragment_path_assignment_is_preserved() -> None:
         ),
         (
             "https://example/#/callback;client_secret=SECRET?state=x",
-            "https://example/#/callback;client_secret=***?state=x",
+            "https://example/#/callback;client_secret=***",
         ),
         (
             "https://example.test/?state=x%2Faccess%5Ftoken=SECRET_VALUE",
@@ -832,7 +804,7 @@ def test_a_colon_after_a_double_slash_is_masked_wherever_it_sits() -> None:
         ),
         pytest.param(
             "https://h/p#//u:pw@host",
-            f"https://h/p#//u:{MASK}@host",
+            f"https://h/p#{MASK}",
             id="fragment",
         ),
         pytest.param(
@@ -842,22 +814,22 @@ def test_a_colon_after_a_double_slash_is_masked_wherever_it_sits() -> None:
         ),
         pytest.param(
             "https://h/p?a=1&//u:pw@host",
-            f"https://h/p?a=1&//u:{MASK}@host",
+            f"https://h/p?a=1&{MASK}",
             id="after-a-query-separator",
         ),
         pytest.param(
             "https://h/p#cb//u:pw@host",
-            f"https://h/p#cb//u:{MASK}@host",
+            f"https://h/p#{MASK}",
             id="inside-a-fragment",
         ),
         pytest.param(
             "https://h/p#/callback//u:pw@host",
-            f"https://h/p#/callback//u:{MASK}@host",
+            f"https://h/p#{MASK}",
             id="deeper-in-a-fragment",
         ),
         pytest.param(
             "https://h/p?next=https://i/?db=u:pw@host",
-            f"https://h/p?next={MASK}",
+            f"https://h/p?next=https:{MASK}",
             id="scheme-less-value-in-a-nested-query",
         ),
         pytest.param(
@@ -884,11 +856,11 @@ def test_userinfo_is_masked_wherever_a_component_opens(
     assert redact_url(url) == expected
 
 
-def test_multi_host_userinfo_survives_the_path_exception() -> None:
-    """Every host in a multi-host DSN still has its password masked."""
+def test_multi_host_userinfo_keeps_the_last_host() -> None:
+    """A password can hold a comma and an `@`, so only the last host is known."""
     assert (
-        redact_url("postgres://u:pw@a:1,v:pw2@b:2/d", multi_host=True)
-        == f"postgres://u:{MASK}@a:1,v:{MASK}@b:2/d"
+        redact_url("postgres://u:pw@a:1,v:pw2@b:2/d")
+        == f"postgres://u:{MASK}@b:2/d"
     )
 
 
@@ -898,182 +870,155 @@ def test_a_protocol_relative_url_still_masks_its_userinfo() -> None:
 
 
 @pytest.mark.parametrize(
-    ("url", "multi_host", "expected"),
+    ("url", "expected"),
     [
         pytest.param(
-            "https://h/p?TOKEN=abc", False, "https://h/p?TOKEN=***", id="upper"
+            "https://h/p?TOKEN=abc", "https://h/p?TOKEN=***", id="upper"
         ),
         pytest.param(
-            "https://h/p?Token=abc", False, "https://h/p?Token=***", id="title"
+            "https://h/p?Token=abc", "https://h/p?Token=***", id="title"
         ),
         pytest.param(
             "https://h/p?accessToken=abc",
-            False,
             "https://h/p?accessToken=***",
             id="camel-case",
         ),
         pytest.param(
             "https://h/p?%74oken=abc",
-            False,
             "https://h/p?token=***",
             id="percent-encoded-key",
         ),
         pytest.param(
             "https://h/p?%2574oken=abc",
-            False,
             "https://h/p?%2574oken=abc",
             id="double-encoded-key",
         ),
         pytest.param(
             "https://h/p?\u212aey=abc",
-            False,
             "https://h/p?%E2%84%AAey=***",
             id="kelvin-sign-key",
         ),
         pytest.param(
             "https://h/p?\u017fecret=abc",
-            False,
             "https://h/p?%C5%BFecret=***",
             id="long-s-secret",
         ),
         pytest.param(
             "https://h/p#access_token=abc",
-            False,
             "https://h/p#access_token=***",
             id="fragment",
         ),
         pytest.param(
             "https://h/p#/cb?code=abc",
-            False,
             "https://h/p#/cb?code=***",
             id="fragment-path-query",
         ),
         pytest.param(
             "https://h/p?a=1;token=abc",
-            False,
             "https://h/p?a=1;token=***",
             id="semicolon",
         ),
         pytest.param(
             "https://h/p?token=a&token=b",
-            False,
-            "https://h/p?token=***&token=***",
+            "https://h/p?token=***",
             id="repeated-key",
         ),
         pytest.param(
             "https://h/p?tok\ten=abc",
-            False,
             "https://h/p?token=***",
             id="tab-inside-key",
         ),
         pytest.param(
             "https://h/p?tok%\t65n=abc",
-            False,
             "https://h/p?token=***",
             id="tab-inside-escape",
         ),
         pytest.param(
             "https://h/p?next=https%3A%2F%2Fu%3Apw%40x%2F",
-            False,
             "https://h/p?next=***",
             id="encoded-nested-userinfo",
         ),
         pytest.param(
             "https://h/p?next=https%253A%252F%252Fu%253Apw%2540x%252F",
-            False,
             "https://h/p?next=***",
             id="double-encoded-nested-userinfo",
         ),
         pytest.param(
             "https://h/p#next=https%3A%2F%2Fu%3Apw%40x%2F",
-            False,
             "https://h/p#next=***",
             id="encoded-nested-userinfo-in-fragment",
         ),
         pytest.param(
             "https://h/p#/cb?next=https%3A%2F%2Fu%3Apw%40x%2F",
-            False,
             "https://h/p#/cb?next=***",
             id="encoded-nested-userinfo-in-fragment-query",
         ),
         pytest.param(
             "postgresql://h?token=abc",
-            False,
             "postgresql://h?token=***",
             id="no-path",
         ),
         pytest.param(
             "postgresql://h?token=abc",
-            True,
             "postgresql://h?token=***",
             id="multi-host-no-path",
         ),
         pytest.param(
-            "https://user:@h/p", False, "https://user:@h/p", id="empty-password"
+            "https://user:@h/p", "https://user:@h/p", id="empty-password"
         ),
         pytest.param(
             "https://user:pw@h/p",
-            False,
             f"https://user:{MASK}@h/p",
             id="userinfo",
         ),
         pytest.param(
             "https://user:pw@[::1]:8080/p",
-            False,
             f"https://user:{MASK}@[::1]:8080/p",
             id="ipv6-userinfo",
         ),
         pytest.param(
             "https://[::1]:8080/p?page=2",
-            False,
             "https://[::1]:8080/p?page=2",
             id="ipv6-clean",
         ),
         pytest.param(
             "mailto:user:pw@example.com",
-            False,
             f"mailto:{MASK}@example.com",
             id="scheme-without-slashes",
         ),
         pytest.param(
             "user:pw@host:5432/db",
-            False,
             f"user:{MASK}@host:5432/db",
             id="scheme-less",
         ),
         pytest.param(
             "postgresql://u:pw@a:1,b:2/d?sslpassword=x",
-            True,
             f"postgresql://u:{MASK}@a:1,b:2/d?sslpassword={MASK}",
             id="multi-host",
         ),
         pytest.param(
             "https://h/p?page=2&limit=50",
-            False,
             "https://h/p?page=2&limit=50",
             id="clean-query",
         ),
         pytest.param(
             "https://h/a%20b?q=caf%C3%A9",  # codespell:ignore
-            False,
             "https://h/a%20b?q=caf%C3%A9",  # codespell:ignore
             id="clean-percent-encoded",
         ),
         pytest.param(
             "https://h/oauth/authorize?page=2",
-            False,
             "https://h/oauth/authorize?page=2",
             id="credential-word-in-path",
         ),
-        pytest.param("not a url", False, "not a url", id="not-a-url"),
+        pytest.param("not a url", "not a url", id="not-a-url"),
     ],
 )
-def test_every_spelling_redacts_the_same_through_the_shortcut(
-    url: str, *, multi_host: bool, expected: str
+def test_every_spelling_of_a_credential_is_masked(
+    url: str, expected: str
 ) -> None:
-    """A clean URL skips the parse, and no credential spelling slips past."""
-    assert redact_url(url, multi_host=multi_host) == expected
-    assert _redact_url_fully(url, multi_host=multi_host) == expected
+    """No credential spelling slips past, and a clean URL stays as it is."""
+    assert redact_url(url) == expected
 
 
 _URL_PIECES = st.sampled_from(
@@ -1128,23 +1073,26 @@ _URL_PIECES = st.sampled_from(
         "h",
         "1",
         "é",
+        "\udcff",
     ]
 )
 
 
-@given(
-    pieces=st.lists(_URL_PIECES | st.text(max_size=3), max_size=16),
-    multi_host=st.booleans(),
-)
-@settings(max_examples=2000, deadline=None)
-def test_the_shortcut_answers_as_the_full_redaction_would(
-    pieces: list[str], *, multi_host: bool
+_PIECES = st.lists(_URL_PIECES | st.text(max_size=3), max_size=8)
+
+
+@given(before=_PIECES, inside=_PIECES, after=_PIECES)
+@settings(max_examples=5000, deadline=None)
+def test_a_password_is_masked_whatever_is_around_it(
+    before: list[str], inside: list[str], after: list[str]
 ) -> None:
-    """Skipping the parse never changes what comes out."""
-    url = "".join(pieces)
-    assert redact_url(url, multi_host=multi_host) == _redact_url_fully(
-        url, multi_host=multi_host
-    )
+    """Nothing between a `:` and an `@` shows, wherever a parser splits it."""
+    url = "".join([*before, "app:QZXJ", *inside, "XJQZ@h", *after])
+
+    shown = redact_url(url)
+
+    assert "QZXJ" not in shown
+    assert "XJQZ" not in shown
 
 
 @pytest.mark.parametrize(
@@ -1159,40 +1107,35 @@ def test_a_nested_dsn_masks_whatever_its_username_holds(value: str) -> None:
     """A `user:password@host` value is masked even when no scheme can open it."""
     redacted = redact_url(f"https://service/?target={value}&state=ok")
 
-    assert redacted == f"https://service/?target={MASK}&state=ok"
+    assert redacted == f"https://service/?target={MASK}"
     assert "LEAKME" not in redacted
 
 
 @pytest.mark.parametrize(
-    ("url", "multi_host", "expected"),
+    ("url", "expected"),
     [
         pytest.param(
             "postgresql://alice:LEAK/ME@db/app",
-            False,
             f"postgresql://alice:{MASK}@db/app",
             id="one-slash",
         ),
         pytest.param(
             "postgresql://alice:LEAK/ME/TOO@db/app?sslmode=require",
-            False,
             f"postgresql://alice:{MASK}@db/app?sslmode=require",
             id="several-slashes",
         ),
         pytest.param(
             "postgresql://alice:LEAK/ME@db:5432/app",
-            True,
             f"postgresql://alice:{MASK}@db:5432/app",
             id="multi-host",
         ),
         pytest.param(
             "redis://:LEAK/ME@host:6379/0",
-            False,
             f"redis://:{MASK}@host:6379/0",
             id="password-only",
         ),
         pytest.param(
             "postgresql://alice:LEAK@OTHER/SECRET@db/app",
-            False,
             f"postgresql://alice:{MASK}@db/app",
             id="at-before-the-slash",
         ),
@@ -1200,11 +1143,10 @@ def test_a_nested_dsn_masks_whatever_its_username_holds(value: str) -> None:
 )
 def test_a_slash_in_the_password_cannot_end_the_masked_part(
     url: str,
-    multi_host: bool,  # noqa: FBT001
     expected: str,
 ) -> None:
     """An unencoded `/` in a password is masked up to the last `@`."""
-    redacted = redact_url(url, multi_host=multi_host)
+    redacted = redact_url(url)
 
     assert redacted == expected
     assert "LEAK" not in redacted

@@ -243,6 +243,18 @@ The same masking covers `repr()`, `model_dump()`, and
 `model_dump_json()`. Passing the config to `from_config()` uses the real
 URL, and so does every connection grelmicro opens.
 
+Percent-encode a password that holds a reserved character when you put it
+in a URL: `p@ss/word` becomes `p%40ss%2Fword`. Written as it is, a `/`, a
+`?` or a `#` ends the host part, so the URL names another server. The
+password stays masked either way, up to the last `@`. A password you pass
+on its own, such as `password=` or `REDIS_PASSWORD`, needs no encoding.
+There is one exception. When you give the host on its own too, such as
+`host=` or `REDIS_HOST`, `%` followed by two hexadecimal digits is read as an
+escape: write that `%` as `%25`.
+
+A query is masked from its first credential to its end, because a value
+can hold a `&` too. `?token=abc&region=eu` shows as `?token=***`.
+
 A rejected value is never quoted back either. A mistyped URL would carry
 its password into the `ValidationError` text, so these configs report the
 failing field without the input.

@@ -506,22 +506,20 @@ class TestSafeUrl:
         """An empty URL (e.g. `from_client` providers) is returned unchanged."""
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
-        assert redact_url("", multi_host=True) == ""
+        assert redact_url("") == ""
 
     def test_safe_url_invalid_url_returned_as_is(self) -> None:
         """A non-URL string with no userinfo falls back to the input."""
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
-        assert (
-            redact_url("not-a-valid-url", multi_host=True) == "not-a-valid-url"
-        )
+        assert redact_url("not-a-valid-url") == "not-a-valid-url"
 
     def test_safe_url_malformed_with_password_still_redacted(self) -> None:
         """A malformed DSN that still contains a password is redacted by regex."""
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url("postgresql://u:p@bad host/db", multi_host=True)
+            redact_url("postgresql://u:p@bad host/db")
             == "postgresql://u:***@bad host/db"
         )
 
@@ -530,11 +528,8 @@ class TestSafeUrl:
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url(
-                "postgresql://host/db?password=secret&sslmode=require",
-                multi_host=True,
-            )
-            == "postgresql://host/db?password=***&sslmode=require"
+            redact_url("postgresql://host/db?password=secret&sslmode=require")
+            == "postgresql://host/db?password=***"
         )
 
     def test_safe_url_ssl_password_is_redacted(self) -> None:
@@ -542,10 +537,7 @@ class TestSafeUrl:
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url(
-                "postgresql://host/db?sslpassword=hunter2",
-                multi_host=True,
-            )
+            redact_url("postgresql://host/db?sslpassword=hunter2")
             == "postgresql://host/db?sslpassword=***"
         )
 
@@ -554,7 +546,7 @@ class TestSafeUrl:
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url("postgresql://host/db?sslmode=require", multi_host=True)
+            redact_url("postgresql://host/db?sslmode=require")
             == "postgresql://host/db?sslmode=require"
         )
 
@@ -563,10 +555,8 @@ class TestSafeUrl:
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url(
-                "postgresql://u:p@bad host1,u2:p2@bad host2/db", multi_host=True
-            )
-            == "postgresql://u:***@bad host1,u2:***@bad host2/db"
+            redact_url("postgresql://u:p@bad host1,u2:p2@bad host2/db")
+            == "postgresql://u:***@bad host2/db"
         )
 
     def test_safe_url_multi_host_redacts_each(self) -> None:
@@ -574,8 +564,8 @@ class TestSafeUrl:
         from grelmicro._redact import redact_url  # noqa: PLC0415
 
         assert (
-            redact_url("postgresql://u:p@h1,u:p@h2/db", multi_host=True)
-            == "postgresql://u:***@h1,u:***@h2/db"
+            redact_url("postgresql://u:p@h1,u:p@h2/db")
+            == "postgresql://u:***@h2/db"
         )
 
     def test_repr_never_exposes_password(self) -> None:

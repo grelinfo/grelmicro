@@ -387,7 +387,7 @@ class TestSafeUrl:
 
         assert (
             redact_url("redis://host/0?password=secret&db=1")
-            == "redis://host/0?password=***&db=1"
+            == "redis://host/0?password=***"
         )
         assert (
             redact_url("redis://host/0?TOKEN=abc") == "redis://host/0?TOKEN=***"

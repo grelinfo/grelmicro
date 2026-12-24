@@ -1,6 +1,7 @@
 """Shared types used across grelmicro modules and in user configuration."""
 
 import re
+from collections.abc import Iterable
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -130,27 +131,30 @@ _URL_SHAPE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 """The start of a URL, whose credentials `redact_url` can find."""
 
 
-class _RedactedInput:
-    """A `SecretUrl` input that a validation error shows redacted."""
+class _RedactedInput(str):
+    """A `SecretUrl` input as a validation error shows it, redacted.
 
-    __slots__ = ("value",)
+    A string without a `scheme://` is masked whole, since a keyword DSN or
+    a bare password has no URL shape to redact by. `raw` is the input until
+    it is refused.
+    """
 
-    def __init__(self, value: object) -> None:
-        self.value = value
+    __slots__ = ("raw",)
 
-    def __repr__(self) -> str:
-        """Return the input with its credentials replaced by `***`.
+    raw: object
 
-        A string without a `scheme://` is masked whole, since a keyword
-        DSN or a bare password has no URL shape to redact by.
-        """
-        if isinstance(self.value, Secret):
-            return repr(self.value)
-        if isinstance(self.value, str) and _URL_SHAPE.match(self.value):
-            return repr(redact_url(self.value, multi_host=True))
-        return "'**********'"
-
-    __str__ = __repr__
+    def __new__(cls, value: object) -> Self:
+        """Return the redacted text of `value`, holding `value`."""
+        shown = "**********"
+        if isinstance(value, Secret):
+            shown = str(value)
+        elif isinstance(value, str) and _URL_SHAPE.match(value):
+            shown = redact_url(value)
+        # An error is written as JSON, which holds no lone surrogate.
+        shown = shown.encode(errors="replace").decode()
+        self = super().__new__(cls, shown)
+        self.raw = value
+        return self
 
 
 def _validate_redacted(
@@ -158,12 +162,17 @@ def _validate_redacted(
 ) -> object:
     """Validate the held input, raising an error that never carries it.
 
+    The value keeps the text to show, read off the input as it was
+    written.
+
     Raises:
         PydanticCustomError: If the inner type rejects the input. It keeps
             the type, message and context of the inner error.
     """
+    raw = held.raw
+    held.raw = None
     try:
-        return handler(held.value)
+        value = handler(raw)
     except ValidationError as exc:
         errors = exc.errors(include_url=False, include_input=False)
         raise PydanticCustomError(
@@ -174,6 +183,9 @@ def _validate_redacted(
                 "reason": ", ".join(error["msg"] for error in errors),
             },
         ) from None
+    url = cast("SecretUrl[Any]", value)
+    url._keep_display(raw)  # noqa: SLF001
+    return url
 
 
 class SecretUrl(Secret[UrlType], Generic[UrlType]):
@@ -223,14 +235,38 @@ class SecretUrl(Secret[UrlType], Generic[UrlType]):
     A value the inner type rejects shows the same redacted form in the
     `ValidationError`, so a model needs no `hide_input_in_errors` to keep
     the credentials out of the error.
+
+    A default written as a string is part of the JSON schema of the model,
+    as it is for every pydantic type. Put no credential in one.
     """
+
+    _shown: str | None = None
+    """The redacted text of the input, kept when it was validated."""
+
+    def _keep_display(self, raw: object) -> None:
+        """Keep the redacted text of `raw`, the input this was validated from.
+
+        A parser moves or drops pieces of a password it could not read, so
+        only the text as written tells where the password is.
+        """
+        if isinstance(raw, SecretUrl):
+            self._shown = raw._display()  # noqa: SLF001
+        elif isinstance(raw, str) and self._holds_url():
+            self._shown = redact_url(raw)
+
+    def _holds_url(self) -> bool:
+        """Return whether the value is a URL or a string."""
+        value = self.get_secret_value()
+        return isinstance(value, str) or hasattr(value, "unicode_string")
 
     def _display(self) -> str:
         """Return the URL with every credential replaced by `***`."""
+        if self._shown is not None:
+            return self._shown
         value = self.get_secret_value()
-        if not isinstance(value, str) and not hasattr(value, "unicode_string"):
+        if not self._holds_url():
             return "**********"
-        return redact_url(str(value), multi_host=hasattr(value, "hosts"))
+        return redact_url(str(value), rewritten=not isinstance(value, str))
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -315,6 +351,24 @@ def _validate_without_input(
         raise _without_input(exc) from None
 
 
+def _shown_field(value: object) -> object:
+    """Return a field value to show, a URL in it with its credentials masked."""
+    if type(value) is dict:
+        return {
+            _shown_field(key): _shown_field(item) for key, item in value.items()
+        }
+    for collection in (list, tuple, set, frozenset):
+        if type(value) is collection:
+            return collection(
+                map(_shown_field, cast("Iterable[object]", value))
+            )
+    is_text = type(value) is str and "://" in value
+    if is_text or hasattr(value, "unicode_string"):
+        shown = redact_url(str(value), rewritten=not is_text)
+        return value if shown == str(value) else shown
+    return value
+
+
 class _InputHidingModel(BaseModel):
     """A model whose validation errors never carry the input they refused.
 
@@ -323,7 +377,17 @@ class _InputHidingModel(BaseModel):
     has its input replaced, so the secret stays out of `str()`, `repr()`,
     `errors()` and `json()` alike. A subclass and a `BaseSettings` built on
     one inherit this.
+
+    Its `repr()` shows a URL held as plain text with its credentials
+    replaced by `***`.
     """
+
+    def __repr_args__(self) -> Iterable[tuple[str | None, Any]]:
+        """Return the fields to show, with the credentials in a URL masked."""
+        return [
+            (name, _shown_field(value))
+            for name, value in super().__repr_args__()
+        ]
 
     @classmethod
     def __get_pydantic_core_schema__(

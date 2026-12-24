@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
-from pydantic import UrlConstraints
+from pydantic import BeforeValidator, UrlConstraints
 from pydantic_core import MultiHostUrl
 from typing_extensions import Doc
 
+# Runtime import: pydantic resolves the annotation on `_ValkeyEnvSettings.url`
+# from module globals when it builds the model.
+from grelmicro.providers._url import escape_commas
 from grelmicro.providers.redis import (
     RedisConfig,
     RedisProvider,
@@ -16,9 +19,6 @@ from grelmicro.providers.redis import (
     _resolve_url,
     _sentinel_kwargs,
 )
-
-# Runtime import: pydantic resolves the annotation on `_ValkeyEnvSettings.url`
-# from module globals when it builds the model.
 from grelmicro.types import SecretUrl
 
 if TYPE_CHECKING:
@@ -61,6 +61,7 @@ ValkeyAnyDsn = Annotated[
             "redis+cluster",
         ]
     ),
+    BeforeValidator(escape_commas),
 ]
 """Every URL scheme `ValkeyProvider` understands.
 
@@ -184,7 +185,7 @@ class ValkeyProvider(RedisProvider):
         self._bind_valkey_classes()
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = env_prefix
-        self._url, resolved_sentinel_password = _resolve_url(
+        resolved, resolved_sentinel_password = _resolve_url(
             settings_cls=_ValkeyEnvSettings,
             url=url,
             host=host,
@@ -195,6 +196,7 @@ class ValkeyProvider(RedisProvider):
             env_prefix=env_prefix,
             env_load=env_load,
         )
+        self._url, self._safe_url = resolved
         self._sentinel = None
         self._client = self._build_client(
             self._url,
@@ -271,11 +273,8 @@ class ValkeyProvider(RedisProvider):
         The config is treated as authoritative: no environment reads.
         """
         return cls(
-            url=(
-                config.url.get_secret_value().unicode_string()
-                if config.url
-                else None
-            ),
+            # Passed whole, so the provider shows the URL as it was written.
+            url=cast("str | None", config.url),
             host=config.host,
             port=config.port,
             db=config.db,
@@ -325,7 +324,7 @@ class ValkeyProvider(RedisProvider):
         self = cls.__new__(cls)
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = "VALKEY_"
-        self._url = ""
+        self._url = self._safe_url = ""
         self._sentinel = None
         self._client = client
         self._own = own

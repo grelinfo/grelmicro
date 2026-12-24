@@ -34,7 +34,8 @@ Each job keeps the caps it was submitted with, as it keeps its `keep`. A cap
 counts only the ended jobs of the name that were submitted with a cap of that
 kind and are still inside their own `keep`, so a job submitted with no cap is
 never forgotten by one. When those jobs carry different caps, the cap of the
-job that just ended decides how many of them stay.
+job that just ended decides how many of them stay. Jobs a store ends in one
+move end oldest submitted first, and each applies its own cap as it ends.
 
 A job past both its lease and its `max_run` ends with the error of the one
 that passed first. The store's own clock decides every lease and deadline. A
@@ -52,6 +53,7 @@ from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
     Annotated,
+    Any,
     ClassVar,
     Literal,
     NamedTuple,
@@ -63,7 +65,7 @@ from typing import (
 from typing_extensions import Doc
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from datetime import datetime, timedelta
     from types import TracebackType
 
@@ -264,6 +266,40 @@ def page_of(
     if stopped_at is not None:
         return Listed(records, order_cursor(stopped_at))
     return Listed(records, None)
+
+
+def kept_trims(
+    ended: Iterable[Sequence[Any]],
+) -> builtins.list[tuple[str, bool, int, int | None]]:
+    """Return the caps to apply for the jobs a SQL store just ended.
+
+    Each item of `ended` is a job's name, whether it succeeded, the cap of
+    its kind (`None` for no cap) and its submission order. Jobs ended at one
+    time end in submission order, and each applies its own cap as it ends.
+
+    Each returned trim is a name, a kind, a cap, and the submission order of
+    the job that ends with it. It counts that job and the ones that ended
+    before it. The last trim of a kind has no order and counts every ended
+    job. A trim is left out when a later one of its kind has a cap no larger,
+    since that one forgets every job it would. The trims come sorted by name
+    and kind.
+    """
+    by_kind: dict[tuple[str, bool], builtins.list[tuple[int, int]]] = {}
+    for name, succeeded, cap, seq in ended:
+        if cap is not None:
+            by_kind.setdefault((name, bool(succeeded)), []).append((seq, cap))
+    trims: builtins.list[tuple[str, bool, int, int | None]] = []
+    for (name, succeeded), caps in sorted(by_kind.items()):
+        (_, smallest), *earlier = sorted(caps, reverse=True)
+        kept: builtins.list[tuple[str, bool, int, int | None]] = [
+            (name, succeeded, smallest, None)
+        ]
+        for seq, cap in earlier:
+            if cap < smallest:
+                kept.append((name, succeeded, cap, seq))
+                smallest = cap
+        trims += reversed(kept)
+    return trims
 
 
 @runtime_checkable

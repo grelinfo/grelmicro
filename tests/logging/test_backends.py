@@ -30,6 +30,7 @@ from grelmicro.errors import (
 from grelmicro.log import configure
 from grelmicro.log._shared import (
     _logfmt_format_value,
+    compatible_record_dumps,
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
@@ -421,6 +422,14 @@ class _Level(Enum):
 
 
 @dataclass
+class _Node:
+    """A dataclass that can hold itself."""
+
+    value: object
+    next: _Node | None = None
+
+
+@dataclass
 class _Spot:
     x: int
 
@@ -479,6 +488,71 @@ class TestConfigureLoggingJSONSerializer:
             "by_level": {"3": 2},
             "items": [{"00000000-0000-0000-0000-000000000001": 3}],
         }
+
+    @pytest.mark.parametrize("serializer", ["auto", "stdlib"])
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_a_value_that_holds_itself_keeps_its_line(
+        self,
+        backend: str,
+        serializer: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        reset_backend: None,  # noqa: ARG002
+    ) -> None:
+        """A container met again inside itself is written the way `repr` does."""
+        # Arrange
+        monkeypatch.setenv("GREL_LOG_BACKEND", backend)
+        monkeypatch.setenv("GREL_LOG_FORMAT", "json")
+        monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+        monkeypatch.setenv("GREL_LOG_JSON_SERIALIZER", serializer)
+        shared = {"x": 1}
+        looped: dict[str, object] = {"one": shared, "two": shared}
+        looped["me"] = looped
+        items: list[object] = [1]
+        items.append(items)
+
+        # Act
+        configure()
+        log_message(backend, "Loop", looped=looped, items=items)
+
+        # Assert
+        log_record = parse_json_log(capsys.readouterr().out)
+        assert log_record["looped"] == {
+            "one": shared,
+            "two": shared,
+            "me": "{...}",
+        }
+        assert log_record["items"] == [1, "[...]"]
+
+    def test_a_dataclass_that_holds_itself_keeps_its_line(self) -> None:
+        """A dataclass met again inside itself is written as its class name."""
+        # Arrange
+        node = _Node(1)
+        node.next = node
+
+        # Act
+        written = compatible_record_dumps({"node": node})
+
+        # Assert
+        assert written == '{"node":{"value":1,"next":"_Node(...)"}}'
+
+    def test_an_odd_key_inside_an_enum_or_a_dataclass_keeps_its_line(
+        self,
+    ) -> None:
+        """A dict key JSON has no form for is found wherever it is held."""
+        # Arrange
+        by_day = {date(2026, 12, 16): 1}
+        odd = Enum("odd", {"HELD": by_day})
+        record = {"level": odd["HELD"], "node": _Node(by_day)}
+
+        # Act
+        written = compatible_record_dumps(record)
+
+        # Assert
+        assert written == (
+            '{"level":{"2026-12-16":1},'
+            '"node":{"value":{"2026-12-16":1},"next":null}}'
+        )
 
     @pytest.mark.parametrize(
         ("serializer", "expected"),

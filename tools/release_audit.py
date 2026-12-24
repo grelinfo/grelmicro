@@ -1,6 +1,6 @@
 """Print the Markdown report the maintainer reads before approving a release.
 
-The report has six checks and a summary. Each check opens with a PASS,
+The report has seven checks and a summary. Each check opens with a PASS,
 WARN or FAIL line. A check whose input cannot be read or parsed fails with
 the error, and the other checks still run:
 
@@ -33,10 +33,16 @@ the error, and the other checks still run:
 6. Commit and tag. Fails a working tree with uncommitted changes, a
    `HEAD` that is not `main` on GitHub, and a version already tagged or
    not above the newest release tag.
+7. Known advisories. Asks the public OSV database about the minimum of
+   every requirement in `pyproject.toml`, extras, groups and the build
+   system included, and about every package in `uv.lock` and in the
+   `Cargo.lock` of the JWT core. Any advisory fails, and so does a
+   requirement with no minimum, which allows every old version. It sends
+   package names and versions, and nothing else.
 
 Missing evidence fails: no release tag to compare against, a git call that
-fails, a file at the tag that cannot be read, or a GitHub answer that
-cannot be had. A file that did not exist at the tag is read as empty where
+fails, a file at the tag that cannot be read, or a GitHub or OSV answer
+that cannot be had. A file that did not exist at the tag is read as empty where
 that has a meaning, such as no `PENDING` entries.
 
 The summary says READY or NOT READY and names every failure. The exit code
@@ -65,7 +71,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -88,6 +96,11 @@ SNAPSHOT = (
 )
 DEPRECATION = "grelmicro/_deprecation.py"
 PYPROJECT = "pyproject.toml"
+UV_LOCK = "uv.lock"
+CARGO_LOCK = "rust/grelmicro-core/Cargo.lock"
+
+OSV = "https://api.osv.dev/v1/querybatch"
+"""The public vulnerability database, asked about many packages at once."""
 
 SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 CLASSIFIER = re.compile(r"^Programming Language :: Python :: 3\.(\d+)$")
@@ -128,6 +141,10 @@ Kind = Literal["patch", "minor", "major"]
 
 class GitHubError(Exception):
     """A GitHub REST call that returned no usable answer."""
+
+
+class OSVError(Exception):
+    """An OSV call that returned no usable answer."""
 
 
 class GitError(Exception):
@@ -1218,6 +1235,158 @@ def commit_check(
     return check
 
 
+@dataclass(frozen=True, order=True)
+class Package:
+    """One version of a package, as OSV knows it."""
+
+    ecosystem: Literal["PyPI", "crates.io"]
+    name: str
+    version: str
+
+    def query(self) -> dict[str, Any]:
+        """Return the OSV query for this version."""
+        return {
+            "package": {"ecosystem": self.ecosystem, "name": self.name},
+            "version": self.version,
+        }
+
+
+def declared_minimums(pyproject: str) -> tuple[set[Package], list[str]]:
+    """Return the minimum of each requirement, and the ones that have none.
+
+    Reads the dependencies, every extra, every group and the build system. A
+    package built from this repository is left out, since a checkout never
+    reads its version.
+    """
+    data = tomllib.loads(pyproject)
+    project = data["project"]
+    declared = [
+        *data["build-system"]["requires"],
+        *project["dependencies"],
+        *(
+            requirement
+            for extra in project.get("optional-dependencies", {}).values()
+            for requirement in extra
+        ),
+    ]
+    local = data.get("tool", {}).get("uv", {}).get("sources", {})
+    declared += [
+        requirement
+        for group in data.get("dependency-groups", {}).values()
+        for requirement in group
+        # A table includes another group, which is read on its own.
+        if isinstance(requirement, str)
+        and Requirement(requirement).name not in local
+    ]
+    minimums: set[Package] = set()
+    missing: set[str] = set()
+    for text in declared:
+        requirement = Requirement(text)
+        found = [
+            specifier.version
+            for specifier in requirement.specifier
+            if specifier.operator in {">=", "~=", "=="}
+        ]
+        if not found:
+            missing.add(text)
+        minimums.update(
+            Package("PyPI", canonicalize_name(requirement.name), version)
+            for version in found
+        )
+    return minimums, sorted(missing)
+
+
+def locked_packages(uv_lock: str, cargo_lock: str) -> set[Package]:
+    """Return every package the two lock files take from a registry."""
+    python = {
+        Package("PyPI", package["name"], package["version"])
+        for package in tomllib.loads(uv_lock)["package"]
+        if "registry" in package["source"]
+    }
+    rust = {
+        Package("crates.io", package["name"], package["version"])
+        for package in tomllib.loads(cargo_lock)["package"]
+        if package.get("source", "").startswith("registry+")
+    }
+    return python | rust
+
+
+def osv(queries: list[dict[str, Any]]) -> Any:  # noqa: ANN401
+    """Return the parsed JSON of one OSV batch query.
+
+    Raises `OSVError` on any failure.
+    """
+    request = urllib.request.Request(  # fixed https host
+        OSV,
+        data=json.dumps({"queries": queries}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "release-audit",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            return json.load(response)
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        msg = f"unreachable: {error}"
+        raise OSVError(msg) from error
+
+
+def _advisories(
+    packages: list[Package], ask: Callable[[list[dict[str, Any]]], Any]
+) -> dict[Package, list[str]]:
+    """Return the advisory names of each package that has any.
+
+    Raises `OSVError` unless OSV answers for every package.
+    """
+    answer = ask([package.query() for package in packages])
+    results = answer.get("results") if isinstance(answer, dict) else None
+    if not isinstance(results, list) or len(results) != len(packages):
+        msg = "the answer does not cover every package"
+        raise OSVError(msg)
+    found: dict[Package, list[str]] = {}
+    for package, result in zip(packages, results, strict=True):
+        names = [advisory["id"] for advisory in result.get("vulns", ())]
+        if result.get("next_page_token"):
+            names.append("and more")
+        if names:
+            found[package] = names
+    return found
+
+
+def advisory_check(
+    pyproject: str,
+    uv_lock: str,
+    cargo_lock: str,
+    ask: Callable[[list[dict[str, Any]]], Any],
+) -> Check:
+    """Fail a minimum or a locked package with a known advisory."""
+    check = Check("7. Known advisories")
+    minimums, missing = declared_minimums(pyproject)
+    locked = locked_packages(uv_lock, cargo_lock)
+    for requirement in missing:
+        check.fail(f"`{requirement}` declares no minimum version")
+    for kind, packages in (
+        ("minimum", minimums),
+        ("locked version", locked),
+    ):
+        if not packages:
+            check.fail(f"no {kind} was read, so none was checked")
+            continue
+        try:
+            found = _advisories(sorted(packages), ask)
+        except OSVError as error:
+            check.fail(f"could not ask OSV about each {kind}: {error}")
+            continue
+        for package, names in found.items():
+            check.fail(
+                f"the {kind} {package.name} {package.version} "
+                f"({package.ecosystem}) has {', '.join(names)}"
+            )
+        check.lines.append(f"- Asked OSV about {len(packages)} {kind}s.")
+    return check
+
+
 def summary(checks: Iterable[Check]) -> tuple[bool, str]:
     """Return whether the release is ready, and the summary as Markdown."""
     failures = [
@@ -1490,7 +1659,11 @@ def guarded(title: str, build: Callable[[], Check]) -> Check:
         return check
 
 
-def audit(version: str, fetch: Callable[[str], Any] = github) -> int:  # noqa: C901
+def audit(  # noqa: C901
+    version: str,
+    fetch: Callable[[str], Any] = github,
+    ask: Callable[[list[dict[str, Any]]], Any] = osv,
+) -> int:
     """Print the report for `version`. Returns an exit code."""
     from tests.test_public_api import build_public_api  # noqa: PLC0415
 
@@ -1579,6 +1752,15 @@ def audit(version: str, fetch: Callable[[str], Any] = github) -> int:  # noqa: C
         ),
         guarded("5. CI health", lambda: ci_check(fetch, sha, version)),
         guarded("6. Commit and tag", commit),
+        guarded(
+            "7. Known advisories",
+            lambda: advisory_check(
+                (ROOT / PYPROJECT).read_text(encoding="utf-8"),
+                (ROOT / UV_LOCK).read_text(encoding="utf-8"),
+                (ROOT / CARGO_LOCK).read_text(encoding="utf-8"),
+                ask,
+            ),
+        ),
     ]
     ready, closing = summary(checks)
     print(f"# Release audit: {version}\n")

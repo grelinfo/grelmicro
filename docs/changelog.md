@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.45.9 - 2026-12-24
+
+### Changed
+* ♻️ A URL shows as you wrote it, with only its credentials masked. When several hosts each name a password, only the last host stays readable. An encoded `host:port` followed later by an encoded `@`, as in a sign-in URL with `redirect_uri` and `login_hint`, is masked too, because it can be a user and a password. Only the display changes. A query or a fragment is masked from its first credential to its end, so `?token=abc&region=eu` shows as `?token=***`. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* ♻️ When separate settings such as `REDIS_HOST` and `REDIS_PASSWORD` make no valid URL, the provider raises `SettingsValidationError`, as for every other setting. Before, it raised pydantic's `ValidationError`. Both are a `ValueError`. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* ♻️ A Sentinel URL is refused when it has an `@` after its hosts, because it is a password with an unescaped `/`. A master name that holds an `@` still works with `RedisProvider.sentinel(service_name=...)`. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* ♻️ A Sentinel URL with a `?` query or a `#` fragment is refused. Before, the text after the master name was read as part of the name. Between the hosts and the `/` it was dropped and the URL worked. After the database index it was already refused. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* ♻️ `RedisProvider` and `ValkeyProvider` raise `SettingsValidationError` for a URL redis-py cannot read or an invalid port. Before, they raised `ValueError`. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* ♻️ When asyncpg cannot read a Postgres URL, opening the provider raises `SettingsValidationError`. Before, it raised asyncpg's own `ValueError`. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+
+### Fixed
+* 🐛 `RedisProvider`, `ValkeyProvider` and `PostgresProvider` connect with a password set on its own that holds `#`, `/`, `?` or `,`. Before, they refused to start, or read the password wrong. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🐛 A comma in the password of a Redis or Valkey URL, and of a Postgres URL with one `@`, is part of the password. Before, `redis://app:,secret@cache` connected with no password. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🐛 A comma in the query of a Cluster URL no longer starts another host. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🐛 When a Postgres or SQLite job store sweeps several overdue jobs of one function, each job applies its own `max_kept_succeeded` or `max_kept_failed`, oldest submitted first, as the memory and Redis stores do. Before, the cap of an older job could forget a newer one. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+* 🐛 A heartbeat that finds several overdue jobs ends them in the order they were submitted on the memory, Redis and Valkey job stores. Before, `max_kept_failed` could keep an older job and forget a newer one. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+* 🐛 An interval task with a `TaskLock` claim and a synchronous body keeps the claim until the body returns, also when the task is cancelled. Before, another worker could start the task while the body still ran. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🐛 A JSON log record that holds itself keeps its line, with the repeat written as `{...}`, `[...]` or the class name and `(...)`. An `Enum` or a dataclass that holds a dict with a key JSON has no form for keeps its line too. Before, the line was lost. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+
+### Security
+* 🔒 A URL never shows a part of its password, even when the password holds a reserved character that is not percent-encoded. A credential in a query stays masked when its `=` is percent-encoded, and when it is an encoded URL whose password holds a raw `#`, `?`, `&` or `=`. This covers `safe_url`, `repr()`, `SecretUrl`, the `repr()` of config models, `grelmicro check` with its lists and maps, the errors of the providers, and the messages and request logs of `JWTVerifier` and `OAuthClient`. A password set on its own never appears in a startup error. See the [advisory](https://github.com/grelinfo/grelmicro/security/advisories/GHSA-x69m-gvxq-f4c6). ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🔒 grelmicro requires `anyio` 4.14.2, and its `opentelemetry` and `instrumentation` extras require OpenTelemetry 1.45.2 (0.66b2 for the beta packages). The older versions it allowed have known advisories: [GHSA-82r6-8w77-94w6](https://github.com/advisories/GHSA-82r6-8w77-94w6) and [GHSA-5p39-cfhj-2xmp](https://github.com/advisories/GHSA-5p39-cfhj-2xmp) in `anyio`, [GHSA-xcq7-p3pf-p88h](https://github.com/advisories/GHSA-xcq7-p3pf-p88h) and [GHSA-mf5v-w3w3-f6cg](https://github.com/advisories/GHSA-mf5v-w3w3-f6cg) in `opentelemetry-api`, and [GHSA-6469-8p9h-mmvm](https://github.com/advisories/GHSA-6469-8p9h-mmvm) in `opentelemetry-exporter-otlp-proto-http`, which turned TLS verification off when the certificate variable was empty. An application that already runs newer versions is not affected. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+* 🔒 The `yaml` extra requires PyYAML 6.0.5. Older versions take very long to read some small YAML files: [GHSA-q489-h3j7-j39m](https://github.com/advisories/GHSA-q489-h3j7-j39m). ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+
+### Internal
+* 👷 The release audit fails when a declared minimum or a locked Python or Rust package has a known advisory, and when it cannot ask. The docs build requires `mkdocs-material` 9.7.7 and `pygments` 2.20.0. ([#1578](https://github.com/grelinfo/grelmicro/pull/1578))
+
 ## 0.45.8 - 2026-12-18
 
 ### Changed

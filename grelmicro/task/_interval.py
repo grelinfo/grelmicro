@@ -74,13 +74,6 @@ class IntervalTask(Task):
         self._interval = interval
         self._interval_seconds = interval.total_seconds()
         self._function = function
-        self._fire = FireRecorder(
-            self._name,
-            function,
-            clock=partial(datetime.now, UTC),
-            join_thread=sync is not None,
-        )
-
         gate = spell_gate(gate)
         self._gate = gate
         primitives: list[LockPrimitive] = []
@@ -97,6 +90,13 @@ class IntervalTask(Task):
         if sync is not None:
             primitives.append(sync)
         self._sync_primitives = primitives
+        self._fire = FireRecorder(
+            self._name,
+            function,
+            clock=partial(datetime.now, UTC),
+            # A thread cannot be stopped, so the locks stay held until it ends.
+            join_thread=sync is not None or self._claim is not None,
+        )
 
         self._last_loop_start: float | None = None
 

@@ -25,7 +25,9 @@ circuit once, [0.35.1](#0-35-1-uvicorn-format) reformats uvicorn's lines and
 warns on an ignored variable, [0.37.1](#0-37-1-url-validation) refuses a
 provider URL that a client library used to accept, and 0.42.1 [renames Starlette
 mount routes](#0-42-silent) and [moves when an ambiguous provider
-raises](#0-42-raising).
+raises](#0-42-raising). [0.45.9](#0-45-9-sentinel-url) refuses a Sentinel URL
+with more than a master name and a database index after its hosts, and
+[needs newer versions of its dependencies](#0-45-9-minimum-versions).
 
 ## Find your symptom
 
@@ -135,6 +137,10 @@ raises](#0-42-raising).
 | `AttributeError: module 'grelmicro.integrations.fastapi' has no attribute 'RateLimiter'`, or the same for another name from `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` | 0.45 | [Import it from its home](#0-45-moved-names) |
 | `ImportError: cannot import name 'AdmissionError' from 'grelmicro.security.bans'`, or `'GrelmicroError' from 'grelmicro.security.jwt'` | 0.45 | [Import it from `grelmicro.errors`](#0-45-moved-names) |
 | An `ExceptionGroup` escapes `async with Tasks(...)` where `CancelledError` did, when a task fails at start or at stop | 0.45 | [Catch the task's own error](#0-45-task-errors) |
+| `SettingsValidationError: a Sentinel URL takes no ... query`, or `the master service name in a Sentinel URL cannot hold ...` | 0.45.9 | [Fix the Sentinel URL](#0-45-9-sentinel-url) |
+| `SettingsValidationError` where you caught `pydantic.ValidationError` from a provider | 0.45.9 | [Catch the base error](#0-45-9-provider-errors) |
+| `safe_url` or a log line shows less of a URL than before | 0.45.9 | [Nothing to change](#0-45-9-safe-url) |
+| The installer finds no version of `anyio`, `pyyaml` or an OpenTelemetry package that fits | 0.45.9 | [Raise the pin](#0-45-9-minimum-versions) |
 
 ## 0.45
 
@@ -148,6 +154,7 @@ raises](#0-42-raising).
 - An outbox payload model that inherits `__outbox_topic__` from a parent still takes the parent's topic, and now warns with `Grelmicro046Warning`. From 0.46.0 it takes its class name. [Set the topic on the model](#0-45-outbox-subclass-topic).
 - A parametrized generic outbox payload model such as `Event[int]`, with no `__outbox_topic__`, still takes the topic `Event[int]`, and now warns with `Grelmicro046Warning`. From 0.46.0 it takes `Event`. [Set the topic on the model](#0-45-outbox-subclass-topic).
 - `IdempotentRequests` and `IdempotencyMiddleware` with `fingerprint_body` left out still replay the first response to a key reused with a different body, and now warn with `Grelmicro046Warning`. From 0.46.0 they answer `422`, and `413` to a body over `max_body_size`. [Choose the body check](#0-45-fingerprint-body).
+- From 0.45.9, `safe_url` and every other place that shows a URL mask a query from its first credential to its end. [Read what is shown](#0-45-9-safe-url).
 
 ### Changes that raise {#0-45-raising}
 
@@ -156,6 +163,9 @@ raises](#0-42-raising).
 - `HealthChecks(provider_checks=None)` and `HealthChecks.from_config(provider_checks=None)` raise `SettingsValidationError`. [Pass `"off"` or omit the argument](#0-45-provider-checks-none).
 - A name that `grelmicro.integrations.fastapi`, `grelmicro.integrations.starlette` or `grelmicro.integrations.litestar` only imported in 0.43, such as `RateLimiter`, raises `AttributeError`. So do `AdmissionError` from `grelmicro.security.bans` and `GrelmicroError` from `grelmicro.security.jwt`. [Import it from its home](#0-45-moved-names).
 - A value annotated `LogFormat` in uppercase, such as `"JSON"`, fails the type checker. [Spell the format in lowercase](#0-45-log-format-lowercase).
+- From 0.45.9, a Sentinel URL with a query, a fragment, or an `@` after its hosts is refused. [Fix the Sentinel URL](#0-45-9-sentinel-url).
+- From 0.45.9, a provider raises `SettingsValidationError` in the cases that still raised pydantic's or the driver's own error. [Catch the base error](#0-45-9-provider-errors).
+- From 0.45.9, `anyio` 4.14.2 is the oldest supported version, and three extras have a new one too. [Raise the pin](#0-45-9-minimum-versions).
 
 ### A log format reads back in lowercase {#0-45-log-format-lowercase}
 
@@ -576,6 +586,84 @@ IdempotentRequests(fingerprint_body=True, exclude=("/uploads/*",))
 
 A response stored before the check was on carries no hash, so a reused key
 replays it until it expires.
+
+### A Sentinel URL holds hosts, a name and an index {#0-45-9-sentinel-url}
+
+From 0.45.9, only the master name and the database index can follow the hosts
+of a `redis+sentinel://` or `valkey+sentinel://` URL. One with a `?` query, a
+`#` fragment or an `@` there raises `SettingsValidationError` when the provider
+is built.
+
+Before, it depended on where the `?` or the `#` stood:
+
+- After the master name, the text was read as part of the name.
+- Between the hosts and the `/`, the text was dropped and the URL worked.
+- After the database index, the URL was already refused.
+
+```python
+from grelmicro.providers.redis import RedisProvider
+
+# Before: looked for a master named "mymaster?db=1"
+RedisProvider("redis+sentinel://h1:26379/mymaster?db=1")
+
+# After
+RedisProvider("redis+sentinel://h1:26379/mymaster/1")
+```
+
+A master name that holds one of these characters goes to the factory:
+
+```python
+RedisProvider.sentinel(sentinels=[("h1", 26379)], service_name="cache@eu")
+```
+
+### A provider raises `SettingsValidationError` for a bad URL {#0-45-9-provider-errors}
+
+From 0.45.9, these cases raise `SettingsValidationError`, like every other bad
+setting:
+
+| Case | Before |
+|---|---|
+| Separate settings such as `REDIS_HOST` and `REDIS_PASSWORD` that make no valid URL | `pydantic.ValidationError` |
+| A Redis or Valkey URL the client library cannot read, or one with an invalid port | `ValueError` |
+| A Postgres URL that asyncpg cannot read, when the provider opens | `ValueError` |
+
+`SettingsValidationError` is a `ValueError`, so `except ValueError` keeps
+working. Replace `except ValidationError`:
+
+```python
+from grelmicro.errors import SettingsValidationError
+from grelmicro.providers.redis import RedisProvider
+
+try:
+    provider = RedisProvider()
+except SettingsValidationError:
+    ...
+```
+
+### `safe_url` masks a query to its end {#0-45-9-safe-url}
+
+From 0.45.9, `safe_url`, `repr()` and the other places that show a URL mask a
+query or a fragment from its first credential to its end:
+`?token=abc&region=eu` shows as `?token=***`. The rest of a URL shows as you
+wrote it. When several hosts each carry a password, only the last host shows.
+
+The connection does not change. Update a test or a log filter that compares
+the shown text.
+
+### Newer minimum versions {#0-45-9-minimum-versions}
+
+From 0.45.9, grelmicro needs these versions, because older ones have known
+security advisories:
+
+| Installed with | Needs |
+|---|---|
+| `grelmicro` | `anyio` 4.14.2 |
+| `grelmicro[yaml]` | `pyyaml` 6.0.5 |
+| `grelmicro[opentelemetry]` | OpenTelemetry API, SDK and OTLP exporters 1.45.2, Prometheus exporter 0.66b2 |
+| `grelmicro[instrumentation]` | OpenTelemetry instrumentations 0.66b2 |
+
+An application that pins an older version of one of them does not resolve.
+Raise the pin.
 
 Full list: [0.45.0 in the changelog](changelog.md#0450-2026-11-24)
 

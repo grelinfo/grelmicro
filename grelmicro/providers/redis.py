@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self
-from urllib.parse import quote, urlsplit, urlunsplit
+import re
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
-from pydantic import ConfigDict, RedisDsn, SecretStr, ValidationError
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    RedisDsn,
+    SecretStr,
+    ValidationError,
+)
 from pydantic.networks import UrlConstraints
 from pydantic_core import MultiHostUrl, Url
 from pydantic_settings import (
@@ -20,13 +27,21 @@ from typing_extensions import Doc
 
 from grelmicro._config import refuse_link_shaped_port, settings_sources
 from grelmicro._diagnostics import SENTINEL_PASSWORD, diagnostic
-from grelmicro._redact import redact_url
+from grelmicro._redact import MASK, redact_url
 from grelmicro.errors import (
     SentinelPasswordWarning,
     SettingsValidationError,
 )
 from grelmicro.providers._base import Provider
-from grelmicro.providers._url import validate_url
+from grelmicro.providers._url import (
+    ResolvedUrl,
+    composed,
+    escape_commas,
+    quote_credential,
+    quote_literal,
+    resolve_url,
+    resolved,
+)
 from grelmicro.types import SecretUrl, _InputHidingModel
 
 if TYPE_CHECKING:
@@ -66,6 +81,7 @@ RedisAnyDsn = Annotated[
             "redis+cluster",
         ]
     ),
+    BeforeValidator(escape_commas),
 ]
 """Every Redis URL scheme the provider understands.
 
@@ -233,7 +249,7 @@ class RedisProvider(Provider):
         """Initialize the provider and resolve the connection URL."""
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = env_prefix
-        self._url, resolved_sentinel_password = _resolve_url(
+        resolved, resolved_sentinel_password = _resolve_url(
             url=url,
             host=host,
             port=port,
@@ -243,6 +259,7 @@ class RedisProvider(Provider):
             env_prefix=env_prefix,
             env_load=env_load,
         )
+        self._url, self._safe_url = resolved
         self._sentinel: Sentinel | None = None
         self._client = self._build_client(
             self._url,
@@ -258,15 +275,21 @@ class RedisProvider(Provider):
         url: str,
         *,
         sentinel_kwargs: Mapping[str, Any] | None = None,
+        composed: bool = False,
     ) -> Any:  # noqa: ANN401
         """Build the async client matching the URL scheme.
 
         `redis://`, `rediss://`, and `unix://` open a plain client.
         `redis+sentinel://` opens a `Sentinel` and returns its master
         proxy. `redis+cluster://` opens a `RedisCluster`.
+
+        `composed` says that the URL was put together from separate
+        settings, so the master name may hold any character.
         """
         scheme = url.split("://", 1)[0].lower() if "://" in url else ""
         if _is_sentinel(scheme):
+            if not composed:
+                _check_sentinel_url(url)
             parts = _parse_multihost_url(url)
             self._sentinel = self._sentinel_class(
                 parts.hosts,
@@ -299,7 +322,13 @@ class RedisProvider(Provider):
                 username=parts.username,
                 password=parts.password,
             )
-        return self._redis_class.from_url(url)
+        _check_port(url)
+        try:
+            return self._redis_class.from_url(url)
+        except ValueError as error:
+            # It names the option it refuses. Its own cause quotes the value.
+            msg = str(error)
+        raise SettingsValidationError(msg)
 
     @classmethod
     def from_config(
@@ -316,11 +345,8 @@ class RedisProvider(Provider):
         The config is treated as authoritative: no environment reads.
         """
         return cls(
-            url=(
-                config.url.get_secret_value().unicode_string()
-                if config.url
-                else None
-            ),
+            # Passed whole, so the provider shows the URL as it was written.
+            url=cast("str | None", config.url),
             host=config.host,
             port=config.port,
             db=config.db,
@@ -369,7 +395,7 @@ class RedisProvider(Provider):
         self = cls.__new__(cls)
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = "REDIS_"
-        self._url = ""
+        self._url = self._safe_url = ""
         self._sentinel = None
         self._client = client
         self._instrumentor = None
@@ -435,8 +461,11 @@ class RedisProvider(Provider):
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = env_prefix
         self._url = url
+        self._safe_url = redact_url(url)
         self._sentinel = None
-        self._client = self._build_client(url, sentinel_kwargs=sentinel_kwargs)
+        self._client = self._build_client(
+            url, sentinel_kwargs=sentinel_kwargs, composed=True
+        )
         self._instrumentor = None
         self._own = True
         return self
@@ -474,6 +503,7 @@ class RedisProvider(Provider):
         self._prefix = _checked_prefix(prefix)
         self._env_prefix = env_prefix
         self._url = url
+        self._safe_url = redact_url(url)
         self._sentinel = None
         self._client = self._build_client(url)
         self._instrumentor = None
@@ -498,7 +528,7 @@ class RedisProvider(Provider):
         Safe to log or include in operator-facing diagnostics. The
         password is replaced with `***` whenever present.
         """
-        return redact_url(self._url)
+        return self._safe_url
 
     def __repr__(self) -> str:
         """Return a safe representation that never exposes the password."""
@@ -676,7 +706,7 @@ def _resolve_url(
     env_prefix: str,
     env_load: bool,
     settings_cls: type[_RedisEnvSettings] = _RedisEnvSettings,
-) -> tuple[str, str | None]:
+) -> tuple[ResolvedUrl, str | None]:
     """Resolve the connection URL and Sentinel password from kwargs and env.
 
     `settings_cls` carries the URL type both paths validate against, so
@@ -690,7 +720,7 @@ def _resolve_url(
 
     if url is not None:
         try:
-            validated = validate_url(str(url), settings_cls=settings_cls)
+            validated = resolve_url(url, settings_cls=settings_cls)
         except ValidationError as error:
             raise SettingsValidationError(error) from None
         return (
@@ -737,7 +767,7 @@ def _resolve_url(
     if settings.url is not None:
         return (
             _apply_password(
-                settings.url.get_secret_value().unicode_string(),
+                resolved(settings.url),
                 settings.password.get_secret_value()
                 if settings.password
                 else None,
@@ -803,7 +833,9 @@ def _sentinel_kwargs(
     return {"password": sentinel_password}
 
 
-def _apply_password(url: str, password: str | None, *, source: str) -> str:
+def _apply_password(
+    resolved: ResolvedUrl, password: str | None, *, source: str
+) -> ResolvedUrl:
     """Fold a separately configured password into a URL that carries none.
 
     A URL in one variable and a password in another is the usual split on
@@ -816,13 +848,19 @@ def _apply_password(url: str, password: str | None, *, source: str) -> str:
             one silently is how a wrong credential reaches the server.
     """
     if password is None:
-        return url
+        return resolved
     # Split properly rather than on the first `/`: a URL with a query and no
     # path would otherwise fold the query into the authority, and a query
     # value containing `@` would read as userinfo.
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(resolved.url)
+    except ValueError:
+        # Several hosts, one of them in brackets.
+        scheme, _, rest = resolved.url.partition("://")
+        netloc = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        parts = SplitResult(scheme, netloc, rest[len(netloc) :], "", "")
     if not parts.netloc and parts.scheme.lower() != "unix":
-        return url
+        return resolved
     if "@" in parts.netloc:
         msg = (
             f"the Redis URL already carries credentials, so {source} is "
@@ -830,19 +868,48 @@ def _apply_password(url: str, password: str | None, *, source: str) -> str:
             f"from the URL, not both."
         )
         raise SettingsValidationError(msg)
-    netloc = f":{quote(password, safe='')}@{parts.netloc}"
-    return urlunsplit(parts._replace(netloc=netloc))
+    netloc = f":{quote_literal(password)}@{parts.netloc}"
+    applied = urlunsplit(parts._replace(netloc=netloc))
+    shown_scheme, separator, shown_rest = resolved.shown.partition("://")
+    if not separator:
+        return ResolvedUrl(applied, redact_url(applied))
+    return ResolvedUrl(applied, f"{shown_scheme}://:{MASK}@{shown_rest}")
 
 
-def _compose_url(*, host: str, port: int, db: int, password: str | None) -> str:
+def _check_port(url: str) -> None:
+    """Refuse a port that is not one, which the driver would quote.
+
+    Raises:
+        SettingsValidationError: If the host or the port of `url` cannot be
+            read. The error names neither.
+    """
+    try:
+        parts = urlsplit(url)
+        # A socket has no port, so its URL is read without one.
+        _ = parts.scheme != "unix" and parts.port
+    except ValueError:
+        msg = (
+            "invalid host or port in the URL. If it is part of the password, "
+            "percent-encode the password."
+        )
+    else:
+        return
+    raise SettingsValidationError(msg)
+
+
+def _compose_url(
+    *, host: str, port: int, db: int, password: str | None
+) -> ResolvedUrl:
     """Compose a `redis://` URL from decomposed parts."""
-    return Url.build(
-        scheme="redis",
-        host=host,
-        port=port,
-        path=str(db),
-        password=password,
-    ).unicode_string()
+    return composed(
+        lambda: Url.build(
+            scheme="redis",
+            host=host,
+            port=port,
+            path=str(db),
+            password=quote_credential(password),
+        )
+    )
 
 
 _SENTINEL_SCHEME = "redis+sentinel"
@@ -894,6 +961,33 @@ class _MultiHostUrl:
         self.db = db
 
 
+_HOSTS_END = re.compile(r"[?#]")
+
+
+def _check_sentinel_url(url: str) -> None:
+    """Refuse a Sentinel URL whose master name may hold a credential.
+
+    The driver names the master it cannot find.
+
+    Raises:
+        SettingsValidationError: If `url` has a query or a fragment, or an
+            `@` after its hosts. The error carries no part of `url`.
+    """
+    authority, _, path = url.partition("://")[2].partition("/")
+    if _HOSTS_END.search(f"{authority.rpartition('@')[2]}/{path}"):
+        msg = (
+            "a Sentinel URL takes no `?` query and no `#` fragment. Put the "
+            "password before the hosts, and percent-encode it."
+        )
+        raise SettingsValidationError(msg)
+    if "@" in path:
+        msg = (
+            "the master service name in a Sentinel URL cannot hold `@`. If it "
+            "is part of the password, percent-encode the password."
+        )
+        raise SettingsValidationError(msg)
+
+
 def _parse_multihost_url(url: str) -> _MultiHostUrl:
     """Parse a `redis+sentinel`/`redis+cluster` multi-host URL.
 
@@ -902,7 +996,7 @@ def _parse_multihost_url(url: str) -> _MultiHostUrl:
     segment is the database index. Userinfo credentials apply to every
     connection.
     """
-    from urllib.parse import unquote, urlsplit  # noqa: PLC0415
+    from urllib.parse import unquote  # noqa: PLC0415
 
     scheme, _, rest = url.partition("://")
     scheme = scheme.lower()
@@ -919,34 +1013,20 @@ def _parse_multihost_url(url: str) -> _MultiHostUrl:
         username = unquote(user_part) or None
         password = unquote(pass_part) if sep else None
 
+    # What follows a `?` or a `#` names no host.
+    authority = _HOSTS_END.split(authority, maxsplit=1)[0]
     hosts: list[tuple[str, int]] = []
     for item in authority.split(","):
         if not item:
             continue
-        parsed = urlsplit(f"//{item}")
-        host = parsed.hostname
-        if not host:
-            msg = f"missing host in {scheme} URL authority: {item!r}"
-            raise SettingsValidationError(msg)
-        hosts.append((host, parsed.port or default_port))
+        hosts.append(_parse_host(item, default_port, scheme=scheme))
     if not hosts:
         msg = f"{scheme} URL must list at least one host"
         raise SettingsValidationError(msg)
 
-    service_name = ""
-    db = 0
-    if _is_sentinel(scheme):
-        segments = [seg for seg in path.split("/") if seg]
-        if not segments:
-            msg = "redis+sentinel URL must name the master service"
-            raise SettingsValidationError(msg)
-        service_name = segments[0]
-        if len(segments) > 1:
-            try:
-                db = int(segments[1])
-            except ValueError:
-                msg = f"invalid database index in URL: {segments[1]!r}"
-                raise SettingsValidationError(msg) from None
+    service_name, db = (
+        _parse_sentinel_path(path) if _is_sentinel(scheme) else ("", 0)
+    )
 
     return _MultiHostUrl(
         hosts=hosts,
@@ -955,6 +1035,37 @@ def _parse_multihost_url(url: str) -> _MultiHostUrl:
         service_name=service_name,
         db=db,
     )
+
+
+def _parse_host(
+    item: str, default_port: int, *, scheme: str
+) -> tuple[str, int]:
+    """Return the host and the port of one `host:port` in a multi-host URL."""
+    try:
+        parsed = urlsplit(f"//{item}")
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        msg = f"invalid host or port in {scheme} URL"
+    else:
+        if host:
+            return host, port or default_port
+        msg = f"missing host in {scheme} URL"
+    raise SettingsValidationError(msg)
+
+
+def _parse_sentinel_path(path: str) -> tuple[str, int]:
+    """Return the master service name and the database index in a Sentinel path."""
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        msg = "redis+sentinel URL must name the master service"
+        raise SettingsValidationError(msg)
+    if len(segments) == 1:
+        return segments[0], 0
+    try:
+        return segments[0], int(segments[1])
+    except ValueError:
+        msg = "the database index in a Sentinel URL must be an integer"
+    raise SettingsValidationError(msg)
 
 
 def _compose_sentinel_url(
@@ -990,9 +1101,7 @@ def _host_port(host: str, port: int) -> str:
 
 def _quote_credential(value: str) -> str:
     """Percent-encode a credential for safe inclusion in URL userinfo."""
-    from urllib.parse import quote  # noqa: PLC0415
-
-    return quote(value, safe="")
+    return quote_literal(value)
 
 
 def _breaks_a_tag(prefix: str) -> bool:

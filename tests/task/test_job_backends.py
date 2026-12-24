@@ -31,6 +31,7 @@ from grelmicro.task._protocol import (
     Listed,
     ProgressUpdate,
     Settled,
+    kept_trims,
     scan_limit,
 )
 from grelmicro.task.memory import MemoryJobAdapter
@@ -2343,6 +2344,80 @@ async def test_job_backend_max_kept_applies_when_the_store_ends_a_job(
     assert (await _read(store, late.id)).error == JOB_NOT_STARTED
 
 
+async def test_job_backend_beat_ends_overdue_jobs_in_submission_order(
+    store: _Store,
+) -> None:
+    """A beat that ends several jobs ends them in the order they were submitted.
+
+    The cap keeps the job submitted last, whatever the order of the beats.
+    """
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_failed": 1}
+    first = await store.submit(max_wait=store.ticks(10), **caps)
+    await store.elapse(1)
+    last = await store.submit(max_wait=store.ticks(10), **caps)
+    await store.elapse(10 + MARGIN)
+
+    # Act
+    await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, last.id), Beat(NAME, first.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert await _kept(store, [first.id, last.id]) == [False, True]
+
+
+async def test_job_backend_beat_names_the_error_of_each_job_a_cap_forgets(
+    store: _Store,
+) -> None:
+    """Each reply names why its job ended, also when the cap keeps no job."""
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_failed": 0}
+    first = await store.submit(start_as="r", **caps)
+    last = await store.submit(start_as="r", **caps)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    replies = await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, last.id), Beat(NAME, first.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert [(reply.job_id, reply.error) for reply in replies] == [
+        (last.id, JOB_LOST),
+        (first.id, JOB_LOST),
+    ]
+    assert await _kept(store, [first.id, last.id]) == [False, False]
+
+
+async def test_job_backend_beat_names_the_error_of_a_job_a_sibling_pushes_out(
+    store: _Store,
+) -> None:
+    """A job that already failed keeps its error in the beat that forgets it."""
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_failed": 1}
+    failed = await store.submit(start_as="r", **caps)
+    await store.elapse(LEASE_TICKS + MARGIN)
+    assert (await _read(store, failed.id)).error == JOB_LOST
+    overdue = await store.submit(start_as="r", **caps)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    replies = await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, failed.id), Beat(NAME, overdue.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert [reply.error for reply in replies] == [JOB_LOST, JOB_LOST]
+    assert await _kept(store, [failed.id, overdue.id]) == [False, True]
+
+
 @pytest.mark.parametrize("read", ["get", "cancel"])
 async def test_job_backend_max_kept_zero_read_that_ends_a_job_finds_nothing(
     store: _Store, read: str
@@ -2576,6 +2651,61 @@ async def test_job_backend_max_kept_takes_the_largest_cap(
 
     # Assert
     assert await _kept(store, ended) == [True, True]
+
+
+async def test_job_backend_max_kept_applies_each_cap_in_end_order(
+    store: _Store,
+) -> None:
+    """Jobs the store ends at once apply their caps one by one, oldest first.
+
+    The older job's cap of zero forgets it, and the newer job ends after it
+    under its own cap.
+    """
+    # Arrange
+    older = await store.submit(start_as="r", max_kept_failed=0)
+    await store.elapse(1)
+    newer = await store.submit(start_as="r", max_kept_failed=10)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    await store.backend.reap(limit=10)
+
+    # Assert
+    assert await _kept(store, [older.id, newer.id]) == [False, True]
+    assert (await _read(store, newer.id)).error == JOB_LOST
+
+
+def test_kept_trims_applies_caps_in_submission_order() -> None:
+    """Trims come per name and kind, and the last of a kind has no order."""
+    # Arrange
+    ended = [
+        ("b", True, 1, 2),
+        ("a", True, 3, 9),
+        ("a", True, 0, 1),
+        ("a", False, None, 3),
+    ]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [
+        ("a", True, 0, 1),
+        ("a", True, 3, None),
+        ("b", True, 1, None),
+    ]
+
+
+def test_kept_trims_leaves_out_a_cap_a_later_end_covers() -> None:
+    """An earlier cap no smaller than a later one of its kind is left out."""
+    # Arrange
+    ended = [("a", True, 5, 1), ("a", True, 2, 2), ("a", True, 2, 3)]
+
+    # Act
+    trims = kept_trims(ended)
+
+    # Assert
+    assert trims == [("a", True, 2, None)]
 
 
 async def test_job_backend_max_kept_forgotten_run_is_not_listed(

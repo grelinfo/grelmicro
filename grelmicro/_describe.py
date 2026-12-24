@@ -291,7 +291,13 @@ def _mask(name: str, value: Any) -> Any:  # noqa: ANN401
     if any(hint in lowered for hint in _SECRET_HINTS):
         return "***"
     if isinstance(value, str) and "://" in value:
-        return redact_url(value, multi_host=True)
+        return redact_url(value, rewritten=True)
+    if isinstance(value, list):
+        return [_mask(name, item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _mask("", key): _mask(str(key), item) for key, item in value.items()
+        }
     return value
 
 
