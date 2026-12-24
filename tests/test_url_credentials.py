@@ -584,6 +584,7 @@ def test_a_query_names_no_cluster_host() -> None:
             "https://h1/a?next=***",
         ),
         ("https://h1/a?https%3A%2F%2Fu%3A12&xj%40h2", "https://h1/a?***"),
+        ("https://h1/a?https%3A%2F%2Fu%3Aqz;token=xj", "https://h1/a?***"),
         (
             "https://h1/a?next%3Dhttps%3A%2F%2Fu%3Aqzxj=zq%3Aq%40h2",
             "https://h1/a?***",

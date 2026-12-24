@@ -204,7 +204,7 @@ dev = [
     "pre-commit>=4.6.2",
     "fastapi>=0.142.1",
     "fastapi-cli>=0.0.32",
-    "httpx2>=2.18.0",
+    "httpx2>=2.12.0",
     # The default JWKS fetcher is built on httpx, and the suite drives it
     # through a mock transport.
     "httpx>=0.28.1",
