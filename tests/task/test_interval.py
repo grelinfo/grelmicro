@@ -1114,3 +1114,40 @@ async def test_interval_task_keeps_sync_lock_across_repeated_cancels() -> None:
         _BLOCKING_RELEASE.set()
     assert handle.cancelled()
     assert not lock.locked()
+
+
+async def test_interval_task_keeps_its_claim_until_cancelled_thread_ends() -> (
+    None
+):
+    """A cancelled sync body keeps the claim until its thread returns."""
+    _BLOCKING_STARTED.clear()
+    _BLOCKING_RELEASE.clear()
+    backend = MemoryLockAdapter()
+    released = asyncio.Event()
+    release = backend.release
+
+    async def record_release(*, name: str, token: str) -> bool:
+        released.set()
+        return await release(name=name, token=token)
+
+    backend.release = record_release  # type: ignore[method-assign]
+    claim = TaskLock(
+        "blocking",
+        backend=backend,
+        min_hold_duration=timedelta(milliseconds=1),
+        lease_duration=timedelta(seconds=60),
+        env_load=False,
+    )
+    task = IntervalTask(
+        interval=timedelta(milliseconds=1), function=_blocking_body, gate=claim
+    )
+    async with backend, asyncio.TaskGroup() as tg:
+        handle = await start_task(tg, task)
+        await asyncio.to_thread(_BLOCKING_STARTED.wait, 5)
+        handle.cancel()
+        await asyncio.sleep(0.05)
+        held = not released.is_set()
+        _BLOCKING_RELEASE.set()
+    assert handle.cancelled()
+    assert held
+    assert released.is_set()

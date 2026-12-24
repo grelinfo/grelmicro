@@ -46,6 +46,7 @@ from grelmicro.task._protocol import (
     ProgressUpdate,
     Settled,
     Submitted,
+    kept_trims,
     page_of,
     read_cursor,
     scan_limit,
@@ -120,7 +121,7 @@ _CAPPED = (
 )
 """Whether an ended job carries a cap of its kind, so a cap counts it."""
 
-_ENDED = "name, status = 'succeeded', max_kept_failed"
+_ENDED = "name, status = 'succeeded', max_kept_failed, seq"
 """What a move to `failed` returns for the cap of each job it ended."""
 
 _ERRORS = {
@@ -319,6 +320,7 @@ class SQLiteJobAdapter(JobBackend):
                   AND finished_at IS NOT NULL
                   AND {capped}
                   AND (expires_at IS NULL OR expires_at > :now)
+                  AND (:seq IS NULL OR (finished_at, seq) <= (:now, :seq))
                 ORDER BY finished_at DESC, seq DESC
                 LIMIT -1 OFFSET :cap
             );
@@ -398,7 +400,7 @@ class SQLiteJobAdapter(JobBackend):
             RETURNING name, status = 'succeeded', CASE
                 WHEN status = 'succeeded' THEN max_kept_succeeded
                 ELSE max_kept_failed
-            END;
+            END, seq;
             """
         ),
         "cancel_queued": (
@@ -745,7 +747,7 @@ class SQLiteJobAdapter(JobBackend):
                 ended = await self._fetch(
                     conn, "cancel_queued", now=now, id=job_id
                 )
-                await self._trim(conn, now, [ended[-3:]])
+                await self._trim(conn, now, [ended[-4:]])
                 return _record(ended)
             if (
                 record.status is JobStatus.RUNNING
@@ -859,7 +861,8 @@ class SQLiteJobAdapter(JobBackend):
     ) -> int:
         """Run a move to an end state, apply the caps, and return the count.
 
-        The move returns the name, success and cap of each job it ended.
+        The move returns the name, success, cap and submission order of each
+        job it ended.
         """
         async with conn.execute(
             self._sql[key],
@@ -874,19 +877,20 @@ class SQLiteJobAdapter(JobBackend):
     ) -> None:
         """Forget the oldest ended jobs past the cap of each job that ended.
 
-        Each item of `ended` is a job's name, whether it succeeded, and the
-        cap of its kind, `None` for no cap.
+        Each item of `ended` is a job's name, whether it succeeded, the cap
+        of its kind, `None` for no cap, and its submission order. The jobs
+        ended at `now`, and each applies its cap in turn.
         """
-        for name, succeeded, cap in {tuple(row) for row in ended}:
-            if cap is not None:
-                await self._run(
-                    conn,
-                    "trim",
-                    now,
-                    name=name,
-                    succeeded=succeeded,
-                    cap=cap,
-                )
+        for name, succeeded, cap, seq in kept_trims(ended):
+            await self._run(
+                conn,
+                "trim",
+                now,
+                name=name,
+                succeeded=succeeded,
+                cap=cap,
+                seq=seq,
+            )
 
     async def _fetch(
         self,
