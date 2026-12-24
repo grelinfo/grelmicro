@@ -14,6 +14,7 @@ import logging
 import pickle
 import random
 import re
+import time
 import traceback
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit
@@ -159,6 +160,13 @@ _FORMS = [
     "https://h1/a#access_token={}",
     "https://h1:8443/a?region=eu&api_key={}#top",
     "postgresql://h1/db?user=app@srv&password={}",
+    "https://h1/a?token%3D{}",
+    "https://h1/a?region=eu&api_key%3D{}==",
+    "redis+sentinel://h1:1/main?password={}",
+    "redis+sentinel://h1:1?password={}",
+    "redis+sentinel://h1:1/main/0#password={}",
+    "redis+sentinel://app:12/main/0/{}@h1/0",
+    "redis+cluster://h1:1?password={}",
 ]
 """Each place a password can sit, written without percent-encoding."""
 
@@ -213,6 +221,10 @@ def _urls(seed: int, count: int) -> Iterator[str]:
         for form in _NESTED_FORMS:
             yield form.replace("{}", quote(inner, safe=""))
             yield form.replace("{}", quote(quote(inner, safe=""), safe=""))
+            yield form.replace("{}", quote(inner, safe="?#&"))
+            yield form.replace(
+                "{}", quote(quote(inner, safe="?#&"), safe="?#&")
+            )
         yield f"redis://app%3A{quote(password, safe='')}@h1/0"
         yield f"redis://app:{quote(password, safe='')}@h1/0"
 
@@ -499,6 +511,132 @@ def test_a_sentinel_service_name_with_an_at_sign_is_refused(
         ValkeyProvider(url, env_load=False)
 
     assert not _leaked("".join(_error_texts(info.value)))
+
+
+@pytest.mark.parametrize("scheme", ["redis+sentinel", "valkey+sentinel"])
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "h1:1/main?password=qzxj",
+        "h1:1/main/0?password=qzxj",
+        "h1:1/main#qzxj",
+        "h1:1?password=qz/xj",
+        ":qzxj@h1:1/main?db=1",
+    ],
+)
+def test_a_sentinel_url_with_a_query_is_refused(scheme: str, rest: str) -> None:
+    """The driver would name the query as part of the master."""
+    with pytest.raises(SettingsValidationError, match="no `\\?` query") as info:
+        ValkeyProvider(f"{scheme}://{rest}", env_load=False)
+
+    assert not _leaked("".join(_error_texts(info.value)))
+
+
+@pytest.mark.parametrize("provider", [RedisProvider, ValkeyProvider])
+@pytest.mark.parametrize("name", ["cache@eu", "cache?eu", "cache#eu", "main"])
+@pytest.mark.parametrize("password", [None, "qz@/?#xj"])
+def test_a_sentinel_factory_takes_any_master_name(
+    provider: Any,  # noqa: ANN401
+    name: str,
+    password: str | None,
+) -> None:
+    """The name is a setting of its own, so it holds no part of a password."""
+    built = provider.sentinel(
+        sentinels=[("h1", 1)], service_name=name, db=2, password=password
+    )
+
+    pool = built.client.connection_pool
+    assert pool.service_name == name
+    assert pool.connection_kwargs["db"] == 2  # noqa: PLR2004
+    assert pool.connection_kwargs["password"] == password
+    assert not _leaked(built.safe_url)
+    assert not _leaked(repr(built))
+
+
+def test_a_query_names_no_cluster_host() -> None:
+    """A comma in the query does not start another host."""
+    parts = _parse_multihost_url("redis+cluster://h1:1,h2:2?password=qz,xj")
+
+    assert parts.hosts == [("h1", 1), ("h2", 2)]
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("https://h1/a?token%3Dqzxj=zq", "https://h1/a?token=***"),
+        (
+            "https://h1/a?x=1&api_key%3Dqzxj==",
+            "https://h1/a?x=1&api_key=***",
+        ),
+        (
+            "https://h1/a?next=https%3A%2F%2Fu%3Aqz#xj%40h2",
+            "https://h1/a?next=***",
+        ),
+        (
+            "https://h1/a?next=https%3A%2F%2Fu%3A12&xj%40h2",
+            "https://h1/a?next=***",
+        ),
+        (
+            "https://h1/a?next%3Dhttps%253A%252F%252Fu%253Aqz?xj%2540h2",
+            "https://h1/a?next=***",
+        ),
+        ("https://h1/a?https%3A%2F%2Fu%3A12&xj%40h2", "https://h1/a?***"),
+        (
+            "https://h1/go/https%3A%2F%2Fu%3Aqz#xj%40h2",
+            "https://h1/go/https***",
+        ),
+    ],
+)
+def test_a_raw_delimiter_in_an_encoded_credential_ends_no_mask(
+    url: str, shown: str
+) -> None:
+    """What comes after the raw character is part of the credential too."""
+    assert redact_url(url) == shown
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://h1/a?next=https%3A%2F%2Fh2%2Fback&login_hint=me%40h3",
+        "https://h1/a?next=https%3A%2F%2Fh2%3A8443%2Fback&region=eu",
+        "https://h1/a?at=12%3A30&mail=me%40h3",
+        "https://h1/go/https%3A%2F%2Fh2%2Fback?mail=me%40h3",
+        "https://h1/a?filter%3Da=b",
+    ],
+)
+def test_an_encoded_url_or_address_with_no_password_is_shown(url: str) -> None:
+    """An encoded `@` alone hides nothing."""
+    assert redact_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "a=https%3A%2F%2Fh&",
+        "a=%2F%2Fu%3A1&",
+        "%2F",
+        "%25",
+        "%2525",
+        "//",
+        "a%3Db=c&",
+        "%40",
+        "//u&",
+    ],
+)
+def test_masking_takes_time_in_proportion_to_the_text(part: str) -> None:
+    """Text made to be slow to read costs no more than its length."""
+
+    def seconds(count: int) -> float:
+        url = f"https://h1/a?{part * count}"
+        best = float("inf")
+        for _ in range(3):
+            began = time.perf_counter()
+            redact_url(url)
+            best = min(best, time.perf_counter() - began)
+        return best
+
+    # Eight times the text takes 64 times as long when the cost is quadratic.
+    assert seconds(16_000) < max(seconds(2_000), 0.001) * 32
 
 
 @pytest.mark.parametrize("url", ["redis+sentinel://h1/main/qzxj"])

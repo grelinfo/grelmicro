@@ -275,15 +275,21 @@ class RedisProvider(Provider):
         url: str,
         *,
         sentinel_kwargs: Mapping[str, Any] | None = None,
+        composed: bool = False,
     ) -> Any:  # noqa: ANN401
         """Build the async client matching the URL scheme.
 
         `redis://`, `rediss://`, and `unix://` open a plain client.
         `redis+sentinel://` opens a `Sentinel` and returns its master
         proxy. `redis+cluster://` opens a `RedisCluster`.
+
+        `composed` says that the URL was put together from separate
+        settings, so the master name may hold any character.
         """
         scheme = url.split("://", 1)[0].lower() if "://" in url else ""
         if _is_sentinel(scheme):
+            if not composed:
+                _check_sentinel_url(url)
             parts = _parse_multihost_url(url)
             self._sentinel = self._sentinel_class(
                 parts.hosts,
@@ -457,7 +463,9 @@ class RedisProvider(Provider):
         self._url = url
         self._safe_url = redact_url(url)
         self._sentinel = None
-        self._client = self._build_client(url, sentinel_kwargs=sentinel_kwargs)
+        self._client = self._build_client(
+            url, sentinel_kwargs=sentinel_kwargs, composed=True
+        )
         self._instrumentor = None
         self._own = True
         return self
@@ -953,6 +961,33 @@ class _MultiHostUrl:
         self.db = db
 
 
+_HOSTS_END = re.compile(r"[?#]")
+
+
+def _check_sentinel_url(url: str) -> None:
+    """Refuse a Sentinel URL whose master name may hold a credential.
+
+    The driver names the master it cannot find.
+
+    Raises:
+        SettingsValidationError: If `url` has a query or a fragment, or an
+            `@` after its hosts. The error carries no part of `url`.
+    """
+    authority, _, path = url.partition("://")[2].partition("/")
+    if _HOSTS_END.search(f"{authority.rpartition('@')[2]}/{path}"):
+        msg = (
+            "a Sentinel URL takes no `?` query and no `#` fragment. Put the "
+            "password before the hosts, and percent-encode it."
+        )
+        raise SettingsValidationError(msg)
+    if "@" in path:
+        msg = (
+            "the master service name in a Sentinel URL cannot hold `@`. If it "
+            "is part of the password, percent-encode the password."
+        )
+        raise SettingsValidationError(msg)
+
+
 def _parse_multihost_url(url: str) -> _MultiHostUrl:
     """Parse a `redis+sentinel`/`redis+cluster` multi-host URL.
 
@@ -978,6 +1013,8 @@ def _parse_multihost_url(url: str) -> _MultiHostUrl:
         username = unquote(user_part) or None
         password = unquote(pass_part) if sep else None
 
+    # What follows a `?` or a `#` names no host.
+    authority = _HOSTS_END.split(authority, maxsplit=1)[0]
     hosts: list[tuple[str, int]] = []
     for item in authority.split(","):
         if not item:
@@ -1021,12 +1058,6 @@ def _parse_sentinel_path(path: str) -> tuple[str, int]:
     segments = [segment for segment in path.split("/") if segment]
     if not segments:
         msg = "redis+sentinel URL must name the master service"
-        raise SettingsValidationError(msg)
-    if "@" in segments[0]:
-        msg = (
-            "the master service name in a Sentinel URL cannot hold `@`. If it "
-            "is part of the password, percent-encode the password."
-        )
         raise SettingsValidationError(msg)
     if len(segments) == 1:
         return segments[0], 0

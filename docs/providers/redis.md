@@ -110,6 +110,10 @@ database index.
 RedisProvider("redis+sentinel://host1:26379,host2:26379/mymaster/0")
 ```
 
+A Sentinel URL takes no `?` query and no `#` fragment, and is refused with
+one. Its service name cannot hold an `@`. Pass such a name to
+`RedisProvider.sentinel(service_name=...)`.
+
 Cluster lists the seed nodes. The client discovers the rest of the
 topology from them.
 
