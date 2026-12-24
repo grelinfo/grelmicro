@@ -8,6 +8,7 @@ unreachable, and a lease lost before the work under it finished.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Self
 
@@ -27,6 +28,11 @@ from grelmicro.coordination.memory import (
 )
 from grelmicro.coordination.readwritelock import ReadWriteLock
 from grelmicro.coordination.tasklock import TaskLock
+from grelmicro.errors import (
+    Grelmicro047Warning,
+    _shared_lease_error,
+    _shared_lease_warning,
+)
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -271,10 +277,17 @@ async def test_a_lease_lost_on_extension_is_counted(
             with pytest.raises(LockNotOwnedError):
                 await side.extend()
             lock._backend = backend
+            # The holder is counted until the block releases it by token.
+            held = _holders(metrics_reader, mode)
+        state = await backend.state(name=lock._lock_name)
 
     assert (mode, "lost") in _outcomes(
         metrics_reader, "grelmicro.lock.extensions"
     )
+    assert held == 1
+    assert _holders(metrics_reader, mode) == 0
+    assert state.readers == 0
+    assert not state.writing
 
 
 @pytest.mark.parametrize("mode", ["read", "write"])
@@ -562,3 +575,163 @@ async def test_a_thread_extension_the_backend_refused_is_counted(
     assert ("exclusive", "error") in _outcomes(
         metrics_reader, "grelmicro.lock.extensions"
     )
+
+
+class _SharedLease(MemoryReadWriteLockAdapter, MemoryLockAdapter):
+    """Lock backend that reports every name as sharing its Lease."""
+
+    async def acquire(self, **kwargs: object) -> int | None:
+        raise _shared_lease_warning(str(kwargs))
+
+    async def acquire_read(self, **kwargs: object) -> int | None:
+        raise _shared_lease_warning(str(kwargs))
+
+    async def acquire_write(self, **kwargs: object) -> Any:  # noqa: ANN401
+        raise _shared_lease_warning(str(kwargs))
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "task", "read", "write"])
+async def test_a_shared_lease_counts_an_error_attempt(
+    metrics_reader: MetricsHarness, mode: str
+) -> None:
+    """A name that shares its Lease counts an error attempt in every mode."""
+
+    async def acquire(backend: _SharedLease) -> None:
+        if mode == "exclusive":
+            await Lock("orders", backend=backend).acquire_nowait()
+        elif mode == "task":
+            await TaskLock("orders", backend=backend).__aenter__()
+        else:
+            lock = ReadWriteLock("orders", backend=backend)
+            await getattr(lock, mode).acquire_nowait()
+
+    async with _SharedLease() as backend:
+        with pytest.raises(Grelmicro047Warning):
+            await acquire(backend)
+
+    assert _outcomes(metrics_reader, "grelmicro.lock.attempts") == {
+        (mode, "error")
+    }
+
+
+async def test_leader_election_counts_a_shared_lease_as_an_error(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A name that shares its Lease counts an error attempt and reads 0."""
+
+    class _Shared(MemoryLeaderElectionAdapter):
+        async def acquire_or_renew(self, **kwargs: object) -> Any:  # noqa: ANN401
+            raise _shared_lease_warning(str(kwargs))
+
+    async with _Shared() as backend:
+        election = LeaderElection("orders", backend=backend, worker="a")
+        with pytest.raises(Grelmicro047Warning):
+            await election._try_acquire_or_renew(election._config)
+
+    attempts = metrics_reader.points("grelmicro.leader_election.attempts")
+    assert attempts[0][1]["grelmicro.outcome"] == "error"
+    assert metrics_reader.points("grelmicro.leader_election.leading")[0][0] == 0
+
+
+class _LostDuringRelease(MemoryReadWriteLockAdapter):
+    """Backend that refuses every lease as shared, and holds a release open.
+
+    `entered` is set once a release or downgrade reached the backend, and
+    the call answers only after `gate` is set.
+    """
+
+    lost = False
+    granted = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def acquire_read(self, **kwargs: Any) -> int | None:  # noqa: ANN401
+        if self.lost:
+            msg = "shared"
+            raise _shared_lease_error(msg)
+        return await super().acquire_read(**kwargs)
+
+    async def acquire_write(self, **kwargs: Any) -> Any:  # noqa: ANN401
+        if self.lost:
+            msg = "shared"
+            raise _shared_lease_error(msg)
+        return await super().acquire_write(**kwargs)
+
+    async def _held_open(self) -> None:
+        self.entered.set()
+        await self.gate.wait()
+
+    async def release_read(self, **kwargs: Any) -> bool:  # noqa: ANN401, ARG002
+        await self._held_open()
+        return False
+
+    async def release_write(self, **kwargs: Any) -> bool:  # noqa: ANN401, ARG002
+        await self._held_open()
+        return False
+
+    async def downgrade(self, **kwargs: Any) -> int | None:  # noqa: ANN401, ARG002
+        await self._held_open()
+        return self.granted or None
+
+
+async def _lose_while_open(backend: _LostDuringRelease, guard: Any) -> None:  # noqa: ANN401
+    """Wait for the open call, lose `guard` on an extend, then let it answer."""
+    await backend.entered.wait()
+    backend.lost = True
+    with pytest.raises(LockNotOwnedError):
+        await guard.extend()
+    backend.gate.set()
+
+
+@pytest.mark.parametrize("holder", ["task", "thread"])
+@pytest.mark.parametrize("mode", ["read", "write"])
+async def test_a_lease_lost_while_its_release_runs_is_counted_once(
+    metrics_reader: MetricsHarness, mode: str, holder: str
+) -> None:
+    """A release and a lost extension never drop the same holder twice."""
+    async with _LostDuringRelease() as backend:
+        lock = ReadWriteLock("catalog", backend=backend, lease_duration=LEASE)
+        side = getattr(lock, mode)
+        loop = asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            if holder == "task":
+                guard = await side.acquire()
+                release = side.release
+            else:
+                guard = await loop.run_in_executor(
+                    worker, side.from_thread.acquire
+                )
+
+                async def release() -> None:
+                    await loop.run_in_executor(worker, side.from_thread.release)
+
+            lose = asyncio.create_task(_lose_while_open(backend, guard))
+            with pytest.raises(LockNotOwnedError):
+                await release()
+            await lose
+
+    assert _holders(metrics_reader, mode) == 0
+
+
+@pytest.mark.parametrize("granted", [0, 7], ids=["refused", "granted"])
+async def test_a_write_lease_lost_while_it_downgrades_is_counted_once(
+    metrics_reader: MetricsHarness, granted: int
+) -> None:
+    """A downgrade and a lost extension never drop the writer twice."""
+    async with _LostDuringRelease() as backend:
+        backend.granted = granted
+        lock = ReadWriteLock("catalog", backend=backend, lease_duration=LEASE)
+        guard = await lock.write.acquire()
+        lose = asyncio.create_task(_lose_while_open(backend, guard))
+
+        if granted:
+            await guard.downgrade()
+        else:
+            with pytest.raises(LockNotOwnedError):
+                await guard.downgrade()
+        await lose
+
+    assert _holders(metrics_reader, "write") == 0

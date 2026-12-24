@@ -135,6 +135,9 @@ Pick the backend that matches your deployment, not the fastest one on paper.
   configured lease, backed by etcd. It does not give you the low-latency,
   high-throughput locking of Redis: prefer it for coarse leader election, not for
   hot-path resource locks.
+  Names that differ only in case or separators, such as `jobs:eu` and
+  `jobs/eu`, share one Lease, so each blocks the other, and they warn.
+  [Rename one of them](../migration.md#0-46-shared-lease).
 
 ## Reference
 

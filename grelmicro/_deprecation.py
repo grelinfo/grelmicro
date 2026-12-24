@@ -11,7 +11,7 @@ the default or remove the old name.
 import importlib
 import os
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
@@ -23,6 +23,7 @@ from grelmicro.errors import (
     Grelmicro047Warning,
     GrelmicroFutureWarning,
     OrjsonSerializerFutureWarning,
+    _shared_lease_warning,
 )
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
@@ -79,6 +80,14 @@ class FutureChange:
     None warns with the release's category.
     """
 
+    build: Callable[[str], GrelmicroFutureWarning] | None = field(
+        default=None, repr=False
+    )
+    """Builds the warning to emit from the message, for one that is marked.
+
+    None emits the message under `category`.
+    """
+
     remedy: str | None = None
     """A sentence that replaces the `keep` and `adopt` advice, with its period.
 
@@ -107,6 +116,11 @@ class FutureChange:
             f"or `{self.adopt}` to adopt the new one now."
         )
 
+    @property
+    def _emitted(self) -> GrelmicroFutureWarning | str:
+        """What `warn` and `warn_at` emit."""
+        return self.message if self.build is None else self.build(self.message)
+
     def warn(self, stacklevel: int = 2, *, outside: bool = False) -> None:
         """Emit a `category` warning with `message`.
 
@@ -117,12 +131,12 @@ class FutureChange:
         """
         if outside:
             warnings.warn(
-                self.message,
+                self._emitted,
                 self.category,
                 skip_file_prefixes=(_PACKAGE_DIR,),
             )
             return
-        warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)
+        warnings.warn(self._emitted, self.category, stacklevel=stacklevel + 1)
 
     def warn_at(self, site: CallSite) -> None:
         """Emit a `category` warning with `message`, reported at `site`.
@@ -132,7 +146,7 @@ class FutureChange:
         once-per-line registry of the module at `site` apply.
         """
         warnings.warn_explicit(
-            self.message,
+            self._emitted,
             self.category,
             site.filename,
             site.lineno,
@@ -620,6 +634,37 @@ ORJSON_SERIALIZER_REFUSED = FutureChange(
 """The orjson log serializer, warned since 0.45.7, is refused."""
 
 
+COLLIDING_LEASE_NAME = FutureChange(
+    change="A coordination name that shares a Kubernetes Lease with another "
+    "name raises `SettingsValidationError` when it acquires",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    build=_shared_lease_warning,
+    remedy="Rename one of them.",
+)
+"""A coordination name that shares a Kubernetes Lease with another is refused."""
+
+
+def colliding_lease_name(
+    name: str, *, kind: str, shared: str, prefix: str = ""
+) -> FutureChange:
+    """Return `COLLIDING_LEASE_NAME` worded for `name`.
+
+    `kind` names what took `name`, such as `Lock` or `LeaderElection`,
+    `shared` is the Lease and the other name, as the message names them,
+    and `prefix` is the adapter prefix, when there is one.
+    """
+    under = f" under the prefix {prefix!r}" if prefix else ""
+    return replace(
+        COLLIDING_LEASE_NAME,
+        change=f"The {kind} name {name!r}{under} shares {shared} on "
+        "Kubernetes, and its acquire raises `SettingsValidationError`",
+        remedy="Until then both hold that one Lease, so each blocks the "
+        "other. Rename one of them.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNKNOWN_REQUIRES,
     LONG_TABLE_NAME,
@@ -633,5 +678,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     JOB_END_ORDER,
     LOG_JSON_VALUE,
     ORJSON_SERIALIZER_REFUSED,
+    COLLIDING_LEASE_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

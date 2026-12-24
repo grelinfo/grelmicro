@@ -112,8 +112,10 @@ class FireResult(NamedTuple):
 class FireRecorder:
     """Runs a task's body and records every fire, run or not.
 
-    Built once per task. `last` is the most recent fire, and `started`
-    says whether the body started on the current one.
+    Built once per task. `last` is the most recent fire, `started` says
+    whether the body started on the current one, `recorded` whether the
+    current one emitted its `grelmicro.task.runs` point, and `revoked`
+    whether its lock was revoked while it ran.
     """
 
     __slots__ = (
@@ -125,6 +127,8 @@ class FireRecorder:
         "_name",
         "last",
         "metric_attrs",
+        "recorded",
+        "revoked",
         "started",
     )
 
@@ -171,6 +175,8 @@ class FireRecorder:
         """The attributes of every point that carries only the task name."""
         self.last: FireInfo | None = None
         self.started = False
+        self.recorded = False
+        self.revoked = False
 
     def now(self) -> datetime:
         """Return the current time on the task's clock."""
@@ -197,6 +203,7 @@ class FireRecorder:
         self.last = FireInfo(
             started_at=started_at, outcome=outcome, duration=0.0
         )
+        self.recorded = True
 
     async def run(
         self,
@@ -285,12 +292,39 @@ class FireRecorder:
             attributes["error.type"] = error_type
         if run:
             _emit.incr("grelmicro.task.runs", attributes, unit="{run}")
+            self.recorded = True
         _emit.record_duration(
             "grelmicro.task.duration", ran.duration, attributes
         )
         self.last = FireInfo(
             started_at=started_at, outcome=outcome, duration=ran.duration
         )
+
+    def _record_failure(self, error: Exception) -> None:
+        """Record the current fire as failed by `error`, unless it is recorded.
+
+        A fire whose body never started is a coordination error. A body
+        its revoked lock cancelled counts its run as an error of `error`,
+        and `last` already reads as an error from its cancel. A body
+        stopped by a shutdown counts no run.
+        """
+        if self.recorded:
+            return
+        if not self.started:
+            self.unrun(self.now(), FireOutcome.COORDINATION_ERROR, error)
+            return
+        if not self.revoked:
+            return
+        _emit.incr(
+            "grelmicro.task.runs",
+            {
+                "grelmicro.task.name": self._name,
+                "grelmicro.outcome": FireOutcome.ERROR,
+                "error.type": type(error).__name__,
+            },
+            unit="{run}",
+        )
+        self.recorded = True
 
     async def claimed(
         self, admission: Awaitable[None], at: datetime | None = None
@@ -312,12 +346,16 @@ class FireRecorder:
     async def guard(self, fire: Awaitable[object]) -> None:
         """Await one fire, recording what kept it from the body.
 
-        A refused admission is a skip. A lock that ran out while the body
-        ran is logged, since the body already recorded its fire. Any other
-        failure is a coordination error when the body never started, and
-        is only logged when it did. Cancellation always propagates.
+        A refused admission is a skip. A lock lost before the body started
+        is a coordination error. A lock that ran out while the body ran is
+        logged, since the body already recorded its fire. Any other failure
+        is a coordination error when the body never started, and is only
+        logged when it did. A fire already recorded, such as a miss, is
+        never recorded again. Cancellation always propagates.
         """
         self.started = False
+        self.recorded = False
+        self.revoked = False
         try:
             await fire
         except asyncio.CancelledError:
@@ -325,19 +363,32 @@ class FireRecorder:
         except WouldBlockError as exc:
             self.unrun(self.now(), FireOutcome.SKIPPED)
             logger.debug("Task skipped: %s (%s)", self._name, exc)
-        except LockNotOwnedError:
-            # The lock expired on release, so the body already ran and
-            # already reported its own outcome. Counting it again would
-            # double the fire.
-            logger.warning(
-                "Task released a lock it no longer held: %s."
-                " Its lease ran out while the body ran.",
-                self._name,
-            )
+        except LockNotOwnedError as exc:
+            if self.revoked and self.started:
+                logger.warning(
+                    "Task lost its claim to another name while the body ran:"
+                    " %s",
+                    self._name,
+                )
+            elif self.started:
+                logger.warning(
+                    "Task released a lock it no longer held: %s."
+                    " Its lease ran out while the body ran.",
+                    self._name,
+                )
+            elif self.recorded:
+                logger.warning(
+                    "Task released a lock it no longer held: %s", self._name
+                )
+            else:
+                logger.warning(
+                    "Task lost its lock before the body started: %s",
+                    self._name,
+                )
+            self._record_failure(exc)
         except Exception as exc:
             logger.exception("Task synchronization error: %s", self._name)
-            if not self.started:
-                self.unrun(self.now(), FireOutcome.COORDINATION_ERROR, exc)
+            self._record_failure(exc)
         # Re-raise pending cancellation that an inner cleanup may have
         # shadowed with a regular Exception.
         task = asyncio.current_task()

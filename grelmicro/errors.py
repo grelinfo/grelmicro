@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, cast, get_args
+from typing import Any, ClassVar, Final, TypeGuard, cast, get_args
 
 from pydantic import ValidationError
 from pydantic_core import ErrorType
@@ -819,3 +819,45 @@ Below this the value is as likely to be a word in the surrounding sentence
 as it is to be the rejected input, and removing it would garble the message
 without protecting anything.
 """
+
+
+_SHARED_LEASE: Final = "_grelmicro_shared_lease"
+"""Marks the warning and the error of a name that shares a Lease."""
+
+
+def _shared_lease_warning(message: str) -> Grelmicro047Warning:
+    """Return the warning that two names share one Kubernetes Lease.
+
+    It is a plain `Grelmicro047Warning`, marked so `_is_shared_lease` tells
+    it apart from any other. A leader election ends on it when it is turned
+    into an error, and keeps retrying on any other error.
+    """
+    warning = Grelmicro047Warning(message)
+    setattr(warning, _SHARED_LEASE, True)
+    return warning
+
+
+def _shared_lease_error(message: str) -> SettingsValidationError:
+    """Return the refusal, from 0.47.0, of a name that shares a Kubernetes Lease.
+
+    It is a plain `SettingsValidationError`, marked so `_is_shared_lease`
+    tells it apart from any other.
+    """
+    error = SettingsValidationError(message)
+    setattr(error, _SHARED_LEASE, True)
+    return error
+
+
+def _is_shared_lease(
+    error: BaseException | None,
+) -> TypeGuard[Grelmicro047Warning | SettingsValidationError]:
+    """Return whether `error` refuses a name that shares a Kubernetes Lease.
+
+    That is the warning `_shared_lease_warning` builds turned into an
+    error, or the refusal `_shared_lease_error` builds. Any other
+    `SettingsValidationError`, such as one a body raises, is not.
+    """
+    return (
+        isinstance(error, Grelmicro047Warning | SettingsValidationError)
+        and vars(error).get(_SHARED_LEASE) is True
+    )
