@@ -7,10 +7,15 @@ the Postgres clock.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from contextlib import asynccontextmanager
+from asyncio import sleep
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
+from logging import getLogger
+from random import uniform
+from time import monotonic
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -21,10 +26,16 @@ from typing import (
     cast,
 )
 
+from asyncpg.exceptions import (
+    LockNotAvailableError,
+    PostgresError,
+    QueryCanceledError,
+)
 from typing_extensions import Doc
 
 from grelmicro._duration import microseconds
 from grelmicro._json import json_loads
+from grelmicro._unset import caller_site
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
@@ -63,6 +74,8 @@ if TYPE_CHECKING:
 
     from grelmicro.types import BackendScope
 
+logger = getLogger("grelmicro.task")
+
 _JOB_ADVISORY_NAMESPACE = 0x67726C6A_6F627321
 """Advisory-lock namespace for the queue of one job name.
 
@@ -84,7 +97,8 @@ def _end(now: str) -> str:
     `now` is the parameter that holds the transaction's time. `keep_us` is
     NULL for no limit, so `expires_at` is NULL then. A count of microseconds
     times a one-microsecond interval adds elapsed time only, never calendar
-    days, so the session time zone plays no part.
+    days, so the session time zone plays no part. `ends` writes
+    `end_order` when the table has it.
     """
     return f"""
         payload = NULL,
@@ -94,8 +108,18 @@ def _end(now: str) -> str:
         due_at = NULL,
         run_by = NULL,
         expires_at = {now}::timestamptz
-            + keep_us * INTERVAL '1 microsecond'
+            + keep_us * INTERVAL '1 microsecond'{{ends}}
     """
+
+
+_ENDS = """,
+        end_order = (SELECT nextval('{table_name}__end_order_seq'))
+"""
+"""What a move to an end state writes in `end_order`.
+
+The jobs one statement ends share one `end_order`, the next value of the
+table's sequence.
+"""
 
 
 _CATCH_UP = (
@@ -131,8 +155,190 @@ _CAPPED = (
 )
 """Whether an ended job carries a cap of its kind, so a cap counts it."""
 
-_ENDED = "name, status = 'succeeded', max_kept_failed, seq"
-"""What a move to `failed` returns for the cap of each job it ended."""
+_ENDED = "name, status = 'succeeded', max_kept_failed, {end_order}, seq"
+"""What a move to `failed` returns for the cap of each job it ended.
+
+`end_order` is the column, or 0 when the table has none.
+"""
+
+_SQL_ADD_COLUMN = (
+    "ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS end_order BIGINT;"
+)
+"""What widens a job table created before `end_order`.
+
+A nullable column with no default changes no row, so the lock it takes on
+the whole table is short.
+"""
+
+_SQL_SEQUENCE = (
+    "CREATE SEQUENCE IF NOT EXISTS {table_name}__end_order_seq;",
+    """
+    DO {tag} BEGIN EXECUTE format('ALTER SEQUENCE %s OWNER TO %I',
+        {sequence_literal}, (SELECT pg_get_userbyid(relowner)
+        FROM pg_class WHERE oid = {table_literal}::regclass)); END {tag};
+    """,
+    "ALTER SEQUENCE {table_name}__end_order_seq OWNED BY {table_name}.end_order;",
+)
+"""The sequence `end_order` takes its values from, owned by its column.
+
+The sequence takes the owner of the table first, as `OWNED BY` needs, so a
+table a group role owns works for a member of that role. This is the SQL a
+warning gives. The migration runs the first and last statements, and moves
+the owner only when it differs, with no `DO` block.
+"""
+
+_SQL_SEQUENCE_OWNER = """
+    SELECT quote_ident(pg_get_userbyid(job.relowner))
+    FROM pg_class AS job, pg_class AS sequence
+    WHERE job.oid = $1::text::regclass
+      AND sequence.oid = $2::text::regclass
+      AND sequence.relowner <> job.relowner;
+"""
+"""The owner of the job table, quoted for SQL, when its sequence has another.
+
+The migration reads it before it moves the sequence to that owner, so it
+runs no `DO` block, and a role that may not run plpgsql migrates.
+"""
+
+_SQL_SEQUENCE_PAST = """
+    SELECT setval({sequence_literal}, max(end_order)) FROM {table_name}
+    HAVING max(end_order) >= (SELECT last_value FROM {table_name}__end_order_seq);
+"""
+"""What moves the sequence past the `end_order` values already stored.
+
+A table can keep its `end_order` values and lose their sequence, for example
+in a restore, so the next end still ranks after them. A sequence already
+past them stays as it is.
+"""
+
+_SQL_SCHEMA = """
+    SELECT
+        job.oid IS NOT NULL,
+        EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = job.oid
+              AND attname = 'end_order'
+              AND NOT attisdropped
+        ),
+        sequence.oid IS NOT NULL,
+        coalesce(
+            has_sequence_privilege(sequence.oid, 'USAGE, UPDATE')
+            AND (
+                SELECT has_column_privilege(job.oid, attnum, 'SELECT')
+                    AND has_column_privilege(job.oid, attnum, 'UPDATE')
+                FROM pg_attribute
+                WHERE attrelid = job.oid
+                  AND attname = 'end_order'
+                  AND NOT attisdropped
+            ),
+            false
+        ),
+        quote_ident(current_user),
+        named.oid IS NOT NULL AND sequence.oid IS NULL,
+        (
+            SELECT quote_ident(n.nspname)
+            FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE c.oid = job.oid
+        )
+    FROM
+        (SELECT to_regclass($1) AS oid) AS job,
+        (SELECT to_regclass($2) AS oid) AS named
+        LEFT JOIN LATERAL (
+            SELECT c.oid FROM pg_class AS c
+            WHERE c.oid = named.oid
+              AND c.relkind = 'S'
+              AND (
+                  job.oid IS NULL
+                  OR c.relnamespace = (
+                      SELECT relnamespace FROM pg_class WHERE oid = job.oid
+                  )
+              )
+        ) AS sequence ON true;
+"""
+"""Whether the job table exists, has `end_order`, has its sequence, and
+whether the current role may take values from that sequence and read and
+write `end_order`, then that
+role's name, quoted for SQL, whether a relation that is not that
+sequence takes its name, and the schema of the table, quoted for SQL.
+
+The sequence is a sequence in the schema of the table.
+"""
+
+_INDEXES = (
+    "_queue_idx",
+    "_due_at_idx",
+    "_expires_at_idx",
+    "_owner_idx",
+    "_kept_idx",
+)
+"""The suffixes of the index names of a job table."""
+
+_SQL_INDEXES = """
+    SELECT bool_and(to_regclass(name) IS NOT NULL)
+    FROM unnest($1::text[]) AS name;
+"""
+"""Whether every index of the job table exists."""
+
+_SQL_MISSING_INDEXES = """
+    SELECT name FROM unnest($1::text[]) WITH ORDINALITY AS index (name, n)
+    WHERE to_regclass(name) IS NULL
+    ORDER BY n;
+"""
+"""The indexes of the job table that do not exist, in the order given."""
+
+_MIGRATE_LOCK_TIMEOUT = "100ms"
+"""How long one try of the migration waits for a table lock.
+
+Every read and write of the table queues behind a lock that waits, so this
+also bounds how long one try holds them up.
+"""
+
+_MIGRATE_TRIES = 3
+"""How many times one round of the migration tries before it gives up."""
+
+_MIGRATE_PAUSE = 0.05
+"""Seconds between the first two tries of a round, doubled after each try."""
+
+_MIGRATE_RETRY = 5.0
+"""Seconds before a job call runs a round again after the first one gave up.
+
+The wait doubles after each round that gives up, up to `_MIGRATE_RETRY_MAX`,
+and each wait is drawn between its half and itself, so replicas spread out.
+"""
+
+_MIGRATE_RETRY_MAX = 600.0
+"""The longest wait between two rounds of the migration."""
+
+_BUSY = (LockNotAvailableError, QueryCanceledError, TimeoutError)
+"""What a migration step raises when the table stays busy too long.
+
+A lock not granted in `_MIGRATE_LOCK_TIMEOUT`, a statement the server
+cancels on its `statement_timeout`, or one the provider's `command_timeout`
+ends.
+"""
+
+_MIGRATE_DOUBLINGS = 7
+"""How many times the wait doubles at most, enough to reach the longest."""
+
+_SQL_GRANT = (
+    "GRANT SELECT (end_order), UPDATE (end_order) ON {table_name} TO {role};",
+    "GRANT USAGE ON SEQUENCE {table_name}__end_order_seq TO {role};",
+)
+"""What lets a role read and write `end_order`, and take values from its
+sequence."""
+
+_SQL_TABLE_SCHEMA = """
+    SELECT set_config('search_path', (
+        SELECT quote_ident(n.nspname)
+        FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE c.oid = {table_literal}::regclass
+    ), true);
+"""
+"""What runs the rest of a transaction in the schema of the job table.
+
+The SQL logged when the schema was never read names the table alone, so the
+sequence it creates goes where the table is.
+"""
 
 
 class _Stored(NamedTuple):
@@ -144,9 +350,7 @@ class _Stored(NamedTuple):
     started_at_submit: bool
 
 
-_TABLE_NAME_MAX = _longest_table_name(
-    "_queue_idx", "_due_at_idx", "_expires_at_idx", "_owner_idx", "_kept_idx"
-)
+_TABLE_NAME_MAX = _longest_table_name(*_INDEXES, "__end_order_seq")
 """The longest table name that keeps every name built from it whole."""
 
 
@@ -226,27 +430,47 @@ class PostgresJobAdapter(JobBackend):
             finished_at TIMESTAMPTZ,
             due_at TIMESTAMPTZ,
             run_by TIMESTAMPTZ,
-            expires_at TIMESTAMPTZ
+            expires_at TIMESTAMPTZ,
+            end_order BIGINT
         );
-        CREATE INDEX IF NOT EXISTS {table_name}_queue_idx
-            ON {table_name} (name, seq) WHERE status = 'queued';
-        CREATE INDEX IF NOT EXISTS {table_name}_due_at_idx
-            ON {table_name} (due_at) WHERE due_at IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS {table_name}_expires_at_idx
-            ON {table_name} (expires_at) WHERE expires_at IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS {table_name}_owner_idx
-            ON {table_name} (name, owner, seq) WHERE owner IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS {table_name}_kept_idx
-            ON {table_name} (name, (status = 'succeeded'), finished_at, seq)
-            WHERE finished_at IS NOT NULL AND {capped};
     """
-    """The table and its indexes.
+    """The table, but its indexes and the sequence of `end_order`.
 
     `seq` keeps submission order. `due_at` is the earlier of the lease end
     and the `run_by` of a running job, and the `max_wait` end of a queued
     one. `run_by` is when a running job passes its `max_run`. `expires_at`
-    is when an ended job stops being kept. The owner index serves `list`,
-    and the kept index the caps on ended jobs.
+    is when an ended job stops being kept, and `end_order` orders the ends.
+    The owner index serves `list`, and the kept index the caps on ended
+    jobs. A cap reads the few ended jobs of one name and kind from the kept
+    index and sorts them by end order, so `end_order` needs no index.
+    """
+
+    _SQL_CREATE_INDEXES: ClassVar[dict[str, str]] = {
+        "_queue_idx": """
+            CREATE INDEX IF NOT EXISTS {index}_queue_idx
+                ON {table_name} (name, seq) WHERE status = 'queued';
+        """,
+        "_due_at_idx": """
+            CREATE INDEX IF NOT EXISTS {index}_due_at_idx
+                ON {table_name} (due_at) WHERE due_at IS NOT NULL;
+        """,
+        "_expires_at_idx": """
+            CREATE INDEX IF NOT EXISTS {index}_expires_at_idx
+                ON {table_name} (expires_at) WHERE expires_at IS NOT NULL;
+        """,
+        "_owner_idx": """
+            CREATE INDEX IF NOT EXISTS {index}_owner_idx
+                ON {table_name} (name, owner, seq) WHERE owner IS NOT NULL;
+        """,
+        "_kept_idx": """
+            CREATE INDEX IF NOT EXISTS {index}_kept_idx
+                ON {table_name} (name, (status = 'succeeded'), finished_at, seq)
+                WHERE finished_at IS NOT NULL AND {capped};
+        """,
+    }
+    """Each index of the table, by the suffix of its name.
+
+    `{index}` is the table name, and `{table_name}` that name in its schema.
     """
 
     _SQL: ClassVar[dict[str, str]] = {
@@ -264,6 +488,9 @@ class PostgresJobAdapter(JobBackend):
         "catch_up": _CATCH_UP.replace("{where}", "id = $4::text").replace(
             "{returning}", f"RETURNING error, {_ENDED}"
         ),
+        "catch_up_ids": _CATCH_UP.replace(
+            "{where}", "id = ANY($4::text[])"
+        ).replace("{returning}", f"RETURNING id, error, {_ENDED}"),
         "catch_up_queue": _CATCH_UP.replace(
             "{returning}", f"RETURNING {_ENDED}"
         )
@@ -350,6 +577,41 @@ class PostgresJobAdapter(JobBackend):
             ))""",
         ),
         "trim": """
+            DELETE FROM {table_name} WHERE id = ANY(ARRAY(
+                SELECT id FROM {table_name}
+                WHERE id = ANY(ARRAY(
+                    SELECT id FROM {table_name}
+                    WHERE name = $1::text
+                      AND (status = 'succeeded') = $2::boolean
+                      AND finished_at IS NOT NULL
+                      AND {capped}
+                      AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+                      AND (
+                          end_order IS NULL
+                          OR (end_order, seq) <= ($5::bigint, $6::bigint)
+                      )
+                    ORDER BY end_order DESC NULLS LAST, finished_at DESC,
+                        seq DESC
+                    OFFSET $4::bigint
+                ))
+                FOR UPDATE SKIP LOCKED
+            ));
+        """,
+        "number": """
+            WITH next AS (
+                SELECT nextval('{table_name}__end_order_seq') AS end_order
+            ), numbered AS (
+                UPDATE {table_name}
+                SET end_order = (SELECT end_order FROM next)
+                WHERE name = $1::text
+                  AND (status = 'succeeded') = $2::boolean
+                  AND finished_at IS NOT NULL
+                  AND {capped}
+                  AND end_order = $3::bigint
+            )
+            SELECT end_order FROM next;
+        """,
+        "trim_by_end_time": """
             DELETE FROM {table_name} WHERE id = ANY(ARRAY(
                 SELECT id FROM {table_name}
                 WHERE id = ANY(ARRAY(
@@ -454,7 +716,7 @@ class PostgresJobAdapter(JobBackend):
             RETURNING name, status = 'succeeded', CASE
                 WHEN status = 'succeeded' THEN max_kept_succeeded
                 ELSE max_kept_failed
-            END, seq;
+            END, {end_order}, seq;
             """
         ),
         "cancel_queued": (
@@ -479,7 +741,11 @@ class PostgresJobAdapter(JobBackend):
             RETURNING {record};
         """,
     }
-    """Every statement, formatted with the table name."""
+    """Every statement, formatted with the table name.
+
+    A table without `end_order` or its sequence takes them with no
+    `end_order`, and its caps use `trim_by_end_time`.
+    """
 
     def __init__(
         self,
@@ -545,9 +811,28 @@ class PostgresJobAdapter(JobBackend):
         self._env_prefix = env_prefix
         self._table_name = table_name
         self._migrated = not auto_migrate
-        self._sql = {
+        self._site = caller_site()
+        self._ordered: bool | None = None
+        self._sql = self._statements(ordered=False)
+        self._migrate_after = 0.0
+        self._schema_name: str | None = None
+        self._table_seen: bool | None = None
+        self._read_failed = False
+        self._role: str | None = None
+        self._migrate_rounds = 0
+        self._schema_lock = asyncio.Lock()
+
+    def _statements(self, *, ordered: bool) -> dict[str, str]:
+        """Return every statement for this table, with `end_order` or not."""
+        return {
             key: template.format(
-                table_name=table_name, record=_RECORD, capped=_CAPPED
+                table_name=self._table_name,
+                record=_RECORD,
+                capped=_CAPPED,
+                ends=_ENDS.format(table_name=self._table_name)
+                if ordered
+                else "",
+                end_order="end_order" if ordered else "0",
             )
             for key, template in self._SQL.items()
         }
@@ -563,10 +848,183 @@ class PostgresJobAdapter(JobBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the provider when owned."""
+        """Open the provider when owned, and read a schema the app manages.
+
+        With `auto_migrate=False` and the provider open, the read runs now,
+        so a warning comes at startup. A store entered before its provider
+        reads the schema at its first job call instead.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
+        if (
+            self._ordered is None
+            and self._migrated
+            and self._provider._is_open()  # noqa: SLF001
+        ):
+            try:
+                async with (
+                    self._provider.client.acquire() as conn,
+                    self._schema_lock,
+                ):
+                    if self._ordered is None:
+                        await self._check_schema(conn)
+            except BaseException as error:
+                if self._owns_provider:
+                    await self._provider.__aexit__(
+                        type(error), error, error.__traceback__
+                    )
+                raise
         return self
+
+    async def _check_schema(self, conn: Connection) -> None:
+        """Read a schema the app manages, at open or before the first job call.
+
+        A job table without the `end_order` column, its sequence or the use
+        of that sequence warns with `Grelmicro047Warning`, at the line that
+        built the adapter, and the adapter runs without the column. A
+        missing table leaves the read to the next job call, and warns
+        nothing. A read that fails, whatever the error, is logged, and the
+        adapter keeps the old order until a job call reads the schema again,
+        after the wait a migration that gave up takes.
+        """
+        try:
+            schema = await self._fetch_schema(conn)
+        except Exception as error:  # noqa: BLE001
+            self._use(ordered=False)
+            self._read_failed = True
+            logger.warning(
+                "Postgres job table %r: its schema could not be read: %s: %s. "
+                "A job call after %.0f seconds reads it again. Until then "
+                "the caps keep the jobs with the latest end time. This SQL "
+                "adds what the caps need:\n%s",
+                self._table_name,
+                type(error).__name__,
+                error,
+                self._next_round(),
+                self._repair_sql(),
+            )
+            return
+        self._read_failed = False
+        if schema[0]:
+            self._adopt("PostgresJobAdapter(auto_migrate=False)", schema)
+        else:
+            self._ordered = None
+
+    def _adopt(self, adapter: str, schema: Sequence[Any]) -> None:
+        """Take the order the table of `schema` allows, and warn when it is old.
+
+        `adapter` is the call the warning names. The warning gives the SQL
+        that adds what the table lacks.
+        """
+        _, has_column, has_sequence, may_use, role, taken, _ = schema
+        self._use(ordered=bool(has_column and has_sequence and may_use))
+        if self._ordered:
+            return
+        if taken:
+            self._warn_name_taken(adapter)
+            return
+        table = self._table_name
+        sequence = f"sequence '{table}__end_order_seq'"
+        if not has_column:
+            missing = "column 'end_order'"
+        elif not has_sequence:
+            missing = sequence
+        else:
+            missing = (
+                f"USAGE on {sequence} or no SELECT and UPDATE on column "
+                f"'end_order' for role '{role}'"
+            )
+        self._warn_end_order(
+            adapter,
+            missing,
+            (_SQL_ADD_COLUMN, *_SQL_SEQUENCE, _SQL_SEQUENCE_PAST, *_SQL_GRANT),
+            role,
+        )
+
+    def _warn_end_order(
+        self, adapter: str, missing: str, statements: Sequence[str], role: str
+    ) -> None:
+        """Warn that the job table misses `missing`, with the SQL to add it."""
+        from grelmicro._deprecation import job_end_order  # noqa: PLC0415
+
+        job_end_order(
+            adapter=adapter,
+            table=self._table_name,
+            missing=missing,
+            sql=self._render(statements, role),
+        ).warn_at(self._site)
+
+    def _render(self, statements: Sequence[str], role: str) -> str:
+        """Return `statements` as SQL to run by hand, one per line.
+
+        Each template is put on one line before the names go in, so a name
+        keeps its spaces. Several statements run as one transaction.
+        """
+        names = self._names()
+        return "\n".join(
+            (
+                *(("BEGIN;",) if len(statements) > 1 else ()),
+                *(
+                    " ".join(sql.split()).format(**names, role=role)
+                    for sql in statements
+                ),
+                *(("COMMIT;",) if len(statements) > 1 else ()),
+            )
+        )
+
+    async def _fetch_schema(self, conn: Connection) -> tuple[Any, ...]:
+        """Return the row of `_SQL_SCHEMA` for this table.
+
+        It keeps the schema of the table, for the SQL that changes it.
+        """
+        table = self._table_name
+        schema = tuple(
+            await conn.fetchrow(_SQL_SCHEMA, table, f"{table}__end_order_seq")
+        )
+        self._schema_name = schema[6]
+        self._table_seen = bool(schema[0])
+        self._role = schema[4]
+        return schema
+
+    def _names(self) -> dict[str, str]:
+        """Return the names the migration SQL takes, for `str.format`.
+
+        `table_name` is the table in its schema, `index` the table name
+        alone, and the `*_literal` names are SQL string literals. `tag` is
+        a dollar quote that neither name holds.
+        """
+        table = self._qualified
+        tag, count = "$m$", 0
+        while tag in table:
+            count += 1
+            tag = f"$m{count}$"
+        return {
+            "table_name": table,
+            "index": self._table_name,
+            "capped": _CAPPED,
+            "table_literal": _literal(table),
+            "sequence_literal": _literal(f"{table}__end_order_seq"),
+            "tag": tag,
+        }
+
+    @property
+    def _qualified(self) -> str:
+        """The table name in its schema, once a read found the table."""
+        if self._schema_name is None:
+            return self._table_name
+        return f"{self._schema_name}.{self._table_name}"
+
+    def _use(self, *, ordered: bool) -> None:
+        """Take the statements with `end_order`, or those without it.
+
+        Only the statements that differ are replaced, in place.
+        """
+        self._ordered = ordered
+        self._sql.update(
+            (key, sql)
+            for key, sql in self._statements(ordered=ordered).items()
+            if "{ends}" in self._SQL[key] or "{end_order}" in self._SQL[key]
+        )
 
     async def __aexit__(
         self,
@@ -701,13 +1159,21 @@ class PostgresJobAdapter(JobBackend):
         if not beats:
             return []
         replies: builtins.list[BeatReply] = []
-        ended: builtins.list[tuple[Any, ...]] = []
-        async with self._transaction(ids=[b.job_id for b in beats]) as (
-            conn,
-            now,
-        ):
+        ids = [b.job_id for b in beats]
+        async with self._transaction(ids=ids) as (conn, now):
+            rows = await conn.fetch(
+                self._sql["catch_up_ids"],
+                now,
+                JOB_LOST,
+                JOB_NOT_STARTED,
+                ids,
+                JOB_TIMED_OUT,
+            )
+            ended = [tuple(row)[2:] for row in rows]
+            caught_by_id = {row[0]: (row[2], row[1]) for row in rows}
             for beat in beats:
                 row, caught = await self._look_up(conn, now, beat.job_id, ended)
+                caught = caught or caught_by_id.get(beat.job_id)
                 if (
                     row is None
                     or row.record.name != beat.name
@@ -820,7 +1286,7 @@ class PostgresJobAdapter(JobBackend):
                 cancelled = await conn.fetchrow(
                     self._sql["cancel_queued"], job_id, now
                 )
-                await self._trim(conn, now, [tuple(cancelled)[-4:]])
+                await self._trim(conn, now, [tuple(cancelled)[-5:]])
                 return _record(cancelled)
             if (
                 record.status is JobStatus.RUNNING
@@ -910,30 +1376,471 @@ class PostgresJobAdapter(JobBackend):
         after a lock sees what the holder wrote.
 
         Before its first transaction the adapter creates the table and its
-        indexes, unless `auto_migrate` is off.
+        indexes, unless `auto_migrate` is off. With it off, a transaction
+        reads whether the table has `end_order` until the table exists.
+        The migration runs on a connection of its own, so a connection the
+        server closes during it runs no job.
         """
-        async with self._provider.client.acquire() as conn:
+        if not (
+            self._migrated
+            and self._ordered is not None
+            and not self._read_failed
+        ):
+            now = monotonic()
+            if self._due(now):
+                await self._prepare_apart(now)
+        async with (
+            self._provider.client.acquire() as conn,
+            conn.transaction(isolation="read_committed"),
+        ):
+            if ids:
+                await conn.execute(self._sql["lock"], list(ids))
+            if name is not None:
+                await conn.execute(self._sql["lock_name"], name)
+            yield conn, await conn.fetchval(self._sql["now"])
+
+    async def _prepare_apart(self, now: float) -> None:
+        """Run `_prepare` on a connection of its own, then release it.
+
+        A release that fails, for example a reset that times out, does not
+        reach the job call. The connection is terminated, so the pool opens
+        a fresh one.
+        """
+        prepared = False
+        conn: Connection | None = None
+        try:
+            async with self._provider.client.acquire() as conn:
+                await self._prepare(conn, now)
+                prepared = True
+        except Exception as error:
+            if not prepared:
+                raise
+            logger.warning(
+                "Postgres job table %r: the migration connection was not "
+                "released: %s: %s. It is closed.",
+                self._table_name,
+                type(error).__name__,
+                error,
+            )
+            with suppress(Exception):
+                cast("Connection", conn).terminate()
+
+    def _due(self, now: float) -> bool:
+        """Return whether a migration or a read of the schema may be due.
+
+        Once the store knows which statements to run, a call never waits
+        for a migration that runs or that is not due yet. It runs with the
+        statements it has.
+        """
+        if (
+            self._migrated
+            and self._ordered is not None
+            and not self._read_failed
+        ):
+            return False
+        return self._ordered is None or not (
+            self._schema_lock.locked()
+            or (
+                (not self._migrated or self._read_failed)
+                and now < self._migrate_after
+            )
+        )
+
+    async def _prepare(self, conn: Connection, now: float) -> None:
+        """Migrate the table, or read a schema the app manages, when due.
+
+        Every caller holds a connection before it takes the schema lock, so
+        two of them never wait on each other.
+        """
+        if not self._due(now):
+            return
+        async with self._schema_lock:
             if not self._migrated:
-                await self._migrate(conn)
-            async with conn.transaction(isolation="read_committed"):
-                if ids:
-                    await conn.execute(self._sql["lock"], list(ids))
-                if name is not None:
-                    await conn.execute(self._sql["lock_name"], name)
-                yield conn, await conn.fetchval(self._sql["now"])
+                if now >= self._migrate_after:
+                    await self._migrate(conn)
+            elif self._ordered is None or (
+                self._read_failed and now >= self._migrate_after
+            ):
+                await self._check_schema(conn)
 
     async def _migrate(self, conn: Connection) -> None:
-        """Create the table and indexes, guarded so replicas do not race."""
-        async with conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
+        """Create the table and indexes, guarded so replicas do not race.
+
+        A table that has every index, the `end_order` column and its
+        sequence takes no DDL, which only its owner may run. Otherwise the
+        migration runs the DDL, where each statement skips what exists.
+
+        A table created before `end_order` takes the nullable column and its
+        sequence, which rewrite no row, so the lock on the table stays
+        short. The caps read the index the table already has.
+
+        A role that may not take values from a sequence it did not create
+        warns with `Grelmicro047Warning`, and the adapter keeps the old
+        order.
+
+        Each try takes the advisory lock first, with no time limit, so
+        replicas that start together wait for each other. On a table that
+        exists, every table lock after it waits at most
+        `_MIGRATE_LOCK_TIMEOUT`. Reads and writes of the table queue behind
+        a lock that waits, so each try holds them up at most that long. The
+        column commits first. Each missing index is then built in a step of
+        its own, under a lock that holds up writes until the build ends.
+        Creating a new table holds up nothing, so it waits as long as it
+        takes.
+
+        A round makes `_MIGRATE_TRIES` tries, with a short pause between
+        them. When none is granted its lock, the round is logged, and a job
+        call runs the next one after a wait that doubles after each round,
+        from `_MIGRATE_RETRY` to `_MIGRATE_RETRY_MAX`. Until then the
+        adapter writes `end_order` when another replica added the column and
+        its sequence, and keeps the old order otherwise.
+
+        A server `statement_timeout` or the provider's `command_timeout`
+        counts as a lock not granted in time, for every statement of the
+        migration, the reads of the schema included.
+
+        On a table that exists, no error of the migration, of its fallback
+        or of what it logs reaches the job call. The worst case is the old
+        order, with a log that holds the SQL to run. With no table, the
+        error is raised, since no job call can run.
+        """
+        try:
+            await self._migrate_round(conn)
+        except Warning:
+            raise
+        except Exception as error:
+            if self._table_seen is False:
+                raise
+            self._survive(error)
+
+    async def _migrate_round(self, conn: Connection) -> None:
+        """Run one round of the migration: a few tries, then a fallback.
+
+        A busy table takes another try, and gives up after the last one.
+        Another error falls back to the order the table allows.
+        """
+        busy: BaseException | None = None
+        for attempt in range(_MIGRATE_TRIES):
+            try:
+                await self._migrate_try(conn)
+            except _BUSY as error:
+                if self._migrated:
+                    return
+                busy = error
+                if attempt + 1 < _MIGRATE_TRIES:
+                    await sleep(_MIGRATE_PAUSE * 2**attempt)
+            except PostgresError as error:
+                await self._fall_back(conn, error)
+                return
+            else:
+                return
+        await self._give_up(conn, cast("BaseException", busy))
+
+    async def _migrate_try(self, conn: Connection) -> None:
+        """Make one try of the migration, from the first read of the schema.
+
+        A table that has everything takes no DDL.
+        """
+        (
+            exists,
+            has_column,
+            has_sequence,
+            may_use,
+            role,
+            taken,
+            _,
+        ) = await self._fetch_schema(conn)
+        if (
+            exists
+            and has_column
+            and (has_sequence or taken)
+            and await conn.fetchval(
+                _SQL_INDEXES,
+                [f"{self._qualified}{suffix}" for suffix in _INDEXES],
             )
-            await conn.execute(
-                self._SQL_CREATE.format(
-                    table_name=self._table_name, capped=_CAPPED
-                )
-            )
+        ):
+            self._migrated = True
+            self._settle_order(may_use=may_use, role=role, taken=taken)
+            return
+        may_use, role, taken = await self._migrate_once(conn)
         self._migrated = True
+        self._settle_order(may_use=may_use, role=role, taken=taken)
+
+    async def _fall_back(self, conn: Connection, error: PostgresError) -> None:
+        """Keep running a table a migration failed on, as 0.45 did.
+
+        The error is logged, and the adapter takes the order the table
+        allows, with the same warning as `auto_migrate=False`. The SQL of
+        each index the table lacks is logged too. It tries no
+        migration again until it restarts. With no table, the error is
+        raised, since no job call can run.
+        """
+        try:
+            schema = await self._fetch_schema(conn)
+        except _BUSY as busy:
+            await self._give_up(conn, busy)
+            return
+        if not schema[0]:
+            raise error
+        logger.warning(
+            "Postgres job table %r was not migrated: %s: %s",
+            self._table_name,
+            type(error).__name__,
+            error,
+        )
+        self._migrated = True
+        self._adopt("PostgresJobAdapter()", schema)
+        await self._log_missing_indexes(conn)
+
+    async def _log_missing_indexes(self, conn: Connection) -> None:
+        """Log the name and SQL of each index the table lacks, if any."""
+        try:
+            missing = await self._missing_indexes(conn)
+        except _BUSY:
+            return
+        if missing:
+            logger.warning(
+                "Postgres job table %r lacks indexes. Run this SQL:\n%s",
+                self._table_name,
+                "\n".join(missing),
+            )
+
+    def _settle_order(self, *, may_use: bool, role: str, taken: bool) -> None:
+        """Take the order a migrated table allows, and warn when it is old.
+
+        A relation that is not the sequence of `end_order` and takes its
+        name, or a role that may not use that sequence, keeps the old order.
+        """
+        self._use(ordered=bool(may_use))
+        if taken:
+            self._warn_name_taken("PostgresJobAdapter()")
+        elif not may_use:
+            self._warn_grant(role)
+
+    def _warn_name_taken(self, adapter: str) -> None:
+        """Warn that a relation that is not the sequence takes its name."""
+        from grelmicro._deprecation import (  # noqa: PLC0415
+            job_end_order_name_taken,
+        )
+
+        job_end_order_name_taken(
+            adapter=adapter,
+            table=self._table_name,
+            sequence=f"{self._table_name}__end_order_seq",
+        ).warn_at(self._site)
+
+    def _warn_grant(self, role: str) -> None:
+        """Warn that `role` may not use `end_order` or its sequence."""
+        self._warn_end_order(
+            "PostgresJobAdapter()",
+            f"USAGE on sequence '{self._table_name}__end_order_seq' or no "
+            f"SELECT and UPDATE on column 'end_order' for role '{role}'",
+            _SQL_GRANT,
+            role,
+        )
+
+    async def _migrate_once(self, conn: Connection) -> tuple[bool, str, bool]:
+        """Run one try of the migration, one committed step after another.
+
+        Return whether the role may use the sequence of `end_order`, its
+        name, and whether a relation that is not that sequence takes its
+        name. Raise `LockNotAvailableError` when a table lock is not granted
+        in `_MIGRATE_LOCK_TIMEOUT`, on a table that exists once the
+        migration holds its lock, `QueryCanceledError` when the server's
+        `statement_timeout` ends a statement, and `TimeoutError` when the
+        provider's `command_timeout` does. Every statement names the
+        table in its schema, so the column, the sequence and the indexes
+        go where the table is. A step that gives up never undoes one
+        that finished.
+
+        The first step creates a new table with its indexes, or adds the
+        column and its sequence to a table that exists. Each index that
+        table lacks then takes a step of its own.
+        """
+        async with conn.transaction():
+            exists, has_column, has_sequence, _, _, taken, _ = await self._hold(
+                conn
+            )
+            names = self._names()
+            await conn.execute(self._SQL_CREATE.format(**names))
+            if not (has_column or not exists):
+                await conn.execute(_SQL_ADD_COLUMN.format(**names))
+            if not taken:
+                await self._own_sequence(conn, names)
+            for sql in (
+                *(
+                    (_SQL_SEQUENCE_PAST,)
+                    if has_column and not has_sequence and not taken
+                    else ()
+                ),
+                *(() if exists else self._SQL_CREATE_INDEXES.values()),
+            ):
+                await conn.execute(sql.format(**names))
+            _, _, _, may_use, role, taken, _ = await self._fetch_schema(conn)
+        for sql in await self._missing_indexes(conn):
+            async with conn.transaction():
+                await self._hold(conn)
+                await conn.execute(sql)
+        return bool(may_use), role, bool(taken)
+
+    async def _own_sequence(
+        self, conn: Connection, names: dict[str, str]
+    ) -> None:
+        """Create the sequence of `end_order`, owned by its column.
+
+        The sequence takes the owner of the table first, only when it has
+        another, as `OWNED BY` needs. A sequence this role creates beside
+        a table it owns needs no change.
+        """
+        create, _, owned_by = _SQL_SEQUENCE
+        await conn.execute(create.format(**names))
+        table = names["table_name"]
+        rows = await conn.fetch(
+            _SQL_SEQUENCE_OWNER, table, f"{table}__end_order_seq"
+        )
+        if rows:
+            await conn.execute(
+                f"ALTER SEQUENCE {table}__end_order_seq OWNER TO {rows[0][0]};"
+            )
+        await conn.execute(owned_by.format(**names))
+
+    async def _hold(self, conn: Connection) -> tuple[Any, ...]:
+        """Take the migration lock in this transaction, and read the schema.
+
+        The advisory lock waits with no limit, whatever `lock_timeout` the
+        server sets. On a table that exists, every table lock after it waits
+        at most `_MIGRATE_LOCK_TIMEOUT`.
+        """
+        await conn.execute("SET LOCAL lock_timeout = 0;")
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
+        )
+        schema = await self._fetch_schema(conn)
+        if schema[0]:
+            await conn.execute(
+                f"SET LOCAL lock_timeout = '{_MIGRATE_LOCK_TIMEOUT}';"
+            )
+        return schema
+
+    async def _missing_indexes(self, conn: Connection) -> builtins.list[str]:
+        """Return the statement that creates each index the table lacks."""
+        names = self._names()
+        table = names["table_name"]
+        rows = await conn.fetch(
+            _SQL_MISSING_INDEXES, [f"{table}{suffix}" for suffix in _INDEXES]
+        )
+        missing = {row[0] for row in rows}
+        return [
+            " ".join(sql.split()).format(**names)
+            for suffix, sql in self._SQL_CREATE_INDEXES.items()
+            if f"{table}{suffix}" in missing
+        ]
+
+    async def _give_up(self, conn: Connection, error: BaseException) -> None:
+        """Log a round that gave up, and set when the next one is due.
+
+        The adapter writes `end_order` when the column, its sequence and the
+        use of that sequence are in place, and keeps the old order
+        otherwise. With no table, `error` is raised, since no job call can
+        run. A read of the schema that times out too keeps the order the
+        adapter has. Without the order, the log holds the SQL that adds the
+        column, its sequence, the grants and the indexes. With it, the log
+        names each index the table lacks, with its SQL.
+        """
+        try:
+            (
+                exists,
+                has_column,
+                has_sequence,
+                may_use,
+                *_,
+            ) = await self._fetch_schema(conn)
+        except _BUSY:
+            usable = bool(self._ordered)
+        else:
+            if not exists:
+                raise error
+            usable = bool(has_column and has_sequence and may_use)
+        wait = self._next_round()
+        logger.warning(
+            "Postgres job table %r was not migrated: a lock was not granted "
+            "within %s, or a statement timed out, in %s tries. A job call "
+            "after %.0f seconds "
+            "tries again. Until then the caps keep %s.%s",
+            self._table_name,
+            _MIGRATE_LOCK_TIMEOUT,
+            _MIGRATE_TRIES,
+            wait,
+            "the jobs that ended last"
+            if usable
+            else "the jobs with the latest end time",
+            "" if usable else f" Run this SQL:\n{self._repair_sql()}",
+        )
+        self._use(ordered=usable)
+        if usable:
+            await self._log_missing_indexes(conn)
+
+    def _next_round(self) -> float:
+        """Set when the next round of the migration is due, and return the wait.
+
+        The wait doubles after each round that gave up, from
+        `_MIGRATE_RETRY` to `_MIGRATE_RETRY_MAX`.
+        """
+        doublings = min(self._migrate_rounds, _MIGRATE_DOUBLINGS)
+        wait = min(_MIGRATE_RETRY * 2**doublings, _MIGRATE_RETRY_MAX)
+        wait = uniform(wait / 2, wait)  # noqa: S311
+        self._migrate_rounds += 1
+        self._migrate_after = monotonic() + wait
+        return wait
+
+    def _survive(self, error: Exception) -> None:
+        """Keep the job calls running after a migration error, as 0.45 did.
+
+        The adapter keeps the order it has, the old one when it has none,
+        and a job call runs the next round later. The log holds the error
+        and the SQL of `_repair_sql`.
+        """
+        self._use(ordered=bool(self._ordered))
+        wait = self._next_round()
+        logger.warning(
+            "Postgres job table %r was not migrated: %s: %s. A job call after "
+            "%.0f seconds tries again. Until then the caps keep %s. This SQL "
+            "adds what the caps need:\n%s",
+            self._table_name,
+            type(error).__name__,
+            error,
+            wait,
+            "the jobs that ended last"
+            if self._ordered
+            else "the jobs with the latest end time",
+            self._repair_sql(),
+        )
+
+    def _repair_sql(self) -> str:
+        """Return the SQL that adds all the table may lack, from what is known.
+
+        The column, its sequence and the grants run in one transaction, the
+        grants only when the role is known. With the schema of the table
+        never read, that transaction first moves to it. Each index follows
+        in its own statement.
+        """
+        statements = (
+            *(() if self._schema_name else (_SQL_TABLE_SCHEMA,)),
+            _SQL_ADD_COLUMN,
+            *_SQL_SEQUENCE,
+            _SQL_SEQUENCE_PAST,
+            *(_SQL_GRANT if self._role else ()),
+        )
+        names = self._names()
+        return "\n".join(
+            (
+                self._render(statements, self._role or ""),
+                *(
+                    " ".join(sql.split()).format(**names)
+                    for sql in self._SQL_CREATE_INDEXES.values()
+                ),
+            )
+        )
 
     async def _end(
         self,
@@ -1030,18 +1937,67 @@ class PostgresJobAdapter(JobBackend):
         """Forget the oldest ended jobs past the cap of each job that ended.
 
         Each item of `ended` is a job's name, whether it succeeded, the cap
-        of its kind, `None` for no cap, and its submission order. The jobs
-        ended at `now`, and each applies its cap in turn. Names are locked
-        in order, with the advisory lock `max_queued` takes, so two ends of
-        one name never both see room under its cap. The delete skips a job another call
+        of its kind (`None` for no cap), its end order and its submission
+        order. Each cap applies in end order, to the jobs that ended up to
+        its job. An end order of 0, from a table without `end_order`, keeps
+        the jobs with the latest end time instead.
+
+        Names are locked in order, with the advisory lock `max_queued`
+        takes. Once it holds a name, the call numbers its ended jobs of that
+        name again, in the order they ended. So the calls that end jobs of
+        one name number them in the order they commit, and two of them never
+        both see room under its cap. The delete skips a job another call
         holds at that moment, so it never waits on a row while it holds a
         name.
         """
-        for name, succeeded, cap, seq in kept_trims(ended):
+        capped = sorted(
+            (tuple(row) for row in ended if row[2] is not None),
+            key=lambda row: (row[0], row[3], row[4]),
+        )
+        for name in dict.fromkeys(row[0] for row in capped):
             await conn.execute(self._sql["lock_name"], name)
-            await conn.execute(
-                self._sql["trim"], name, succeeded, now, cap, seq
+            await self._trim_name(
+                conn, now, [row for row in capped if row[0] == name]
             )
+
+    async def _trim_name(
+        self,
+        conn: Connection,
+        now: datetime,
+        ended: builtins.list[tuple[Any, ...]],
+    ) -> None:
+        """Renumber the ended jobs of one locked name, then apply their caps.
+
+        `ended` holds the capped jobs of the name, as `_trim` takes them,
+        in end order. Without end orders, the last cap of a kind counts every
+        ended job.
+        """
+        numbers: dict[tuple[bool, int], int] = {}
+        numbered: builtins.list[tuple[Any, ...]] = []
+        for name, succeeded, cap, order, seq in ended:
+            if order and (succeeded, order) not in numbers:
+                numbers[succeeded, order] = await conn.fetchval(
+                    self._sql["number"], name, succeeded, order
+                )
+            numbered.append(
+                (name, succeeded, cap, numbers.get((succeeded, order), 0), seq)
+            )
+        trims = kept_trims(numbered)
+        last = {succeeded: seq for _, succeeded, _, _, seq in trims}
+        for name, succeeded, cap, order, seq in trims:
+            if order:
+                await conn.execute(
+                    self._sql["trim"], name, succeeded, now, cap, order, seq
+                )
+            else:
+                await conn.execute(
+                    self._sql["trim_by_end_time"],
+                    name,
+                    succeeded,
+                    now,
+                    cap,
+                    None if seq == last[succeeded] else seq,
+                )
 
     async def _find(
         self,
@@ -1143,6 +2099,11 @@ def _rows_affected(status: str) -> int:
     """Parse the row count from an asyncpg command status like 'UPDATE 3'."""
     parts = status.split()
     return int(parts[-1]) if parts and parts[-1].isdigit() else 0
+
+
+def _literal(text: str) -> str:
+    """Return `text` as a SQL string literal."""
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _record(row: Sequence[Any]) -> JobRecord:
