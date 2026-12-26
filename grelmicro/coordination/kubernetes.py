@@ -186,9 +186,12 @@ def _live_holders(
     """Return the live holders a read-write lock keeps in `annotation`.
 
     The annotation counts on a Lease whose owner annotation names a
-    read-write lock, and on a Lease without a readable owner annotation,
-    such as one a read-write lock of 0.45 wrote. On any other Lease, such as
-    a leader's, it is metadata.
+    read-write lock, and on a Lease without a readable owner annotation
+    whose grelmicro annotations are the reader and intent ones alone, as a
+    read-write lock of 0.45 wrote them. The read-write lock reads its own
+    Lease with `strict`, and without an owner annotation the annotation
+    counts there too. On any other Lease, such as a leader's, it is
+    metadata.
 
     With `strict`, the read-write lock reads its own Lease, and a value that
     does not read back raises `ValueError`, so the acquire fails. Otherwise
@@ -201,6 +204,8 @@ def _live_holders(
     if owner is not None and owner[2] != "KubernetesReadWriteLockAdapter":
         return {}
     annotations = (lease.metadata.annotations if lease.metadata else None) or {}
+    if owner is None and not strict and not _holds_reader_state(annotations):
+        return {}
     try:
         value = json_loads(annotations.get(annotation) or "{}")
     except ValueError, RecursionError:
@@ -219,6 +224,20 @@ def _live_holders(
         msg = f"The {annotation!r} annotation of the Lease does not read back"
         raise ValueError(msg)
     return {}
+
+
+def _holds_reader_state(annotations: dict[str, str]) -> bool:
+    """Return whether the grelmicro annotations are a read-write lock's alone.
+
+    A read-write lock of 0.45 writes the reader and intent annotations
+    together and no other. A leader of 0.45 writes its metadata there, so a
+    key of its own beside them, or one of them alone, is metadata.
+    """
+    return {
+        key
+        for key in annotations
+        if key.startswith(_METADATA_ANNOTATION_PREFIX)
+    } == {_READERS_ANNOTATION, _INTENTS_ANNOTATION}
 
 
 def _named(user: _LeaseUser) -> tuple[str, str]:

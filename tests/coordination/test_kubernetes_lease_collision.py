@@ -1304,6 +1304,73 @@ async def test_expired_leader_metadata_is_not_reader_state(mode: str) -> None:
     assert granted is not None
 
 
+def _lease_without_owner(
+    annotations: dict[str, str], *, renewed: datetime
+) -> Lease:
+    """Return a Lease as 0.45 wrote it, with no owner annotation."""
+    return Lease(
+        metadata=ObjectMeta(
+            name="leader-x", resourceVersion="1", annotations=annotations
+        ),
+        spec=LeaseSpec(
+            holderIdentity="old",
+            leaseDurationSeconds=10,
+            acquireTime=renewed,
+            renewTime=renewed,
+            leaseTransitions=1,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        pytest.param({"readers": json.dumps({"r": 1e12})}, id="readers"),
+        pytest.param({"intents": json.dumps({"i": 1e12})}, id="intents"),
+        pytest.param(
+            {"readers": json.dumps({"r": 1e12}), "pod": "a"}, id="with-other"
+        ),
+    ],
+)
+async def test_expired_leader_lease_without_owner_is_taken_over(
+    metadata: dict[str, str],
+) -> None:
+    """A 0.45 leader's metadata named `readers` or `intents` holds nothing."""
+    # Arrange
+    cluster = _Cluster()
+    cluster.leases["leader-x"] = _lease_without_owner(
+        {f"grelmicro.io/{key}": value for key, value in metadata.items()},
+        renewed=datetime.now(UTC) - timedelta(hours=1),
+    )
+    election = _on(cluster, KubernetesLeaderElectionAdapter(namespace="d"))
+
+    # Act
+    acquired = await _take(election, "leader:x", "t")
+
+    # Assert
+    assert acquired
+
+
+async def test_lease_without_owner_with_reader_state_is_still_held() -> None:
+    """A 0.45 read-write lock's live readers still hold its Lease."""
+    # Arrange
+    cluster = _Cluster()
+    cluster.leases["leader-x"] = _lease_without_owner(
+        {
+            _READERS_ANNOTATION: json.dumps({"r": 1e12}),
+            _INTENTS_ANNOTATION: json.dumps({}),
+        },
+        renewed=datetime.now(UTC) - timedelta(hours=1),
+    )
+    election = _on(cluster, KubernetesLeaderElectionAdapter(namespace="d"))
+
+    # Act
+    acquired = await _take(election, "leader:x", "t")
+
+    # Assert
+    assert not acquired
+
+
 async def test_rwlock_lease_without_owner_keeps_its_readers() -> None:
     """A Lease written by a 0.45 read-write lock still counts its readers."""
     # Arrange
