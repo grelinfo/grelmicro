@@ -183,6 +183,7 @@ with more than a master name and a database index after its hosts, and
 - An `Outbox` still reads its table from `GREL_OUTBOX_TABLE`, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the table in code](#0-46-outbox-table).
 - `Retry(name, backoff)` with `backoff` by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `backoff=`](#0-46-retry-backoff).
 - The `do_*` methods of `Lock`, `TaskLock` and the read-write lock modes still work, and now warn with `Grelmicro047Warning`. 0.47.0 removes them. [Use the public methods](#0-46-lock-do-methods).
+- The outbox counters `grelmicro.outbox.published`, `delivered`, `retried` and `dead_lettered` still count, beside the new `grelmicro.outbox.publishes` and `grelmicro.outbox.deliveries`. 0.47.0 removes the old four, with no warning, since a metric cannot warn. [Move your dashboards](#0-46-outbox-metrics).
 
 ### Changes that raise {#0-46-raising}
 
@@ -1037,6 +1038,36 @@ async def report() -> None:
     # After
     async with lock:
         ...
+```
+
+### The outbox counters merge into two in 0.47.0 {#0-46-outbox-metrics}
+
+An `Outbox` counts on four counters per topic: `grelmicro.outbox.published`,
+`grelmicro.outbox.delivered`, `grelmicro.outbox.retried` and
+`grelmicro.outbox.dead_lettered`. They carry no outbox name and no
+`grelmicro.outcome`, unlike every other grelmicro metric. Two outboxes then add
+up on one series, and a query on `grelmicro.outcome` misses the outbox.
+
+0.46 also sends two counters that follow the
+[naming rule](metrics.md#how-every-metric-is-named), each with `grelmicro.outbox.name`,
+`grelmicro.outbox.topic` and `grelmicro.outcome`:
+
+| Old counter | New counter and outcome |
+|---|---|
+| `grelmicro.outbox.published` | `grelmicro.outbox.publishes`, `success` |
+| `grelmicro.outbox.delivered` | `grelmicro.outbox.deliveries`, `success` |
+| `grelmicro.outbox.retried` | `grelmicro.outbox.deliveries`, `retried` |
+| `grelmicro.outbox.dead_lettered` | `grelmicro.outbox.deliveries`, `dead_lettered` |
+
+0.47.0 removes the old four. A metric cannot warn, so move your dashboards and
+alerts to the new counters before you upgrade.
+
+```promql
+# Before
+rate(grelmicro_outbox_dead_lettered_total[5m])
+
+# After
+rate(grelmicro_outbox_deliveries_total{grelmicro_outcome="dead_lettered"}[5m])
 ```
 
 ## 0.45

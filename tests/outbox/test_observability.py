@@ -229,3 +229,67 @@ class TestBackgroundCrashIsObservable:
         # Assert
         assert crashed
         assert crashed[0].levelno == logging.ERROR
+
+
+def _outcomes(metrics_reader: MetricsHarness) -> dict[str, dict[str, object]]:
+    """Return the attributes of each `grelmicro.outbox.deliveries` outcome."""
+    return {
+        str(attributes["grelmicro.outcome"]): dict(attributes)
+        for _, attributes in metrics_reader.points(
+            "grelmicro.outbox.deliveries"
+        )
+    }
+
+
+async def test_publishes_and_deliveries_carry_name_and_outcome(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """The 0.47 counters name the outbox and the outcome, beside the old ones."""
+    outbox = Outbox(MemoryOutboxAdapter(), name="orders", poll_interval=0.05)
+    seen: list[object] = []
+
+    @outbox.handler("job")
+    async def handle(message: Message[object]) -> None:
+        seen.append(message)
+
+    async with outbox:
+        await outbox.publish(None, "job", {"n": 1})
+        await _wait(lambda: "success" in _outcomes(metrics_reader))
+
+    (published,) = metrics_reader.points("grelmicro.outbox.publishes")
+    assert published[0] == 1.0
+    assert published[1] == {
+        "grelmicro.outbox.name": "orders",
+        "grelmicro.outbox.topic": "job",
+        "grelmicro.outcome": "success",
+    }
+    assert _outcomes(metrics_reader)["success"] == {
+        "grelmicro.outbox.name": "orders",
+        "grelmicro.outbox.topic": "job",
+        "grelmicro.outcome": "success",
+    }
+    assert metrics_reader.points("grelmicro.outbox.published")
+    assert metrics_reader.points("grelmicro.outbox.delivered")
+
+
+async def test_a_failing_handler_counts_retried_then_dead_lettered(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A raising handler is `retried`, then `dead_lettered`, with its error."""
+    outbox = _fast_outbox(max_attempts=2)
+
+    @outbox.handler("job")
+    async def handle(message: Message[object]) -> None:  # noqa: ARG001
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    async with outbox:
+        await outbox.publish(None, "job", {})
+        await _wait(lambda: "dead_lettered" in _outcomes(metrics_reader))
+
+    outcomes = _outcomes(metrics_reader)
+    assert outcomes["retried"]["error.type"] == "RuntimeError"
+    assert outcomes["dead_lettered"]["error.type"] == "RuntimeError"
+    assert outcomes["dead_lettered"]["grelmicro.outbox.name"] == "default"
+    assert metrics_reader.points("grelmicro.outbox.retried")
+    assert metrics_reader.points("grelmicro.outbox.dead_lettered")

@@ -86,8 +86,10 @@ class Relay:
         registry: OutboxRegistry,
         config: OutboxConfig,
         shutdown_timeout: float = 30.0,
+        name: str = "default",
     ) -> None:
-        """Initialize the relay."""
+        """Initialize the relay of the outbox `name`."""
+        self._name = name
         self._backend = backend
         self._registry = registry
         self._config = config
@@ -238,11 +240,18 @@ class Relay:
         except ValidationError as error:
             # A payload that cannot validate never will, so retrying only
             # burns attempts. Dead-letter it at once.
-            await self._settle_dead(record, f"invalid payload: {error}")
+            await self._settle_dead(
+                record,
+                f"invalid payload: {error}",
+                error_type=type(error).__name__,
+            )
             return
         except Exception as error:  # noqa: BLE001  # pragma: no cover
             await self._settle_retry(
-                record, f"{type(error).__name__}: {error}", None
+                record,
+                f"{type(error).__name__}: {error}",
+                None,
+                error_type=type(error).__name__,
             )
             return
         try:
@@ -262,7 +271,10 @@ class Relay:
             await self._settle_retry(record, "retry requested", retry.delay)
         except Exception as error:  # noqa: BLE001
             await self._settle_retry(
-                record, f"{type(error).__name__}: {error}", None
+                record,
+                f"{type(error).__name__}: {error}",
+                None,
+                error_type=type(error).__name__,
             )
         else:
             _emit.record_duration(
@@ -275,6 +287,7 @@ class Relay:
                 {"grelmicro.outbox.topic": record.topic},
                 unit="{message}",
             )
+            self._count_delivery(record, "success")
             await self._settle(
                 self._backend.complete(
                     message_id=record.id,
@@ -286,7 +299,12 @@ class Relay:
             )
 
     async def _settle_retry(
-        self, record: OutboxRecord, error: str, delay: float | None
+        self,
+        record: OutboxRecord,
+        error: str,
+        delay: float | None,
+        *,
+        error_type: str | None = None,
     ) -> None:
         """Reschedule a failed message or dead-letter it when exhausted."""
         cfg = self._config
@@ -298,7 +316,7 @@ class Relay:
                 record.attempts,
                 error,
             )
-            await self._settle_dead(record, error)
+            await self._settle_dead(record, error, error_type=error_type)
             return
         backoff = delay if delay is not None else self._backoff(record.attempts)
         logger.warning(
@@ -314,6 +332,7 @@ class Relay:
             {"grelmicro.outbox.topic": record.topic},
             unit="{message}",
         )
+        self._count_delivery(record, "retried", error_type)
         await self._settle(
             self._backend.reschedule(
                 message_id=record.id,
@@ -326,13 +345,16 @@ class Relay:
             "reschedule",
         )
 
-    async def _settle_dead(self, record: OutboxRecord, error: str) -> None:
+    async def _settle_dead(
+        self, record: OutboxRecord, error: str, *, error_type: str | None = None
+    ) -> None:
         """Move a message to the dead state."""
         _emit.incr(
             "grelmicro.outbox.dead_lettered",
             {"grelmicro.outbox.topic": record.topic},
             unit="{message}",
         )
+        self._count_delivery(record, "dead_lettered", error_type)
         await self._settle(
             self._backend.reschedule(
                 message_id=record.id,
@@ -344,6 +366,22 @@ class Relay:
             record,
             "dead-letter",
         )
+
+    def _count_delivery(
+        self, record: OutboxRecord, outcome: str, error_type: str | None = None
+    ) -> None:
+        """Count one delivery attempt of `record` on `grelmicro.outbox.deliveries`.
+
+        It is sent beside the counter of each outcome, which 0.47.0 removes.
+        """
+        attributes = {
+            "grelmicro.outbox.name": self._name,
+            "grelmicro.outbox.topic": record.topic,
+            "grelmicro.outcome": outcome,
+        }
+        if error_type is not None:
+            attributes["error.type"] = error_type
+        _emit.incr("grelmicro.outbox.deliveries", attributes, unit="{message}")
 
     async def _settle(
         self, action: Awaitable[None], record: OutboxRecord, what: str

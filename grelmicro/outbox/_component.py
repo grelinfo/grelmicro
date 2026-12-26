@@ -400,6 +400,15 @@ class Outbox(OutboxRouter):
                 {"grelmicro.outbox.topic": topic},
                 unit="{message}",
             )
+            _emit.incr(
+                "grelmicro.outbox.publishes",
+                {
+                    "grelmicro.outbox.name": self._name,
+                    "grelmicro.outbox.topic": topic,
+                    "grelmicro.outcome": "success",
+                },
+                unit="{message}",
+            )
         return staged
 
     async def redrive(self, *, topic: str | None = None) -> int:
@@ -443,6 +452,7 @@ class Outbox(OutboxRouter):
                     registry=self._registry,
                     config=self._config,
                     shutdown_timeout=self._shutdown_timeout,
+                    name=self._name,
                 ).__aenter__()
         except BaseException:
             await self._backend.__aexit__(None, None, None)
