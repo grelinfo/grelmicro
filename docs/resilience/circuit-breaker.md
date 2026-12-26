@@ -50,7 +50,7 @@ call 5: refused, retry in 30 s
 | `window` | `60` | How far back the rate looks, from 1 second to 1 day. |
 | `minimum_calls` | `20` | Calls the window must hold before the rate can open the circuit. |
 
-`when=`, `success_threshold`, `reset_timeout` and `half_open_capacity` keep their meaning. In `HALF_OPEN`, `success_threshold` successful probes in a row close the circuit, and one failed probe opens it again. A circuit that closes starts with an empty window. The fields read from `GREL_CIRCUITBREAKER_{NAME_UPPER}_FAILURE_RATE`, `_WINDOW` and `_MINIMUM_CALLS` too.
+`when=`, `success_threshold`, `reset_timeout` and `half_open_capacity` keep their meaning. In `HALF_OPEN`, `success_threshold` successful probes in a row close the circuit, and one failed probe opens it again. A circuit that closes starts with an empty window. The fields read from `GREL_CIRCUITBREAKER_{NAME_UPPER}_FAILURE_RATE`, `_WINDOW` and `_MINIMUM_CALLS` too. In `metrics()`, a failure-rate breaker reports no consecutive errors, and consecutive successes only for its probes.
 
 The window is counted in buckets on the backend's clock: one bucket a second, or 60 equal buckets for a window over a minute. Old calls leave it one bucket at a time, and a circuit stores at most 60 buckets.
 
