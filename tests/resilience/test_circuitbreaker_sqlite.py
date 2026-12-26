@@ -284,17 +284,24 @@ async def test_half_open_failure_reopens(
 
 
 async def test_transition_to_open_honors_custom_cool_down(
-    backend: SQLiteCircuitBreakerAdapter,
+    backend: SQLiteCircuitBreakerAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`transition(OPEN, cool_down=X)` cools down for X, ignoring reset_timeout."""
+    """`transition(OPEN, cool_down=X)` cools down for X, ignoring reset_timeout.
+
+    The clock the open is stamped with moves on 45 s instead of the test
+    waiting: past the 30 s cool-down and short of the 60 s reset timeout,
+    on any machine.
+    """
+    skipped = 0
+    monkeypatch.setattr(duration_module, "time_ns", lambda: time_ns() + skipped)
     strategy = _bind(backend, reset_timeout=timedelta(seconds=60))
     await strategy.transition(
-        desired=CircuitBreakerState.OPEN, cool_down=timedelta(milliseconds=200)
+        desired=CircuitBreakerState.OPEN, cool_down=timedelta(seconds=30)
     )
 
     assert await strategy.try_acquire() is False
 
-    await asyncio.sleep(0.25)
+    skipped = 45 * 1_000_000_000
 
     assert await strategy.try_acquire() is True
 

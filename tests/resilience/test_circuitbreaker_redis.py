@@ -266,15 +266,22 @@ async def test_record_success_closes_half_open_at_threshold(
 async def test_transition_to_open_honors_custom_cool_down(
     backend: RedisCircuitBreakerAdapter,
 ) -> None:
-    """`transition(OPEN, cool_down=X)` cools down for X, ignoring config.reset_timeout."""
+    """`transition(OPEN, cool_down=X)` cools down for X, ignoring config.reset_timeout.
+
+    The cool-down runs on the server clock, so the test moves the stored
+    open 45 s back instead of waiting: past the 30 s cool-down and short of
+    the 60 s reset timeout, on any machine.
+    """
     strategy = _bind(backend, reset_timeout=timedelta(seconds=60))
     await strategy.transition(
-        desired=CircuitBreakerState.OPEN, cool_down=timedelta(milliseconds=200)
+        desired=CircuitBreakerState.OPEN, cool_down=timedelta(seconds=30)
     )
 
     assert await strategy.try_acquire() is False
 
-    await asyncio.sleep(0.25)
+    await backend.provider.client.hincrbyfloat(
+        f"{backend._key_prefix}api", "opened_at", -45
+    )
 
     assert await strategy.try_acquire() is True
 
