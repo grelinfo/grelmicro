@@ -1,6 +1,6 @@
 # Installation
 
-grelmicro supports Python 3.14+ and depends on Pydantic v2+ and FastDepends. The async runtime is `asyncio`. Trio is not supported.
+grelmicro supports Python 3.14+ and depends on four packages: Pydantic v2+, pydantic-settings, FastDepends and AnyIO. The async runtime is `asyncio`. Trio is not supported.
 
 !!! warning "Python 3.13 or older installs an old release"
     On Python 3.13 or older, `pip install grelmicro` installs 0.41.x, which these docs do not cover.

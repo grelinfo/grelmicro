@@ -72,6 +72,8 @@ fastapi run main.py
 fastapi run main.py --port 8001
 ```
 
+grelmicro needs Python 3.14 or newer. On Python 3.13 or older, `pip` installs an old 0.41 release instead, and this example fails with a `TypeError`.
+
 Each minute the report is sent once, by whichever copy claims it. `micro.install(app)` opens grelmicro when the app starts and closes it when the app stops. Already pass a `lifespan` to `FastAPI(...)`? It keeps running.
 
 ## What your service gains
@@ -83,7 +85,7 @@ Your FastAPI, Starlette, Litestar or FastStream service keeps its routes, its li
 - a retry, a circuit breaker and a timeout around the calls that fail,
 - health probes, logs, traces and metrics that Kubernetes and your dashboards read.
 
-Use one pattern, a few, or all of them. Each one you add works with the ones you have. Pay only for what you import: grelmicro needs three dependencies, each backend is an extra, and a module loads only what it uses.
+Use one pattern, a few, or all of them. Each one you add works with the ones you have. Pay only for what you import: grelmicro needs four dependencies, each backend is an extra, and a module loads only what it uses.
 
 To move the shared state to another backend, change the provider line. The rest of the code stays the same.
 
