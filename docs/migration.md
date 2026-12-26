@@ -179,6 +179,7 @@ with more than a master name and a database index after its hosts, and
 - A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
 - `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
 - A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
+- `Trace` and `Metrics` with `exporter="auto"` still export over HTTP when `OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`, and now warn with `Grelmicro047Warning`. From 0.47.0 they export over gRPC. [Name the exporter](#0-46-otlp-protocol).
 
 ### Changes that raise {#0-46-raising}
 
@@ -943,6 +944,29 @@ async def send_report_named() -> None: ...
 # A cron task keeps its key with the name the warning prints
 @tasks.cron("0 2 * * *", gate="claim", name="app.reports:nightly")
 async def nightly() -> None: ...
+```
+
+### `exporter="auto"` follows the OTLP protocol in 0.47.0 {#0-46-otlp-protocol}
+
+With an OTLP endpoint set, `exporter="auto"` exports over HTTP. It does so even
+when `OTEL_EXPORTER_OTLP_PROTOCOL`, or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` and
+`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` for one signal, is `grpc`. A collector
+that listens only for gRPC then receives no span and no metric.
+
+`Trace` and `Metrics` in that case now warn with `Grelmicro047Warning` once,
+when they start, at the line that built them. From 0.47.0 `auto` exports over
+gRPC when the variable says `grpc`. An exporter you name, and `auto` with no
+endpoint, are not affected.
+
+```python
+from grelmicro.metrics import Metrics
+from grelmicro.trace import Trace
+
+# Keep exporting over HTTP
+trace = Trace(exporter="otlp-http")
+
+# Or export over gRPC now, as 0.47.0 does for auto
+metrics = Metrics(exporter="otlp-grpc")
 ```
 
 ## 0.45

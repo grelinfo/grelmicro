@@ -786,6 +786,45 @@ def derived_task_name(kind: str, name: str, *, keeps_key: bool) -> FutureChange:
     )
 
 
+AUTO_OTLP_PROTOCOL = FutureChange(
+    change='`exporter="auto"` exports over gRPC when '
+    "`OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`",
+    switch_in="0.47.0",
+    keep='exporter="otlp-http"',
+    adopt='exporter="otlp-grpc"',
+)
+"""`auto` follows the OTLP protocol the environment names."""
+
+
+def auto_otlp_protocol(component: str, variable: str) -> FutureChange | None:
+    """Return `AUTO_OTLP_PROTOCOL` for `component`, or None when it is not affected.
+
+    `component` is `Trace` or `Metrics`, and `variable` the protocol variable
+    of its signal, such as `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`. The variable
+    of the signal comes first, then `OTEL_EXPORTER_OTLP_PROTOCOL`, as the
+    OpenTelemetry specification reads them.
+    """
+    import os  # noqa: PLC0415
+
+    name, value = variable, os.environ.get(variable)
+    if not value:
+        name, value = (
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL"),
+        )
+    if (value or "").strip().lower() != "grpc":
+        return None
+    return replace(
+        AUTO_OTLP_PROTOCOL,
+        change=f'`{component}` with `exporter="auto"` exports over gRPC '
+        f"when `{name}` is `grpc`",
+        remedy=f"Until then it exports over HTTP, to an endpoint `{name}` says "
+        "speaks gRPC, so the collector may receive nothing. Pass "
+        '`exporter="otlp-http"` to keep HTTP, or `exporter="otlp-grpc"` to '
+        "adopt gRPC now.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -804,5 +843,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     SHARED_WORKER,
     UNCHECKED_ISSUER,
     DERIVED_TASK_NAME,
+    AUTO_OTLP_PROTOCOL,
 )
 """Every behavior change, rename and removal that currently warns."""
