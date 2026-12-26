@@ -5,7 +5,7 @@ import functools
 import threading
 import time
 from asyncio import sleep
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Self
 from zoneinfo import ZoneInfo
@@ -234,6 +234,56 @@ async def test_cron_delay_uses_true_elapsed_across_dst(
     # Assert: true elapsed across the fall-back is 25 hours, not 24.
     assert captured == [expected_delay]
     assert expected_delay == EXPECTED_DST_ELAPSED_SECONDS
+
+
+_lagged_runs: list[datetime] = []
+"""The wall-clock instants `_record_lagged_run` ran at."""
+
+
+async def _record_lagged_run() -> None:
+    """Record the cron wall clock, as the task sees it, when the body runs."""
+    from grelmicro.task import _cron  # noqa: PLC0415
+
+    _lagged_runs.append(_cron._now(UTC))
+
+
+async def test_cron_waits_for_the_fire_when_the_wall_clock_lags(
+    mocker: MockFixture,
+) -> None:
+    """A wake before the fire, the wall clock stepped back, runs the body once.
+
+    Without a gate every tick runs the body, so a tick before the fire ran
+    the fire before it a second time.
+    """
+    # Arrange
+    wall = [datetime(2026, 1, 5, 10, 0, 59, 500000, tzinfo=UTC)]
+    lag = [timedelta(milliseconds=300)]
+    end = datetime(2026, 1, 5, 10, 1, 30, tzinfo=UTC)
+
+    async def lagging_sleep(seconds: float, stop: object) -> bool:
+        del stop
+        await asyncio.sleep(0)
+        wall[0] += timedelta(seconds=seconds) - lag[0]
+        lag[0] = timedelta(0)
+        return wall[0] >= end
+
+    mocker.patch(
+        "grelmicro.task._cron.sleep_or_stop", side_effect=lagging_sleep
+    )
+
+    def lagging_now(tz: object) -> datetime:
+        return wall[0].astimezone(tz)  # ty: ignore[invalid-argument-type]
+
+    mocker.patch("grelmicro.task._cron._now", side_effect=lagging_now)
+    _lagged_runs.clear()
+    task = CronTask(expr=EVERY_MINUTE, function=_record_lagged_run)
+
+    # Act
+    await task()
+
+    # Assert: once, 300 ms early by the lagging clock, for the 10:01 fire.
+    assert _lagged_runs == [datetime(2026, 1, 5, 10, 0, 59, 700000, tzinfo=UTC)]
+    assert task.last_fire is not None
 
 
 async def test_cron_task_start(mocker: MockFixture) -> None:
