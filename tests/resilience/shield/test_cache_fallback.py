@@ -197,6 +197,93 @@ async def test_cache_set_failure_is_swallowed(
     assert failures[0].levelno == logging.WARNING
 
 
+async def test_unbuildable_cache_key_keeps_the_result(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cache key that cannot be built fails the write, never the call.
+
+    The call already ran, so raising here would hand the caller an error
+    for work that was done.
+    """
+    # Arrange
+    cache = _SpyCache()
+    s = _shield(cache=cache, cache_key=lambda user: f"user:{user.id}")
+    calls: list[object] = []
+
+    async def charge(user: object) -> str:
+        calls.append(user)
+        return "charged"
+
+    # Act
+    with caplog.at_level(
+        logging.WARNING, logger="grelmicro.resilience.shield._shield"
+    ):
+        result = await s.run(charge, None)
+        await _flush_pending_tasks()
+
+    # Assert
+    assert result == "charged"
+    assert calls == [None]
+    assert cache.set_calls == []
+    assert any("cache write failed" in r.message for r in caplog.records)
+
+
+async def test_unreadable_argument_keeps_the_result() -> None:
+    """An argument whose repr() raises fails the default key, never the call."""
+
+    # Arrange
+    class _Opaque:
+        def __repr__(self) -> str:
+            msg = "no repr"
+            raise RuntimeError(msg)
+
+    cache = _SpyCache()
+    s = _shield(cache=cache)
+
+    async def send(_item: object) -> str:
+        return "sent"
+
+    # Act
+    result = await s.run(send, _Opaque())
+    await _flush_pending_tasks()
+
+    # Assert
+    assert result == "sent"
+    assert cache.set_calls == []
+
+
+async def test_unbuildable_cache_key_on_give_up_reaches_the_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cache key that cannot be built on give-up is a read that failed.
+
+    The fallback still answers, as it does for a cache that cannot be read.
+    """
+
+    # Arrange
+    async def synth(_exc: BaseException) -> str:
+        return "fallback"
+
+    s = _shield(
+        cache=_SpyCache(),
+        cache_key=lambda user: f"user:{user.id}",
+        fallback=synth,
+    )
+
+    async def always_fails(_user: object) -> None:
+        raise _SignalError
+
+    # Act
+    with caplog.at_level(
+        logging.WARNING, logger="grelmicro.resilience.shield._shield"
+    ):
+        result = await s.run(always_fails, None)
+
+    # Assert
+    assert result == "fallback"
+    assert any("cache read failed" in r.message for r in caplog.records)
+
+
 async def test_cache_get_failure_falls_through() -> None:
     """A failing cache read is logged and falls through to the next path."""
 
