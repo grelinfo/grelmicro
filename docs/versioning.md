@@ -8,10 +8,10 @@ changes for you, and this page says what each kind of release may change.
 Pin grelmicro to the minor you use:
 
 ```toml
-dependencies = ["grelmicro~=0.44.0"]
+dependencies = ["grelmicro~=0.45.0"]
 ```
 
-`~=0.44.0` takes every `0.44.x` release and never `0.45.0`. Every upgrade it
+`~=0.45.0` takes every `0.45.x` release and never `0.46.0`. Every upgrade it
 allows is safe. When you are ready for the next minor, read its section of the
 [migration guide](migration.md), run your tests, and move the pin.
 
