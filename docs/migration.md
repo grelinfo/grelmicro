@@ -177,6 +177,7 @@ with more than a master name and a database index after its hosts, and
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
 - Two `TTLCache` instances with different names on one backend still share their keys, and `clear()` still removes every entry on its backend. Both now warn with `Grelmicro047Warning`. From 0.47.0 a cache keeps its keys under its name and clears only its own entries. [Name your caches](#0-46-cache-names).
 - A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
+- `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
 
 ### Changes that raise {#0-46-raising}
 
@@ -860,6 +861,38 @@ LeaderElection("scheduler", worker="web")
 # After: an identity of its own, the same in 0.47.0
 election = LeaderElection("scheduler")
 holder = election.record.holder if election.record else None
+```
+
+### A key set verifier names its issuer in 0.47.0 {#0-46-jwks-issuer}
+
+`audience=` is required, but an issuer left out leaves the `iss` claim
+unchecked. A verifier on a published key set then accepts a token from any
+issuer that key set signs for. Some identity providers publish one key set for
+all their tenants, so a token issued in another tenant passes. RFC 8725 asks a
+verifier to check the issuer.
+
+A `JWTVerifier.jwks()`, or a `from_config` with a `JWKSConfig`, that names no
+issuer in code, in the config or in `GREL_JWTVERIFIER_ISSUER` now warns with
+`Grelmicro047Warning` once, at the line that built it. From 0.47.0 the same line
+raises `SettingsValidationError`. Keys held in code (`JWTVerifier.keys()`) and
+`JWTVerifier.discover()`, which always checks the issuer it discovered, are not
+affected.
+
+```python
+from grelmicro.security import JWTVerifier
+
+# Before: warns, and accepts any issuer the key set signs for
+JWTVerifier.jwks("https://idp.example.com/jwks", audience="orders-api")
+
+# After: checked, and the same in 0.47.0
+JWTVerifier.jwks(
+    "https://idp.example.com/jwks",
+    audience="orders-api",
+    issuer="https://idp.example.com/",
+)
+
+# Or keep accepting any issuer, on purpose
+JWTVerifier.jwks("https://idp.example.com/jwks", audience="orders-api", issuer=[])
 ```
 
 ## 0.45

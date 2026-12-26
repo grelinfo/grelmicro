@@ -67,6 +67,7 @@ from grelmicro.security.jwt import JWTKey, JWTVerifier
 from grelmicro.security.oauth import ClientAuth, OAuthClient
 from grelmicro.task._tasks import Tasks
 from tests._clock import run_passes
+from tests._future import NO_ISSUER
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
 
     from grelmicro.clock import VirtualClock
 
-pytestmark = [pytest.mark.timeout(5)]
+pytestmark = [pytest.mark.timeout(5), pytest.mark.filterwarnings(NO_ISSUER)]
 
 
 @pytest.fixture(autouse=True)

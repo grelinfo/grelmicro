@@ -40,12 +40,13 @@ from grelmicro.security import (
 from grelmicro.security import bans as bans_module
 from grelmicro.security import jwt as jwt_module
 from tests._durations import DURATIONS, FLOATS, NANOSECOND, NanosecondClock
+from tests._future import NO_ISSUER
 from tests.security.jwt_signing import Signer, loaded
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(NO_ISSUER)]
 
 URL = "https://idp.example.com/.well-known/jwks.json"
 ISSUER = "https://auth.grel.info/"

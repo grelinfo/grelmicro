@@ -139,6 +139,7 @@ from grelmicro.security import (
     TokenRejectedReason,
     TrustedProxies,
 )
+from tests._future import NO_ISSUER
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
@@ -148,7 +149,7 @@ if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.websockets import WebSocket
 
-pytestmark = [pytest.mark.timeout(5)]
+pytestmark = [pytest.mark.timeout(5), pytest.mark.filterwarnings(NO_ISSUER)]
 
 AUDIENCE = "orders-api"
 URL = "https://auth.grel.info/.well-known/jwks.json"

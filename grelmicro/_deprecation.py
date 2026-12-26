@@ -730,6 +730,29 @@ def shared_worker(name: str, worker: str) -> FutureChange:
     )
 
 
+UNCHECKED_ISSUER = FutureChange(
+    change="A `JWTVerifier` on a published key set with no `issuer=` raises "
+    "`SettingsValidationError`",
+    switch_in="0.47.0",
+    keep="issuer=[]",
+    adopt="issuer=",
+)
+"""A verifier on a published key set names the issuer it accepts."""
+
+
+def unchecked_issuer(name: str) -> FutureChange:
+    """Return `UNCHECKED_ISSUER` worded for the verifier `name`."""
+    return replace(
+        UNCHECKED_ISSUER,
+        change=f"`JWTVerifier {name!r}` on a published key set with no "
+        "`issuer=` raises `SettingsValidationError`",
+        remedy="Until then it accepts a token from any issuer the key set "
+        "signs for, such as another tenant of a key set many tenants share. "
+        "Pass `issuer=` the issuer your tokens name, or `issuer=[]` to keep "
+        "accepting any issuer.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -746,5 +769,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     CACHE_KEYS_BY_NAME,
     CACHE_CLEAR_SCOPED,
     SHARED_WORKER,
+    UNCHECKED_ISSUER,
 )
 """Every behavior change, rename and removal that currently warns."""
