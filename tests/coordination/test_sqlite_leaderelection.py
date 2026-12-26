@@ -28,6 +28,13 @@ LEASE = timedelta(milliseconds=200)
 EXPIRED = LEASE.total_seconds() + 0.1
 """Seconds to wait for `LEASE` to run out."""
 
+LIVE = timedelta(hours=1)
+"""A lease no test outlives, for the tests that need it still held.
+
+SQLite reads the time from the system clock, so no virtual clock can hold
+`LEASE` live. On a loaded machine `LEASE` can run out between two calls.
+"""
+
 ELECTION = "inverter"
 """The election every `LeaderElection` here stands in."""
 
@@ -244,9 +251,9 @@ async def test_renew_keeps_acquired_at_and_transitions(
     backend: SQLiteLeaderElectionAdapter,
 ) -> None:
     """Renewing the same holder moves renewed_at only."""
-    first = await backend.acquire_or_renew(name="e", token="a", duration=LEASE)
+    first = await backend.acquire_or_renew(name="e", token="a", duration=LIVE)
     await asyncio.sleep(0.01)
-    second = await backend.acquire_or_renew(name="e", token="a", duration=LEASE)
+    second = await backend.acquire_or_renew(name="e", token="a", duration=LIVE)
 
     assert second.holder == "a"
     assert second.transitions == first.transitions == 0
@@ -259,11 +266,11 @@ async def test_live_lease_not_taken(
 ) -> None:
     """A live lease cannot be taken, the caller reads the current leader."""
     first = await backend.acquire_or_renew(
-        name="e", token="a", duration=LEASE, metadata={"pod": "a"}
+        name="e", token="a", duration=LIVE, metadata={"pod": "a"}
     )
 
     second = await backend.acquire_or_renew(
-        name="e", token="b", duration=LEASE, metadata={"pod": "b"}
+        name="e", token="b", duration=LIVE, metadata={"pod": "b"}
     )
 
     assert second == first
@@ -300,7 +307,7 @@ async def test_same_holder_after_expiry_keeps_transitions(
 
 async def test_release(backend: SQLiteLeaderElectionAdapter) -> None:
     """Release returns True for the holder, False for anyone else."""
-    await backend.acquire_or_renew(name="e", token="a", duration=LEASE)
+    await backend.acquire_or_renew(name="e", token="a", duration=LIVE)
 
     assert await backend.release(name="e", token="b") is False
     assert await backend.release(name="e", token="a") is True
@@ -324,10 +331,11 @@ async def test_get_live_and_expired(
     """Get returns the live record, then None once it expires."""
     assert await backend.get(name="e") is None
     acquired = await backend.acquire_or_renew(
-        name="e", token="a", duration=LEASE
+        name="e", token="a", duration=LIVE
     )
 
     assert await backend.get(name="e") == acquired
+    await backend.acquire_or_renew(name="e", token="a", duration=LEASE)
     await asyncio.sleep(EXPIRED)
     assert await backend.get(name="e") is None
 
@@ -337,10 +345,10 @@ async def test_metadata_roundtrip_and_replace(
 ) -> None:
     """Metadata round-trips, and a renew replaces it."""
     record = await backend.acquire_or_renew(
-        name="e", token="a", duration=LEASE, metadata={"pod": "worker-1"}
+        name="e", token="a", duration=LIVE, metadata={"pod": "worker-1"}
     )
     renewed = await backend.acquire_or_renew(
-        name="e", token="a", duration=LEASE, metadata={"version": "2"}
+        name="e", token="a", duration=LIVE, metadata={"version": "2"}
     )
     fetched = await backend.get(name="e")
 
@@ -444,7 +452,11 @@ async def test_two_providers_on_one_file_elect_one_leader(
 async def test_failover_after_the_leader_stops_renewing(
     tmp_path: Path,
 ) -> None:
-    """A leader that stops renewing is replaced once its lease runs out."""
+    """A leader that stops renewing is replaced once its lease runs out.
+
+    The stalled leader holds a lease no test outlives while the standby
+    tries, then renews one last time with `LEASE` and stops.
+    """
     path = tmp_path / "leader.db"
     first = SQLiteProvider(path)
     second = SQLiteProvider(path)
@@ -455,13 +467,16 @@ async def test_failover_after_the_leader_stops_renewing(
         SQLiteLeaderElectionAdapter(provider=second) as backend,
     ):
         await stalled.acquire_or_renew(
-            name=ELECTION_KEY, token="stalled", duration=LEASE
+            name=ELECTION_KEY, token="stalled", duration=LIVE
         )
         election = _election(backend, "standby")
         async with asyncio.TaskGroup() as group:
             await start_task(group, election)
             await asyncio.sleep(0.05)
             led_while_held = election.is_leader()
+            await stalled.acquire_or_renew(
+                name=ELECTION_KEY, token="stalled", duration=LEASE
+            )
             await election.wait_for_leader()
             record = election.record
             cancel_group(group)
