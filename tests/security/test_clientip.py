@@ -371,6 +371,35 @@ class TestLimits:
         assert result.key == "198.51.100.7"
         assert result.reason is ClientAddressReason.RESOLVED
 
+    @pytest.mark.parametrize(
+        "separator", [",", ", ", " ,", " , ", ",\t", ",  ", "lines"]
+    )
+    def test_byte_cap_reads_an_entry_exactly_when_it_fits(
+        self, separator: str
+    ) -> None:
+        """At every cap, the client is read exactly when its entry fits whole.
+
+        A cut inside an entry can leave a valid address, such as
+        `0.20.30.40`, which must never be read in its place.
+        """
+        # Arrange
+        entries = ["192.0.2.1", "198.51.100.7", "10.20.30.40", "10.0.0.6"]
+        forwarded: str | list[str] = (
+            entries if separator == "lines" else separator.join(entries)
+        )
+        joined = ",".join(entries) if separator == "lines" else forwarded
+        assert isinstance(joined, str)
+        fits_from = len(joined) - joined.index(entries[1])
+        # Act
+        answers = {
+            cap: resolve(forwarded=forwarded, max_header_bytes=cap).key
+            for cap in range(1, len(joined) + 3)
+        }
+        # Assert
+        assert answers == {
+            cap: entries[1] if cap >= fits_from else PEER for cap in answers
+        }
+
     def test_header_too_large(self) -> None:
         """An oversized header with no whole entry in its last bytes is refused."""
         # Arrange / Act
