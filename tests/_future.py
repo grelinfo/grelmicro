@@ -88,3 +88,11 @@ def stale(
         )
         <= current
     ]
+
+
+SET_WORKER = "ignore:`LeaderElection .+ holds its lease as:grelmicro.errors.Grelmicro047Warning"
+"""Filter out the 0.46 warning for a `LeaderElection` given a fixed `worker`.
+
+For tests that pin a worker to read it back. The warning itself is tested
+in `tests/coordination/test_leaderelection_shared_worker.py`.
+"""

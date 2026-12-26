@@ -705,6 +705,31 @@ def cache_clear_scoped(name: str, shared_with: str) -> FutureChange:
     )
 
 
+SHARED_WORKER = FutureChange(
+    change="`LeaderElection` holds its lease as its `worker` plus a suffix of "
+    "its own process",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="worker",
+    remedy="Leave `worker` unset to take an identity of its own now.",
+)
+"""A leader election holds its lease under an identity no other process has."""
+
+
+def shared_worker(name: str, worker: str) -> FutureChange:
+    """Return `SHARED_WORKER` worded for the election `name` and its `worker`."""
+    return replace(
+        SHARED_WORKER,
+        change=f"`LeaderElection {name!r}` holds its lease as "
+        f"`{worker}.<suffix>`, with a suffix of its own process, rather than "
+        f"as `{worker}`",
+        remedy=f"Until then every process given the worker {worker!r} holds "
+        "the lease as one holder, so two replicas that share it both lead. "
+        "Leave `worker` unset to take an identity of its own now, and read "
+        "the holder from `record.holder` rather than from your setting.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -720,5 +745,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     POSITIONAL_CACHE_SIZE,
     CACHE_KEYS_BY_NAME,
     CACHE_CLEAR_SCOPED,
+    SHARED_WORKER,
 )
 """Every behavior change, rename and removal that currently warns."""

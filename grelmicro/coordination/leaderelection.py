@@ -77,6 +77,22 @@ def _warn_invalid_metadata_keys(metadata: Mapping[str, str] | None) -> None:
     invalid_metadata_keys(invalid).warn(outside=True)
 
 
+def _warn_set_worker(name: str, config: LeaderElectionConfig) -> None:
+    """Warn once when `worker` was set, in code, in a config or in the environment.
+
+    The lease is held as that worker alone, so every process given the same
+    value, such as replicas that share one `GREL_LEADERELECTION_WORKER`, is
+    one holder and leads at once. A generated worker is unique and warns
+    nothing. A lock, a read-write lock and a task lock add an identity of
+    their own task to the worker, so they never share a holder.
+    """
+    if "worker" not in config.model_fields_set:
+        return
+    from grelmicro._deprecation import shared_worker  # noqa: PLC0415
+
+    shared_worker(name, str(config.worker)).warn(outside=True)
+
+
 _NO_BACKEND: Final = (
     "LeaderElection({name!r}) resolved no backend.",
     (
@@ -449,6 +465,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
         _warn_invalid_metadata_keys(metadata)
+        _warn_set_worker(name, config)
         self._name = name
         self._config = config
         self._metadata: dict[str, str] = dict(metadata or {})

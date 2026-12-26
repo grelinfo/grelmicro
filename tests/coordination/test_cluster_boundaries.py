@@ -27,6 +27,9 @@ from grelmicro.coordination.memory import (
     MemoryLockAdapter,
 )
 from grelmicro.coordination.tasklock import TaskLock, TaskLockConfig
+from tests._future import SET_WORKER
+
+pytestmark = [pytest.mark.filterwarnings(SET_WORKER)]
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

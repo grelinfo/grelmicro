@@ -14,6 +14,9 @@ from grelmicro.coordination.leaderelection import (
     LeaderElectionConfig,
 )
 from grelmicro.coordination.memory import MemoryLeaderElectionAdapter
+from tests._future import SET_WORKER
+
+pytestmark = [pytest.mark.filterwarnings(SET_WORKER)]
 
 LEASE_KWARG = 12
 RETRY_KWARG = 1.0

@@ -176,6 +176,7 @@ with more than a master name and a database index after its hosts, and
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
 - Two `TTLCache` instances with different names on one backend still share their keys, and `clear()` still removes every entry on its backend. Both now warn with `Grelmicro047Warning`. From 0.47.0 a cache keeps its keys under its name and clears only its own entries. [Name your caches](#0-46-cache-names).
+- A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
 
 ### Changes that raise {#0-46-raising}
 
@@ -829,6 +830,36 @@ orders = TTLCache(name="shared")
 # Remove only your own entries now, instead of clear()
 await users.delete_many(["42", "43"])
 await users.delete_tags("user")
+```
+
+### A leader election adds a suffix to its worker in 0.47.0 {#0-46-leader-worker}
+
+A `LeaderElection` holds its lease as its `worker`. Set it to one value for
+every replica, as a Deployment does with `GREL_LEADERELECTION_WORKER=web`, and
+every replica is the same holder: each reads the lease as its own, and all of
+them lead at once. A pre-fork server already gets a suffix per child.
+
+A worker set in code, in a `LeaderElectionConfig` or from the environment now
+warns with `Grelmicro047Warning` once, at the line that built the election.
+From 0.47.0 the lease is held as `{worker}.<suffix>`, with a suffix of its own
+process, so no two processes share a holder. A worker unique to each pod, such
+as the pod name, still works, and its holder gains the suffix. A restarted
+process then waits for the lease to expire before it leads again, rather than
+taking it back at once.
+
+`Lock`, `ReadWriteLock` and `TaskLock` add an identity of their own task to the
+worker already, so two replicas with one worker never share a lock. They do
+not warn and do not change.
+
+```python
+from grelmicro.coordination import LeaderElection
+
+# Before: every replica given "web" leads
+LeaderElection("scheduler", worker="web")
+
+# After: an identity of its own, the same in 0.47.0
+election = LeaderElection("scheduler")
+holder = election.record.holder if election.record else None
 ```
 
 ## 0.45
