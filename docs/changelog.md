@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 A request span records `url.query` with `REDACTED` for `token`, `code`, `password`, `api_key` and every other parameter the access log reads as a credential. Before, it did so only for the parameters the OpenTelemetry conventions name, such as `X-Amz-Signature`.
+
 ## 0.45.9 - 2026-12-24
 
 ### Changed
