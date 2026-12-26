@@ -9,7 +9,7 @@ Pick the front door first, the algorithm second, the backend third.
   `@limiter` decorator to meter a function.
 * `CircuitBreaker("name")` or
   `CircuitBreaker.consecutive_count(...)` for circuit breaking.
-* `Retry("name", backoff, when=...)` or the `@retry(...)` /
+* `Retry("name", backoff=..., when=...)` or the `@retry(...)` /
   `retrying(...)` decorator and block form.
 * `Fallback("name", when=..., default=...)` or the `@fallback(...)`
   / `falling_back(...)` decorator and block form.

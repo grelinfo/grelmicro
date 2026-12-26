@@ -67,7 +67,7 @@ from grelmicro.security.jwt import JWTKey, JWTVerifier
 from grelmicro.security.oauth import ClientAuth, OAuthClient
 from grelmicro.task._tasks import Tasks
 from tests._clock import run_passes
-from tests._future import NO_ISSUER
+from tests._future import NO_ISSUER, POSITIONAL_BACKOFF
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -684,6 +684,7 @@ async def test_a_value_written_in_a_factory_call_is_passed_in_code(
     assert retry.config.attempts == 5  # noqa: PLR2004
 
 
+@pytest.mark.filterwarnings(POSITIONAL_BACKOFF)
 async def test_a_positional_argument_is_passed_in_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

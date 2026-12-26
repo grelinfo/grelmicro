@@ -28,7 +28,10 @@ async def test_async_exhaustion_calls_fn_exactly_attempts_times(
 ) -> None:
     """An always-failing async call runs exactly `attempts` times, then raises."""
     policy = Retry(
-        "count-async", fast_constant, when=ValueError, attempts=_ATTEMPTS
+        "count-async",
+        backoff=fast_constant,
+        when=ValueError,
+        attempts=_ATTEMPTS,
     )
     calls = 0
 
@@ -49,7 +52,7 @@ def test_sync_exhaustion_calls_fn_exactly_attempts_times(
 ) -> None:
     """An always-failing sync call runs exactly `attempts` times, then raises."""
     policy = Retry(
-        "count-sync", fast_constant, when=ValueError, attempts=_ATTEMPTS
+        "count-sync", backoff=fast_constant, when=ValueError, attempts=_ATTEMPTS
     )
     calls = 0
 
@@ -70,7 +73,10 @@ async def test_async_succeeds_without_extra_attempts(
 ) -> None:
     """A call that succeeds on the second try runs exactly twice."""
     policy = Retry(
-        "count-recover", fast_constant, when=ValueError, attempts=_ATTEMPTS
+        "count-recover",
+        backoff=fast_constant,
+        when=ValueError,
+        attempts=_ATTEMPTS,
     )
     calls = 0
 

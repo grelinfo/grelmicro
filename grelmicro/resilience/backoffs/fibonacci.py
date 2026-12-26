@@ -28,7 +28,7 @@ class FibonacciBackoff(BaseModel, frozen=True, extra="forbid"):
     # 1s, 1s, 2s, 3s, 5s, 8s, ...
     policy = Retry(
         "deferred",
-        FibonacciBackoff(base_delay=1.0, max_delay=60.0),
+        backoff=FibonacciBackoff(base_delay=1.0, max_delay=60.0),
         when=ServiceError,
         attempts=8,
     )

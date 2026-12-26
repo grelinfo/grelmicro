@@ -559,6 +559,28 @@ def _run_sync(
     return last_result  # pragma: no cover  # unreachable
 
 
+def _backoff_by_keyword[**P](init: Callable[P, None]) -> Callable[P, None]:
+    """Warn when `Retry` is given its `backoff` by position.
+
+    The wrapper keeps the signature of `init`, so the docs and type checkers
+    read it unchanged.
+    """
+
+    @functools.wraps(init)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> None:
+        init(*args, **kwargs)
+        # `self`, `name` and `backoff`: a third means `backoff` came by
+        # position. A call `init` refuses warns nothing, as for `TTLCache`.
+        if len(args) > 2:  # noqa: PLR2004
+            from grelmicro._deprecation import (  # noqa: PLC0415
+                POSITIONAL_BACKOFF,
+            )
+
+            POSITIONAL_BACKOFF.warn(outside=True)
+
+    return wrapper
+
+
 class Retry(Reconfigurable[RetryConfig]):
     """Retry policy.
 
@@ -573,6 +595,7 @@ class Retry(Reconfigurable[RetryConfig]):
     Read more in the [Retry](../resilience/retry.md) docs.
     """
 
+    @_backoff_by_keyword
     def __init__(
         self,
         name: Annotated[
@@ -867,7 +890,7 @@ def _from_factory[R: Retry](
     with filled_in(*left_out):
         return cls(
             name,
-            backoff,
+            backoff=backoff,
             when=when,
             attempts=attempts,
             max_seconds=max_seconds,

@@ -118,3 +118,14 @@ DERIVED_NAME = (
 For tests that build such tasks for something else than their name. The
 warning itself is tested in `tests/task/test_derived_task_name.py`.
 """
+
+
+POSITIONAL_BACKOFF = (
+    "ignore:`Retry` takes `backoff` by keyword only"
+    ":grelmicro.errors.Grelmicro047Warning"
+)
+"""Filter out the 0.46 warning for a `Retry` given `backoff` by position.
+
+For tests that pass it by position on purpose. The warning itself is tested
+in `tests/resilience/test_retry_positional_backoff.py`.
+"""

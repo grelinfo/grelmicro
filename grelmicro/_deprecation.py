@@ -851,6 +851,16 @@ def env_outbox_table(name: str, variable: str, table: str) -> FutureChange:
     )
 
 
+POSITIONAL_BACKOFF = FutureChange(
+    change="`Retry` takes `backoff` by keyword only, so passing it by "
+    "position raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="backoff=",
+)
+"""`Retry` takes only its name by position, as every other pattern does."""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -871,5 +881,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     DERIVED_TASK_NAME,
     AUTO_OTLP_PROTOCOL,
     ENV_OUTBOX_TABLE,
+    POSITIONAL_BACKOFF,
 )
 """Every behavior change, rename and removal that currently warns."""

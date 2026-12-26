@@ -181,6 +181,7 @@ with more than a master name and a database index after its hosts, and
 - A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
 - `Trace` and `Metrics` with `exporter="auto"` still export over HTTP when `OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`, and now warn with `Grelmicro047Warning`. From 0.47.0 they export over gRPC. [Name the exporter](#0-46-otlp-protocol).
 - An `Outbox` still reads its table from `GREL_OUTBOX_TABLE`, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the table in code](#0-46-outbox-table).
+- `Retry(name, backoff)` with `backoff` by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `backoff=`](#0-46-retry-backoff).
 
 ### Changes that raise {#0-46-raising}
 
@@ -992,6 +993,23 @@ outbox = Outbox(PostgresProvider())
 
 # After: the same table, named in code. Remove GREL_OUTBOX_TABLE.
 outbox = Outbox(PostgresProvider(), table="orders_outbox")
+```
+
+### `Retry` takes `backoff` by keyword in 0.47.0 {#0-46-retry-backoff}
+
+Every resilience pattern takes only its name by position, except `Retry`, which
+also takes `backoff` as its second argument. A `Retry` given `backoff` by
+position now warns with `Grelmicro047Warning`, at the line that built it. From
+0.47.0 `backoff` is keyword-only, so the same line raises `TypeError`.
+
+```python
+from grelmicro.resilience import ConstantBackoff, Retry
+
+# Before: warns
+retry = Retry("payments", ConstantBackoff(delay=1.0), when=ValueError)
+
+# After: the same policy, and the same in 0.47.0
+retry = Retry("payments", backoff=ConstantBackoff(delay=1.0), when=ValueError)
 ```
 
 ## 0.45

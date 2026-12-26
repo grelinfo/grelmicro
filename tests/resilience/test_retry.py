@@ -88,7 +88,9 @@ def test_retry_constructs_with_class_filter(
     fast_constant: ConstantBackoff,
 ) -> None:
     """Construct accepts a single class filter."""
-    policy = Retry("test", fast_constant, when=ValueError, attempts=_THREE)
+    policy = Retry(
+        "test", backoff=fast_constant, when=ValueError, attempts=_THREE
+    )
     assert policy.name == "test"
     assert policy.config.attempts == _THREE
 
@@ -117,7 +119,7 @@ def test_retry_normalizes_single_class_to_match(
     fast_constant: ConstantBackoff,
 ) -> None:
     """Single exception class is coerced to ``Match.exception(...)``."""
-    policy = Retry("test", fast_constant, when=ValueError)
+    policy = Retry("test", backoff=fast_constant, when=ValueError)
     matcher = policy.config.when
     assert matcher(Outcome.from_exception(ValueError()))
     assert not matcher(Outcome.from_exception(KeyError()))
@@ -127,7 +129,7 @@ def test_retry_accepts_tuple_filter(
     fast_constant: ConstantBackoff,
 ) -> None:
     """Tuple of classes is coerced to a multi-class ``Match.exception(...)``."""
-    policy = Retry("test", fast_constant, when=(ValueError, KeyError))
+    policy = Retry("test", backoff=fast_constant, when=(ValueError, KeyError))
     matcher = policy.config.when
     assert matcher(Outcome.from_exception(ValueError()))
     assert matcher(Outcome.from_exception(KeyError()))
@@ -142,7 +144,7 @@ def test_retry_accepts_callable_filter(
     def predicate(exc: BaseException) -> bool:
         return isinstance(exc, ValueError)
 
-    policy = Retry("test", fast_constant, when=predicate)
+    policy = Retry("test", backoff=fast_constant, when=predicate)
     matcher = policy.config.when
     assert matcher(Outcome.from_exception(ValueError()))
     assert not matcher(Outcome.from_exception(KeyError()))
@@ -737,14 +739,14 @@ def test_sync_decorator_exhaustion_adds_pep678_note(
 def test_when_accepts_match_directly(fast_constant: ConstantBackoff) -> None:
     """A ``Match`` instance passes through the validator unchanged."""
     matcher = Match.exception(ValueError) | Match.result(None)
-    policy = Retry("api", fast_constant, when=matcher)
+    policy = Retry("api", backoff=fast_constant, when=matcher)
     assert policy.config.when is matcher
 
 
 def test_when_rejects_invalid_value(fast_constant: ConstantBackoff) -> None:
     """Non-Match, non-class, non-tuple, non-callable raises."""
     with pytest.raises(SettingsValidationError):
-        Retry("api", fast_constant, when=42)  # ty: ignore[invalid-argument-type]
+        Retry("api", backoff=fast_constant, when=42)  # ty: ignore[invalid-argument-type]
 
 
 class _LazyProxy:
@@ -784,7 +786,7 @@ def test_when_rejects_an_unreadable_value(
     raised escaped `except SettingsValidationError` entirely.
     """
     with pytest.raises(SettingsValidationError):
-        Retry("api", fast_constant, when=value)  # ty: ignore[invalid-argument-type]
+        Retry("api", backoff=fast_constant, when=value)  # ty: ignore[invalid-argument-type]
 
 
 async def test_env_when_rejects_non_dotted_name(
@@ -822,7 +824,9 @@ async def test_block_form_propagates_cancellederror(
     fast_constant: ConstantBackoff,
 ) -> None:
     """``async for attempt in policy: async with attempt:`` re-raises CancelledError."""
-    policy = Retry("test", fast_constant, when=lambda _e: True, attempts=_THREE)
+    policy = Retry(
+        "test", backoff=fast_constant, when=lambda _e: True, attempts=_THREE
+    )
     seen: list[int] = []
     with pytest.raises(_asyncio.CancelledError):  # noqa: PT012
         async for attempt in policy:
@@ -836,7 +840,9 @@ async def test_block_form_does_not_retry_on_unmatched_exception(
     fast_constant: ConstantBackoff,
 ) -> None:
     """Block form propagates exceptions the matcher rejects."""
-    policy = Retry("test", fast_constant, when=ValueError, attempts=_FIVE)
+    policy = Retry(
+        "test", backoff=fast_constant, when=ValueError, attempts=_FIVE
+    )
     seen: list[int] = []
     with pytest.raises(KeyError, match="boom"):  # noqa: PT012
         async for attempt in policy:
@@ -968,4 +974,4 @@ def test_when_rejects_a_container_that_refuses_to_be_walked(
     escaped `except SettingsValidationError`.
     """
     with pytest.raises(SettingsValidationError):
-        Retry("api", fast_constant, when=value)  # ty: ignore[invalid-argument-type]
+        Retry("api", backoff=fast_constant, when=value)  # ty: ignore[invalid-argument-type]
