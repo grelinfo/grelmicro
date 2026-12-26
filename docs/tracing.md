@@ -196,7 +196,7 @@ Then `Trace` does the rest. Request spans wrap each handler, and database, cache
 
 Select what to instrument by OpenTelemetry instrumentor name (the same names as `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS`):
 
-```python
+```python title="fragment"
 Trace(instrument=False)                      # nothing (the @instrument decorator still works)
 Trace(instrument=["fastapi", "asyncpg"])     # only the named targets, an unknown name raises
 Trace(instrument={"sqlalchemy": False})      # every installed target except the named ones

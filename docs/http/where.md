@@ -66,7 +66,7 @@ behind an ingress.
 The cache is the one of the six with something to say about each path, so
 its `include` also takes a mapping from pattern to seconds:
 
-```python
+```python title="fragment"
 CachedResponses(include=("/products/*",))                 # each kept for ttl
 CachedResponses(include={"/catalog": 300, "/products/*": 60})
 ```

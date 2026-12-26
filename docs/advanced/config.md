@@ -49,7 +49,7 @@ export GREL_LOCK_CART_LEASE_DURATION=60
 export GREL_LOCK_CART_RETRY_INTERVAL=0.1
 ```
 
-```python
+```python title="fragment"
 lock = Lock("cart")  # reads GREL_LOCK_CART_*
 ```
 
@@ -145,7 +145,7 @@ That is the trap for config held in your own `Settings` object. The fields you
 hand over win, and the rest come from the environment. A `Settings` default that
 differs from the environment is dropped, and nothing says so.
 
-```python
+```python title="fragment"
 class AppSettings(BaseSettings):
     lease: float = 30.0  # your default
 
@@ -163,13 +163,13 @@ tests.
 
 ### Custom env prefix
 
-```python
+```python title="fragment"
 lock = Lock("cart", env_prefix="MYAPP_LOCK_CART_")
 ```
 
 ### Disable env reads
 
-```python
+```python title="fragment"
 lock = Lock("cart", env_load=False, lease_duration=10)
 ```
 

@@ -69,7 +69,7 @@ The Hero row and the `hero.created` message share one commit. A rollback drops b
 Use a per-request session or connection dependency and hand it to `publish`. The message joins the request's transaction with no extra wiring:
 
 === "SQLModel"
-    ```python
+    ```python title="fragment"
     from sqlmodel.ext.asyncio.session import AsyncSession
 
 
@@ -88,7 +88,7 @@ Use a per-request session or connection dependency and hand it to `publish`. The
     ```
 
 === "asyncpg"
-    ```python
+    ```python title="fragment"
     async def get_conn() -> AsyncIterator[asyncpg.Connection]:
         async with postgres.client.acquire() as conn, conn.transaction():
             yield conn
@@ -113,7 +113,7 @@ The dependency opens one transaction per request, so the `User` row and the `Wel
 
 A producer that only publishes does not need to hold the constructed instance or a config-bound module singleton. `Outbox.current()` returns the app-registered outbox, so a request handler in another module publishes without importing it:
 
-```python
+```python title="fragment"
 from grelmicro.outbox import Outbox
 
 

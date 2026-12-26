@@ -69,7 +69,7 @@ in the handler signature, so the same line works on every framework.
 On FastAPI they can be injected instead, which is the same implementation with
 the dependency the framework expects:
 
-```python
+```python title="fragment"
 from grelmicro.integrations.fastapi import Conditional
 
 

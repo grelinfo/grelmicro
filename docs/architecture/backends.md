@@ -143,7 +143,7 @@ Grelmicro(uses=[Cache(redis), Coordination(postgres)])
 
 Register multiple Components under different names and pick one at the call site:
 
-```python
+```python title="fragment"
 from grelmicro import Grelmicro
 from grelmicro.coordination import Coordination, Lock
 from grelmicro.providers.postgres import PostgresProvider

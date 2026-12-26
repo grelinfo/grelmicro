@@ -18,7 +18,7 @@ Each primitive reads the loop through its bound backend (`self.backend._loop`) w
 
 ## Usage
 
-```python
+```python title="fragment"
 from contextlib import asynccontextmanager
 
 from grelmicro import Grelmicro

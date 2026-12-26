@@ -68,7 +68,7 @@ Delivery is **at least once**. The relay runs the handler, then marks the messag
 
 To make the side effect itself exactly-once, pass `message.id` as the idempotency key to an external API that accepts one, or wrap the handler with the [idempotency](../idempotency/index.md) primitive keyed on `message.id`. The idempotency store rides the [cache](../cache/index.md) backend, so add a `Cache` component alongside the outbox:
 
-```python
+```python title="fragment"
 from grelmicro.idempotency import Idempotency, idempotent
 from grelmicro.outbox import Message
 

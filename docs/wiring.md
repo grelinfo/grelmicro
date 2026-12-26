@@ -100,7 +100,7 @@ entries is `list[Usable | None]`, which `uses=` accepts just the same.
 `micro.use(item)` registers one item after construction and rejects `None`,
 because a single call can be guarded with `if` instead:
 
-```python
+```python title="fragment"
 if os.getenv("STORE_BACKEND") == "redis":
     micro.use(RedisProvider())
 ```
@@ -110,7 +110,7 @@ if os.getenv("STORE_BACKEND") == "redis":
     component claims. Explicit wins, the provider fills the rest. `uses=[...]`
     and `micro.use(...)` follow the same rule, in any order:
 
-    ```python
+    ```python title="fragment"
     micro = Grelmicro(uses=[redis])
     micro.use(Coordination(redis))  # wins coordination, as in uses=[redis, Coordination(redis)]
     ```
@@ -152,7 +152,7 @@ patterns like `Lock("cart")` and `RateLimiter.sliding_window(...)` resolve their
 backends inside route handlers with no `backend=` argument. Pass `ambient=False`
 when your handlers always pass an explicit `backend=` and do not need it:
 
-```python
+```python title="fragment"
 micro.install(app, ambient=False)
 ```
 
@@ -182,7 +182,7 @@ only because the component is in `uses=[...]`. The
     bound inside the sub-application. A sub-application that forgot `install`
     therefore resolves against the **host's** components instead of raising:
 
-    ```python
+    ```python title="fragment"
     host_micro = Grelmicro(uses=[Cache(host_backend)])
     sub_micro = Grelmicro(uses=[Cache(sub_backend)])
 
@@ -274,7 +274,7 @@ The [Frameworks](frameworks.md) page lists every framework `install` supports.
 backend behind it, the provider it borrows, and the checks that passed or
 failed. Credential-like values are masked.
 
-```python
+```python title="fragment"
 report = micro.describe()
 
 assert report.ok

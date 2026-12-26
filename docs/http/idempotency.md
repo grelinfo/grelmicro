@@ -18,7 +18,7 @@ Register `IdempotentRequests()` and `micro.install(app)` adds the middleware and
 
 The middleware itself is pure ASGI and runs in front of any ASGI app. Add it by hand beside `micro.install(app)`:
 
-```python
+```python title="fragment"
 from grelmicro.http import IdempotencyMiddleware
 from grelmicro.idempotency import Idempotency
 
@@ -321,7 +321,7 @@ outside this middleware, or configure an identity-aware `key=` function.
 
     `scope["user"]` is set by an authentication middleware. A registered `IdempotentRequests()` runs innermost, behind every middleware the app added, so the key reads it whichever order the two were wired in. A hand-added `IdempotencyMiddleware` needs that middleware to run **outside** it, which means adding it **after**. That ordering also ensures authentication runs before a replay is served. The same applies to anything else the key reads from the scope, including `ClientAddressMiddleware`:
 
-    ```python
+    ```python title="fragment"
     app.add_middleware(
         IdempotencyMiddleware, idempotency=Idempotency("http"), key=tenant_key
     )

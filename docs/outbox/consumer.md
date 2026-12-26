@@ -78,7 +78,7 @@ Both sides deliver at least once, so consumers downstream stay idempotent. `mess
 
 Any exception retries the message with backoff. Raise `Retry` to reschedule on your own terms, or `Cancel` to dead-letter it now without burning the remaining attempts:
 
-```python
+```python title="fragment"
 from grelmicro.outbox import Cancel, Message, Retry
 
 

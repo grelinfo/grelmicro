@@ -136,7 +136,7 @@ await Repo.load.refresh(repo, 42)
 
 Use it where a caller asks for fresh data, such as an endpoint honouring `Cache-Control: no-cache`:
 
-```python
+```python title="fragment"
 @app.post("/reports/{user_id}")
 async def report(user_id: int, cache_control: Annotated[str, Header()] = "") -> Report:
     if "no-cache" in cache_control:
@@ -173,7 +173,7 @@ Decorate an async generator and `@cached` caches what it yields. Iterating the r
 
 This is the shape where one result is served two ways: a streaming endpoint that yields items as they are produced, and a buffered endpoint that returns the whole thing. Both read one entry, so whichever runs first pays for the work:
 
-```python
+```python title="fragment"
 @app.get("/answer/{question_id}/stream")
 async def stream(question_id: int) -> EventSourceResponse:
     return EventSourceResponse(answer(question_id))

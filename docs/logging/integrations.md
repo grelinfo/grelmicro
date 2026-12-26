@@ -95,7 +95,7 @@ An application that writes through loguru or structlog calls `configure()` as we
 
 Build the document from what `configure()` returns and the order stops mattering, which is what to do whenever both run:
 
-```python
+```python title="fragment"
 config = configure(format="pretty")
 uvicorn.run(app, log_config=dict_config_with(config))
 ```
@@ -116,7 +116,7 @@ Kubernetes polls `/livez`, `/readyz` and `/healthz` every few seconds for the li
 
 Pass `paths=` to cover other polled endpoints. It replaces the defaults rather than adding to them:
 
-```python
+```python title="fragment"
 logging.getLogger("uvicorn.access").addFilter(
     ProbeFilter(paths=("/livez", "/readyz", "/healthz", "/metrics"))
 )

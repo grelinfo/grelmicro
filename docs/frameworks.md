@@ -172,7 +172,7 @@ The binding runs per consumed message, so patterns resolve inside subscribers.
 `micro` in whatever lifecycle the framework gives you, then wrap the app
 yourself:
 
-```python
+```python title="fragment"
 from grelmicro import GrelmicroMiddleware
 
 app = GrelmicroMiddleware(app, micro=micro)

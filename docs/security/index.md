@@ -31,7 +31,7 @@ Read the [JWT](jwt.md) guide for static keys, key rotation, and client bans.
 
 Name your own proxies once at startup, then resolve the caller on every request.
 
-```python
+```python title="fragment"
 from grelmicro.security import TrustedProxies, resolve_client_address
 
 trusted = TrustedProxies(["10.0.0.0/8"])

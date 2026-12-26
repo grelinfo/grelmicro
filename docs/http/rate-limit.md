@@ -124,7 +124,7 @@ anew with each token or session is refused where it is written: `jti`,
 
 The same key works on a route:
 
-```python
+```python title="fragment"
 @app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
 ```
 
@@ -198,7 +198,7 @@ error naming it, and it keeps metering by address.
 `RateLimitedRequests` meters the app. A route that costs more than the rest,
 or has a quota of its own, declares it:
 
-```python
+```python title="fragment"
 from grelmicro.integrations.fastapi import RateLimited
 
 

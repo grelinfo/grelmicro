@@ -204,7 +204,7 @@ To cache other types, name the type or pass a serializer:
     Where there is no type parameter to read, such as the `Cache.ttl`
     factory, pass the type itself:
 
-    ```python
+    ```python title="fragment"
     cache = micro.cache.ttl(ttl=300, serializer=User)
     ```
 

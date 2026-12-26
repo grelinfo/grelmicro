@@ -197,7 +197,7 @@ cached or replayed response is answered at the route, so both name it.
 The middleware is pure ASGI, so an app on a framework `install` does not know
 wraps itself with it:
 
-```python
+```python title="fragment"
 from grelmicro.log import AccessLogMiddleware
 
 app = AccessLogMiddleware(app, quiet=("/healthz",))
