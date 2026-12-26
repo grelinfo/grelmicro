@@ -14,6 +14,7 @@ from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
     asynccontextmanager,
+    suppress,
 )
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -2104,9 +2105,13 @@ class Grelmicro:
             # that consult it from `__aexit__` still see the active app.
             return await self._exit_stack.__aexit__(exc_type, exc, tb)
         finally:
-            if self._token is not None:  # pragma: no branch
-                _current_micro.reset(self._token)
-                self._token = None
+            token, self._token = self._token, None
+            if token is not None:  # pragma: no branch
+                # Opened in another `Context` (a framework that runs its
+                # startup and shutdown hooks in different tasks), the
+                # binding ended with the task that set it.
+                with suppress(ValueError):
+                    _current_micro.reset(token)
             with _active_apps_lock:
                 if self in _active_apps:  # pragma: no branch
                     _active_apps.remove(self)

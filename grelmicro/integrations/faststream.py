@@ -174,7 +174,13 @@ def install(
 
     @app.after_shutdown
     async def _close_micro() -> None:
-        await micro.__aexit__(None, None, None)
+        # `app.run()` runs the startup hooks in a child task, so `micro`
+        # opened in another context: bind it here for its teardown.
+        token = micro._bind_current()  # noqa: SLF001
+        try:
+            await micro.__aexit__(None, None, None)
+        finally:
+            micro._reset_current(token)  # noqa: SLF001
 
     original_start = app.start
 
