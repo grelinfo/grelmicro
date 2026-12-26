@@ -7,7 +7,10 @@ from pytest_mock import MockerFixture
 
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import PostgresProvider
-from grelmicro.resilience.ratelimiter import TokenBucketConfig
+from grelmicro.resilience.ratelimiter import (
+    SlidingWindowConfig,
+    TokenBucketConfig,
+)
 from grelmicro.resilience.ratelimiter.postgres import PostgresRateLimiterAdapter
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -243,3 +246,65 @@ async def test_reset_waits_for_an_acquire_in_flight_on_the_key() -> None:
             # Assert
             peeked = await strategy.peek(key="held")
             assert peeked.remaining == 5  # noqa: PLR2004
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+async def test_acquire_that_waits_for_the_key_lock_counts_from_when_it_gets_it() -> (
+    None
+):
+    """An acquire queued behind the key's lock is timed when it runs.
+
+    One request per second is allowed. The first acquire waits 1.5 seconds
+    for the lock, so a second acquire right after it falls in the same
+    second and is refused.
+    """
+    from testcontainers.community.postgres import (  # noqa: PLC0415
+        PostgresContainer,
+    )
+
+    from grelmicro.resilience.ratelimiter import (  # noqa: PLC0415
+        postgres as pg_mod,
+    )
+
+    namespace = pg_mod._RATE_LIMITER_ADVISORY_NAMESPACE
+    configs = {
+        "tb:": TokenBucketConfig(capacity=1, refill_rate=1.0),
+        "gcra_us:": SlidingWindowConfig(limit=1, window=1),
+    }
+    with PostgresContainer() as container:
+        port = container.get_exposed_port(5432)
+        provider = PostgresProvider(
+            f"postgresql://test:test@localhost:{port}/test"
+        )
+        async with (
+            provider,
+            PostgresRateLimiterAdapter(
+                provider=provider, table_name="grelmicro_rate_limiter"
+            ) as adapter,
+        ):
+            for prefix, config in configs.items():
+                strategy = adapter.bind(config)
+
+                # Arrange: another session holds the key's lock.
+                async with provider.client.acquire() as conn:
+                    transaction = conn.transaction()
+                    await transaction.start()
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+                        f"{prefix}held",
+                        namespace,
+                    )
+                    first = asyncio.create_task(
+                        strategy.acquire(key="held", cost=1)
+                    )
+                    await asyncio.sleep(1.5)
+                    await transaction.rollback()
+
+                # Act
+                admitted = await first
+                second = await strategy.acquire(key="held", cost=1)
+
+                # Assert
+                assert admitted.allowed, prefix
+                assert not second.allowed, prefix

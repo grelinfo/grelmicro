@@ -105,7 +105,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             reset_after DOUBLE PRECISION
         ) AS $$
         DECLARE
-            v_now TIMESTAMPTZ := clock_timestamp();
+            v_now TIMESTAMPTZ;
             v_tokens DOUBLE PRECISION;
             v_last TIMESTAMPTZ;
             v_new DOUBLE PRECISION;
@@ -113,6 +113,8 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_key, {lock_namespace})
             );
+            -- Read after the lock: an acquire that waited for it arrives now.
+            v_now := clock_timestamp();
             SELECT tokens, updated_at INTO v_tokens, v_last
                 FROM {table_name} WHERE key = p_key;
             IF v_tokens IS NULL THEN
@@ -205,8 +207,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             reset_after BIGINT
         ) AS $$
         DECLARE
-            v_now BIGINT :=
-                (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT;
+            v_now BIGINT;
             v_tat BIGINT;
             v_gap BIGINT;
             v_reset BIGINT;
@@ -215,6 +216,8 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_key, {lock_namespace})
             );
+            -- Read after the lock: an acquire that waited for it arrives now.
+            v_now := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT;
             SELECT tokens::BIGINT INTO v_tat FROM {table_name} WHERE key = p_key;
             v_gap := GREATEST(0, COALESCE(v_tat, v_now) - v_now);
             v_reset := v_gap + p_emission * p_cost;
