@@ -2,9 +2,9 @@
 
 The relay is a background worker started with `async with micro:`. It is resource-efficient and asyncio-native.
 
-- **Every replica runs a relay.** They claim disjoint batches with `FOR UPDATE SKIP LOCKED`, so the outbox scales out with your app and needs no leader election.
+- **Every replica runs a relay.** They claim disjoint batches with `FOR UPDATE SKIP LOCKED`, so the outbox scales out with your app and needs no leader election. On SQLite, the processes that share the file claim disjoint batches in a `BEGIN IMMEDIATE` transaction.
 - **A relay claims only topics it has a handler for.** During a rolling deploy an old replica leaves a new topic alone instead of dead-lettering it, and the message waits for a replica that knows it. A message whose topic has no handler anywhere stays pending until one is registered.
-- **A single dedicated connection listens for `NOTIFY`.** `publish` sends a wake inside your transaction, so the relay reacts within milliseconds of a commit. Polling stays the source of truth on a short interval, because a notification is lost if the listener reconnects and does not survive a connection pooler in transaction mode.
+- **A single dedicated connection listens for `NOTIFY`.** `publish` sends a wake inside your transaction, so the relay reacts within milliseconds of a commit. Polling stays the source of truth on a short interval, because a notification is lost if the listener reconnects and does not survive a connection pooler in transaction mode. SQLite has no `NOTIFY`, so a SQLite relay wakes on `poll_interval` only.
 - **Handlers run outside any database transaction.** The relay claims a batch, commits, releases the connection, then runs the handlers. No connection is held across a handler's network call.
 - **A lease makes a crash self-healing.** A claimed message is invisible until its lease expires. If a relay dies mid-handler, the lease lapses and another relay reclaims the message. Keep handlers under `lease_duration` (30 seconds by default).
 - **Concurrency is bounded.** The relay claims only as many messages as it has free handler slots, so a lease covers real work and never expires while a message waits in a local queue.
@@ -123,7 +123,7 @@ You can also set your own `headers` on `publish` and read them in the handler fo
 |---|---|---|
 | `table` | `grelmicro_outbox` | table name |
 | `relay` | `True` | run the background relay on this replica |
-| `poll_interval` | `1.5` | seconds between fallback polls |
+| `poll_interval` | `1.5` | seconds between fallback polls, the only wake on SQLite |
 | `batch_size` | `100` | claim ceiling per cycle, capped by free handler slots |
 | `lease_duration` | `30` | how long a claimed message stays invisible, in whole seconds or a `timedelta` |
 | `max_attempts` | `10` | attempts before dead-lettering |
@@ -134,4 +134,4 @@ You can also set your own `headers` on `publish` and read them in the handler fo
 | `dead_letter` | `True` | move exhausted messages to the dead state |
 | `keep_delivered` | `0` | how long delivered rows are kept, in whole seconds or a `timedelta`, before the relay purges them. `0` deletes them on delivery, `None` (`none` from text) keeps them for good |
 | `auto_migrate` | `True` | create the table on first connect |
-| `notify` | `True` | use `LISTEN`/`NOTIFY` for low-latency wakeups |
+| `notify` | `True` | use `LISTEN`/`NOTIFY` for low-latency wakeups, on Postgres only |

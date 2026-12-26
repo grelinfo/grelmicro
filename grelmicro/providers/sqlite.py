@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         SQLiteScheduleAdapter,
         SQLiteSemaphoreAdapter,
     )
+    from grelmicro.outbox.sqlite import SQLiteOutboxAdapter
     from grelmicro.resilience.circuitbreaker.sqlite import (
         SQLiteCircuitBreakerAdapter,
     )
@@ -505,6 +506,19 @@ class SQLiteProvider(Provider):
         )
 
         return SQLiteCircuitBreakerAdapter(provider=self, **kwargs)
+
+    def outbox_backend(self, **kwargs: Any) -> SQLiteOutboxAdapter:  # noqa: ANN401
+        """Build a `SQLiteOutboxAdapter` bound to this provider.
+
+        `notify` is accepted and ignored: SQLite cannot signal a commit to
+        another connection, so the relay wakes on its poll interval only.
+        """
+        from grelmicro.outbox.sqlite import (  # noqa: PLC0415
+            SQLiteOutboxAdapter,
+        )
+
+        kwargs.pop("notify", None)
+        return SQLiteOutboxAdapter(provider=self, **kwargs)
 
     def _is_open(self) -> bool:
         """Return whether the provider holds an open connection."""

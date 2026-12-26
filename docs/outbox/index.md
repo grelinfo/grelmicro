@@ -38,7 +38,7 @@ One `COMMIT` makes the user row and the message durable together. `async with mi
 The outbox is technology-agnostic and delegates storage to a backend. Wire the backend into a `Grelmicro` app via the `Outbox` component. Pass a provider directly to `Outbox(...)`.
 
 !!! tip "Install"
-    The Postgres backend needs the `postgres` extra: `pip install "grelmicro[postgres]"`. See the [installation guide](../installation.md) for `uv` and `poetry`.
+    The Postgres backend needs the `postgres` extra: `pip install "grelmicro[postgres]"`. The SQLite backend needs the `sqlite` extra. See the [installation guide](../installation.md) for `uv` and `poetry`.
 
 === "Postgres"
     ```python
@@ -50,17 +50,46 @@ The outbox is technology-agnostic and delegates storage to a backend. Wire the b
     micro = Grelmicro(uses=[Outbox(postgres)])
     ```
 
+=== "SQLite"
+    ```python
+    from grelmicro import Grelmicro
+    from grelmicro.outbox import Outbox
+    from grelmicro.providers.sqlite import SQLiteProvider
+
+    sqlite = SQLiteProvider("app.db")
+    micro = Grelmicro(uses=[Outbox(sqlite, requires="host")])
+    ```
+
 `async with micro:` opens the provider, creates the table, and starts the relay together.
 
-| | Postgres | SQLite (planned) | MySQL (planned) |
+| | Postgres | SQLite | MySQL (planned) |
 |---|---|---|---|
-| **Use case** | Production | Single-host with restart durability | Production (when MySQL is already deployed) |
-| **Multi-node relay** | Yes | No (single file) | Yes |
-| **Claim** | `FOR UPDATE SKIP LOCKED` | single-writer | `FOR UPDATE SKIP LOCKED` |
+| **Use case** | Production | One host with restart durability | Production (when MySQL is already deployed) |
+| **Multi-node relay** | Yes | No: the processes on one host share the file | Yes |
+| **Claim** | `FOR UPDATE SKIP LOCKED` | `BEGIN IMMEDIATE`, one writer at a time | `FOR UPDATE SKIP LOCKED` |
+| **Wake** | `LISTEN`/`NOTIFY`, polling as fallback | Polling only | Polling |
 
-The outbox is built backend-first. Adding SQLite or MySQL later is one adapter file plus a `provider.outbox_backend()` factory, the same shape the [cache](../cache/index.md) and [coordination](../coordination/index.md) components already use for their backends. The producer and consumer API never changes when you switch backends.
+The outbox is built backend-first. Adding MySQL later is one adapter file plus a `provider.outbox_backend()` factory, the same shape the [cache](../cache/index.md) and [coordination](../coordination/index.md) components already use for their backends. The producer and consumer API never changes when you switch backends.
 
 The Postgres adapter stores messages in a single `grelmicro_outbox` table. The relay claims a batch with `UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED)`, so every replica claims a disjoint set with no leader and no coordination. The table is created on first connect: pass `auto_migrate=False` when your own migration tool owns the schema, and run the DDL yourself (see [Schema](schema.md)).
+
+### SQLite
+
+The SQLite adapter stores messages in a `grelmicro_outbox` table of the provider's file. It fits an app on one host, such as a single container or the workers of one server. Every process that opens the file shares the outbox, and a staged message survives a restart. The outbox asks for a backend the whole fleet shares by default, so pass `requires="host"`.
+
+```python title="sqlite.py"
+--8<-- "outbox/sqlite.py"
+```
+
+Output:
+```text title="output"
+delivered {'order': 42} attempt 1
+```
+
+- **Publish on your own connection to the file.** Pass an `aiosqlite` connection or a SQLAlchemy `AsyncSession` on `sqlite+aiosqlite`, inside a transaction. Start it with `BEGIN IMMEDIATE`, so it takes the write lock first. The provider and its connection are refused, because the relay runs its own transactions on that connection.
+- **The relay wakes by polling.** SQLite cannot tell another connection that a transaction committed, so there is no `NOTIFY`. A message is delivered within about `poll_interval` of its commit, 1.5 seconds by default. Lower it, for example to `0.2`, for faster delivery. A poll that finds nothing due only reads, so an idle relay never takes the write lock. `notify` has no effect on SQLite.
+- **Keep your transactions short.** SQLite runs one writer at a time on a file. Each claim and each settle is one short write transaction, and it waits up to 5 seconds for a writer to commit.
+- **One host only.** Never share the file over a network filesystem.
 
 ## Delivery semantics
 
