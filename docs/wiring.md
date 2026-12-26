@@ -213,21 +213,27 @@ The same call wires a FastStream app:
 ```python
 from faststream import FastStream
 from faststream.redis import RedisBroker
+from pydantic import BaseModel
 
 from grelmicro import Grelmicro
 from grelmicro.coordination import Lock
+from grelmicro.providers.redis import RedisProvider
 
 broker = RedisBroker("redis://localhost:6379/0")
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 
 app = FastStream(broker)
 micro.install(app)
 
 
+class Order(BaseModel):
+    id: int
+
+
 @broker.subscriber("orders")
 async def handle(order: Order) -> None:
     async with Lock("orders"):
-        ...
+        print("handling order", order.id)
 ```
 
 `install` opens `micro` on startup, closes it after shutdown, and binds the app
@@ -244,8 +250,9 @@ from litestar import Litestar, get
 
 from grelmicro import Grelmicro
 from grelmicro.coordination import Lock
+from grelmicro.providers.redis import RedisProvider
 
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 
 
 @get("/carts")
