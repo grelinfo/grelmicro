@@ -179,6 +179,50 @@ def test_install_faststream_telemetry_missing_extra_silent_by_default(
     assert records_of(caplog, "grelmicro") == []
 
 
+class _TeardownComponent(_RecordingComponent):
+    """Record whether `Grelmicro.current()` resolves while it closes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.current_at_close: list[bool] = []
+
+    async def __aexit__(self, *exc: object) -> None:
+        await super().__aexit__(*exc)
+        try:
+            Grelmicro.current()
+        except LookupError:
+            self.current_at_close.append(False)
+        else:
+            self.current_at_close.append(True)
+
+
+async def test_install_closes_micro_when_run_stops() -> None:
+    """`app.run()` closes micro on stop, with the app current at close.
+
+    FastStream runs the startup hooks in a child task and the shutdown
+    hooks in the parent, so they run in different contexts.
+    """
+    component = _TeardownComponent()
+    broker = RedisBroker()
+    app = FastStream(broker)
+    micro = Grelmicro(uses=[component])
+    micro.install(app)
+
+    @app.after_startup
+    async def stop_at_once() -> None:
+        app.exit()
+
+    async with TestRedisBroker(broker):
+        await app.run(sleep_time=0.01)
+
+    assert component.entered == 1
+    assert component.exited == 1
+    assert component.current_at_close == [True]
+    assert micro._exit_stack is None
+    with pytest.raises(LookupError):
+        Grelmicro.current()
+
+
 async def test_install_ambient_false_still_opens_lifecycle() -> None:
     """`ambient=False` still opens micro so components are registered."""
     micro = Grelmicro(uses=[RateLimiterComponent(MemoryRateLimiterAdapter())])
