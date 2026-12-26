@@ -2554,6 +2554,28 @@ async def test_job_backend_beat_names_the_error_of_a_job_a_sibling_pushes_out(
     assert await _kept(store, [failed.id, overdue.id]) == [False, True]
 
 
+async def test_job_backend_beat_names_the_error_of_a_job_it_beats_twice(
+    store: _Store,
+) -> None:
+    """A job that is overdue and beaten twice in one beat names why in both."""
+    # Arrange
+    overdue = await store.submit(start_as="r")
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    replies = await store.backend.beat(
+        runner="r",
+        beats=[Beat(NAME, overdue.id), Beat(NAME, overdue.id)],
+        lease=store.lease,
+    )
+
+    # Assert
+    assert [(reply.held, reply.error) for reply in replies] == [
+        (False, JOB_LOST),
+        (False, JOB_LOST),
+    ]
+
+
 @pytest.mark.parametrize("read", ["get", "cancel"])
 async def test_job_backend_max_kept_zero_read_that_ends_a_job_finds_nothing(
     store: _Store, read: str

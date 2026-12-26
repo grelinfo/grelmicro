@@ -426,12 +426,15 @@ class RedisJobAdapter(JobBackend):
             end
             return a[2] < b[2]
         end)
+        local ended_by_key = {}
         for _, beat in ipairs(beats) do
             local index = beat[2]
+            local key = KEYS[3 * index - 1]
             local id = ARGV[2 + 5 * (index - 1) + 2]
             ended[index] = catch_up(
-                KEYS[3 * index - 1], id, KEYS[3 * index], KEYS[3 * index + 1]
-            ) or ended[index]
+                key, id, KEYS[3 * index], KEYS[3 * index + 1]
+            ) or ended_by_key[key] or ended[index]
+            ended_by_key[key] = ended[index]
         end
         for index = 1, (#KEYS - 1) / 3 do
             local key = KEYS[3 * index - 1]
@@ -465,7 +468,8 @@ class RedisJobAdapter(JobBackend):
     lease in us, then name, id, has progress, done and total ('': unknown) of
     each beat. The overdue jobs end first, in the order of their creation
     time. Each reply is held, flag, and the error the store ended the job with
-    ('': none), also when a cap forgot the job.
+    ('': none), also when a cap forgot the job or the
+    beat names the job twice.
     """
 
     _LUA_SETTLE = (

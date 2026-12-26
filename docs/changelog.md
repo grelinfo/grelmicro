@@ -54,6 +54,7 @@
 * 🐛 A task fire whose lock is lost before its body starts is recorded as a coordination error in `grelmicro.task.runs` and `last_fire`, and its log line says so. It was logged as a lease that ran out while the body ran, and never counted. ([#1454](https://github.com/grelinfo/grelmicro/issues/1454))
 * 🐛 A `MemoryLeaderElectionAdapter` lease runs out on the monotonic clock. Before, it read the system clock, so a clock step could end every lease at once or keep a stopped leader's lease live. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 * 🐛 The liveness watchdog exits only when the event loop leaves a beat unanswered for `stall_timeout`. Before, a watchdog thread that a busy machine woke late read its own delay as a stalled loop and exited a healthy worker. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
+* 🐛 A heartbeat on a Redis job store that names one overdue job twice says why it ended in both replies. Before, only the first reply said `Job lost`, unlike the other stores.
 
 ### Docs
 * 📝 The quick start says that Python 3.13 or older installs 0.41, and the logging page installs `loguru` by name, as no extra pulls it in. Each page with Redis or PostgreSQL examples says once what to install and start. The cache, Wiring and Frameworks examples run as pasted, with their sample names defined and no `uses=[...]` placeholder. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))
