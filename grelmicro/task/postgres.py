@@ -1079,8 +1079,12 @@ class PostgresJobAdapter(JobBackend):
             while True:
                 ended: builtins.list[tuple[Any, ...]] = []
                 stored = await self._find(conn, now, job_id, ended)
-                if stored is not None:
+                if stored is not None and ended:
+                    # The job ended just now, and its cap may forget it.
                     await self._trim(conn, now, ended)
+                    ended = []
+                    stored = await self._find(conn, now, job_id, ended)
+                if stored is not None:
                     return _retried(stored, name, owner, start_as)
                 ended += await self._end(conn, "catch_up_queue", now, name)
                 await self._trim(conn, now, ended)

@@ -302,10 +302,18 @@ class RedisJobAdapter(JobBackend):
         local has_runner, runner = ARGV[10], ARGV[11]
         local stored = redis.call('HMGET', key, 'n', 'o')
         if stored[1] then
+            -- The job may end now, whatever its name, and its cap forget it.
+            local base = string.sub(key, 1, #key - #id - #'id:')
+            catch_up(
+                key, id, base .. 'queue:' .. stored[1],
+                base .. 'wait:' .. stored[1]
+            )
+            stored = redis.call('HMGET', key, 'n', 'o')
+        end
+        if stored[1] then
             if stored[1] ~= name or not owns(stored[2], has_owner, owner) then
                 return false
             end
-            catch_up(key, id, queue, waiting)
             local job = redis.call('HMGET', key, 's', 'rn', 'sas')
             if job[1] then
                 local started = job[3] == '1' and job[1] == 'running'
