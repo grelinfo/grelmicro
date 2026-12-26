@@ -16,6 +16,7 @@ from grelmicro.coordination.redis import RedisLeaderElectionAdapter, _as_str
 from grelmicro.providers.redis import RedisProvider
 from grelmicro.providers.valkey import ValkeyProvider
 from tests._redis_cluster import CLUSTERS, cluster_provider
+from tests.coordination.utils import LONG_LEASE, sleep_until
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 """Thirty seconds of test body, with container startup left to its own wait."""
@@ -376,15 +377,21 @@ async def test_a_lease_is_rounded_up_never_down(
     """A lease of 1001 ms reads back exact, is held, and is gone well before 2 s."""
     name = "rounding" + uuid4().hex
     token = uuid4().hex
+    # Warm the connection and the scripts this key's calls use, so the
+    # timed window below holds warm round trips, not a cold start.
+    warm = uuid4().hex
+    await backend.acquire_or_renew(name=name, token=warm, duration=LONG_LEASE)
+    await backend.release(name=name, token=warm)
+    await backend.get(name=name)
     before = time.monotonic()
 
     record = await backend.acquire_or_renew(
         name=name, token=token, duration=timedelta(milliseconds=1001)
     )
     after = time.monotonic()
-    await sleep(0.5 - (time.monotonic() - before))
+    await sleep_until(before + 0.5)
     held = await backend.get(name=name)
-    await sleep(1.6 - (time.monotonic() - after))
+    await sleep_until(after + 1.6)
     gone = await backend.get(name=name)
 
     assert record.lease_duration == timedelta(milliseconds=1001)

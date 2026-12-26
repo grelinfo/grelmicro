@@ -32,6 +32,7 @@ from tests._redis_cluster import (
 )
 from tests._redis_sentinel import SentinelSet
 from tests.coordination._k3s import wait_for_k3s
+from tests.coordination.utils import LONG_LEASE, sleep_until
 
 LONG = timedelta(seconds=60)
 
@@ -576,7 +577,8 @@ async def test_a_lease_is_rounded_up_never_down(
 
     Kubernetes rounds it up to two whole seconds, so it is still held past
     one second. Every other backend holds it to the millisecond. Each check
-    keeps a wide margin from the expiry.
+    keeps a wide margin from the expiry, timed from the earliest the lease
+    can have started for the held check and the latest for the gone one.
     """
     # Arrange
     name = "test_lease_rounding" + uuid4().hex
@@ -586,14 +588,19 @@ async def test_a_lease_is_rounded_up_never_down(
     held_at, gone_at = (
         (1.3, 2.7) if backend_name == "kubernetes" else (0.5, 1.6)
     )
+    # Warm the connection and the scripts this key's calls use, so the
+    # timed window below holds warm round trips, not a cold start.
+    await backend.acquire(name=name, token=other, duration=LONG_LEASE)
+    await backend.release(name=name, token=other)
+    await backend.owned(name=name, token=token)
     before = time_module.monotonic()
 
     # Act
     await backend.acquire(name=name, token=token, duration=lease)
     after = time_module.monotonic()
-    await sleep(held_at - (time_module.monotonic() - before))
+    await sleep_until(before + held_at)
     held = await backend.owned(name=name, token=token)
-    await sleep(gone_at - (time_module.monotonic() - after))
+    await sleep_until(after + gone_at)
     taken = await backend.acquire(name=name, token=other, duration=lease)
 
     # Assert
