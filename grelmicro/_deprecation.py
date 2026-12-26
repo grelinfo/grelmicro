@@ -10,6 +10,7 @@ the default or remove the old name.
 
 import importlib
 import os
+import sys
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -32,6 +33,28 @@ _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 
 _IMPORT_MACHINERY = "<frozen importlib"
 """Frames of the import system, which a `from ... import` runs through."""
+
+
+def _import_checks_the_name() -> bool:
+    """Return whether the import system, not code, is reading the name.
+
+    `from package import name` reads `name` twice: `_handle_fromlist`
+    checks it with `hasattr`, then the import reads it. A module
+    `__getattr__` that warns on each read would warn twice for one line,
+    under an "always" filter or in `pytest.warns`. Warning only on the read
+    that code makes gives exactly one warning for every import form. The
+    first frame outside grelmicro tells which read it is.
+    """
+    frame = sys._getframe(1)  # noqa: SLF001
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(
+        _PACKAGE_DIR
+    ):
+        frame = frame.f_back
+    code = frame.f_code
+    return code.co_name == "_handle_fromlist" and code.co_filename.startswith(
+        _IMPORT_MACHINERY
+    )
+
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
@@ -190,16 +213,17 @@ class Rename:
 
         `stacklevel` counts from the function that calls `warn`, so the
         default reports the line that called that function. With `outside`,
-        the warning reports the first line outside grelmicro and the import
-        system instead, for an old name a module `__getattr__` serves to a
-        `from ... import`.
+        the warning reports the first line outside grelmicro instead, for an
+        old name a module `__getattr__` serves. The import system's own check
+        of the name warns nothing, so a `from ... import` warns once.
         """
         if outside:
-            warnings.warn(
-                self.message,
-                self.category,
-                skip_file_prefixes=(_PACKAGE_DIR, _IMPORT_MACHINERY),
-            )
+            if not _import_checks_the_name():
+                warnings.warn(
+                    self.message,
+                    self.category,
+                    skip_file_prefixes=(_PACKAGE_DIR,),
+                )
             return
         warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)
 
@@ -286,16 +310,21 @@ class Moved:
 
         Raise `AttributeError` for a name `module` never served.
         `stacklevel` counts from the function that calls `load`, so the
-        default reports the line that called that function.
+        default reports the line that called that function. The import
+        system's own check of the name warns nothing, so a
+        `from ... import` warns once.
         """
         home = self.homes.get(name)
         if home is None:
             msg = f"module {self.module!r} has no attribute {name!r}"
             raise AttributeError(msg)
         value = getattr(importlib.import_module(home), name)
-        warnings.warn(
-            self.message_for(name), self.category, stacklevel=stacklevel + 1
-        )
+        if not _import_checks_the_name():
+            warnings.warn(
+                self.message_for(name),
+                self.category,
+                stacklevel=stacklevel + 1,
+            )
         return value
 
 

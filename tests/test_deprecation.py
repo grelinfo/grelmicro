@@ -1,5 +1,8 @@
 """Tests for the warnings that announce a behavior change or a rename."""
 
+import functools
+import sys
+import types
 import warnings
 from collections.abc import Mapping
 from dataclasses import replace
@@ -19,6 +22,7 @@ from grelmicro._deprecation import (
 from grelmicro.errors import (
     Grelmicro045Warning,
     Grelmicro046Warning,
+    Grelmicro047Warning,
     GrelmicroConfigWarning,
     GrelmicroFutureWarning,
 )
@@ -368,3 +372,32 @@ def test_moved_message_says_a_private_home_is_private() -> None:
         "`spend` moves out of `example.facade` in 0.45.0. "
         "It is private and lives in `grelmicro.http._ratelimit`."
     )
+
+
+def test_moved_load_behind_a_package_getattr_warns_once_on_from_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `from ... import` of a moved name warns once, at the import line.
+
+    The import system checks the name with `hasattr` before the import
+    reads it. The package's `__getattr__` is `Moved.load` itself, so no
+    frame of the test stands between the import system and grelmicro.
+    """
+    moved = Moved(
+        module="grelmicro._fake_facade",
+        homes={"PENDING": "grelmicro._deprecation"},
+        removed_in="0.47.0",
+    )
+    facade = types.ModuleType("grelmicro._fake_facade")
+    facade.__path__ = []
+    facade.__getattr__ = functools.partial(moved.load, stacklevel=1)  # type: ignore[method-assign]
+    monkeypatch.setitem(sys.modules, "grelmicro._fake_facade", facade)
+    code = compile(
+        "from grelmicro._fake_facade import PENDING", "app.py", "exec"
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        exec(code, {})  # noqa: S102
+    assert [(w.category, w.filename, w.lineno) for w in caught] == [
+        (Grelmicro047Warning, "app.py", 1)
+    ]

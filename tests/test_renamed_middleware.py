@@ -7,6 +7,7 @@ that reads them.
 
 from __future__ import annotations
 
+import importlib
 import warnings
 
 import pytest
@@ -52,6 +53,45 @@ def test_old_name_read_as_an_attribute_warns_at_that_line(
         exec(code, namespace)  # noqa: S102
     assert namespace["value"] is new
     assert [(w.filename, w.lineno) for w in caught] == [("app.py", 2)]
+
+
+_IMPORT_FORMS = {
+    "from-import": "from grelmicro.http import {old}",
+    "from-import-as": "from grelmicro.http import {old} as renamed",
+    "attribute": "import grelmicro.http\ngrelmicro.http.{old}",
+    "importlib": "importlib.import_module('grelmicro.http').{old}",
+    "getattr": "getattr(importlib.import_module('grelmicro.http'), '{old}')",
+}
+
+
+@pytest.mark.parametrize("form", _IMPORT_FORMS.values(), ids=_IMPORT_FORMS)
+@pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
+def test_each_import_form_warns_exactly_once(old: str, form: str) -> None:
+    """A `from ... import` reads the name twice, and still warns once.
+
+    The import system checks the name with `hasattr` before the import
+    reads it, so a warning on each read would print twice under an
+    "always" filter or in `pytest.warns`.
+    """
+    code = compile(form.format(old=old), "app.py", "exec")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        exec(code, {"importlib": importlib})  # noqa: S102
+    assert [(w.category, w.filename) for w in caught] == [
+        (Grelmicro047Warning, "app.py")
+    ]
+
+
+@pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
+def test_from_import_turned_into_an_error_raises_at_the_import(
+    old: str,
+) -> None:
+    """With the class turned into an error, the import line raises it."""
+    code = compile(f"from grelmicro.http import {old}", "app.py", "exec")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Grelmicro047Warning)
+        with pytest.raises(Grelmicro047Warning, match=old):
+            exec(code, {})  # noqa: S102
 
 
 @pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
