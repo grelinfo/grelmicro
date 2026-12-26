@@ -587,6 +587,45 @@ RENAMED_MIDDLEWARE: dict[str, Rename] = {
 """
 
 
+POSITIONAL_CACHE_SIZE = FutureChange(
+    change="`TTLCache` takes only its name by position, and `maxsize` and "
+    "`ttl` by keyword",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="maxsize=",
+    remedy="Until then its first two arguments are `maxsize` and `ttl`. Pass "
+    "them by keyword.",
+)
+"""`TTLCache` takes its name first, like every other pattern.
+
+From 0.47.0 its signature is `TTLCache(name, *, maxsize, ttl, ...)`, and a
+name that is not a `str` raises `TypeError`, so `TTLCache(128)` fails
+rather than naming the cache `128`.
+"""
+
+
+def positional_cache_size(passed: Mapping[str, object]) -> FutureChange:
+    """Return `POSITIONAL_CACHE_SIZE` worded for the arguments `passed`.
+
+    `passed` maps `maxsize`, and `ttl` when given, to the value passed by
+    position, in order.
+    """
+    by_position = ", ".join(repr(value) for value in passed.values())
+    by_keyword = ", ".join(
+        f"{name}={value!r}" for name, value in passed.items()
+    )
+    meaning = " and ".join(
+        f"{value!r} is `{name}`" for name, value in passed.items()
+    )
+    return replace(
+        POSITIONAL_CACHE_SIZE,
+        change=f"`TTLCache({by_position})` raises `TypeError`",
+        remedy="From then only the cache name goes by position. Until then "
+        f"{meaning}. Pass `{by_keyword}` by keyword to keep this cache as it "
+        "is.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -599,5 +638,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
     *RENAMED_MIDDLEWARE.values(),
+    POSITIONAL_CACHE_SIZE,
 )
 """Every behavior change, rename and removal that currently warns."""

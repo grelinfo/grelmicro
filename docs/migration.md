@@ -174,6 +174,7 @@ with more than a master name and a database index after its hosts, and
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
+- `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
 
 ### Changes that raise {#0-46-raising}
 
@@ -762,6 +763,30 @@ from grelmicro.http import (
     RateLimitedRequestsMiddleware,
 )
 ```
+
+### `TTLCache` takes `maxsize` and `ttl` by keyword in 0.47.0 {#0-46-ttl-cache-keywords}
+
+Every pattern takes its name first, such as `Lock("cart")`. `TTLCache` took
+`maxsize` and `ttl` first, so `TTLCache("sessions")` fails. From 0.47.0 it
+takes only its name by position, and `maxsize`, `ttl` and the rest by keyword.
+
+A `TTLCache` built with `maxsize` or `ttl` by position still works, and now
+warns with `Grelmicro047Warning` at the line that built it. From 0.47.0 the
+same line raises `TypeError`. Pass them by keyword, which works the same in
+0.46 and 0.47:
+
+```python
+from grelmicro.cache import TTLCache
+
+# Before: warns, and raises TypeError from 0.47.0
+cache = TTLCache(128, 60, name="sessions")
+
+# After: the same cache in 0.46 and 0.47
+cache = TTLCache(maxsize=128, ttl=60, name="sessions")
+```
+
+`micro.cache.ttl()` and `TTLCache.from_config()` already take them by keyword
+and change nothing.
 
 ## 0.45
 

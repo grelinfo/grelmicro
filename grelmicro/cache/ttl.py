@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import re
+import typing
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -165,6 +167,38 @@ def _stored_key(key: str) -> str:
     return f"{_CACHE_PREFIX}:{key}"
 
 
+_POSITIONAL: Final = ("maxsize", "ttl")
+"""The arguments `TTLCache` takes by position until 0.47.0, in order."""
+
+
+def _warns_positional_size[F: Callable[..., None]](init: F) -> F:
+    """Warn after `init` when the call passed `maxsize` or `ttl` by position.
+
+    From 0.47.0 `TTLCache` takes only its name by position. The warning
+    reports the line that built the cache, past a `TTLCache[User](...)`
+    call in `typing`. A call `init` refuses warns nothing. The signature
+    `inspect` reads stays the one of `init`.
+    """
+
+    @functools.wraps(init)
+    def wrapper(self: object, *args: object, **kwargs: object) -> None:
+        init(self, *args, **kwargs)
+        if args:
+            # Loaded only for a call that warns, so building a cache by
+            # keyword loads no more modules than before.
+            from grelmicro._deprecation import (  # noqa: PLC0415
+                positional_cache_size,
+            )
+            from grelmicro._unset import call_site  # noqa: PLC0415
+
+            passed = dict(zip(_POSITIONAL, args, strict=False))
+            positional_cache_size(passed).warn_at(
+                call_site(skip=(typing.__file__,))
+            )
+
+    return cast("F", wrapper)
+
+
 class TTLCache(Generic[T]):
     """Cache with per-entry TTL and optional LRU eviction.
 
@@ -201,6 +235,7 @@ class TTLCache(Generic[T]):
         """Return this cache, which a deep copy shares its store with."""
         return self
 
+    @_warns_positional_size
     def __init__(
         self,
         maxsize: Annotated[
@@ -209,6 +244,10 @@ class TTLCache(Generic[T]):
                 """
                 Maximum number of entries. ``0`` means unlimited.
                 Only enforced locally (not by the backend).
+
+                Passed by position, it warns with `Grelmicro047Warning`: from
+                0.47.0 it is keyword-only, and the first positional argument
+                is the name.
                 """,
             ),
         ] = 0,
@@ -218,6 +257,9 @@ class TTLCache(Generic[T]):
                 """
                 Default TTL for all entries, in whole seconds or as a
                 `timedelta`. A float is refused.
+
+                Passed by position, it warns with `Grelmicro047Warning`: from
+                0.47.0 it is keyword-only.
                 """,
             ),
         ] = 60,
@@ -335,8 +377,8 @@ class TTLCache(Generic[T]):
         constructor only in taking the settings as one object.
         """
         return cls(
-            config.maxsize,
-            config.ttl,
+            maxsize=config.maxsize,
+            ttl=config.ttl,
             name=name,
             backend=backend,
             serializer=serializer,
