@@ -26,8 +26,20 @@ logger = getLogger("grelmicro")
 _JANITOR_LIMIT = 1000
 """Rows a single sweep may delete, bounding how long it holds the write."""
 
+_KEYS_PER_STATEMENT = 500
+"""Keys per `IN (...)` list, well under SQLite's bound on bound parameters.
+
+The bound is 999 before SQLite 3.32 and 32766 since.
+"""
+
 _JANITOR_JITTER = 0.2
 """Interval jitter, so replicas do not sweep in lockstep."""
+
+
+def _chunks(keys: list[str]) -> Iterator[list[str]]:
+    """Split keys into lists short enough for one `IN (...)` statement."""
+    for start in range(0, len(keys), _KEYS_PER_STATEMENT):
+        yield keys[start : start + _KEYS_PER_STATEMENT]
 
 
 def _expires_at(now_ns: int, ttl: timedelta) -> float:
@@ -42,7 +54,7 @@ def _expires_at(now_ns: int, ttl: timedelta) -> float:
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
     from types import TracebackType
 
     import aiosqlite
@@ -368,17 +380,19 @@ class SQLiteCacheAdapter(CacheBackend):
         if not keys:
             return {}
         full_keys = [f"{self._key_prefix}{key}" for key in keys]
-        placeholders = ",".join("?" * len(full_keys))
+        now = time()
         table = self._table_name
-        sql = f"SELECT key, value FROM {table} WHERE key IN ({placeholders}) AND expires_at > ?;"  # noqa: S608
         conn = self._provider.client
-        async with (
-            self._provider.connection_lock,
-            conn.execute(sql, (*full_keys, time())) as cursor,
-        ):
-            rows = await cursor.fetchall()
+        found: dict[str, bytes] = {}
         plen = len(self._key_prefix)
-        return {row[0][plen:]: row[1] for row in rows}
+        async with self._provider.connection_lock:
+            for chunk in _chunks(full_keys):
+                marks = ",".join("?" * len(chunk))
+                sql = f"SELECT key, value FROM {table} WHERE key IN ({marks}) AND expires_at > ?;"  # noqa: S608
+                async with conn.execute(sql, (*chunk, now)) as cursor:
+                    rows = await cursor.fetchall()
+                found.update({row[0][plen:]: row[1] for row in rows})
+        return found
 
     async def set_many(
         self,
@@ -420,11 +434,12 @@ class SQLiteCacheAdapter(CacheBackend):
         if not keys:
             return
         full_keys = [f"{self._key_prefix}{key}" for key in keys]
-        placeholders = ",".join("?" * len(full_keys))
-        sql = f"DELETE FROM {self._table_name} WHERE key IN ({placeholders});"  # noqa: S608
         conn = self._provider.client
-        async with self._provider.connection_lock:
-            await conn.execute(sql, full_keys)
+        async with self._provider.connection_lock, _transaction(conn):
+            for chunk in _chunks(full_keys):
+                placeholders = ",".join("?" * len(chunk))
+                sql = f"DELETE FROM {self._table_name} WHERE key IN ({placeholders});"  # noqa: S608
+                await conn.execute(sql, chunk)
 
     async def delete_tags(self, *, tags: Sequence[str]) -> None:
         """Delete every key associated with any of the given tags.
