@@ -2480,6 +2480,34 @@ async def test_job_backend_beat_ends_overdue_jobs_in_submission_order(
     assert await _kept(store, [first.id, last.id]) == [False, True]
 
 
+@pytest.mark.parametrize("move", ["beat", "reap"])
+async def test_job_backend_ends_jobs_of_one_time_in_submission_order(
+    store: _Store, move: str
+) -> None:
+    """Jobs submitted at one time, with one deadline, end in submission order.
+
+    Their ids sort the other way, and the cap keeps the job submitted last.
+    """
+    # Arrange
+    caps: dict[str, Any] = {"max_kept_failed": 1}
+    first = await store.submit(job_id="z-first", start_as="r", **caps)
+    last = await store.submit(job_id="a-last", start_as="r", **caps)
+    await store.elapse(LEASE_TICKS + MARGIN)
+
+    # Act
+    if move == "beat":
+        await store.backend.beat(
+            runner="r",
+            beats=[Beat(NAME, last.id), Beat(NAME, first.id)],
+            lease=store.lease,
+        )
+    else:
+        await store.backend.reap(limit=10)
+
+    # Assert
+    assert await _kept(store, [first.id, last.id]) == [False, True]
+
+
 async def test_job_backend_beat_applies_each_cap_in_submission_order(
     store: _Store,
 ) -> None:
