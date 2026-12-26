@@ -1044,6 +1044,7 @@ def test_litestar_header_joins_the_parameters_litestar_declares() -> None:
     ] == [
         "cart_id",
         "If-Match",
+        "If-Unmodified-Since",
     ]
 
 

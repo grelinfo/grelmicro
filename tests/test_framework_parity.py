@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,7 @@ import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from litestar import Litestar, post, put
+from litestar import Litestar, get, post, put
 from litestar.testing import TestClient as LitestarTestClient
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -49,6 +50,7 @@ from grelmicro.http import (
     ConditionalRequests,
     ErrorResponses,
     IdempotentRequests,
+    check_freshness,
     check_precondition,
 )
 from grelmicro.http._tmf import TMF_MEDIA_TYPE
@@ -461,6 +463,10 @@ def _idempotent_fastapi() -> Answers:
     async def replace() -> dict[str, int]:
         return _stale_write()
 
+    @app.get("/carts/1")
+    async def read() -> dict[str, int]:
+        return _dated_read()
+
     micro.install(app)
     with TestClient(app) as client:
         return _replay_answers(client)
@@ -476,10 +482,14 @@ def _idempotent_starlette() -> Answers:
     async def replace(request: Request) -> JSONResponse:  # noqa: ARG001
         return JSONResponse(_stale_write())
 
+    async def read(request: Request) -> JSONResponse:  # noqa: ARG001
+        return JSONResponse(_dated_read())
+
     app = Starlette(
         routes=[
             Route("/charge", charge, methods=["POST"]),
             Route("/carts/1", replace, methods=["PUT"]),
+            Route("/carts/1", read, methods=["GET"]),
         ]
     )
     micro.install(app)
@@ -502,7 +512,11 @@ def _idempotent_litestar() -> Answers:
     async def replace() -> dict[str, int]:
         return _stale_write()
 
-    app = Litestar(route_handlers=[charge, replace])
+    @get("/carts/1")
+    async def read() -> dict[str, int]:
+        return _dated_read()
+
+    app = Litestar(route_handlers=[charge, replace, read])
     micro.install(app)
     with LitestarTestClient(app=app) as client:
         return _replay_answers(client)
@@ -544,9 +558,25 @@ HTTP_412_PRECONDITION_FAILED = 412
 """What a stale `If-Match` is answered with."""
 
 
+_MODIFIED = datetime(2026, 8, 20, 10, 0, tzinfo=UTC)
+"""When every framework's resource last changed."""
+
+_MODIFIED_HTTP = "Thu, 20 Aug 2026 10:00:00 GMT"
+"""`_MODIFIED` as an HTTP-date."""
+
+_BEFORE_HTTP = "Thu, 20 Aug 2026 09:59:59 GMT"
+"""One second before the resource last changed."""
+
+
 def _stale_write() -> dict[str, int]:
-    """Refuse a write whose `If-Match` is not the current version."""
-    check_precondition(_VERSION)
+    """Refuse a write whose precondition is not the current version."""
+    check_precondition(_VERSION, last_modified=_MODIFIED)
+    return {"version": _VERSION}
+
+
+def _dated_read() -> dict[str, int]:
+    """Answer a read with the version and the date it last changed."""
+    check_freshness(_VERSION, last_modified=_MODIFIED)
     return {"version": _VERSION}
 
 
@@ -588,6 +618,30 @@ def _replay_answers(client: Any) -> Answers:  # noqa: ANN401
         ),
         "stale": _answer(client.put("/carts/1", headers={"If-Match": '"2"'})),
         "unconditional": _answer(client.put("/carts/1")),
+        # The date half. A date is compared only when no entity tag was
+        # sent, so a stale tag beside a current date still reads afresh.
+        "changed_since": _answer(
+            client.get("/carts/1", headers={"If-Modified-Since": _BEFORE_HTTP})
+        ),
+        "unchanged_since": _answer(
+            client.get(
+                "/carts/1", headers={"If-Modified-Since": _MODIFIED_HTTP}
+            )
+        ),
+        "tag_over_date": _answer(
+            client.get(
+                "/carts/1",
+                headers={
+                    "If-None-Match": '"2"',
+                    "If-Modified-Since": _MODIFIED_HTTP,
+                },
+            )
+        ),
+        "stale_since": _answer(
+            client.put(
+                "/carts/1", headers={"If-Unmodified-Since": _BEFORE_HTTP}
+            )
+        ),
     }
 
 
@@ -600,13 +654,18 @@ EXPECTED_STATUS = {
     "reused_key": 422,
     "stale": 412,
     "unconditional": 428,
+    "changed_since": 200,
+    "unchanged_since": 304,
+    "tag_over_date": 200,
+    "stale_since": 412,
 }
 """What each case is answered with, by the standard rather than by us.
 
 `400` for a key that is missing or malformed, `413` for a body larger than
 the service reads, `422` for a key reused with a different payload, `412`
 for a precondition that no longer holds, and `428` for a write that had to
-be conditional and was not.
+be conditional and was not. A date answers `304` and `412` the way an
+entity tag does, and never decides when an entity tag was sent.
 """
 
 
@@ -652,6 +711,23 @@ def test_the_replay_repeats_the_first_response() -> None:
     assert replay_body == fresh_body
     assert replay_headers.pop("idempotent-replayed") == "true"
     assert replay_headers == fresh_headers
+
+
+def test_a_recorded_date_reaches_the_wire_as_an_http_date() -> None:
+    """The read carries `Last-Modified`, and the `304` keeps the entity tag."""
+    # Act
+    answers = _idempotent_fastapi()
+
+    # Assert
+    _, changed, _ = answers["changed_since"]
+    status, unchanged, body = answers["unchanged_since"]
+    assert changed["last-modified"] == _MODIFIED_HTTP
+    assert changed["etag"] == f'"{_VERSION}"'
+    assert status == 304  # noqa: PLR2004
+    assert body == b""
+    assert unchanged["etag"] == f'"{_VERSION}"'
+    assert "last-modified" not in unchanged
+    assert "content-type" not in unchanged
 
 
 def test_a_framework_without_http_takes_no_middleware() -> None:
