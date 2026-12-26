@@ -1,4 +1,4 @@
-"""A Postgres table name that cuts a name built from it warns until 0.46.0."""
+"""A Postgres table name that cuts a name built from it is refused."""
 
 import inspect
 import re
@@ -7,14 +7,9 @@ from collections.abc import Callable
 
 import pytest
 
-from grelmicro._deprecation import long_table_name
 from grelmicro.cache import postgres as cache_postgres
 from grelmicro.coordination import postgres as coordination_postgres
-from grelmicro.errors import (
-    Grelmicro046Warning,
-    GrelmicroFutureWarning,
-    SettingsValidationError,
-)
+from grelmicro.errors import GrelmicroFutureWarning, SettingsValidationError
 from grelmicro.outbox import postgres as outbox_postgres
 from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.resilience.circuitbreaker import (
@@ -156,49 +151,28 @@ def test_a_table_name_at_the_limit_warns_nothing(
 
 
 @pytest.mark.parametrize(("source", "adapter", "argument", "build"), _ADAPTERS)
-def test_a_table_name_one_over_the_limit_warns_at_the_line_that_built_it(
+def test_a_table_name_one_over_the_limit_raises(
     source: type,
     adapter: str,
     argument: str,
     build: Callable[[str], str],
 ) -> None:
-    """One byte over warns once, at the user's line, and keeps the name."""
+    """One byte over raises, naming the call, the value and the limit."""
     # Arrange
     longest = _longest_table_name(source)
     name = "t" * (longest + 1)
-    expected = long_table_name(
-        name, adapter=adapter, argument=argument, longest=longest
-    ).message
 
     # Act
-    with pytest.warns(Grelmicro046Warning, match=re.escape(expected)) as caught:
-        kept = build(name)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GrelmicroFutureWarning)
+        with pytest.raises(SettingsValidationError) as caught:
+            build(name)
 
     # Assert
-    assert [warning.filename for warning in caught] == [__file__]
-    assert kept == name
-
-
-def test_the_warning_names_the_value_the_adapter_and_the_limit() -> None:
-    """The message says which name, on which adapter, and how long it may be."""
-    # Arrange
-    name = "c" * 49
-
-    # Act
-    message = long_table_name(
-        name, adapter="PostgresCacheAdapter", argument="table_name", longest=48
-    ).message
-
-    # Assert
-    assert message == (
-        f"`PostgresCacheAdapter(table_name='{name}')` is longer than the 48 "
-        "characters it takes, and raises `SettingsValidationError` from "
-        "0.46.0. Until then Postgres cuts the names the adapter builds from "
-        "it, such as its indexes and functions, at 63 bytes, so one can be "
-        "left out or replace another with no error. A table name takes only "
-        "ASCII letters, digits and underscores, one byte each. Pass a "
-        "`table_name` of 48 characters or fewer."
-    )
+    message = str(caught.value)
+    assert f"`{adapter}({argument}='{name}')`" in message
+    assert f"longer than the {longest} characters it takes" in message
+    assert f"Pass a `{argument}` of {longest} characters or fewer." in message
 
 
 @pytest.mark.parametrize(("source", "adapter", "argument", "build"), _ADAPTERS)

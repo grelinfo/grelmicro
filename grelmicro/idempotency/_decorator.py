@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ParamSpec, TypeVar, cast
 from typing_extensions import Doc
 
 from grelmicro._key_checks import KeyRenderer, KeyTemplate, check_key_choice
-from grelmicro._wrapping import refuse_registered
+from grelmicro._wrapping import method_descriptor, named, refuse_registered
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -103,14 +103,17 @@ def idempotent(
     replays the stored value without running the function again. A
     failing call stores nothing, so a later retry executes fresh.
 
-    The decorated function must be a coroutine function.
+    The decorated function must be a coroutine function. In a class body,
+    put `@classmethod`, `@staticmethod` or `@property` above it.
 
     Returns:
         A decorator that makes the function idempotent.
 
     Raises:
-        TypeError: If `key` is a string or not a function, or if both or
-            neither of `key` and `key_template` are given.
+        TypeError: If `key` is a string or not a function, if both or
+            neither of `key` and `key_template` are given, or when the
+            decorator gets a `classmethod`, `staticmethod` or `property`
+            object instead of a function.
         ValueError: If `key_template` cannot be read, reads a positional
             field, or names a parameter the decorated function does not
             take.
@@ -136,6 +139,15 @@ def idempotent(
         func: Callable[P, Coroutine[Any, Any, R]],
     ) -> Callable[P, Coroutine[Any, Any, R]]:
         refuse_registered(func, "@idempotent")
+        descriptor = method_descriptor(func)
+        if descriptor is not None:
+            kind, inner = descriptor
+            msg = (
+                f"@idempotent does not wrap the {kind} object of "
+                f"{named(inner)}, which it could not call. Put `@{kind}` "
+                "above `@idempotent`."
+            )
+            raise TypeError(msg)
         key_of = resolve(func)
 
         @functools.wraps(func)

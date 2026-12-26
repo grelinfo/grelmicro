@@ -17,7 +17,10 @@ from grelmicro._config import any_case
 from grelmicro._unset import CallSite, DefaultTableName
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
-from grelmicro.providers._table_names import resolve_table_names
+from grelmicro.providers._table_names import (
+    check_default_table,
+    resolve_table_names,
+)
 from grelmicro.types import TableNames
 
 if TYPE_CHECKING:
@@ -133,7 +136,7 @@ class SQLiteConfig(BaseModel):
         any_case(TableNames),
         Doc(
             "The default table names of the stores the provider builds, "
-            "`legacy` or `prefixed`. None keeps the current names and warns."
+            "`legacy` or `prefixed`. None takes the `prefixed` names."
         ),
     ] = None
 
@@ -266,13 +269,12 @@ class SQLiteProvider(Provider):
             Doc(
                 """
                 The default table names of the stores this provider builds.
-                `legacy` keeps the current names, such as `locks`.
-                `prefixed` gives each the `grelmicro_` prefix, such as
-                `grelmicro_locks`. Either one silences the
-                `Grelmicro046Warning` a default table name gives. A
-                `table_name=` passed to a store wins. When omitted, stores
-                keep the current names and warn. It is never read from the
-                environment. The default becomes `prefixed` in 0.46.0.
+                `legacy` keeps the names from before 0.46.0, such as
+                `locks`. `prefixed` gives each the `grelmicro_` prefix, such
+                as `grelmicro_locks`. When omitted, stores take the
+                `prefixed` names, and a store whose database holds only its
+                `legacy` table refuses to open. A `table_name=` passed to a
+                store wins. It is never read from the environment.
                 """
             ),
         ] = None,
@@ -381,8 +383,8 @@ class SQLiteProvider(Provider):
     def table_names(self) -> TableNames | None:
         """The default table names of the stores this provider builds.
 
-        None while it is left unset, so each store keeps its current default
-        table name and warns when it opens.
+        None while it is left unset, so each store takes its `prefixed`
+        default table name and checks for its `legacy` table when it opens.
         """
         return self._table_names
 
@@ -549,28 +551,34 @@ _SQL_TABLE_EXISTS = (
 """One row when the main database holds a table of that name."""
 
 
-async def _warn_split_tables(
+async def _table_exists(conn: aiosqlite.Connection, name: str) -> bool:
+    """Return whether the main database holds a table `name`."""
+    async with conn.execute(_SQL_TABLE_EXISTS, (name,)) as cursor:
+        return await cursor.fetchone() is not None
+
+
+async def _check_default_table(
     conn: aiosqlite.Connection,
     table_name: str,
     *,
     adapter: str,
     at: CallSite | None,
 ) -> None:
-    """Warn when `table_name` is a default and its 0.46.0 table exists too.
+    """Refuse or warn when `table_name` is a default and its old table exists.
 
-    Run it while holding the provider's connection lock, after the table is
-    created. `adapter` is the class that took `table_name`. The warning
+    Run it while holding the provider's connection lock, before the table is
+    created. `adapter` is the class that took `table_name`. A warning
     reports the line `at`, kept when the adapter was built. A name passed in
-    checks and warns nothing.
+    checks nothing.
+
+    Raises:
+        SettingsValidationError: When only the old table exists.
     """
     if not isinstance(table_name, DefaultTableName) or at is None:
         return
-    async with conn.execute(_SQL_TABLE_EXISTS, (table_name.becomes,)) as cursor:
-        exists = await cursor.fetchone()
-    if exists is None:
+    if not await _table_exists(conn, table_name.was):
         return
-    from grelmicro._deprecation import split_tables  # noqa: PLC0415
-
-    split_tables(
-        adapter=adapter, old=str(table_name), new=table_name.becomes
-    ).warn_at(at)
+    new = str(table_name) if await _table_exists(conn, table_name) else None
+    check_default_table(
+        table_name, adapter=adapter, old=table_name.was, new=new, at=at
+    )

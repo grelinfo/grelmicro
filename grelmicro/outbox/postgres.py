@@ -24,8 +24,8 @@ from grelmicro.outbox.errors import OutboxHandleError, OutboxTransactionError
 from grelmicro.providers._sqlalchemy import EnginePool
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _check_long_table_name,
     _longest_table_name,
-    _warn_long_table_name,
 )
 
 logger = getLogger("grelmicro.outbox")
@@ -190,7 +190,7 @@ class PostgresOutboxAdapter(OutboxBackend):
     ) -> None:
         """Initialize the Postgres outbox backend."""
         _validate_table(table)
-        _warn_long_table_name(
+        _check_long_table_name(
             table,
             adapter="PostgresOutboxAdapter",
             argument="table",
@@ -249,7 +249,7 @@ class PostgresOutboxAdapter(OutboxBackend):
         ```
         """
         _validate_table(table)
-        _warn_long_table_name(
+        _check_long_table_name(
             table,
             adapter="PostgresOutboxAdapter.create_table_sql",
             argument="table",

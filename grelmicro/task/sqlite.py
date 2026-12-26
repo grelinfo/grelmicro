@@ -30,7 +30,7 @@ from typing_extensions import Doc
 from grelmicro._async import run_to_completion
 from grelmicro._duration import MILLISECOND, round_up
 from grelmicro._json import json_loads
-from grelmicro._unset import caller_site
+from grelmicro._unset import call_site
 from grelmicro.coordination.sqlite import _immediate, _rollback
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -594,7 +594,7 @@ class SQLiteJobAdapter(JobBackend):
         self._env_prefix = env_prefix
         self._table_name = table_name
         self._migrated = not auto_migrate
-        self._site = caller_site()
+        self._site = call_site()
         self._ordered: bool | None = True if auto_migrate else None
         self._read_failed = False
         self._read_after = 0.0

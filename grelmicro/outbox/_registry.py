@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -19,18 +18,17 @@ from grelmicro.outbox.errors import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-    from grelmicro._deprecation import FutureChange
     from grelmicro.outbox._message import OutboxRecord
 
 
 def derive_topic(target: type[Any] | str) -> str:
     """Return the topic for a payload model or a topic string.
 
-    A string passes through. A model uses its `__outbox_topic__` attribute
-    when set, otherwise its class name, read at each call. A model that
-    inherits `__outbox_topic__` from a parent warns with `Grelmicro046Warning`
-    at the first line outside grelmicro, since it takes its class name from
-    0.46.0.
+    A string passes through. A model uses the `__outbox_topic__` set on
+    itself, otherwise its class name, read at each call. A parametrized
+    generic model such as `Event[int]` reads `Event` the same way, so every
+    parametrization shares one topic. A `__outbox_topic__` that a parent or
+    a mixin sets is not taken. One that only the metaclass provides is.
     """
     if isinstance(target, str):
         return target
@@ -39,18 +37,16 @@ def derive_topic(target: type[Any] | str) -> str:
     read = (
         type.__getattribute__ if type(target) in _PLAIN_METACLASSES else getattr
     )
+    origin = _origin(target)
+    for owner in (target, origin):
+        if "__outbox_topic__" in vars(owner):
+            return read(owner, "__outbox_topic__")
+    if any("__outbox_topic__" in vars(base) for base in origin.__mro__):
+        return origin.__name__
     try:
-        topic: str = read(target, "__outbox_topic__")
+        return read(origin, "__outbox_topic__")
     except AttributeError:
-        topic = target.__name__
-        change = _named_change(target)
-    else:
-        if "__outbox_topic__" in target.__dict__:
-            return topic
-        change = _inherited_change(target, topic)
-    if change is not None:
-        change.warn(outside=True)
-    return topic
+        return origin.__name__
 
 
 _PLAIN_METACLASSES = (type, type(BaseModel))
@@ -66,54 +62,6 @@ def _origin(model: type[Any]) -> type[Any]:
     """
     metadata = getattr(model, "__pydantic_generic_metadata__", None)
     return (metadata and metadata["origin"]) or model
-
-
-def _named_change(model: type[Any]) -> FutureChange | None:
-    """Return the change of `model`, which takes its class name, if any.
-
-    A parametrized generic model such as `Event[int]` takes the topic `Event`
-    for every parametrization from 0.46.0.
-    """
-    origin = _origin(model)
-    if origin is model:
-        return None
-    return _generic_outbox_topic(model.__name__, origin.__name__)
-
-
-def _inherited_change(model: type[Any], topic: str) -> FutureChange | None:
-    """Return the change of `model`, which inherits `topic`, if any.
-
-    A parametrized generic model such as `Event[int]` is checked as its
-    generic origin `Event`, and the change names the origin.
-    """
-    origin = _origin(model)
-    if "__outbox_topic__" in vars(origin):
-        return None
-    parent = next(
-        (base for base in origin.__mro__ if "__outbox_topic__" in vars(base)),
-        None,
-    )
-    if parent is None:
-        return None
-    return _inherited_outbox_topic(origin.__name__, parent.__name__, topic)
-
-
-@lru_cache(maxsize=512)
-def _generic_outbox_topic(model: str, origin: str) -> FutureChange:
-    """Return the change of the parametrization `model` of `origin`."""
-    from grelmicro._deprecation import generic_outbox_topic  # noqa: PLC0415
-
-    return generic_outbox_topic(model=model, origin=origin)
-
-
-@lru_cache(maxsize=512)
-def _inherited_outbox_topic(
-    model: str, parent: str, topic: str
-) -> FutureChange:
-    """Return the change of `model`, which inherits `topic` from `parent`."""
-    from grelmicro._deprecation import inherited_outbox_topic  # noqa: PLC0415
-
-    return inherited_outbox_topic(model=model, parent=parent, topic=topic)
 
 
 @dataclass(frozen=True, slots=True)
