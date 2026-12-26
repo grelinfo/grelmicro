@@ -74,7 +74,11 @@ def Anonymous() -> Callable[[Endpoint], Endpoint]:  # noqa: N802
 
     Read more in the [Authentication](../http/authentication.md) docs.
     """
-    return mark_anonymous
+
+    def decorate(endpoint: Endpoint) -> Endpoint:
+        return mark_anonymous(_copied(endpoint))
+
+    return decorate
 
 
 def CachedResponse(  # noqa: N802
@@ -129,7 +133,7 @@ def CachedResponse(  # noqa: N802
     mark_cached(_Marks(), ttl, shared=shared)
 
     def decorate(endpoint: Endpoint) -> Endpoint:
-        return mark_cached(endpoint, ttl, shared=shared)
+        return mark_cached(_copied(endpoint), ttl, shared=shared)
 
     return decorate
 
@@ -166,7 +170,7 @@ def Idempotent(  # noqa: N802
     """
 
     def decorate(endpoint: Endpoint) -> Endpoint:
-        return declare_idempotent(endpoint, required=required)
+        return declare_idempotent(_copied(endpoint), required=required)
 
     return decorate
 
@@ -311,6 +315,29 @@ def RateLimited(  # noqa: N802
 
 class _Marks:
     """Stands in for an endpoint, so a declaration is refused where it is written."""
+
+
+def _copied(endpoint: Endpoint) -> Endpoint:
+    """Return a new endpoint that calls `endpoint`, for a mark of its own.
+
+    Marking the function itself would mark every route that serves it, so
+    `Route("/public", Anonymous()(f))` would open a `Route("/orders", f)`
+    too. The copy keeps the marks already on `endpoint`, as
+    `functools.wraps` copies them, and is async exactly when it is.
+    """
+    if _is_async(endpoint):
+
+        @functools.wraps(endpoint)
+        async def copy(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            return await endpoint(*args, **kwargs)
+
+        return copy
+
+    @functools.wraps(endpoint)
+    def copy_sync(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        return endpoint(*args, **kwargs)
+
+    return copy_sync
 
 
 def _checked(

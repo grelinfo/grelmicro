@@ -933,6 +933,51 @@ def test_starlette_anonymous_opens_one_method_and_keeps_the_rest() -> None:
     assert signed.status_code == OK
 
 
+def test_starlette_anonymous_marks_only_the_route_it_wraps() -> None:
+    """An endpoint served on two routes stays private where it is not wrapped."""
+
+    # Arrange
+    async def catalog(request: Request) -> JSONResponse:  # noqa: ARG001
+        return JSONResponse({})
+
+    app = Starlette(
+        routes=[
+            Route("/public", on_starlette.Anonymous()(catalog)),
+            Route("/private", catalog),
+        ]
+    )
+    Grelmicro(
+        uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
+    ).install(app)
+
+    # Act
+    with StarletteClient(app) as client:
+        public = client.get("/public")
+        private = client.get("/private")
+
+    # Assert
+    assert public.status_code == OK
+    assert private.status_code == UNAUTHORIZED
+
+
+def test_starlette_declarations_leave_the_function_unmarked() -> None:
+    """A cache or a key declared inline never reaches another route."""
+
+    # Arrange
+    def catalog(request: Request) -> JSONResponse:  # noqa: ARG001
+        return JSONResponse({})
+
+    # Act
+    cached = on_starlette.CachedResponse(ttl=60)(catalog)
+    keyed = on_starlette.Idempotent()(catalog)
+
+    # Assert
+    assert vars(catalog) == {}
+    assert cached is not catalog
+    assert keyed is not catalog
+    assert keyed(None).status_code == OK
+
+
 def test_starlette_anonymous_beside_authenticated_is_refused() -> None:
     """A public endpoint cannot require a caller, so the pair is refused."""
     # Arrange
