@@ -12,9 +12,24 @@ The `cache` module caches function results and arbitrary values behind a swappab
 Cache an async function's result with `@cached`. One provider line says where the entries live:
 
 ```python
+from pydantic import BaseModel
+
 from grelmicro import Grelmicro
 from grelmicro.cache import TTLCache, cached
 from grelmicro.providers.redis import RedisProvider
+
+
+class User(BaseModel):
+    id: int
+    name: str
+
+
+class Database:  # stands in for your database client
+    async def fetch_user(self, user_id: int) -> User:
+        return User(id=user_id, name="Alice")
+
+
+db = Database()
 
 redis = RedisProvider("redis://localhost:6379/0")
 micro = Grelmicro(uses=[redis])
@@ -116,12 +131,13 @@ Pick the backend that matches your deployment, not the fastest one on paper.
 
 ```python
 from grelmicro.cache import TTLCache
+from grelmicro.cache.memory import MemoryCacheAdapter
 
 # Uses the registered backend (MemoryCacheAdapter or RedisCacheAdapter)
 cache = TTLCache(maxsize=100, ttl=300)
 
 # Or pass a backend explicitly
-cache = TTLCache(maxsize=100, ttl=300, backend=my_backend)
+cache = TTLCache(maxsize=100, ttl=300, backend=MemoryCacheAdapter())
 ```
 
 A TTL takes whole seconds or a `timedelta`. A float is refused. Write `ttl=timedelta(milliseconds=500)` for a TTL under a second. `cache.config.ttl` reads it back as a `timedelta`. Every backend keeps an entry at least as long as its TTL, and Redis rounds it up to the millisecond.
