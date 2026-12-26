@@ -10,6 +10,7 @@ import contextlib
 import re
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, cast
+from urllib.parse import urlencode
 
 import anyio
 import pytest
@@ -1683,3 +1684,46 @@ def test_url_query_redacts_a_credential_the_access_log_masks(
 
     # Assert
     assert recorded == f"{name}=REDACTED&page=2"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("redirect=/fr/bienvenue?code=s3cr3t", id="raw"),
+        pytest.param(
+            "redirect=%2Ffr%2Fbienvenue%3Fcode%3Ds3cr3t", id="encoded"
+        ),
+        pytest.param(
+            "redirect=%252Ffr%252Fbienvenue%253Fcode%253Ds3cr3t",
+            id="encoded-twice",
+        ),
+        pytest.param(
+            "next=https://app.example/reset?token=s3cr3t", id="absolute"
+        ),
+        pytest.param("next=https://user:s3cr3t@app.example/", id="userinfo"),
+    ],
+)
+def test_url_query_redacts_a_credential_nested_in_another_value(
+    query: str,
+) -> None:
+    """A credential inside another parameter's value never reaches a span."""
+    # Act
+    recorded = _query(f"{query}&page=2".encode())
+
+    # Assert
+    assert "s3cr3t" not in recorded
+    assert recorded.endswith("=REDACTED&page=2")
+
+
+@pytest.mark.parametrize(
+    "value", ["/fr/bienvenue", "/fr/page?lang=fr", "alice@example.com"]
+)
+def test_url_query_keeps_a_nested_value_without_a_credential(
+    value: str,
+) -> None:
+    """A URL or an address with no credential in it stays readable."""
+    # Act
+    recorded = _query(urlencode({"redirect": value}).encode())
+
+    # Assert
+    assert recorded == urlencode({"redirect": value})

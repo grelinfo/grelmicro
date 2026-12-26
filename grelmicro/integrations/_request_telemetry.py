@@ -22,7 +22,7 @@ from opentelemetry import metrics, propagate, trace
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from grelmicro._redact import _is_credential_query_key
+from grelmicro._redact import _is_credential_query_key, redact_url
 from grelmicro.integrations._fastapi_internals import TELEMETRY_KEY
 from grelmicro.trace._otel import exceptions_on_spans
 
@@ -289,11 +289,13 @@ def _query(query_string: bytes) -> str:
     """Return the query with every sensitive value redacted.
 
     The parameters the OpenTelemetry conventions name are redacted, and so
-    is every name the access log reads as a credential, such as `code`.
+    is every name the access log reads as a credential, such as `code`, and
+    every value that carries a credential of its own, such as a redirect
+    holding `?code=`.
     """
     return urlencode(
         [
-            (key, "REDACTED" if _is_sensitive(key) else value)
+            (key, "REDACTED" if _is_sensitive(key, value) else value)
             for key, value in parse_qsl(
                 query_string.decode("latin-1"), keep_blank_values=True
             )
@@ -301,9 +303,17 @@ def _query(query_string: bytes) -> str:
     )
 
 
-def _is_sensitive(key: str) -> bool:
-    """Return whether the span records `REDACTED` for a query parameter."""
-    return key in _SENSITIVE_QUERY_PARAMETERS or _is_credential_query_key(key)
+def _is_sensitive(key: str, value: str) -> bool:
+    """Return whether the span records `REDACTED` for a query parameter.
+
+    A value is redacted when `redact_url` would mask part of it, raw or
+    percent-encoded, so a URL nested in another parameter keeps its secret.
+    """
+    return (
+        key in _SENSITIVE_QUERY_PARAMETERS
+        or _is_credential_query_key(key)
+        or redact_url(value) != value
+    )
 
 
 class _HeadersGetter(Getter["Scope"]):
