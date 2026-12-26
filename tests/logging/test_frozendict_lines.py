@@ -8,6 +8,7 @@ from typing import Any, Final
 from unittest.mock import Mock
 
 import pytest
+import wrapt
 
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.log._shared import (
@@ -97,7 +98,10 @@ def test_logfmt_writes_a_dict_in_dot_notation() -> None:
 
 @pytest.mark.parametrize("renderer", list(_RENDERERS))
 def test_a_mock_of_a_dict_is_written_as_its_text(renderer: str) -> None:
-    """A value whose `__class__` claims a dict keeps its line."""
+    """A value whose `__class__` claims a dict, and fails to open, keeps its line.
+
+    The value and the error are each written as their text.
+    """
     # Arrange
     record = {**_record(dict), "ctx": Mock(spec=dict), "error": Mock(spec=dict)}
 
@@ -105,4 +109,23 @@ def test_a_mock_of_a_dict_is_written_as_its_text(renderer: str) -> None:
     rendered = _RENDERERS[renderer](record)
 
     # Assert
-    assert "Mock" in rendered
+    assert rendered.count("<Mock spec='dict'") == len(("ctx", "error"))
+
+
+@pytest.mark.parametrize("renderer", list(_RENDERERS))
+def test_a_proxy_of_a_dict_renders_as_the_dict(renderer: str) -> None:
+    """A proxy that forwards to a dict is opened as that dict is."""
+    # Arrange
+    render = _RENDERERS[renderer]
+    plain = {**_record(dict), "ctx": {"a": 1}}
+    proxied = {
+        **plain,
+        "ctx": wrapt.ObjectProxy(plain["ctx"]),
+        "error": wrapt.ObjectProxy(plain["error"]),
+    }
+
+    # Act
+    rendered = render(proxied)
+
+    # Assert
+    assert rendered == render(plain)
