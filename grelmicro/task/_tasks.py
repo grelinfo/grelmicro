@@ -1,6 +1,7 @@
 """Tasks."""
 
 import asyncio
+from collections.abc import Iterable
 from contextlib import AsyncExitStack
 from logging import getLogger
 from types import TracebackType
@@ -86,6 +87,10 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
                 """,
             ),
         ] = None,
+        routers: Annotated[
+            Iterable[TaskRouter] | None,
+            Doc("Routers to include, the same as `include_router` for each."),
+        ] = None,
         timezone: Annotated[
             str | None,
             Doc(
@@ -163,7 +168,7 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
             env_load=env_load,
             shared_env=SHARED_TIMEZONE_ENV,
         )
-        self._setup(config, auto_start=auto_start, tasks=tasks)
+        self._setup(config, auto_start=auto_start, tasks=tasks, routers=routers)
         self._track_reconfigure(
             env_prefix or default_env_prefix("TASK", "default")
         )
@@ -193,10 +198,16 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
             list[Task] | None,
             Doc("A list of tasks to be started."),
         ] = None,
+        routers: Annotated[
+            Iterable[TaskRouter] | None,
+            Doc("Routers to include, the same as `include_router` for each."),
+        ] = None,
     ) -> Self:
         """Construct a `Tasks` from a pre-built `TasksConfig`."""
         instance = cls.__new__(cls)
-        instance._setup(config, auto_start=auto_start, tasks=tasks)  # noqa: SLF001
+        instance._setup(  # noqa: SLF001
+            config, auto_start=auto_start, tasks=tasks, routers=routers
+        )
         return instance
 
     def _setup(
@@ -205,6 +216,7 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
         *,
         auto_start: bool,
         tasks: list[Task] | None,
+        routers: Iterable[TaskRouter] | None,
     ) -> None:
         """Wire the validated config and runtime state onto the instance."""
         TaskRouter.__init__(self, timezone=config.timezone)
@@ -216,6 +228,7 @@ class Tasks(TaskRouter, Reconfigurable[TasksConfig]):
         self._stop = asyncio.Event()
         for task in tasks or []:
             self._add_task(task)
+        self._include(routers or ())
 
     @property
     def timezone(self) -> str:

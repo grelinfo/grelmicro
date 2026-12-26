@@ -7,11 +7,14 @@ from datetime import timedelta
 import pytest
 
 from grelmicro.errors import OutOfContextError
-from grelmicro.task import Tasks
+from grelmicro.task import TaskRouter, Tasks
+from grelmicro.task._interval import IntervalTask
+from grelmicro.task._tasks import TasksConfig
 from grelmicro.task.errors import (
+    TaskRouterError,
     TaskStartOperationError,
 )
-from tests.task.samples import EventTask
+from tests.task.samples import EventTask, test1
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -382,3 +385,39 @@ async def test_tasks_raise_the_block_error_with_the_task_error() -> None:
         async with tasks:
             msg = "block"
             raise ValueError(msg)
+
+
+def test_tasks_routers_argument_includes_each_router() -> None:
+    """`Tasks(routers=[...])` is `include_router` for each router."""
+    # Arrange
+    router = TaskRouter()
+    router.add_task(IntervalTask(name="tick", function=test1, interval=1))
+
+    # Act
+    tasks = Tasks(routers=[router], env_load=False)
+
+    # Assert
+    assert [task.name for task in tasks.tasks] == [router.tasks[0].name]
+
+
+def test_tasks_from_config_routers_argument_includes_each_router() -> None:
+    """`Tasks.from_config(..., routers=[...])` includes them too."""
+    # Arrange
+    router = TaskRouter()
+    router.add_task(IntervalTask(name="tick", function=test1, interval=1))
+
+    # Act
+    tasks = Tasks.from_config(TasksConfig(), routers=[router])
+
+    # Assert
+    assert tasks.tasks == router.tasks
+
+
+def test_tasks_refuses_to_include_itself() -> None:
+    """`tasks.include_router(tasks)` is refused before the app starts."""
+    # Arrange
+    tasks = Tasks(env_load=False)
+
+    # Act / Assert
+    with pytest.raises(TaskRouterError):
+        tasks.include_router(tasks)

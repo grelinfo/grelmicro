@@ -15,7 +15,12 @@ from grelmicro.task import TaskRouter
 from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
 from grelmicro.task._job import Job
-from grelmicro.task.errors import FunctionTypeError, TaskAddOperationError
+from grelmicro.task.errors import (
+    FunctionTypeError,
+    TaskAddOperationError,
+    TaskError,
+    TaskRouterError,
+)
 from tests._future import DERIVED_NAME
 from tests.task.samples import EventTask, SimpleClass, test1, test2, test3
 
@@ -376,3 +381,145 @@ def test_an_interrupt_while_marking_a_task_is_never_swallowed() -> None:
         markers.mark_registered(
             Interrupting(), markers.Registered.TASK, Registry()
         )
+
+
+# --- routers= and refused includes (#1310) -------------------------------
+
+
+def _router_with(name: str) -> TaskRouter:
+    """Return a router holding one interval task named `name`."""
+    router = TaskRouter()
+    router.add_task(IntervalTask(name=name, function=test1, interval=1))
+    return router
+
+
+def _names(router: TaskRouter) -> list[str]:
+    """Return the names of every task below `router`, in order."""
+    return [task.name for task in router.tasks]
+
+
+def test_router_routers_argument_includes_each_router() -> None:
+    """`TaskRouter(routers=[...])` is `include_router` for each, in order."""
+    # Arrange
+    first, second = _router_with("first"), _router_with("second")
+    included = TaskRouter()
+    included.include_router(_router_with("first"))
+    included.include_router(_router_with("second"))
+
+    # Act
+    router = TaskRouter(routers=[first, second])
+
+    # Assert
+    assert _names(router) == _names(included) == ["first", "second"]
+
+
+def test_router_routers_argument_keeps_own_tasks_first() -> None:
+    """A router's own tasks come before those of the routers it includes."""
+    # Arrange
+    own = EventTask()
+
+    # Act
+    router = TaskRouter(tasks=[own], routers=[_router_with("child")])
+
+    # Assert
+    assert router.tasks[0] is own
+    assert _names(router)[1:] == ["child"]
+
+
+def test_router_routers_argument_accepts_any_iterable() -> None:
+    """`routers=` takes a generator, read once."""
+    # Act
+    router = TaskRouter(routers=(_router_with(n) for n in ("a", "b")))
+
+    # Assert
+    assert _names(router) == ["a", "b"]
+
+
+def test_router_routers_argument_routers_inherit_the_timezone() -> None:
+    """A router passed in `routers=` takes the timezone of its parent."""
+    # Arrange
+    child = TaskRouter()
+    child.add_task(CronTask(function=test1, expr="0 8 * * *", name="morning"))
+
+    # Act
+    parent = TaskRouter(timezone="Europe/Zurich", routers=[child])
+    parent._resolve_timezones("UTC")
+
+    # Assert
+    (task,) = child.tasks
+    assert isinstance(task, CronTask)
+    assert task.timezone == "Europe/Zurich"
+
+
+def test_router_refuses_to_include_itself() -> None:
+    """A router included in itself would make reading its tasks never end."""
+    # Arrange
+    router = _router_with("only")
+
+    # Act / Assert
+    with pytest.raises(TaskRouterError, match="cannot include itself"):
+        router.include_router(router)
+    assert _names(router) == ["only"]
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_router_refuses_a_router_that_includes_it(depth: int) -> None:
+    """A router is refused under any router it includes, at any depth."""
+    # Arrange
+    top = TaskRouter()
+    node = top
+    for _ in range(depth):
+        child = TaskRouter()
+        node.include_router(child)
+        node = child
+
+    # Act / Assert
+    with pytest.raises(TaskRouterError, match="a router that includes it"):
+        node.include_router(top)
+    assert top.tasks == []
+
+
+def test_router_refusal_includes_none_of_the_routers() -> None:
+    """A refused `include_router` leaves the router as it was."""
+    # Arrange
+    parent = TaskRouter()
+    child = _router_with("child")
+    parent.include_router(child)
+
+    # Act
+    with pytest.raises(TaskRouterError):
+        child.include_router(parent)
+
+    # Assert
+    assert _names(parent) == ["child"]
+    assert _names(child) == ["child"]
+
+
+def test_router_accepts_the_same_router_under_two_parents() -> None:
+    """A diamond is no cycle: one router may sit under two others."""
+    # Arrange
+    shared = _router_with("shared")
+    left, right = TaskRouter(routers=[shared]), TaskRouter(routers=[shared])
+
+    # Act
+    top = TaskRouter(routers=[left, right])
+
+    # Assert
+    assert _names(top) == ["shared", "shared"]
+
+
+def test_router_include_still_refused_after_start() -> None:
+    """An include after the tasks started raises as before."""
+    # Arrange
+    router = TaskRouter()
+    router.do_mark_as_started()
+
+    # Act / Assert
+    with pytest.raises(TaskAddOperationError):
+        router.include_router(TaskRouter())
+
+
+def test_router_task_router_error_is_a_value_error() -> None:
+    """`TaskRouterError` is a `TaskError` and a `ValueError`."""
+    assert issubclass(TaskRouterError, TaskError)
+    assert issubclass(TaskRouterError, ValueError)
