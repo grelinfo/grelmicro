@@ -36,6 +36,7 @@ from grelmicro._paths import (
     ROUTE_PARAMETER,
     path_format,
     read_route,
+    selects,
 )
 from grelmicro.http import (
     CachedResponsesMiddleware,
@@ -49,7 +50,7 @@ from grelmicro.http._authentication import (
     template_under_root,
 )
 from grelmicro.http._conditional import declares_precondition_required
-from grelmicro.http._gate import OpenGate
+from grelmicro.http._gate import OpenGate, RouteGate
 from grelmicro.http._idempotency_transaction import (
     TransactionIdempotencyMiddleware,
 )
@@ -1296,14 +1297,15 @@ class _Gating:
             ValueError: If the route writes a `CachedResponse()` that is not
                 `shared` and requires a caller, so a request carrying its
                 credential would never be answered from the cache. An app
-                without authentication requires no caller.
+                without authentication requires no caller, and neither does
+                a path every app's `exclude` names.
         """
         owner = route if context is None else context
         if (
             declaration.cache is not False
             and not declaration.anonymous
             and not declaration.shared
-            and not all(isinstance(gate, OpenGate) for gate in self.gates)
+            and _gated_at(self.gates, declaration.path)
             and _read_dependant(owner, route, declaration.path, router)[1]
         ):
             msg = (
@@ -1326,6 +1328,23 @@ class _Gating:
             [declaration],
             functools.partial(_route_under_root, _own_path(route, context)),
         )
+
+
+def _gated_at(gates: Iterable[Gate], path: str) -> bool:
+    """Return whether one of `gates` reads a credential at `path`.
+
+    An app without authentication reads none, and an app reads none on a
+    path its `exclude` names. A gate of another kind is taken to read one.
+    """
+    template = path_format(path)
+    return any(
+        not isinstance(gate, OpenGate)
+        and (
+            not isinstance(gate, RouteGate)
+            or selects(template, include=(), exclude=gate.policy.exclude)
+        )
+        for gate in gates
+    )
 
 
 def gate_routes(app: Starlette, gate: Gate) -> None:
