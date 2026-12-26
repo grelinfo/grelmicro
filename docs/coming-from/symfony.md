@@ -45,6 +45,8 @@ A second acquire of the same `Lock` from the same task raises `LockReentrantErro
 
 ### A job that runs on one worker
 
+--8<-- "needs_redis.md"
+
 === "Symfony"
 
     ```php
@@ -116,6 +118,8 @@ A second acquire of the same `Lock` from the same task raises `LockReentrantErro
     ```
 
 ### Work that must not be lost
+
+--8<-- "needs_postgres.md"
 
 === "Symfony"
 

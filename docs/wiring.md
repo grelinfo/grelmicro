@@ -4,14 +4,9 @@ A real app runs its patterns behind a web framework. This page wires one
 provider, then installs the app into FastAPI, FastStream, and Litestar with one
 call.
 
-The examples use Redis. Install the extra and start a local Redis to run them:
-
-```bash
-pip install "grelmicro[redis]"
-docker run -d -p 6379:6379 redis
-```
-
 ## One provider, one line
+
+--8<-- "needs_redis.md"
 
 A provider owns the connection. Pass it to `uses=` and grelmicro registers a
 default component for every kind the provider serves, `Outbox` aside:

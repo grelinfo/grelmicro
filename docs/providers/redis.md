@@ -4,6 +4,8 @@
 RateLimiter, and CircuitBreaker. It wraps a `redis.asyncio` client and opens the
 pool on `__aenter__`.
 
+--8<-- "needs_redis.md"
+
 ```python
 from grelmicro import Grelmicro
 from grelmicro.providers.redis import RedisProvider

@@ -10,6 +10,8 @@ and every replica runs its own copy.
 route answers is not that: the framework still has to serialize it, and a
 header the handler set is not part of the return value. Cache the response.
 
+--8<-- "needs_redis.md"
+
 ```python
 --8<-- "http/cache.py"
 ```

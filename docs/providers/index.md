@@ -12,6 +12,8 @@ Five providers ship today: [`RedisProvider`](redis.md), [`ValkeyProvider`](redis
 
 ## Recommended shape
 
+--8<-- "needs_redis.md"
+
 List the Provider and nothing else:
 
 ```python title="fragment"

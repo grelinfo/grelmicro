@@ -4,6 +4,8 @@ Check its [maturity level](../capabilities.md#features-with-no-backend).
 
 The [quick start](../idempotency/index.md#quick-start) reads the key and opens a block in every handler that needs one. `IdempotentRequests()` does it once, for the whole app.
 
+--8<-- "needs_redis.md"
+
 ```python title="middleware.py"
 --8<-- "idempotency/middleware.py"
 ```
@@ -412,6 +414,8 @@ two can keep the work and lose the record. Pass a Postgres source instead, and
 every covered request runs in one transaction that holds the endpoint's writes
 and the stored response. It commits before the first byte of the response is
 sent.
+
+--8<-- "needs_postgres.md"
 
 The endpoint takes the connection and writes. It reads no key, opens no
 transaction and stores nothing:

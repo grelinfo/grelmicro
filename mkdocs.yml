@@ -51,6 +51,8 @@ exclude_docs: |
   img/logo/README.md
   img/logo/build_logo.py
   snippets/env_gate.md
+  snippets/needs_postgres.md
+  snippets/needs_redis.md
 
 validation:
   omitted_files: warn

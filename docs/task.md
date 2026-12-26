@@ -225,6 +225,8 @@ From the moment it holds the claim until the body ends, the task extends it ever
 
 ### Leader
 
+--8<-- "needs_redis.md"
+
 ```python
 --8<-- "task/interval_leader.py"
 ```

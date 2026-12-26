@@ -46,6 +46,8 @@ async def get_user(user_id: int) -> User:
     return await db.fetch_user(user_id)
 ```
 
+--8<-- "needs_redis.md"
+
 ```python title="key.py"
 --8<-- "cache/key.py"
 ```

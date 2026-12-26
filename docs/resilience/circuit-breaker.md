@@ -142,6 +142,10 @@ List a Redis or Postgres provider on the app to fan that state out. The first re
 !!! tip "Install"
     The Redis backend needs the `redis` extra and the Postgres backend needs the `postgres` extra: `pip install "grelmicro[redis]"` or `pip install "grelmicro[postgres]"`. See the [installation guide](../installation.md) for `uv` and `poetry`.
 
+--8<-- "needs_redis.md"
+
+--8<-- "needs_postgres.md"
+
 === "Redis (shared)"
     ```python
     --8<-- "resilience/circuitbreaker_redis.py"

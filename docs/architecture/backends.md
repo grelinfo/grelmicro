@@ -57,6 +57,8 @@ An Adapter that declares no `scope` is not reported. A third-party Adapter is th
 
 Construction and registration are two distinct steps. `__init__` validates configuration and binds locals. It performs no registry writes and no I/O. Registration happens when the Component is attached to a `Grelmicro` app.
 
+--8<-- "needs_redis.md"
+
 ```python title="fragment"
 from grelmicro import Grelmicro
 from grelmicro.cache import Cache
@@ -136,6 +138,8 @@ Grelmicro(uses=[Cache(redis), Coordination(postgres)])
 ```
 
 ## Named backends and per-call selection
+
+--8<-- "needs_postgres.md"
 
 Register multiple Components under different names and pick one at the call site:
 

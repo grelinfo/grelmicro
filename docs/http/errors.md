@@ -15,6 +15,8 @@ service answering to a TM Forum Open API platform.
 
 ## Wiring
 
+--8<-- "needs_redis.md"
+
 Register `ErrorResponses()`, and `micro.install(app)` wires the handler:
 
 ```python title="errors.py"

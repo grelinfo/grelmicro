@@ -3,6 +3,8 @@
 `PostgresProvider` ships all factory methods: `.lock_backend()`, `.leaderelection_backend()`, `.cache_backend()`, `.outbox_backend()`, `.ratelimiter_backend()`, `.circuitbreaker_backend()`, `.schedule_backend()`, and `.job_backend()`. The
 provider wraps an `asyncpg.Pool` and opens it lazily on `__aenter__`.
 
+--8<-- "needs_postgres.md"
+
 ```python
 from grelmicro import Grelmicro
 from grelmicro.coordination import Coordination

@@ -15,6 +15,8 @@ This pairs with retries. Wrap a call in `Retry`, mark the operation idempotent, 
 
 A FastAPI handler reads the key from the `Idempotency-Key` header and wraps the work in a block. Responses ride the cache layer, so one provider line covers the storage.
 
+--8<-- "needs_redis.md"
+
 ```python
 from typing import Annotated
 
@@ -208,6 +210,8 @@ async with idem(key) as op:
 ## In your transaction
 
 The forms above store the response after your work commits. A crash between the two stores nothing, so the retry runs the work again. On Postgres, the record can join your own transaction instead. Your work and its record then commit together or not at all.
+
+--8<-- "needs_postgres.md"
 
 ```python
 import asyncpg

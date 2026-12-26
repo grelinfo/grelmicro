@@ -182,6 +182,10 @@ pip install "grelmicro[opentelemetry,instrumentation]"
 
 The `instrumentation` extra bundles the Redis and asyncpg instrumentors. Requests need none: FastAPI traces its own, and grelmicro traces Starlette and Litestar. **The set of installed `opentelemetry-instrumentation-*` packages defines what gets traced** : add `opentelemetry-instrumentation-sqlalchemy` or `opentelemetry-instrumentation-httpx` and `Trace` wires them too, with no code change. This matters when your app uses its own database client (a SQLAlchemy or asyncpg engine) instead of a grelmicro `PostgresProvider` : the spans appear all the same.
 
+--8<-- "needs_redis.md"
+
+--8<-- "needs_postgres.md"
+
 Then `Trace` does the rest. Request spans wrap each handler, and database, cache, and outbound HTTP spans nest under them, all bound to the app's tracer provider:
 
 ```python

@@ -28,6 +28,8 @@ a cluster (see the [Task Scheduler](../task.md)).
 
 ## Quick start
 
+--8<-- "needs_redis.md"
+
 Guard a shared resource with a distributed `Lock`. One provider line says where
 the lock state lives:
 
@@ -55,6 +57,8 @@ backends and resolves them for you.
     - Kubernetes: `pip install "grelmicro[kubernetes]"`
 
     See the [installation guide](../installation.md) for `uv` and `poetry`.
+
+--8<-- "needs_postgres.md"
 
 Wire a `Coordination` component like this:
 

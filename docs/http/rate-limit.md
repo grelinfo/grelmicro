@@ -7,6 +7,8 @@ writes the same `429` by hand, and most write it wrong: no `Retry-After`, no
 quota, a body that does not match what the rest of the app answers with, and a
 bucket keyed on the socket peer, which behind an ingress is the ingress.
 
+--8<-- "needs_redis.md"
+
 Take the decision to the edge instead:
 
 ```python
