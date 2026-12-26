@@ -329,8 +329,50 @@ class TestLimits:
         assert result.key == "8.8.8.8"
         assert result.reason is ClientAddressReason.RESOLVED
 
+    def test_byte_padding_cannot_force_the_proxy_bucket(self) -> None:
+        """Padding past `max_header_bytes` must not discard the real entry."""
+        # Arrange
+        header = ", ".join(["9.9.9.9"] * 2000 + ["8.8.8.8", "10.0.0.6"])
+        # Act
+        result = resolve(forwarded=header)
+        # Assert
+        assert result.key == "8.8.8.8"
+        assert result.reason is ClientAddressReason.RESOLVED
+
+    def test_byte_padding_over_several_lines_keeps_the_real_entry(self) -> None:
+        """A cap reached across header lines keeps the last lines whole."""
+        # Arrange
+        lines = ["9.9.9.9, " * 1000 + "9.9.9.9", "8.8.8.8", "10.0.0.6"]
+        # Act
+        result = resolve(forwarded=lines)
+        # Assert
+        assert result.key == "8.8.8.8"
+        assert result.reason is ClientAddressReason.RESOLVED
+
+    def test_entry_the_byte_cap_cuts_is_not_read(self) -> None:
+        """An entry cut by the cap is dropped, never read as its tail."""
+        # Arrange
+        header = "203.0.113.77, 10.0.0.6"
+        # Act
+        result = resolve(forwarded=header, max_header_bytes=len(header) - 2)
+        # Assert
+        assert result.key == PEER
+        assert result.reason is ClientAddressReason.HEADER_TOO_LARGE
+
+    def test_entry_starting_at_the_byte_cap_is_read(self) -> None:
+        """A cap falling between two entries keeps the entry after it."""
+        # Arrange
+        lines = ["192.0.2.1", "198.51.100.7", "10.0.0.6"]
+        # Act
+        result = resolve(
+            forwarded=lines, max_header_bytes=len("198.51.100.7,10.0.0.6")
+        )
+        # Assert
+        assert result.key == "198.51.100.7"
+        assert result.reason is ClientAddressReason.RESOLVED
+
     def test_header_too_large(self) -> None:
-        """An oversized header is refused before any entry is parsed."""
+        """An oversized header with no whole entry in its last bytes is refused."""
         # Arrange / Act
         result = resolve(forwarded="1.2.3.4" * 5000, max_header_bytes=1024)
         # Assert
