@@ -56,6 +56,7 @@
 * 🐛 The liveness watchdog exits only when the event loop leaves a beat unanswered for `stall_timeout`. Before, a watchdog thread that a busy machine woke late read its own delay as a stalled loop and exited a healthy worker. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 * 🐛 A heartbeat on a Redis job store that names one overdue job twice says why it ended in both replies. Before, only the first reply said `Job lost`, unlike the other stores.
 * 🐛 Past a `max_kept_failed` cap, a Redis job store that ends several jobs submitted at the same time keeps the one submitted last, as the other stores do. Before, a heartbeat ended them in heartbeat order and the sweep in job id order. A job stored by an earlier version keeps the old order.
+* 🐛 On Python 3.15, the `logfmt` format writes a `frozendict` value in dot notation, as it writes a dict, and `logfmt`, `text` and `pretty` show the type, message and stack of a `frozendict` error. Before, they wrote its `repr` as one value.
 
 ### Docs
 * 📝 The quick start says that Python 3.13 or older installs 0.41, and the logging page installs `loguru` by name, as no extra pulls it in. Each page with Redis or PostgreSQL examples says once what to install and start. The cache, Wiring and Frameworks examples run as pasted, with their sample names defined and no `uses=[...]` placeholder. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))

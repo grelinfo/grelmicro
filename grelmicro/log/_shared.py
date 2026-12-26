@@ -424,7 +424,7 @@ def _logfmt_flatten(
         full_key = f"{prefix}.{key}" if prefix else key
         if value is None:
             continue
-        if isinstance(value, dict):
+        if is_dict(value):
             pairs.extend(_logfmt_flatten(value, full_key))
         else:
             pairs.append((full_key, _logfmt_format_value(value)))
@@ -444,7 +444,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
         value = record[key]
         if value is None:
             continue
-        if isinstance(value, dict):
+        if is_dict(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
@@ -452,7 +452,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
     for key, value in record.items():
         if key in _CORE_KEYS or value is None:
             continue
-        if isinstance(value, dict):
+        if is_dict(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
@@ -547,7 +547,7 @@ def render_text_line(
         fields.append(extras)
     error = record.get("error")
     stack = ""
-    if isinstance(error, dict):
+    if is_dict(error):
         fields.append(
             f"error.type={error.get('type', '')} "
             f"error.message={error.get('message', '')}"
@@ -637,7 +637,7 @@ def render_pretty_lines(
         lines.append(_render_pretty_field(key, value, colors=colors))
 
     error = record.get("error")
-    if error and isinstance(error, dict):
+    if error and is_dict(error):
         lines.extend(_render_pretty_error(error, colors=colors))
 
     return "\n".join(lines)

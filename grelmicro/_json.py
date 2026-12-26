@@ -40,6 +40,7 @@ from typing import (
     NoReturn,
     TypeAlias,
     TypeAliasType,
+    TypeIs,
     Union,
     cast,
     get_args,
@@ -195,7 +196,7 @@ DICTS: Final[tuple[type, ...]] = (
 """The mappings written as a dict: `dict`, and `frozendict` where Python has it."""
 
 
-def is_dict(obj: object) -> bool:
+def is_dict(obj: object) -> TypeIs[Mapping[Any, Any]]:
     """Return whether `obj` is written as a dict.
 
     A `frozendict` is found by its real type, never its `__class__`.
