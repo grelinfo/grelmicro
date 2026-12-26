@@ -1450,6 +1450,40 @@ async def test_job_postgres_migration_backs_off_after_each_busy_round(
     assert pauses == [0.05, 0.1] * 10
 
 
+@pytest.mark.usefixtures("pauses")
+async def test_job_postgres_missing_table_lets_the_next_call_migrate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job call that finds no table runs the migration on the next call.
+
+    A round whose schema reads all timed out gave up without knowing that
+    the table is missing, so its wait would fail every job call until the
+    next round.
+    """
+    # Arrange
+    monkeypatch.setattr("grelmicro.task.postgres.monotonic", lambda: 100.0)
+    backend = PostgresJobAdapter(
+        provider=PostgresProvider(URL), table_name="my_jobs"
+    )
+    conn = _schema_conn(())
+    conn.fetchrow = AsyncMock(side_effect=TimeoutError)
+
+    async def execute(sql: str, *_: object) -> None:
+        if "FOR UPDATE" in sql:
+            raise asyncpg.UndefinedTableError
+
+    conn.execute = AsyncMock(side_effect=execute)
+    backend._provider = _pool_of_one(conn)
+
+    # Act
+    with pytest.raises(asyncpg.UndefinedTableError):
+        async with backend._transaction(ids=["j"]):
+            pass
+
+    # Assert
+    assert backend._due(100.0)
+
+
 async def test_job_postgres_migration_backoff_never_overflows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

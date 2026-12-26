@@ -29,6 +29,7 @@ from asyncpg.exceptions import (
     LockNotAvailableError,
     PostgresError,
     QueryCanceledError,
+    UndefinedTableError,
 )
 from typing_extensions import Doc
 
@@ -1378,7 +1379,9 @@ class PostgresJobAdapter(JobBackend):
         indexes, unless `auto_migrate` is off. With it off, a transaction
         reads whether the table has `end_order` until the table exists.
         The migration runs on a connection of its own, so a connection the
-        server closes during it runs no job.
+        server closes during it runs no job. A call that finds no table
+        before the migration ran makes it due at once, so the next call
+        creates the table.
         """
         if not (
             self._migrated
@@ -1388,15 +1391,20 @@ class PostgresJobAdapter(JobBackend):
             now = monotonic()
             if self._due(now):
                 await self._prepare_apart(now)
-        async with (
-            self._provider.client.acquire() as conn,
-            conn.transaction(isolation="read_committed"),
-        ):
-            if ids:
-                await conn.execute(self._sql["lock"], list(ids))
-            if name is not None:
-                await conn.execute(self._sql["lock_name"], name)
-            yield conn, await conn.fetchval(self._sql["now"])
+        try:
+            async with (
+                self._provider.client.acquire() as conn,
+                conn.transaction(isolation="read_committed"),
+            ):
+                if ids:
+                    await conn.execute(self._sql["lock"], list(ids))
+                if name is not None:
+                    await conn.execute(self._sql["lock_name"], name)
+                yield conn, await conn.fetchval(self._sql["now"])
+        except UndefinedTableError:
+            if not self._migrated:
+                self._migrate_after = 0.0
+            raise
 
     async def _prepare_apart(self, now: float) -> None:
         """Run `_prepare` on a connection of its own, then release it.
