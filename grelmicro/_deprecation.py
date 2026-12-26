@@ -578,6 +578,18 @@ ORJSON_SERIALIZER_REFUSED = FutureChange(
 """The orjson log serializer, warned since 0.45.7, is refused."""
 
 
+POSTGRES_RESERVED_KEY = FutureChange(
+    change="A Postgres cache or rate limiter key that starts with the "
+    "control characters U+001F U+001D is stored under a form of its own",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="key=",
+    remedy="Its cached value or rate limit count then starts over once. "
+    "Pick a key that starts with other characters to keep it.",
+)
+"""A Postgres key that starts with the reserved characters changes its stored form."""
+
+
 COLLIDING_LEASE_NAME = FutureChange(
     change="A coordination name that shares a Kubernetes Lease with another "
     "name raises `SettingsValidationError` when it acquires",
@@ -1103,5 +1115,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     JSON_WRITE,
     COLLIDING_COORDINATION_NAME,
     RATE_LIMITER_NAME_COLON,
+    POSTGRES_RESERVED_KEY,
 )
 """Every behavior change, rename and removal that currently warns."""

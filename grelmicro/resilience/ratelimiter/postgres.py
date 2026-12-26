@@ -12,6 +12,7 @@ from grelmicro.providers.postgres import (
     PostgresProvider,
     _check_long_table_name,
     _longest_table_name,
+    _storable_key,
 )
 from grelmicro.resilience._protocol import (
     RateLimiterBackend,
@@ -492,7 +493,7 @@ class _PostgresGCRA(RateLimiterStrategy):
         """Async acquire (GCRA)."""
         row = await self._pool.fetchrow(
             self._acquire_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             self._limit,
             self._emission,
             cost,
@@ -503,7 +504,7 @@ class _PostgresGCRA(RateLimiterStrategy):
         """Async peek (GCRA)."""
         row = await self._pool.fetchrow(
             self._peek_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             self._limit,
             self._emission,
         )
@@ -521,7 +522,11 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     async def reset(self, *, key: str) -> None:
         """Async reset (GCRA), under the key's lock."""
-        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")
+        await _reset(
+            self._pool,
+            self._delete_sql,
+            f"{self._key_prefix}{_storable_key(key)}",
+        )
 
 
 class _PostgresTokenBucket(RateLimiterStrategy):
@@ -564,7 +569,7 @@ class _PostgresTokenBucket(RateLimiterStrategy):
         """Async acquire (token bucket)."""
         row = await self._pool.fetchrow(
             self._acquire_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             float(self._capacity),
             float(self._refill_rate),
             float(cost),
@@ -581,7 +586,7 @@ class _PostgresTokenBucket(RateLimiterStrategy):
         """Async peek (token bucket)."""
         row = await self._pool.fetchrow(
             self._peek_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             float(self._capacity),
             float(self._refill_rate),
         )
@@ -595,4 +600,8 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     async def reset(self, *, key: str) -> None:
         """Async reset (token bucket), under the key's lock."""
-        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")
+        await _reset(
+            self._pool,
+            self._delete_sql,
+            f"{self._key_prefix}{_storable_key(key)}",
+        )
