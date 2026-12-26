@@ -58,7 +58,7 @@ from grelmicro.http import (
     ErrorResponses,
     IdempotentRequests,
     RateLimitedRequests,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
     RouteDeclaration,
 )
 from grelmicro.http._authentication import route_authentication
@@ -2106,7 +2106,7 @@ class TestFloodLimit:
             routes=[Route("/orders", served)],
             middleware=[
                 Middleware(
-                    RateLimitMiddleware,
+                    RateLimitedRequestsMiddleware,
                     limiters=[
                         RateLimiter.sliding_window(
                             "burst", limit=100, window=60
@@ -2175,7 +2175,7 @@ class TestFloodLimit:
             routes=[Route("/orders", served)],
             middleware=[
                 Middleware(
-                    RateLimitMiddleware,
+                    RateLimitedRequestsMiddleware,
                     limiters=[
                         RateLimiter.sliding_window(
                             "burst",
@@ -2219,7 +2219,7 @@ class TestFloodLimit:
                 routes=[Route("/orders", served)],
                 middleware=[
                     Middleware(
-                        RateLimitMiddleware,
+                        RateLimitedRequestsMiddleware,
                         limiters=[
                             RateLimiter.sliding_window(
                                 "burst",

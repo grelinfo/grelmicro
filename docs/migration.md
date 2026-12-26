@@ -158,7 +158,7 @@ with more than a master name and a database index after its hosts, and
 
 - The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `SplitTablesWarning`. [Pick the table names](#0-46-table-prefix).
 - An outbox payload model with no `__outbox_topic__` of its own takes its class name, not the topic of a parent. A parametrized generic model such as `Event[int]` takes `Event`. Its messages go to a new topic, and wait for a handler there. [Set the topic on the model](#0-46-outbox-subclass-topic).
-- `IdempotentRequests` and `IdempotencyMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
+- `IdempotentRequests` and `IdempotentRequestsMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
 - `Idempotency` stores one record per call. A replica still on 0.45.3 or earlier no longer replays what this version stored. [Upgrade from 0.45.4 or later](#0-46-idempotency-records).
 - `Retry`, `@retry`, `Fallback` and `@fallback` on a generator function, and `CircuitBreaker` on a sync one, still wrap it and protect nothing, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `TypeError`. [Wrap the consumer](#0-46-generator-functions).
 - A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name still works on every backend but Kubernetes, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename the key](#0-46-metadata-keys).
@@ -173,6 +173,7 @@ with more than a master name and a database index after its hosts, and
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
+- `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 
 ### Changes that raise {#0-46-raising}
 
@@ -734,6 +735,33 @@ LeaderElection("batch:eu")
 ```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
+### Two middleware take the name of their component {#0-46-middleware-names}
+
+Each HTTP middleware is named after the component that adds it, such as
+`CachedResponsesMiddleware` for `CachedResponses`. Two did not, and are
+renamed:
+
+| Before | Now |
+| --- | --- |
+| `IdempotencyMiddleware` | `IdempotentRequestsMiddleware` |
+| `RateLimitMiddleware` | `RateLimitedRequestsMiddleware` |
+
+The old names still import from `grelmicro.http` and give the same class,
+with the same arguments, and warn with `Grelmicro047Warning` at the line
+that reads them. A star import no longer binds them. From 0.47.0 they raise
+`ImportError`.
+
+```python
+# Before: warns, and raises ImportError from 0.47.0
+from grelmicro.http import IdempotencyMiddleware, RateLimitMiddleware
+
+# After: the same classes
+from grelmicro.http import (
+    IdempotentRequestsMiddleware,
+    RateLimitedRequestsMiddleware,
+)
+```
 
 ## 0.45
 

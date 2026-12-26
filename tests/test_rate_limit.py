@@ -24,7 +24,7 @@ from grelmicro.http import (
     ErrorResponses,
     RateLimitedRequests,
     RateLimitedRequestsConfig,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
 )
 from grelmicro.http._ratelimit import _has_less_left, _joined, spend_one
 from grelmicro.integrations.fastapi import RateLimited
@@ -123,7 +123,7 @@ def _starlette(
     if "key" not in options:
         options["trusted"] = TrustedProxies(list(PROXIES))
     app.add_middleware(
-        RateLimitMiddleware,
+        RateLimitedRequestsMiddleware,
         limiters=list(limiters) or [_limiter("api", 10)],
         **options,
     )
@@ -580,7 +580,7 @@ def test_a_websocket_scope_passes_through() -> None:
     async def send(message: MutableMapping[str, Any]) -> None:
         """Take what the app says nowhere."""
 
-    middleware = RateLimitMiddleware(
+    middleware = RateLimitedRequestsMiddleware(
         app, limiters=[_limiter("api", 1)], key=lambda _scope: "one"
     )
 
@@ -606,7 +606,7 @@ def test_a_start_message_without_headers_still_states_the_quota() -> None:
     async def send(message: MutableMapping[str, Any]) -> None:
         sent.append(message)
 
-    middleware = RateLimitMiddleware(
+    middleware = RateLimitedRequestsMiddleware(
         app, limiters=[_limiter("api", 10)], key=lambda _scope: "one"
     )
     scope = {
@@ -719,7 +719,7 @@ def test_a_refusal_outside_any_framework_is_still_answered() -> None:
     async def send(message: MutableMapping[str, Any]) -> None:
         sent.append(message)
 
-    middleware = RateLimitMiddleware(
+    middleware = RateLimitedRequestsMiddleware(
         app, limiters=[_limiter("api", 1)], key=lambda _scope: "one"
     )
     scope = {"type": "http", "method": "GET", "path": "/read", "headers": []}
@@ -744,7 +744,7 @@ def test_a_middleware_that_meters_nothing_is_refused() -> None:
     with pytest.raises(TypeError, match="at least one limiter") as caught:
         RateLimitedRequests(trusted=TrustedProxies(list(PROXIES)))
     assert str(caught.value).startswith("RateLimitedRequests ")
-    assert "RateLimitMiddleware" not in str(caught.value)
+    assert "RateLimitedRequestsMiddleware" not in str(caught.value)
 
 
 def test_a_middleware_with_no_caller_to_meter_is_refused() -> None:
@@ -754,7 +754,7 @@ def test_a_middleware_with_no_caller_to_meter_is_refused() -> None:
         RateLimitedRequests(_limiter("api", 1))
     message = str(caught.value)
     assert message.startswith("RateLimitedRequests ")
-    assert "RateLimitMiddleware" not in message
+    assert "RateLimitedRequestsMiddleware" not in message
     assert "trusted=TrustedProxies(" in message
     assert "key=" in message
 

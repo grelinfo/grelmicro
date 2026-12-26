@@ -53,9 +53,9 @@ from grelmicro.cache.serializers import JsonSerializer
 from grelmicro.errors import SettingsValidationError
 from grelmicro.http import (
     CachedResponses,
-    IdempotencyMiddleware,
     IdempotentRequests,
     IdempotentRequestsConfig,
+    IdempotentRequestsMiddleware,
 )
 from grelmicro.http._idempotency import (
     _checked_key,
@@ -172,7 +172,7 @@ def test_the_component_forwards_every_middleware_option() -> None:
     middleware, options = component.asgi_middleware()
 
     # Assert
-    assert middleware is IdempotencyMiddleware
+    assert middleware is IdempotentRequestsMiddleware
     assert options["idempotency"].name == "payments"
     assert options["skip"] is skip
     # The values reach the middleware through the snapshot cell, so a
@@ -368,7 +368,7 @@ def test_the_middleware_refuses_a_broken_header_name_of_its_own() -> None:
 
     # Act / Assert
     with pytest.raises(SettingsValidationError):
-        IdempotencyMiddleware(
+        IdempotentRequestsMiddleware(
             app,
             idempotency=Idempotency("http"),
             replay_header="Idempotent Replayed",
@@ -381,7 +381,7 @@ def test_a_hand_added_middleware_defaults_to_what_the_component_defaults_to() ->
 ):
     """Both doors answer the same way when nothing is passed."""
     # Act
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         FastAPI(), idempotency=Idempotency("http")
     )
 
@@ -411,7 +411,7 @@ def test_a_hand_added_middleware_keeps_every_option_it_is_given(
     options: dict[str, Any] = {"fingerprint_body": False, option: value}
 
     # Act
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         FastAPI(), idempotency=Idempotency("http"), **options
     )
 
@@ -602,7 +602,7 @@ def test_litestar_wraps_the_middleware_inside_what_renders_errors() -> None:
     # Under the layer that turns an exception into a response, not around it.
     layers = [type(layer).__name__ for layer in _layers(binding, app)]
     assert layers.index("ExceptionHandlerMiddleware") < layers.index(
-        "IdempotencyMiddleware"
+        "IdempotentRequestsMiddleware"
     )
 
 
@@ -628,14 +628,14 @@ def _crashed(request: Any, exc: Exception) -> LitestarResponse[str]:  # noqa: AN
 
 
 _DECLARED_IDEMPOTENCY = DefineMiddleware(
-    IdempotencyMiddleware,  # ty: ignore[invalid-argument-type]
+    IdempotentRequestsMiddleware,  # ty: ignore[invalid-argument-type]
     idempotency=Idempotency("http"),
     fingerprint_body=False,
 )
 """The idempotency middleware as an app declares it in its own stack."""
 
 _INNER_IDEMPOTENCY = DefineMiddleware(
-    IdempotencyMiddleware,  # ty: ignore[invalid-argument-type]
+    IdempotentRequestsMiddleware,  # ty: ignore[invalid-argument-type]
     idempotency=Idempotency("inner"),
     fingerprint_body=False,
 )
@@ -955,7 +955,7 @@ def test_install_middleware_wires_an_app_that_never_went_through_install() -> (
     # Assert
     assert [middleware.cls for middleware in app.user_middleware] == [
         GrelmicroMiddleware,
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
     ]
 
 
@@ -1378,7 +1378,7 @@ def test_grelmicro_middleware_stays_outside_and_the_rest_inside() -> None:
     assert [middleware.cls for middleware in app.user_middleware] == [
         GrelmicroMiddleware,
         _RequireToken,
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
     ]
 
 
@@ -1428,7 +1428,7 @@ def test_litestar_leaves_a_middleware_the_app_already_wired() -> None:
         route_handlers=[charge],
         middleware=[
             DefineMiddleware(
-                IdempotencyMiddleware,  # ty: ignore[invalid-argument-type]
+                IdempotentRequestsMiddleware,  # ty: ignore[invalid-argument-type]
                 idempotency=Idempotency("http"),
                 fingerprint_body=False,
             )
@@ -1445,7 +1445,7 @@ def test_litestar_leaves_a_middleware_the_app_already_wired() -> None:
     binding = app.asgi_handler
     assert isinstance(binding, GrelmicroMiddleware)
     # Not wrapped a second time: the one the app wired is the one that runs.
-    assert not isinstance(binding.app, IdempotencyMiddleware)
+    assert not isinstance(binding.app, IdempotentRequestsMiddleware)
     with LitestarTestClient(app=app) as client:
         client.post("/charge", headers={HEADER: "abc"})
         replay = client.post("/charge", headers={HEADER: "abc"})
@@ -1484,7 +1484,7 @@ def test_a_hand_added_middleware_is_not_added_twice() -> None:
         return {"amount": 100}
 
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http"),
         fingerprint_body=False,
     )
@@ -1495,7 +1495,7 @@ def test_a_hand_added_middleware_is_not_added_twice() -> None:
     # Assert
     assert [middleware.cls for middleware in app.user_middleware] == [
         GrelmicroMiddleware,
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
     ]
 
 
@@ -1603,7 +1603,7 @@ def test_installing_twice_wires_one_of_each() -> None:
     # Assert
     assert [middleware.cls for middleware in app.user_middleware] == [
         GrelmicroMiddleware,
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
     ]
 
 
@@ -1630,7 +1630,7 @@ def test_installing_twice_on_litestar_wires_one_of_each() -> None:
     while handler is not None and len(layers) < MAX_CHAIN:
         layers.append(type(handler).__name__)
         handler = getattr(handler, "app", None)
-    assert layers.count("IdempotencyMiddleware") == 1
+    assert layers.count("IdempotentRequestsMiddleware") == 1
     assert layers.count("GrelmicroMiddleware") == 1
 
 
@@ -1701,7 +1701,7 @@ def test_a_parameter_a_mount_and_its_route_both_name_is_served() -> None:
 def test_idempotency_middleware_key_function_builds_the_stored_key() -> None:
     """A `key=` function receives the scope and the client key."""
     # Arrange
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         FastAPI(),
         idempotency=Idempotency("custom"),
         key=lambda scope, key: f"{scope['path']}\x1f{key}",
@@ -1740,7 +1740,7 @@ def test_idempotent_requests_key_function_reaches_the_middleware() -> None:
             id="component",
         ),
         pytest.param(
-            lambda legacy: IdempotencyMiddleware(
+            lambda legacy: IdempotentRequestsMiddleware(
                 FastAPI(), idempotency=Idempotency("custom"), **legacy
             ),
             id="middleware",
@@ -1782,7 +1782,7 @@ def test_idempotency_key_function_error_names_the_key_parameter() -> None:
             id="from_config",
         ),
         pytest.param(
-            lambda key: IdempotencyMiddleware(
+            lambda key: IdempotentRequestsMiddleware(
                 FastAPI(),
                 idempotency=Idempotency("custom"),
                 key=key,

@@ -60,7 +60,7 @@ Redis needs the `redis` extra: `pip install "grelmicro[redis]"`. Tests swap the 
 A replay has to find the stored response wherever the retry lands, so the `Cache` behind an `Idempotency` has to be shared by every replica. In `production` the [backend check](../deployment.md#the-backend-check) refuses to start on a memory `Cache`. Pass `requires="process"` to declare a single-process deployment.
 
 To cover a whole app at once instead of one handler at a time, use
-[IdempotencyMiddleware](../http/idempotency.md).
+[IdempotentRequestsMiddleware](../http/idempotency.md).
 
 ## The block form
 
@@ -165,7 +165,7 @@ except IdempotencyWaitTimeoutError:
     ...  # an execution for this key is still in flight
 ```
 
-[IdempotencyMiddleware](../http/idempotency.md) bounds it at ten seconds and answers `409`.
+[IdempotentRequestsMiddleware](../http/idempotency.md) bounds it at ten seconds and answers `409`.
 
 ## Payload fingerprint
 
@@ -310,7 +310,7 @@ A request `IdempotentRequests` with a Postgres source already claimed a key for 
 - **`SET CONSTRAINTS ALL IMMEDIATE`.** The guard table checks the claim at commit. Under this setting it checks at once, so the claim itself fails with `ForeignKeyViolationError` on the constraint `grelmicro_idempotency_response_not_stored`. Leave the constraints deferred, or set them back with `SET CONSTRAINTS ALL DEFERRED` before the block.
 - **Undoing the claim inside the block.** Rolling back a savepoint opened before the block undoes the claim. The block then raises `IdempotencyStateError` when it stores the response.
 - **The same key twice before its store.** A second `within` on a key the same transaction claimed and did not store yet raises `IdempotencyStateError`. After the store, it replays.
-- **Mixing stores.** An `Idempotency` with a `backend=` refuses `cache=` and `requires=`. It also refuses `idem(key)`, `run`, `@idempotent` and `IdempotencyMiddleware`, because the cache holds none of its keys. An `Idempotency` without `backend=` refuses `within` and `run_within`.
+- **Mixing stores.** An `Idempotency` with a `backend=` refuses `cache=` and `requires=`. It also refuses `idem(key)`, `run`, `@idempotent` and `IdempotentRequestsMiddleware`, because the cache holds none of its keys. An `Idempotency` without `backend=` refuses `within` and `run_within`.
 
 ### Supported backends
 

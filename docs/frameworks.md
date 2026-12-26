@@ -177,7 +177,7 @@ Some pieces are pure ASGI and work anywhere, whether or not `install` knows
 your framework:
 
 - [`GrelmicroMiddleware`](reference/app.md) binds the app per request.
-- [`IdempotencyMiddleware`](http/idempotency.md) replays a stored
+- [`IdempotentRequestsMiddleware`](http/idempotency.md) replays a stored
   response when a request repeats its key.
 - [`ClientAddressMiddleware`](security/clientip.md) resolves the real caller
   behind a reverse proxy.

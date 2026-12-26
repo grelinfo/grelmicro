@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from grelmicro import Grelmicro, idempotency
 from grelmicro.clock import VirtualClock
 from grelmicro.errors import OutOfContextError, SettingsValidationError
-from grelmicro.http import IdempotencyMiddleware
+from grelmicro.http import IdempotentRequestsMiddleware
 from grelmicro.idempotency import (
     Idempotency,
     IdempotencyConfig,
@@ -487,7 +487,7 @@ def test_decorator_is_refused_when_built() -> None:
 def test_middleware_is_refused_when_built() -> None:
     """The HTTP middleware stores in the cache, so it refuses the table."""
     with pytest.raises(IdempotencyStateError, match="within"):
-        IdempotencyMiddleware(MagicMock(), idempotency=orders())
+        IdempotentRequestsMiddleware(MagicMock(), idempotency=orders())
 
 
 async def test_store_opens_with_the_app() -> None:

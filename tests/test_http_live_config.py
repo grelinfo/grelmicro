@@ -39,9 +39,9 @@ from grelmicro.http import (
     ConditionalRequestsConfig,
     ConditionalRequestsMiddleware,
     ErrorResponses,
-    IdempotencyMiddleware,
     IdempotentRequests,
     IdempotentRequestsConfig,
+    IdempotentRequestsMiddleware,
     RateLimitedRequests,
     RateLimitedRequestsConfig,
 )
@@ -796,7 +796,7 @@ def test_a_bare_method_is_refused_in_its_own_words(
     "build",
     [
         pytest.param(
-            lambda: IdempotencyMiddleware(
+            lambda: IdempotentRequestsMiddleware(
                 _nothing,
                 idempotency=Idempotency("test"),
                 methods=cast("Any", "POST"),
@@ -1352,7 +1352,7 @@ def test_a_hand_wired_middleware_refuses_without_echoing_the_value() -> None:
     """
     # Act / Assert
     with pytest.raises(SettingsValidationError) as caught:
-        IdempotencyMiddleware(
+        IdempotentRequestsMiddleware(
             _nothing,
             idempotency=Idempotency("test"),
             key_header=cast("Any", b"SECRET-VALUE"),

@@ -132,7 +132,7 @@ app = Litestar(
     route_handlers=[...],
     middleware=[
         DefineMiddleware(AuthMiddleware),
-        DefineMiddleware(IdempotencyMiddleware, idempotency=Idempotency("http")),
+        DefineMiddleware(IdempotentRequestsMiddleware, idempotency=Idempotency("http")),
     ],
 )
 micro.install(app)  # finds it already wired, and leaves it alone

@@ -654,7 +654,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
 
                 With it, use `within` and `run_within`, which take your
                 connection first. The cache forms (`idem(key)`, `run`,
-                `@idempotent` and `IdempotencyMiddleware`) refuse it, and
+                `@idempotent` and `IdempotentRequestsMiddleware`) refuse it, and
                 so do `cache=` and `requires=`.
                 """,
             ),

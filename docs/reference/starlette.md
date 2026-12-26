@@ -7,7 +7,7 @@
 Everything here is pure ASGI, so it works on a plain Starlette app and on
 anything built from one. A FastAPI app reaches the same names through
 [FastAPI](fastapi.md), which adds the OpenAPI schema and the health router.
-`GrelmicroMiddleware` lives in [App](app.md) and `IdempotencyMiddleware` in
+`GrelmicroMiddleware` lives in [App](app.md) and `IdempotentRequestsMiddleware` in
 [HTTP](http.md), since neither is tied to a framework.
 
 Prefer the polymorphic `micro.install(app)`, which detects the framework and

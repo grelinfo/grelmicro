@@ -11,9 +11,9 @@ from starlette.applications import Starlette
 from grelmicro import Grelmicro
 from grelmicro.errors import GrelmicroFutureWarning
 from grelmicro.http import (
-    IdempotencyMiddleware,
     IdempotentRequests,
     IdempotentRequestsConfig,
+    IdempotentRequestsMiddleware,
 )
 from grelmicro.idempotency import Idempotency
 from grelmicro.providers.memory import MemoryProvider
@@ -23,9 +23,9 @@ HTTP_413_CONTENT_TOO_LARGE = 413
 HTTP_422_UNPROCESSABLE_CONTENT = 422
 
 
-def _middleware(**options: object) -> IdempotencyMiddleware:
+def _middleware(**options: object) -> IdempotentRequestsMiddleware:
     """Build the middleware by hand around an empty app."""
-    return IdempotencyMiddleware(
+    return IdempotentRequestsMiddleware(
         Starlette(),
         idempotency=Idempotency("http"),
         **options,  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]

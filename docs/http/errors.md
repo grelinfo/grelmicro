@@ -309,7 +309,7 @@ class Gate:
 body of its own, so a middleware cannot answer in a format the rest of the
 app does not speak.
 
-`IdempotencyMiddleware` answers this way, so its `400`, `409`, `413`, and
+`IdempotentRequestsMiddleware` answers this way, so its `400`, `409`, `413`, and
 `422` responses carry the same shape as a rejection raised in a handler.
 
 ## OpenAPI
@@ -462,7 +462,7 @@ fresh key the service can carry, such as a UUID.
 
 ### Request body too large { #request-body-too-large }
 
-`413`. `IdempotencyMiddleware` fingerprints the request body and this one is
+`413`. `IdempotentRequestsMiddleware` fingerprints the request body and this one is
 over `max_body_size`.
 
 ### Transaction unavailable { #transaction-unavailable }

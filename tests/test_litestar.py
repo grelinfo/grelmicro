@@ -211,7 +211,7 @@ def test_answering_middleware_nests_in_registration_order() -> None:
         chain.append(type(handler).__name__)
         handler = getattr(handler, "app", None)
 
-    assert chain.index("RateLimitMiddleware") < chain.index(
+    assert chain.index("RateLimitedRequestsMiddleware") < chain.index(
         "CachedResponsesMiddleware"
     )
 

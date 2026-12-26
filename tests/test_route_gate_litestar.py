@@ -38,7 +38,7 @@ from grelmicro.http import (
     ErrorResponses,
     IdempotentRequests,
     RateLimitedRequests,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
     RouteDeclaration,
 )
 from grelmicro.http._authentication import template_under_root
@@ -1002,7 +1002,7 @@ class TestAuthenticationInTheApp:
             [orders],
             middleware=[
                 DefineMiddleware(
-                    cast("Any", RateLimitMiddleware),
+                    cast("Any", RateLimitedRequestsMiddleware),
                     limiters=[
                         RateLimiter.sliding_window(
                             "burst", limit=100, window=60
@@ -1032,7 +1032,7 @@ class TestAuthenticationInTheApp:
             [orders],
             middleware=[
                 DefineMiddleware(
-                    cast("Any", RateLimitMiddleware),
+                    cast("Any", RateLimitedRequestsMiddleware),
                     limiters=[
                         RateLimiter.sliding_window(
                             "burst", limit=100, window=60

@@ -30,6 +30,9 @@ from grelmicro.errors import (
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 """Frames under this directory are skipped by `warn(outside=True)`."""
 
+_IMPORT_MACHINERY = "<frozen importlib"
+"""Frames of the import system, which a `from ... import` runs through."""
+
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
     for category in (
@@ -182,12 +185,22 @@ class Rename:
         """The warning category `warn` emits, the one of `removed_in`."""
         return RELEASE_WARNINGS[self.removed_in]
 
-    def warn(self, stacklevel: int = 2) -> None:
+    def warn(self, stacklevel: int = 2, *, outside: bool = False) -> None:
         """Emit a `category` warning with `message`.
 
         `stacklevel` counts from the function that calls `warn`, so the
-        default reports the line that called that function.
+        default reports the line that called that function. With `outside`,
+        the warning reports the first line outside grelmicro and the import
+        system instead, for an old name a module `__getattr__` serves to a
+        `from ... import`.
         """
+        if outside:
+            warnings.warn(
+                self.message,
+                self.category,
+                skip_file_prefixes=(_PACKAGE_DIR, _IMPORT_MACHINERY),
+            )
+            return
         warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)
 
 
@@ -555,6 +568,25 @@ def colliding_lease_name(
     )
 
 
+RENAMED_MIDDLEWARE: dict[str, Rename] = {
+    "IdempotencyMiddleware": Rename(
+        old="IdempotencyMiddleware",
+        new="IdempotentRequestsMiddleware",
+        removed_in="0.47.0",
+    ),
+    "RateLimitMiddleware": Rename(
+        old="RateLimitMiddleware",
+        new="RateLimitedRequestsMiddleware",
+        removed_in="0.47.0",
+    ),
+}
+"""The `grelmicro.http` middleware renamed to `<Component>Middleware`, by old name.
+
+`IdempotentRequests` and `RateLimitedRequests` add them, like
+`CachedResponses` adds `CachedResponsesMiddleware`.
+"""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -566,5 +598,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     LOG_JSON_VALUE,
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
+    *RENAMED_MIDDLEWARE.values(),
 )
 """Every behavior change, rename and removal that currently warns."""

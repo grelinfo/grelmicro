@@ -85,7 +85,7 @@ A level does not say whether replicas share state. See [the backend check](deplo
 </tbody>
 </table>
 
-🧪 means it shipped less than 3 months ago. A claimed `@tasks.every`, and a feature that stores data, such as `CachedResponses`, also depend on their Pattern on your backend. A rename does not restart the clock, so `IdempotentRequests` counts from `IdempotencyMiddleware`.
+🧪 means it shipped less than 3 months ago. A claimed `@tasks.every`, and a feature that stores data, such as `CachedResponses`, also depend on their Pattern on your backend. A rename does not restart the clock, so `IdempotentRequests` counts from `IdempotentRequestsMiddleware`.
 
 ## Last changes
 

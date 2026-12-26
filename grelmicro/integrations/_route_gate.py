@@ -40,8 +40,8 @@ from grelmicro._paths import (
 from grelmicro.http import (
     CachedResponsesMiddleware,
     ConditionalRequestsMiddleware,
-    IdempotencyMiddleware,
-    RateLimitMiddleware,
+    IdempotentRequestsMiddleware,
+    RateLimitedRequestsMiddleware,
 )
 from grelmicro.http._authentication import (
     is_anonymous_declaration,
@@ -145,8 +145,8 @@ _PASSIVE: Final[tuple[type[Any], ...]] = (
     CachedResponsesMiddleware,
     ClientAddressMiddleware,
     ConditionalRequestsMiddleware,
-    IdempotencyMiddleware,
-    RateLimitMiddleware,
+    IdempotentRequestsMiddleware,
+    RateLimitedRequestsMiddleware,
     TransactionIdempotencyMiddleware,
 )
 """Middleware that checks no caller: the body limit, and grelmicro's own."""

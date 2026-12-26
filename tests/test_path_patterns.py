@@ -35,8 +35,8 @@ from grelmicro.http import (
     CachedResponses,
     ConditionalRequests,
     ConditionalRequestsMiddleware,
-    IdempotencyMiddleware,
     IdempotentRequests,
+    IdempotentRequestsMiddleware,
     RateLimitedRequests,
 )
 from grelmicro.idempotency import Idempotency
@@ -355,7 +355,9 @@ def test_the_idempotency_middleware_refuses_a_bare_string(
     mistake = cast("Any", {field: "/internal/*"})
 
     with pytest.raises(TypeError, match="is a string"):
-        IdempotencyMiddleware(app, idempotency=Idempotency("test"), **mistake)
+        IdempotentRequestsMiddleware(
+            app, idempotency=Idempotency("test"), **mistake
+        )
 
 
 @pytest.mark.parametrize("field", ["include", "exclude", "quiet"])

@@ -31,7 +31,7 @@ from grelmicro.http import (
     CachedResponsesMiddleware,
     ConditionalRequests,
     RateLimitedRequests,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
 )
 from grelmicro.idempotency import Idempotency
 from grelmicro.resilience import CircuitBreaker, RateLimiter, Retry
@@ -136,7 +136,9 @@ def _defined(middleware: Any, **options: Any) -> DefineMiddleware:  # noqa: ANN4
 
 def _metered(limiter: RateLimiter) -> DefineMiddleware:
     """Return a rate limit of `limiter` keyed on one bucket."""
-    return _defined(RateLimitMiddleware, limiters=[limiter], key=lambda _: "k")
+    return _defined(
+        RateLimitedRequestsMiddleware, limiters=[limiter], key=lambda _: "k"
+    )
 
 
 def _on_router(middleware: DefineMiddleware, calls: list[int]) -> Litestar:
