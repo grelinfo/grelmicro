@@ -1051,6 +1051,30 @@ def colliding_coordination_name(
     )
 
 
+RATE_LIMITER_NAME_COLON = FutureChange(
+    change="A `RateLimiter` name that holds `:` raises "
+    "`SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Rename it.",
+)
+"""A rate limiter name holding the separator of its bucket keys is refused."""
+
+
+def rate_limiter_name_colon(name: str) -> FutureChange:
+    """Return `RATE_LIMITER_NAME_COLON` worded for `name`."""
+    head, _, rest = name.partition(":")
+    return replace(
+        RATE_LIMITER_NAME_COLON,
+        change=f"The `RateLimiter` name {name!r} holds `:`, and raises "
+        "`SettingsValidationError`",
+        remedy=f"Until then its buckets are shared with a limiter named "
+        f"{head!r}: the key {rest + ':x'!r} there meters what the key 'x' "
+        f"meters here. Rename it, such as {name.replace(':', '-')!r}.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -1078,5 +1102,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     SHIELD_METHOD_KEY,
     JSON_WRITE,
     COLLIDING_COORDINATION_NAME,
+    RATE_LIMITER_NAME_COLON,
 )
 """Every behavior change, rename and removal that currently warns."""

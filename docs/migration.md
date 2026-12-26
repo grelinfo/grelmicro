@@ -240,6 +240,7 @@ Do the upgrade in this order:
 - grelmicro writes JSON with `pydantic_core`: cached values, outbox payloads, job data, config values, health and error bodies. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. The written text can differ where it reads back the same. A small float such as `1e-05` is written as `0.00001`, a DEL character is written as is, not escaped, and job arguments and results are written without spaces. An int with more than 4300 digits, which raised before, is now written.
 - A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
 - On Redis, a `ReadWriteLock` or gated cron task name that takes the key of another lock still works as before, and now warns with `Grelmicro047Warning` the first time it is used. From 0.47.0 the lock's acquire raises `LockAcquireError`, and the cron task records each fire as `coordination_error` and runs nothing. [Rename the lock or task](#0-46-colliding-names).
+- A `RateLimiter` name that holds `:` still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename it](#0-46-rate-limiter-names).
 
 ### Changes that raise {#0-46-raising}
 
@@ -1405,6 +1406,31 @@ rate(grelmicro_outbox_dead_lettered_total[5m])
 # After
 rate(grelmicro_outbox_deliveries_total{grelmicro_outbox_next="dead"}[5m])
 ```
+### A rate limiter name holding `:` warns {#0-46-rate-limiter-names}
+
+A rate limiter stores each bucket under its name, a `:` and the key. A name
+that holds `:` therefore shares buckets with the limiter named before it: the
+key `login:victim` on the limiter `api` spends what the limiter `api:login`
+grants `victim`. A caller who picks its own key can use up another caller's
+budget on the other limiter.
+
+Such a name now warns with `Grelmicro047Warning` at the line that built the
+limiter, on every backend. From 0.47.0 it raises `SettingsValidationError`.
+A name without `:`, such as `api-login`, `api.login` or `api/login`, warns
+nothing.
+
+```python
+from grelmicro.resilience import RateLimiter
+
+# Before: warns, and raises SettingsValidationError from 0.47.0
+login = RateLimiter.sliding_window("api:login", limit=5, window=60)
+
+# After: buckets of its own in 0.46 and 0.47
+login = RateLimiter.sliding_window("api-login", limit=5, window=60)
+```
+
+A renamed limiter starts with empty buckets, so each caller gets a full budget
+once, when the deploy lands.
 
 ## 0.45
 
