@@ -1,12 +1,13 @@
 """Tests for the in-memory leader election backend."""
 
 import asyncio
-import time
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
+import grelmicro.coordination.memory as mem_module
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination.memory import MemoryLeaderElectionAdapter
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -114,20 +115,26 @@ async def test_context_manager() -> None:
 
 
 @pytest.mark.timeout(5)
-async def test_a_lease_is_rounded_up_never_down() -> None:
-    """A lease of 1001 ms reads back exact, is held, and is gone well before 2 s."""
+async def test_a_lease_is_rounded_up_never_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lease of 1001 ms reads back exact, is held past 1 s, gone by 1.0015 s.
+
+    The lease runs on a virtual clock, so each check lands exactly where it
+    is meant to.
+    """
+    clock = VirtualClock()
+    monkeypatch.setattr(mem_module, "monotonic", clock.monotonic)
     backend = MemoryLeaderElectionAdapter()
     name = "rounding" + uuid4().hex
     token = uuid4().hex
-    before = time.monotonic()
 
     record = await backend.acquire_or_renew(
         name=name, token=token, duration=timedelta(milliseconds=1001)
     )
-    after = time.monotonic()
-    await asyncio.sleep(0.5 - (time.monotonic() - before))
+    await clock.advance(1.0005)
     held = await backend.get(name=name)
-    await asyncio.sleep(1.6 - (time.monotonic() - after))
+    await clock.advance(0.001)
     gone = await backend.get(name=name)
 
     assert record.lease_duration == timedelta(milliseconds=1001)
