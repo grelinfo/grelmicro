@@ -384,6 +384,60 @@ The body does not change, so a client branching on the `type` identifier reads t
 
 The block form raises `IdempotencyConflictError` to your handler instead, which [Error Responses](errors.md) renders with the draft's `422`.
 
+## Declare it on a route
+
+`methods`, `include` and `exclude` decide for the app. A route that takes a
+key the component does not name, or one that must require it, declares
+`Idempotent()`:
+
+=== "FastAPI"
+
+    ```python
+    from grelmicro.integrations.fastapi import Idempotent
+
+
+    @app.patch("/orders/{order_id}", dependencies=[Idempotent(required=True)])
+    async def update(order_id: int) -> Order: ...
+    ```
+
+=== "Litestar"
+
+    ```python
+    from grelmicro.integrations.litestar import Idempotent
+
+
+    @patch("/orders/{order_id:int}", opt=Idempotent(required=True))
+    async def update(order_id: int) -> Order: ...
+    ```
+
+    It is an `opt` mapping, so it merges with `Anonymous()` and options of
+    your own. On a router or a controller, it covers each write under it.
+
+=== "Starlette"
+
+    ```python
+    from grelmicro.integrations.starlette import Idempotent
+
+
+    @Idempotent(required=True)
+    async def update(request: Request) -> JSONResponse: ...
+    ```
+
+    On an `HTTPEndpoint`, decorate the method that takes the key.
+
+The route is covered on each of its methods except `GET`, `HEAD` and
+`OPTIONS`, whatever `methods`, `include` and `exclude` say. `required=True`
+answers `400` to a request without the key. A route never relaxes the
+component: with `IdempotentRequests(require_key=True)`, `required=False` still
+requires the key. A declaration on a route answering only reads fails install,
+naming it. The same rules keep holding at the route: a request carrying a
+credential is replayed only to the same caller, as
+[Keys are scoped per route](#keys-are-scoped-per-route) says.
+
+It needs a registered `IdempotentRequests()`, which holds the store and the
+window. A middleware added by hand reads no route, so the declaration does
+nothing there.
+
 ## OpenAPI
 
 Nothing the middleware answers reaches the schema FastAPI or Litestar generates on its own. A client built from that schema never learns the header exists, and Swagger offers no field for it. `micro.install(app)` writes it there on FastAPI and Litestar, so a registered component needs nothing else. Pass `openapi=False` to leave the schema alone:
@@ -392,7 +446,7 @@ Nothing the middleware answers reaches the schema FastAPI or Litestar generates 
 IdempotentRequests(openapi=False)
 ```
 
-Every operation the middleware covers gains the `Idempotency-Key` header parameter and the responses the middleware itself returns. The schema is described when it is built, so routes added after `install` are covered too.
+Every operation the middleware covers, a route declaring `Idempotent()` included, gains the `Idempotency-Key` header parameter, marked required where the key is, and the responses the middleware itself returns. The schema is described when it is built, so routes added after `install` are covered too.
 
 An operation that already declares the header keeps its own declaration. The `422` that FastAPI generates for request validation keeps its schema and gains the idempotency case in its description and the problem media type alongside it, so neither is lost.
 

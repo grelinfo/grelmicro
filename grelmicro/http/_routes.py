@@ -27,6 +27,7 @@ __all__ = [
     "RouteDeclaration",
     "listed_routes",
     "refuse_impossible",
+    "refuse_unshared_cache",
     "route_name",
     "routes_listed_by",
     "runs_checks",
@@ -126,6 +127,31 @@ class RouteDeclaration:
             "header required on its methods."
         ),
     ] = False
+    rate_limited: Annotated[
+        bool,
+        Doc(
+            "The route spends a rate limit of its own, such as "
+            "`RateLimited(...)`, so it can answer `429`. The OpenAPI schema "
+            "lists that `429`. Its response is never cached."
+        ),
+    ] = False
+    idempotent: Annotated[
+        bool,
+        Doc(
+            "The route takes an `Idempotency-Key` on each of its methods "
+            "other than `GET`, `HEAD` and `OPTIONS`, whatever methods and "
+            "paths `IdempotentRequests` covers. The OpenAPI schema lists "
+            "the header on those methods."
+        ),
+    ] = False
+    idempotency_key_required: Annotated[
+        bool,
+        Doc(
+            "The route answers `400` to a request that sends no "
+            "`Idempotency-Key`, even when `IdempotentRequests` does not "
+            "require one. The OpenAPI schema marks the header required."
+        ),
+    ] = False
 
     def __post_init__(self) -> None:
         """Hold `methods` and `scopes` as frozen sets, whatever set was passed.
@@ -156,8 +182,10 @@ def refuse_impossible(declaration: RouteDeclaration) -> None:
             the route is anonymous and requires scopes, it caches and runs
             checks of its own, it caches a method other than `GET` or
             `HEAD`, its cache TTL is not greater than zero or is over 100
-            years, a scope is not an OAuth scope token, or it is `shared`
-            without a `cache` or while anonymous.
+            years, a scope is not an OAuth scope token, it is `shared`
+            without a `cache` or while anonymous, it caches and is
+            `rate_limited`, it requires an idempotency key without being
+            `idempotent`, or it is `idempotent` on safe methods alone.
     """
     path = declaration.path
     methods = declaration.methods
@@ -191,6 +219,64 @@ def refuse_impossible(declaration: RouteDeclaration) -> None:
         raise ValueError(msg)
     _refuse_impossible_cache(declaration, route)
     _refuse_impossible_sharing(declaration, route)
+    _refuse_impossible_idempotency(declaration, route)
+
+
+_SAFE: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+"""The methods an idempotency key is never read on: they change nothing."""
+
+
+def _refuse_impossible_idempotency(
+    declaration: RouteDeclaration, route: str
+) -> None:
+    """Refuse an idempotency declaration the route cannot honor.
+
+    Raises:
+        ValueError: If the route requires a key without being `idempotent`,
+            or is `idempotent` on `GET`, `HEAD` or `OPTIONS` alone.
+    """
+    if declaration.idempotency_key_required and not declaration.idempotent:
+        msg = (
+            f"{route} declares idempotency_key_required=True and not "
+            f"idempotent=True, so no key is read there. Declare both."
+        )
+        raise ValueError(msg)
+    methods = declaration.methods
+    if declaration.idempotent and methods is not None and methods <= _SAFE:
+        msg = (
+            f"{route} declares an idempotency key and answers only "
+            f"{', '.join(sorted(methods))}, which change "
+            f"nothing, so no key is read there. Declare it on the write."
+        )
+        raise ValueError(msg)
+
+
+def refuse_unshared_cache(declaration: RouteDeclaration) -> None:
+    """Refuse a cache a route declares itself while it requires a caller and is not `shared`.
+
+    An integration calls it on an app with authentication, for a cache
+    written on the route rather than above it. A request carrying its
+    credential is never answered from the cache there, so the declaration
+    would do nothing.
+
+    Raises:
+        ValueError: Naming the route and the fix.
+    """
+    if (
+        declaration.cache is False
+        or declaration.anonymous
+        or declaration.shared
+    ):
+        return
+    msg = (
+        f"{route_name(declaration)} declares CachedResponse() and "
+        f"requires a caller, so a request carrying its credential is "
+        f"never answered from the cache. Cache per caller with "
+        f"@cached keyed by the caller, or remove CachedResponse(). "
+        f"Pass CachedResponse(shared=True) only when the response is "
+        f"the same for every caller the route admits."
+    )
+    raise ValueError(msg)
 
 
 def _refuse_impossible_sharing(
@@ -224,9 +310,10 @@ def _refuse_impossible_cache(declaration: RouteDeclaration, route: str) -> None:
 
     Raises:
         TypeError: If `cache` is neither a boolean nor a `timedelta`.
-        ValueError: If the route caches and runs checks of its own, caches
-            a method other than `GET` or `HEAD`, or its TTL is not greater
-            than zero or is over 100 years.
+        ValueError: If the route caches and runs checks of its own or a
+            rate limit of its own, caches a method other than `GET` or
+            `HEAD`, or its TTL is not greater than zero or is over 100
+            years.
     """
     cache = declaration.cache
     if cache is False:
@@ -250,6 +337,12 @@ def _refuse_impossible_cache(declaration: RouteDeclaration, route: str) -> None:
         msg = (
             f"{route} declares cache and own_checks=True, so one caller's "
             f"response would be served to another. Drop cache."
+        )
+        raise ValueError(msg)
+    if declaration.rate_limited:
+        msg = (
+            f"{route} declares cache and a rate limit of its own, so a "
+            f"cached answer would skip the rate limit. Drop one of them."
         )
         raise ValueError(msg)
     methods = declaration.methods

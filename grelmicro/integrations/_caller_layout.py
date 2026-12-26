@@ -148,9 +148,31 @@ class _Layout:
         if fastapi.is_included(route):
             self.included(route, prefix, verified=verified, top=True)
             return
-        self.dependencies_of(
-            route, f"{prefix}{getattr(route, 'path', '')}", verified=verified
-        )
+        path = f"{prefix}{getattr(route, 'path', '')}"
+        self.dependencies_of(route, path, verified=verified)
+        self.endpoint_of(route, path, verified=verified)
+
+    @staticmethod
+    def endpoint_of(route: Any, path: str, *, verified: bool) -> None:  # noqa: ANN401
+        """Refuse a Starlette `@RateLimited` by caller on the endpoint of `route`.
+
+        A function endpoint, and each method of an `HTTPEndpoint`.
+        """
+        if verified:
+            return
+        endpoint = getattr(route, "endpoint", None)
+        targets = [endpoint]
+        if isinstance(endpoint, type):
+            targets = [
+                getattr(endpoint, name, None)
+                for name in ("get", "head", "post", "put", "patch", "delete")
+            ]
+        for target in targets:
+            if hasattr(target, METERED_BY):
+                refuse_unverified(
+                    f"@RateLimited() on {path or '/'}",
+                    getattr(target, METERED_BY),
+                )
 
     def wrapped(
         self,

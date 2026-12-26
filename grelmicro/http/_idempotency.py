@@ -19,6 +19,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
     Self,
     TypedDict,
     cast,
@@ -85,6 +86,8 @@ from grelmicro.http._kinds import (
 from grelmicro.http._openapi import (
     add_error_schema,
     add_parameter,
+    declaration_of,
+    declared_operations,
     error_format,
     merge_response,
     operations_of,
@@ -237,6 +240,27 @@ _DEFAULT_KEY_VERSION = "v4"
 
 _PRIVATE_REQUEST_HEADERS = frozenset({b"authorization", b"cookie"})
 """Headers proving that a response was computed for one caller."""
+
+
+_SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+"""The methods a route declaring `Idempotent()` takes no key on."""
+
+
+def declared_key(scope: Scope) -> RouteDeclaration | None:
+    """Return the declaration of a route taking an idempotency key on this request.
+
+    At a route whose declaration is `idempotent`, for a method other than
+    `GET`, `HEAD` and `OPTIONS`. `None` anywhere else, so the component's
+    own `methods`, `include` and `exclude` decide.
+    """
+    declaration: RouteDeclaration | None = scope.get(DECLARATION_KEY)
+    if (
+        declaration is None
+        or not declaration.idempotent
+        or scope["method"] in _SAFE_METHODS
+    ):
+        return None
+    return declaration
 
 
 def _authenticated_scope(scope: Scope) -> bool:
@@ -831,18 +855,24 @@ class IdempotentRequestsMiddleware:
         # publishes a new snapshot between requests, and one already
         # running finishes on the one it started with.
         state = self._live.state
-        if scope["type"] != "http" or scope["method"] not in state.methods:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # Handed on whatever the method, so a route declaring `Idempotent()`
+        # on a method the component does not name is answered at the route.
         edge = edge_at(state.routed, scope)
         if edge is not None:
             await hand_on(self.app, edge, scope, receive, send)
             return
+        declared = declared_key(scope)
         config = state.config
-        if not selects(
-            route_path(scope),
-            include=config.include,
-            exclude=config.exclude,
+        if declared is None and (
+            scope["method"] not in state.methods
+            or not selects(
+                route_path(scope),
+                include=config.include,
+                exclude=config.exclude,
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -850,7 +880,9 @@ class IdempotentRequestsMiddleware:
         header_name = config.key_header
         key = _header_value(scope["headers"], state.header)
         if not key:
-            if config.require_key:
+            if config.require_key or (
+                declared is not None and declared.idempotency_key_required
+            ):
                 await _refuse(
                     send,
                     scope,
@@ -2010,6 +2042,7 @@ class IdempotentRequests(
             methods=frozenset(method.upper() for method in config.methods),
             owns=self._store is not None,
             key=self._key_function,
+            declared=True,
         )
 
     def _scope_bindings(self) -> tuple[Binding, ...]:
@@ -2081,9 +2114,12 @@ class IdempotentRequests(
             Doc("The OpenAPI schema to describe the component in."),
         ],
         *,
-        routes: Annotated[  # noqa: ARG002
+        routes: Annotated[
             Iterable[RouteDeclaration],
-            Doc("The app's route declarations. This component reads none."),
+            Doc(
+                "The app's route declarations. A route declaring "
+                "`idempotent` gets the key header on its writes."
+            ),
         ] = (),
         errors: Annotated[
             ErrorResponses | None,
@@ -2096,7 +2132,8 @@ class IdempotentRequests(
         """Describe both headers and the middleware's responses, and return the schema.
 
         Every operation the middleware covers, by method and by `include`
-        and `exclude`, gains the key header parameter, the replay header on
+        and `exclude`, and every write of a route declaring `idempotent`,
+        gains the key header parameter, the replay header on
         its responses, and the refusals the middleware answers. An
         operation that already declares the key header keeps its own
         declaration, and a `422` the framework generated keeps its schema
@@ -2113,6 +2150,7 @@ class IdempotentRequests(
                 self._live.state.config,
                 errors,
                 transaction=self._store is not None,
+                routes=routes,
             )
         return schema
 
@@ -2292,12 +2330,15 @@ def describe_idempotency(
     errors: ErrorResponses | None,
     *,
     transaction: bool = False,
+    routes: Iterable[RouteDeclaration] = (),
 ) -> None:
     """Add the key header and the middleware's responses to covered operations.
 
     With `transaction`, the body is always fingerprinted, and a `503` says
     no connection came free in time, or the commit met a concurrent
-    transaction.
+    transaction. A write of a route in `routes` declaring `idempotent` is
+    covered whatever `methods`, `include` and `exclude` say, and its key is
+    required when the route requires it.
     """
     if transaction:
         config = config.model_copy(update={"fingerprint_body": True})
@@ -2349,24 +2390,49 @@ def describe_idempotency(
             if reused in responses
             else description
         )
-    covered = [
-        (path_item, operation)
+    declared = declared_operations(routes)
+    covered: list[tuple[dict[str, Any], dict[str, Any], bool]] = []
+    for path, path_item, operation, method in operations_of(schema):
+        route = declaration_of(declared, path, method)
+        if (
+            route is not None
+            and route.idempotent
+            and method.upper() not in _SAFE_METHODS
+        ):
+            covered.append(
+                (path_item, operation, route.idempotency_key_required)
+            )
         # The patterns select the same path here as on the wire, because the
         # middleware matches them against the route rather than the prefix a
         # mount or a proxy adds.
-        for path, path_item, operation, _method in operations_of(
-            schema, methods
-        )
-        if selects(path, include=config.include, exclude=config.exclude)
-    ]
+        elif method in methods and selects(
+            path, include=config.include, exclude=config.exclude
+        ):
+            covered.append((path_item, operation, False))
     if not covered:
         return
     ref = add_error_schema(schema, model)
-    for path_item, operation in covered:
-        add_parameter(operation, path_item, parameter)
+    for path_item, operation, required in covered:
+        needed = config.require_key or required
+        add_parameter(
+            operation,
+            path_item,
+            {**parameter, "required": True} if needed else parameter,
+        )
         for status, text in responses.items():
-            merge_response(operation, status, text, ref, media_type)
+            merge_response(
+                operation,
+                status,
+                _missing_key(header) if needed and status == "400" else text,
+                ref,
+                media_type,
+            )
         _add_replay_header(operation, config.replay_header)
+
+
+def _missing_key(header: str) -> str:
+    """Return what a `400` says on an operation that requires the key."""
+    return f"`{header}` is missing or longer than {_MAX_KEY_LENGTH} characters."
 
 
 def _add_replay_header(operation: dict[str, Any], name: str) -> None:

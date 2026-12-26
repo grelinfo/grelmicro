@@ -21,18 +21,7 @@ except ImportError:  # pragma: no cover - the reimport test walks this
 
 from typing_extensions import Doc
 
-from grelmicro._paths import ROUTE_READER_KEY, route_template
-from grelmicro.http._ratelimit import (
-    METERED_BY,
-    bucket_of,
-    check_route_limiters,
-    is_caller_key,
-    key_name,
-    spend,
-    state_on,
-)
-from grelmicro.http._requirement import AUTHENTICATION_KEY
-from grelmicro.resilience.errors import RateLimitExceededError
+from grelmicro.http._route_limit import RouteMeter
 from grelmicro.resilience.ratelimiter import RateLimiter
 from grelmicro.security.clientip import TrustedProxies
 
@@ -117,74 +106,26 @@ def RateLimited(  # noqa: N802
         )
 
         raise DependencyNotFoundError(module="fastapi")
-    if not limiters:
-        msg = (
-            "RateLimited() takes at least one limiter. Declaring it with "
-            "none would meter nothing while reporting that it does."
-        )
-        raise TypeError(msg)
-    check_route_limiters(limiters, cost=cost)
-    reported: list[bool] = []
-    outside: list[bool] = [] if is_caller_key(key) else [True]
+    meter = RouteMeter(
+        limiters,
+        cost=cost,
+        max_wait=max_wait,
+        key=key,
+        trusted=trusted,
+        legacy_headers=legacy_headers,
+        logger=_logger,
+    )
 
     async def metered(request: _Request, response: _Response) -> None:
         """Spend this call's tokens, and state what is left."""
-        scope = request.scope
-        if not outside and AUTHENTICATION_KEY not in scope:
-            outside.append(True)
-            _logger.error(
-                "RateLimited() on %s meters with key=%s outside "
-                "AuthenticatedRequests, so it meters every call by its "
-                "address. Register AuthenticatedRequests.",
-                _route_of(scope),
-                key_name(key),
-            )
-        bucket = bucket_of(scope, key=key, trusted=trusted)
-        if bucket.key is None:
-            if not reported and (key is None or is_caller_key(key)):
-                reported.append(True)
-                _logger.warning(
-                    "RateLimited() found no caller to meter on %s, so this "
-                    "route is metered not at all: %s",
-                    _route_of(scope),
-                    "trusted= names a proxy that forwarded no caller, so "
-                    "every caller behind it would share one budget"
-                    if bucket.degraded
-                    else "no proxy vouched for one and the transport peer "
-                    "is absent or unreadable",
-                )
-            return
-        try:
-            stated = await spend(
-                limiters,
-                bucket.key,
-                cost=cost,
-                max_wait=max_wait,
-                legacy_headers=legacy_headers,
-            )
-        except RateLimitExceededError as refusal:
-            state_on(scope, getattr(refusal, "headers", {}))
-            raise
         # The framework merges these into a response it builds itself,
         # and not into one the handler returned, so the middleware is
         # handed them too and states them whatever the route answered.
-        for name, value in state_on(scope, stated).items():
+        for name, value in (await meter(request.scope)).items():
             response.headers[name] = value
 
-    setattr(metered, METERED_BY, key)
+    meter.mark(metered)
     return _Depends(metered)
-
-
-def _route_of(scope: Any) -> str:  # noqa: ANN401
-    """Return the route a log names a call by, never the path the client wrote.
-
-    The template of the route reached, such as `/jobs/{job}`, on an
-    installed app, and the method alone when no template is known.
-    """
-    template = route_template(scope) if ROUTE_READER_KEY in scope else None
-    if template is not None:
-        return template
-    return f"a {scope.get('method', 'HTTP')} route"
 
 
 RateLimited.__module__ = "grelmicro.integrations.fastapi"

@@ -54,6 +54,12 @@ if TYPE_CHECKING:
         Authenticated,
         current_token,
     )
+    from grelmicro.integrations._litestar_declare import (
+        CachedResponse,
+        ConditionalRequired,
+        Idempotent,
+        RateLimited,
+    )
     from grelmicro.integrations._litestar_errors import error_response
     from grelmicro.integrations._litestar_transaction import (
         transaction_connection,
@@ -68,6 +74,10 @@ if TYPE_CHECKING:
 __all__ = [
     "Anonymous",
     "Authenticated",
+    "CachedResponse",
+    "ConditionalRequired",
+    "Idempotent",
+    "RateLimited",
     "current_token",
     "error_response",
     "install",
@@ -82,6 +92,10 @@ __all__ = [
 _LAZY: dict[str, str] = {
     "Anonymous": "grelmicro.integrations._litestar_auth",
     "Authenticated": "grelmicro.integrations._litestar_auth",
+    "CachedResponse": "grelmicro.integrations._litestar_declare",
+    "ConditionalRequired": "grelmicro.integrations._litestar_declare",
+    "Idempotent": "grelmicro.integrations._litestar_declare",
+    "RateLimited": "grelmicro.integrations._litestar_declare",
     "current_token": "grelmicro.integrations._litestar_auth",
     "error_response": "grelmicro.integrations._litestar_errors",
     "transaction_connection": "grelmicro.integrations._litestar_transaction",

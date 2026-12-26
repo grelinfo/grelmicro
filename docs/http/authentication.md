@@ -65,9 +65,14 @@ HTTP requests and websocket handshakes are both covered.
 On Starlette, `micro.install(app)` puts a gate in front of every route and
 every `HTTPEndpoint` method, and in front of every mount whose app is not a
 Starlette router. A request without a credential is refused before routing,
-unless its path is in `exclude` or a mounted FastAPI app declares an
-`Anonymous()` route. A request whose token verified is routed, and the gate
-of the route it reaches checks its scopes.
+unless its path is in `exclude`, or a route declares `@Anonymous()`, or a
+mounted FastAPI app declares an `Anonymous()` route. A request whose token
+verified is routed, and the gate of the route it reaches checks its scopes.
+
+- `@Anonymous()` on an endpoint serves it without a credential. On an
+  `HTTPEndpoint` it applies to the method it decorates, so a public `get`
+  keeps its `post` authenticated. An endpoint declaring `@Anonymous()` and
+  `@Authenticated` fails install.
 
 - A URL no route answers gets the same `401` as a protected route, and the
   `401` names no scope.
@@ -162,7 +167,7 @@ Starlette, FastAPI and Litestar look.
 | JWT claims, typed | `claims: Claims` | `request.user` | `request.user` |
 | the token that verified | `token: CurrentToken` | `current_token(request)` | `current_token(request)` |
 | require scopes | `dependencies=[Authenticated(scopes=[...])]` | `guards=[Authenticated(scopes=[...])]` | `@Authenticated(scopes=[...])` |
-| public route | `dependencies=[Anonymous()]` | `opt=Anonymous()` | `exclude=` |
+| public route | `dependencies=[Anonymous()]` | `opt=Anonymous()` | `@Anonymous()` |
 
 On Litestar, `Anonymous()` is `{"exclude_from_auth": True}`, the key Litestar's
 own authentication middleware reads, so a handler written for that one is

@@ -19,9 +19,25 @@ from grelmicro.http._authentication import (
     refuse_anonymous_caller,
     template_under_root,
 )
+from grelmicro.http._conditional import declares_precondition_required
+from grelmicro.http._gate import OpenGate
 from grelmicro.http._requirement import declared_scopes
-from grelmicro.http._routes import RouteDeclaration, route_name
+from grelmicro.http._route_marks import (
+    IDEMPOTENT_OPT,
+    RouteIdempotency,
+    idempotency_in,
+)
+from grelmicro.http._routes import (
+    RouteDeclaration,
+    refuse_unshared_cache,
+    route_name,
+)
 from grelmicro.http._transaction import is_accessor
+from grelmicro.integrations._litestar_declare import (
+    CACHE_OPT,
+    cache_in,
+    declares_rate_limit,
+)
 from grelmicro.integrations.litestar import (
     _require_router_internals,
     _trie_nodes,
@@ -34,6 +50,7 @@ if TYPE_CHECKING:
         MutableMapping,
         Sequence,
     )
+    from datetime import timedelta
 
     from litestar.routes import BaseRoute
 
@@ -59,7 +76,9 @@ def gate_handlers(app: Litestar, gate: Gate) -> None:
         RuntimeError: If the router lacks what this relies on, naming it.
         TypeError: If a declaration's `cache` is neither a boolean nor a
             `timedelta`.
-        ValueError: If a declaration cannot hold, naming its route.
+        ValueError: If a declaration cannot hold, or a handler declares a
+            `CachedResponse()` that is not `shared` and requires a caller on
+            an app with authentication, naming its route.
     """
     gated: dict[int, tuple[Any, ASGIApp]] = {}
     declared: dict[tuple[int, str], RouteDeclaration] = {}
@@ -78,6 +97,11 @@ def gate_handlers(app: Litestar, gate: Gate) -> None:
                 )
             )
         declaration = declared.get(key) or RouteDeclaration(template or "/")
+        if (
+            not isinstance(gate, OpenGate)
+            and _from_above(handler, CACHE_OPT) is None
+        ):
+            refuse_unshared_cache(declaration)
         wrapped = gate(
             asgi_app,
             declaration,
@@ -220,21 +244,131 @@ def _declaration(template: str, handler: Any) -> RouteDeclaration:  # noqa: ANN4
             `Authenticated` guard, naming it.
     """
     methods = getattr(handler, "http_methods", None)
+    answered = frozenset(methods) if methods else None
     guards = handler.resolve_guards()
     required = [declared_scopes(guard) for guard in guards]
+    own_checks = _runs_own_checks(handler, guards)
+    rate_limited = any(
+        declares_rate_limit(entry) for entry in _middleware_of(handler)
+    )
+    cache, shared = _cache_of(handler, template, answered, own_checks)
+    idempotency = _idempotency_of(handler, answered)
     declaration = RouteDeclaration(
         template,
-        methods=frozenset(methods) if methods else None,
+        methods=answered,
         anonymous=bool(handler.opt.get(ANONYMOUS_OPT))
         and not getattr(handler.fn, METADATA_MARKER, False),
         scopes=frozenset(
             scope for scopes in required for scope in scopes or ()
         ),
-        own_checks=_runs_own_checks(handler, guards),
+        own_checks=own_checks,
+        cache=cache,
+        shared=shared,
+        precondition_required=any(
+            declares_precondition_required(guard) for guard in guards
+        ),
+        rate_limited=rate_limited,
+        idempotent=idempotency is not None,
+        idempotency_key_required=idempotency is not None
+        and idempotency.required,
     )
     if declaration.anonymous and any(scopes is not None for scopes in required):
         refuse_anonymous_caller(declaration)
     return declaration
+
+
+_READS: Final = frozenset({"GET", "HEAD"})
+"""The methods whose responses may be cached."""
+
+_SAFE: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+"""The methods that take no idempotency key."""
+
+
+def _middleware_of(handler: Any) -> list[Any]:  # noqa: ANN401
+    """Return the middleware entries of a handler and every layer above it."""
+    return [
+        entry
+        for layer in handler.ownership_layers
+        if not isinstance(layer, Litestar)
+        for entry in layer.middleware or ()
+    ]
+
+
+def _from_above(handler: Any, key: str) -> Any | None:  # noqa: ANN401
+    """Return the `opt` value a layer above `handler` gave it under `key`, if it holds.
+
+    Litestar merges every layer's `opt` into the handler's, the handler's
+    own last. The value holds from above when it is the object a router,
+    a controller or the app declared, rather than one the handler wrote.
+    """
+    value = handler.opt.get(key)
+    if value is None:
+        return None
+    for layer in handler.ownership_layers:
+        if layer is handler:
+            continue
+        if (layer.opt or {}).get(key) is value:
+            return value
+    return None
+
+
+def _cache_of(
+    handler: Any,  # noqa: ANN401
+    template: str,
+    methods: frozenset[str] | None,
+    own_checks: bool,  # noqa: FBT001
+) -> tuple[bool | timedelta, bool]:
+    """Return the cache a handler declares through `CachedResponse()`, and whether it is shared.
+
+    One written on the handler holds as it is, so the gate refuses one it
+    cannot honor. One a router, a controller or the app declares caches a
+    read that runs no check of its own, and leaves every other handler
+    alone.
+
+    Raises:
+        ValueError: If a layer above the handler declares
+            `CachedResponse(shared=True)`.
+    """
+    declared = cache_in(handler.opt)
+    if declared is None:
+        return False, False
+    cache: bool | timedelta = True if declared.ttl is None else declared.ttl
+    if _from_above(handler, CACHE_OPT) is None:
+        return cache, declared.shared
+    if declared.shared:
+        msg = (
+            f"A router, a controller or the app declares "
+            f"CachedResponse(shared=True) over {template}. Only a handler may "
+            f"say its own response is the same for every caller it admits. "
+            f"Declare CachedResponse() above, and CachedResponse(shared=True) "
+            f"on each handler it holds for."
+        )
+        raise ValueError(msg)
+    if own_checks or methods is None or not methods <= _READS:
+        return False, False
+    return cache, False
+
+
+def _idempotency_of(
+    handler: Any,  # noqa: ANN401
+    methods: frozenset[str] | None,
+) -> RouteIdempotency | None:
+    """Return what a handler declares of its idempotency key through `Idempotent()`.
+
+    One written on the handler holds as it is, so the gate refuses one on
+    a read. One a router, a controller or the app declares covers the
+    writes under it and leaves the reads alone.
+    """
+    declared = idempotency_in(handler.opt)
+    if declared is None:
+        return None
+    if (
+        _from_above(handler, IDEMPOTENT_OPT) is not None
+        and methods is not None
+        and methods <= _SAFE
+    ):
+        return None
+    return declared
 
 
 def _runs_own_checks(handler: Any, guards: Sequence[Any]) -> bool:  # noqa: ANN401

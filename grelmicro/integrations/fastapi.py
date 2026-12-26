@@ -105,6 +105,7 @@ if TYPE_CHECKING:
         ConditionalRequest,
         ConditionalRequired,
     )
+    from grelmicro.integrations._fastapi_idempotent import Idempotent
     from grelmicro.integrations._fastapi_metrics import metrics_router
     from grelmicro.integrations._fastapi_ratelimit import RateLimited
     from grelmicro.integrations._fastapi_transaction import (
@@ -125,6 +126,7 @@ __all__ = [
     "CurrentPrincipal",
     "CurrentToken",
     "HealthzResponse",
+    "Idempotent",
     "OptionalPrincipal",
     "RateLimited",
     "TransactionConnection",
@@ -149,6 +151,7 @@ _LAZY: dict[str, str] = {
     "ConditionalRequired": "grelmicro.integrations._fastapi_conditional",
     "CurrentPrincipal": "grelmicro.integrations._fastapi_auth",
     "CurrentToken": "grelmicro.integrations._fastapi_auth",
+    "Idempotent": "grelmicro.integrations._fastapi_idempotent",
     "OptionalPrincipal": "grelmicro.integrations._fastapi_auth",
     "RateLimited": "grelmicro.integrations._fastapi_ratelimit",
     "TransactionConnection": "grelmicro.integrations._fastapi_transaction",

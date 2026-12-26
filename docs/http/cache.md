@@ -226,10 +226,57 @@ or `None` to leave that request uncached.
     with another one's response. A per-user result belongs in
     [`@cached`](../cache/cached.md), on the data rather than the response.
 
+## Declare it on a route
+
+Each framework declares it its own way:
+
+=== "FastAPI"
+
+    ```python
+    from grelmicro.integrations.fastapi import CachedResponse
+
+
+    @app.get("/products", dependencies=[CachedResponse(ttl=60)])
+    async def list_products() -> list[Product]: ...
+    ```
+
+=== "Litestar"
+
+    ```python
+    from grelmicro.integrations.litestar import CachedResponse
+
+
+    @get("/products", opt=CachedResponse(ttl=60))
+    async def list_products() -> list[Product]: ...
+    ```
+
+    It is an `opt` mapping, so it merges with `Anonymous()`:
+    `opt={**Anonymous(), **CachedResponse(ttl=60)}`. It is not Litestar's own
+    `cache=` argument, which caches a response whoever the caller is.
+
+=== "Starlette"
+
+    ```python
+    from grelmicro.integrations.starlette import CachedResponse
+
+
+    @CachedResponse(ttl=60)
+    async def list_products(request: Request) -> JSONResponse: ...
+    ```
+
+    On an `HTTPEndpoint`, decorate its `get`.
+
+The same rules hold on all three. Only a read is cached. A route that runs
+checks of its own fails install with a cache written on it: a FastAPI
+dependency, a Litestar guard, dependency or middleware, middleware on a
+Starlette route, and a route rate limit. `shared=True` is written on the route
+alone, and a route that requires a caller fails install with a cache that is
+not `shared`, as [What is never stored](#what-is-never-stored) says.
+
 ## Naming paths instead of routes
 
-`CachedResponse()` is a FastAPI dependency, on a route or on the whole router
-it is included with:
+`CachedResponse()` goes on a route, or above it on the whole router it is
+included with. On FastAPI:
 
 ```python
 app.include_router(products, dependencies=[CachedResponse(ttl=60)])
@@ -237,7 +284,8 @@ app.include_router(products, dependencies=[CachedResponse(ttl=60)])
 
 `APIRouter(dependencies=[CachedResponse(ttl=60)])` and
 `FastAPI(dependencies=[CachedResponse(ttl=60)])` say the same thing, for a
-router and for a whole app.
+router and for a whole app. On Litestar, `opt=CachedResponse(ttl=60)` on a
+`Router`, a `Controller` or the app does it.
 
 A router holds more than reads, so what a cache cannot answer for is left
 to its handler rather than refused: a write under it is simply not cached.

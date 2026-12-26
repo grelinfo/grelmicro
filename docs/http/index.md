@@ -44,6 +44,64 @@ Authentication, conditional requests and idempotent requests are configured at
 startup, because what they protect is not a thing to change without a deploy. [Where a rule applies](where.md) covers both, once, for all
 of them.
 
+## Declared on a route
+
+The component holds the rules every route shares. A route that needs its own
+declares it where it is, in the spelling its framework uses:
+
+| Concern | FastAPI | Litestar | Starlette |
+|---|---|---|---|
+| public route | `dependencies=[Anonymous()]` | `opt=Anonymous()` | `@Anonymous()` |
+| response cache | `dependencies=[CachedResponse(ttl=60)]` | `opt=CachedResponse(ttl=60)` | `@CachedResponse(ttl=60)` |
+| rate limit | `dependencies=[RateLimited(search)]` | `middleware=[RateLimited(search)]` | `@RateLimited(search)` |
+| idempotency key | `dependencies=[Idempotent(required=True)]` | `opt=Idempotent(required=True)` | `@Idempotent(required=True)` |
+| precondition | `conditional: ConditionalRequired` | `guards=[ConditionalRequired()]` | `@ConditionalRequired()` |
+
+A declaration never weakens what the app asks for. It runs once the route
+admitted the caller, so it never serves a request authentication refuses, and
+it never makes a response for one caller the answer for another. The answers
+are the same on all three, byte for byte, and so is what the OpenAPI schema
+says about each route.
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "http/route_fastapi.py"
+    ```
+
+    ```text title="output"
+    cached read: 0
+    second search: 429
+    patch without a key: 400
+    put without If-Match: 428
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "http/route_litestar.py"
+    ```
+
+    ```text title="output"
+    cached read: 0
+    second search: 429
+    patch without a key: 400
+    put without If-Match: 428
+    ```
+
+=== "Starlette"
+
+    ```python
+    --8<-- "http/route_starlette.py"
+    ```
+
+    ```text title="output"
+    cached read: 0
+    second search: 429
+    patch without a key: 400
+    put without If-Match: 428
+    ```
+
 Every one of them is pure ASGI underneath, so it runs on FastAPI, Starlette,
 and Litestar alike, and a framework that serves no HTTP simply skips it. Read
 [Frameworks](../frameworks.md) for what that means.

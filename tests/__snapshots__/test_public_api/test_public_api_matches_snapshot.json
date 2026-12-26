@@ -409,7 +409,7 @@
       "()": "(status, media_type, headers, body) -> None"
     },
     "RouteDeclaration": {
-      "()": "(path, *, methods=None, anonymous=False, scopes=frozenset(), own_checks=False, checked_above=False, cache=False, shared=False, precondition_required=False) -> None"
+      "()": "(path, *, methods=None, anonymous=False, scopes=frozenset(), own_checks=False, checked_above=False, cache=False, shared=False, precondition_required=False, rate_limited=False, idempotent=False, idempotency_key_required=False) -> None"
     },
     "StoredResponse": null,
     "TMFError": {
@@ -517,6 +517,9 @@
     "HealthzResponse": {
       "()": "(*, status, checks) -> None"
     },
+    "Idempotent": {
+      "()": "(*, required=False) -> Any"
+    },
     "OptionalPrincipal": {
       "()": "(*args, **kwargs)"
     },
@@ -569,6 +572,18 @@
     "Authenticated": {
       "()": "(*, scopes=()) -> 'Callable[[ASGIConnection, BaseRouteHandler], Awaitable[None]]'"
     },
+    "CachedResponse": {
+      "()": "(*, ttl=None, shared=False) -> 'dict[str, Any]'"
+    },
+    "ConditionalRequired": {
+      "()": "() -> 'Callable[[ASGIConnection, BaseRouteHandler], Awaitable[None]]'"
+    },
+    "Idempotent": {
+      "()": "(*, required=False) -> 'dict[str, Any]'"
+    },
+    "RateLimited": {
+      "()": "(*limiters, cost=1, max_wait=0.0, key=None, trusted=None, legacy_headers=False) -> 'DefineMiddleware'"
+    },
     "current_token": {
       "()": "(connection) -> 'VerifiedToken'"
     },
@@ -598,8 +613,23 @@
     }
   },
   "grelmicro.integrations.starlette": {
+    "Anonymous": {
+      "()": "() -> 'Callable[[Endpoint], Endpoint]'"
+    },
     "Authenticated": {
       "()": "(*, scopes=()) -> 'Callable[[Callable[..., Any]], Callable[..., Any]]'"
+    },
+    "CachedResponse": {
+      "()": "(*, ttl=None, shared=False) -> 'Callable[[Endpoint], Endpoint]'"
+    },
+    "ConditionalRequired": {
+      "()": "() -> 'Callable[[Endpoint], Endpoint]'"
+    },
+    "Idempotent": {
+      "()": "(*, required=False) -> 'Callable[[Endpoint], Endpoint]'"
+    },
+    "RateLimited": {
+      "()": "(*limiters, cost=1, max_wait=0.0, key=None, trusted=None, legacy_headers=False) -> 'Callable[[Endpoint], Endpoint]'"
     },
     "current_token": {
       "()": "(connection) -> 'VerifiedToken'"

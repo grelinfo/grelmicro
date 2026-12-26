@@ -47,6 +47,9 @@ class Reach:
     key: Callable[..., str] | None = None
     """The key function it stores under, for one that stores."""
 
+    declared: bool = False
+    """Whether it also acts on the writes of each route declaring `idempotent`."""
+
 
 def reaches_of(components: Iterable[object]) -> list[Reach]:
     """Return the reach of each component that has one."""
@@ -67,15 +70,28 @@ def selects_route(template: str, reach: Reach) -> bool:
 def covering(
     declaration: RouteDeclaration, reaches: Iterable[Reach]
 ) -> dict[str, list[Reach]]:
-    """Return, for each method of an HTTP route, the reaches acting on it."""
+    """Return, for each method of an HTTP route, the reaches acting on it.
+
+    A reach acts on the methods it names on the paths it selects, and on
+    the writes of a route declaring `idempotent` when it is `declared`.
+    """
     methods = declaration.methods or frozenset()
     covered: dict[str, list[Reach]] = {}
     for reach in reaches:
-        if not selects_route(declaration.path, reach):
-            continue
-        for method in methods & reach.methods:
+        acting = (
+            methods & reach.methods
+            if selects_route(declaration.path, reach)
+            else frozenset()
+        )
+        if reach.declared and declaration.idempotent:
+            acting |= methods - _SAFE
+        for method in acting:
             covered.setdefault(method, []).append(reach)
     return covered
+
+
+_SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
+"""The methods a route declaring `idempotent` takes no key on."""
 
 
 def refuse_transaction_routes(

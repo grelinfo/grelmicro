@@ -212,7 +212,6 @@ def declare_cached(
         ValueError: If `ttl` is not whole seconds or a `timedelta`, is not
             greater than zero, or is over 100 years.
     """
-    duration = check_duration(ttl, "ttl") if ttl is not None else None
 
     async def cached_response() -> None:
         """Declare that this route's response is cached.
@@ -222,9 +221,25 @@ def declare_cached(
         declaration with nothing in it to run there.
         """
 
-    setattr(cached_response, _MARKER, duration)
-    setattr(cached_response, _SHARED, shared)
-    return cached_response
+    return mark_cached(cached_response, ttl, shared=shared)
+
+
+def mark_cached[T](
+    target: T, ttl: int | timedelta | None, *, shared: bool
+) -> T:
+    """Mark `target` as declaring its route's response cached, and return it.
+
+    What `declare_cached` marks its dependency with, for an integration
+    that declares on the endpoint itself.
+
+    Raises:
+        ValueError: If `ttl` is not whole seconds or a `timedelta`, is not
+            greater than zero, or is over 100 years.
+    """
+    duration = check_duration(ttl, "ttl") if ttl is not None else None
+    setattr(target, _MARKER, duration)
+    setattr(target, _SHARED, shared)
+    return target
 
 
 def declared_cache(call: object) -> bool | timedelta:

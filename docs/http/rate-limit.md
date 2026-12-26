@@ -142,8 +142,10 @@ On each framework:
     --8<-- "http/rate_limit_caller_litestar.py"
     ```
 
-    Litestar has no route dependency, so a second `RateLimitedRequests` with
-    `include=` and a `name=` of its own gives a route its own budget.
+    A second `RateLimitedRequests` with `include=` and a `name=` of its own
+    gives a group of paths its own budget. One handler takes
+    `middleware=[RateLimited(search, key=by_claim("tenant_id"))]`, as
+    [Declare it on a route](#declare-it-on-a-route) shows.
 
 === "Starlette"
 
@@ -206,8 +208,55 @@ from grelmicro.integrations.fastapi import RateLimited
 async def do_search(query: str) -> list[Hit]: ...
 ```
 
-A route that returns a `Response` of its own needs the component registered
-for those fields to reach the wire, because a framework merges what a
+### Declare it on a route
+
+Each framework declares it its own way:
+
+=== "FastAPI"
+
+    ```python
+    from grelmicro.integrations.fastapi import RateLimited
+
+
+    @app.get("/search", dependencies=[RateLimited(search, cost=5)])
+    async def do_search(query: str) -> list[Hit]: ...
+    ```
+
+=== "Litestar"
+
+    ```python
+    from grelmicro.integrations.litestar import RateLimited
+
+
+    @get("/search", middleware=[RateLimited(search, cost=5)])
+    async def do_search(query: str) -> list[Hit]: ...
+    ```
+
+    It is handler middleware rather than an `opt` entry, so it meters
+    whether or not a component is registered, as on FastAPI.
+
+=== "Starlette"
+
+    ```python
+    from grelmicro.integrations.starlette import RateLimited
+
+
+    @RateLimited(search, cost=5)
+    async def do_search(request: Request) -> JSONResponse: ...
+    ```
+
+    Put it above `@Authenticated`, so the caller is checked before a token
+    is spent. With `AuthenticatedRequests`, the route's gate checks first
+    anyway.
+
+The tokens are spent once the route admitted the caller, so a request it
+refuses spends nothing. A refusal is the same `429` on all three once
+`ErrorResponses()` is registered. A route with a rate limit of its own runs a
+check of its own: it is never cached, and its default idempotency key
+replays nothing. The OpenAPI schema lists the `429` on that route.
+
+On FastAPI, a route that returns a `Response` of its own needs the component
+registered for those fields to reach the wire, because a framework merges what a
 dependency states into the response it builds itself and not into one a
 handler already built. The tokens are spent either way.
 

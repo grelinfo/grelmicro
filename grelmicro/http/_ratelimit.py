@@ -98,6 +98,9 @@ _STATED = "grelmicro_rate_limit_stated"
 METERED_BY: Final = "__grelmicro_rate_limit_key__"
 """Set on a route's rate limit dependency, holding the key it meters by."""
 
+RATE_LIMITED: Final = "__grelmicro_route_rate_limit__"
+"""Set on what a route declares its own rate limit with, a middleware class included."""
+
 _FLOODED = "grelmicro.flooded"
 """Where a request keeps the flood limiters it already spent."""
 
@@ -1076,9 +1079,13 @@ def key_name(key: object) -> str:
 
 
 def is_rate_limit(middleware: object) -> bool:
-    """Return whether `middleware` is `RateLimitedRequestsMiddleware` or a subclass of it."""
-    return isinstance(middleware, type) and issubclass(
-        middleware, RateLimitedRequestsMiddleware
+    """Return whether `middleware` is `RateLimitedRequestsMiddleware`, a subclass, or a route's own.
+
+    A route's own is the middleware Litestar's `RateLimited(...)` adds.
+    """
+    return isinstance(middleware, type) and (
+        issubclass(middleware, RateLimitedRequestsMiddleware)
+        or bool(getattr(middleware, RATE_LIMITED, False))
     )
 
 
@@ -1686,11 +1693,24 @@ _RATE_LIMIT_HEADERS: Final = {
 def describe_rate_limit(
     schema: dict[str, Any],
     errors: ErrorResponses | None,
+    *,
+    only: Callable[[str, str], bool] | None = None,
 ) -> None:
-    """Add the `429` and the `RateLimit` fields to every operation."""
+    """Add the `429` and the `RateLimit` fields to every operation.
+
+    With `only`, to each operation it accepts, called with the path and the
+    method in lower case.
+    """
+    operations = [
+        operation
+        for path, _item, operation, method in operations_of(schema)
+        if only is None or only(path, method)
+    ]
+    if not operations:
+        return
     media_type, model = error_format(errors)
     ref = add_error_schema(schema, model)
-    for _path, _item, operation, _method in operations_of(schema):
+    for operation in operations:
         responses = operation.setdefault("responses", {})
         headers = {
             name: {"schema": {"type": "string"}, "description": text}
