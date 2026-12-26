@@ -21,7 +21,7 @@ from ipaddress import (
     ip_address,
     ip_network,
 )
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Final
 
 from typing_extensions import Doc
 
@@ -393,6 +393,13 @@ def _warn_untrusted_peer(
     )
 
 
+_SPACES: Final = b" \t"
+"""The optional whitespace RFC 9110 allows around a list separator."""
+
+_COMMA: Final = ord(",")
+"""The list separator, as the byte `bytes` indexing returns."""
+
+
 def _collect_header(
     headers: Sequence[tuple[bytes, bytes]], limit: int
 ) -> tuple[bytes, bool]:
@@ -412,8 +419,14 @@ def _collect_header(
         if total > limit:
             kept.append(value)
             joined = b",".join(reversed(kept))
-            tail = joined[-limit:]
-            if joined[-limit - 1 : -limit] != b",":
+            cut = len(joined) - limit
+            tail = joined[cut:]
+            # The entry the cut starts is whole when what lies before it,
+            # past any spaces or tabs, is a comma or nothing.
+            before = cut - 1
+            while before >= 0 and joined[before] in _SPACES:
+                before -= 1
+            if before >= 0 and joined[before] != _COMMA:
                 # The cut fell inside an entry, which must not be read.
                 _, _, tail = tail.partition(b",")
             return tail, True
