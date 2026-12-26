@@ -10,6 +10,7 @@ import math
 import random
 import threading
 import time
+from annotationlib import Format
 from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
@@ -368,7 +369,9 @@ def _check_tags(func: Callable[..., Any], tags: Sequence[str]) -> None:
     for template in tags:
         fields = template_fields(template, what)
         if fields:
-            parameters = inspect.signature(func).parameters
+            parameters = inspect.signature(
+                func, annotation_format=Format.FORWARDREF
+            ).parameters
             check_template_fields(template, fields, parameters, func, what)
 
 
@@ -687,7 +690,12 @@ def cached(  # noqa: PLR0913, C901
 
         _check_tags(func, tags)
         fold = _declared_fold(func, scope)
-        tag_spec = _TagSpec(tags, inspect.signature(func) if tags else None)
+        tag_spec = _TagSpec(
+            tags,
+            inspect.signature(func, annotation_format=Format.FORWARDREF)
+            if tags
+            else None,
+        )
 
         if is_async_gen_func:
             wrapper = _build_async_gen_wrapper(
