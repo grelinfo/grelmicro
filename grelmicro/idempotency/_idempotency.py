@@ -816,6 +816,10 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
             _resolve_serializer(serializer) if serializer is not None else None
         )
         self._cache: TTLCache[T] | None = cache
+        if cache is not None:
+            # Its keys carry this name already and stay as they are in
+            # 0.47.0, so the cache warns as a store, never as a cache.
+            cache._as_store(f"`Idempotency {name!r}`")  # noqa: SLF001
         self._requires: BackendScope = required_scope(
             requires, self.default_requires
         )
@@ -881,6 +885,7 @@ class Idempotency(Reconfigurable[IdempotencyConfig], Generic[T]):
             name=self._name,
             serializer=self._response_serializer(),
         )
+        cache._as_store(f"`Idempotency {self._name!r}`")  # noqa: SLF001
         self._cache = cache
         return cache
 

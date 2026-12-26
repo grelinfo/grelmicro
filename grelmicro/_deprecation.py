@@ -655,6 +655,56 @@ def positional_cache_size(passed: Mapping[str, object]) -> FutureChange:
     )
 
 
+CACHE_KEYS_BY_NAME = FutureChange(
+    change="Two `TTLCache` instances with different names keep their keys "
+    "apart on one backend",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Until then they read and overwrite each other's keys. To keep "
+    "sharing the keys, give both caches the same name.",
+)
+"""A cache keeps its keys under its name, so two named caches never collide."""
+
+
+def cache_keys_by_name(name: str, other: str) -> FutureChange:
+    """Return `CACHE_KEYS_BY_NAME` worded for the caches `name` and `other`."""
+    return replace(
+        CACHE_KEYS_BY_NAME,
+        change=f"`TTLCache {name!r}` keeps its keys apart from those of "
+        f"`TTLCache {other!r}` on the backend they share",
+        remedy="Until then the two caches read and overwrite each other's "
+        "keys, and each `clear()` removes the entries of both. To keep "
+        "sharing the keys, give both caches the same name.",
+    )
+
+
+CACHE_CLEAR_SCOPED = FutureChange(
+    change="`TTLCache.clear()` removes only the entries of that cache",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="delete_many",
+    remedy="Until then it removes every entry on its backend.",
+)
+"""A cache's `clear()` removes its own entries, and no other store's."""
+
+
+def cache_clear_scoped(name: str, shared_with: str) -> FutureChange:
+    """Return `CACHE_CLEAR_SCOPED` worded for the cache `name`.
+
+    `shared_with` says what else the backend holds, as a phrase such as
+    "the entries of other processes".
+    """
+    return replace(
+        CACHE_CLEAR_SCOPED,
+        change=f"`TTLCache {name!r}.clear()` removes only the entries of "
+        "that cache",
+        remedy=f"Until then it removes every entry on its backend, "
+        f"{shared_with}. To remove only your own entries now, call "
+        "`delete_many` or `delete_tags`.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -668,5 +718,7 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     COLLIDING_LEASE_NAME,
     *RENAMED_MIDDLEWARE.values(),
     POSITIONAL_CACHE_SIZE,
+    CACHE_KEYS_BY_NAME,
+    CACHE_CLEAR_SCOPED,
 )
 """Every behavior change, rename and removal that currently warns."""

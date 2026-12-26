@@ -7,7 +7,7 @@ import inspect
 import re
 import typing
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import (
     TYPE_CHECKING,
@@ -19,6 +19,7 @@ from typing import (
     TypeVar,
     cast,
 )
+from weakref import WeakKeyDictionary
 
 from pydantic import (
     BaseModel,
@@ -199,6 +200,112 @@ def _warns_positional_size[F: Callable[..., None]](init: F) -> F:
     return cast("F", wrapper)
 
 
+# Which caches and stores share one cache backend, for the 0.47.0 key change.
+#
+# From 0.47.0 a `TTLCache` keeps its keys under its name and its `clear()`
+# removes only its own entries. Until then every cache on one backend shares
+# one keyspace. The functions below record, per backend, the names of the
+# caches that used it in this process, so the two situations the change reaches warn once:
+#
+# - a second cache with another name on the same backend, whose keys move
+#   apart from the first cache's keys
+# - a `clear()` that removes more than the cache's own entries
+#
+# A store that already scopes its keys, such as `Idempotency`, registers as a
+# store. It keeps its keys in 0.47.0, so it never warns, but a `clear()` of a
+# cache beside it does, because that `clear()` removes its records too.
+
+
+@dataclass(slots=True)
+class _Users:
+    """The caches and stores seen on one backend."""
+
+    caches: dict[str, None] = field(default_factory=dict)
+    """The names of the caches, in the order they were first seen."""
+
+    stores: dict[str, None] = field(default_factory=dict)
+    """The names of the stores that scope their own keys."""
+
+    warned: set[str] = field(default_factory=set)
+    """The cache names a key warning was already given for."""
+
+
+_users: WeakKeyDictionary[object, _Users] = WeakKeyDictionary()
+"""The users of each backend, dropped with the backend."""
+
+
+def _users_of(backend: CacheBackend) -> _Users | None:
+    """Return the record of `backend`, or None when it cannot be keyed."""
+    try:
+        users = _users.get(backend)
+        if users is None:
+            users = _Users()
+            _users[backend] = users
+    except TypeError:
+        # An unhashable or non-weakrefable backend is left unchecked.
+        return None
+    return users
+
+
+def _note_cache(backend: CacheBackend, name: str) -> None:
+    """Record the cache `name` on `backend`, and warn on a second name.
+
+    Called once per cache and backend, never on a read or a write.
+    """
+    users = _users_of(backend)
+    if users is None or name in users.caches:
+        return
+    others = [other for other in users.caches if other != name]
+    users.caches[name] = None
+    if others and name not in users.warned:
+        users.warned.add(name)
+        from grelmicro._deprecation import cache_keys_by_name  # noqa: PLC0415
+
+        cache_keys_by_name(name, others[0]).warn(outside=True)
+
+
+def _note_store(
+    backend: CacheBackend, label: str, *, was_cache: str | None = None
+) -> None:
+    """Record the store `label`, which scopes its own keys, on `backend`.
+
+    `label` names the store as a message names it, such as
+    "`Idempotency 'pay'`". `was_cache` is the cache name it was recorded
+    under before a store took the cache, which no longer counts as a cache.
+    """
+    users = _users_of(backend)
+    if users is not None:
+        users.stores[label] = None
+        if was_cache is not None:
+            users.caches.pop(was_cache, None)
+
+
+def _warn_clear(backend: CacheBackend, name: str) -> None:
+    """Warn when `clear()` on the cache `name` removes more than its own entries.
+
+    It does when another cache or a store used `backend` in this process,
+    or when the backend is shared beyond this process.
+    """
+    users = _users_of(backend)
+    others = (
+        [other for other in users.caches if other != name]
+        if users is not None
+        else []
+    )
+    stores = list(users.stores) if users is not None else []
+    if stores:
+        shared_with = f"such as the records of {stores[0]}"
+    elif others:
+        shared_with = f"such as the entries of `TTLCache {others[0]!r}`"
+    elif getattr(backend, "scope", "process") != "process":
+        shared_with = "such as the entries other processes stored there"
+    else:
+        return
+    from grelmicro._deprecation import cache_clear_scoped  # noqa: PLC0415
+
+    cache_clear_scoped(name, shared_with).warn(outside=True)
+
+
 class TTLCache(Generic[T]):
     """Cache with per-entry TTL and optional LRU eviction.
 
@@ -340,6 +447,11 @@ class TTLCache(Generic[T]):
         )
         self._hits = 0
         self._misses = 0
+        # The backend this cache last recorded itself on, for the 0.47.0
+        # key change, and whether its `clear()` already warned.
+        self._store_label: str | None = None
+        self._noted: CacheBackend | None = None
+        self._clear_warned = False
         self._evictions = 0
         # LRU tracking (OrderedDict for O(1) move_to_end / popitem). Each
         # key maps to the backend keys of the records stored for it
@@ -411,8 +523,36 @@ class TTLCache(Generic[T]):
                 and not a lifespan of your own.
         """
         if self._backend is not None:
+            if self._noted is None:
+                self._note(self._backend)
             return self._backend
-        return resolve_ambient(_CACHE_KEY, _NO_BACKEND).backend
+        backend = resolve_ambient(_CACHE_KEY, _NO_BACKEND).backend
+        if backend is not self._noted:
+            self._note(backend)
+        return backend
+
+    def _note(self, backend: CacheBackend) -> None:
+        """Record this cache on `backend`, once per backend.
+
+        Done at the first use rather than at construction, so a cache an
+        `Idempotency` takes is recorded as its store.
+        """
+        self._noted = backend
+        if self._store_label is not None:
+            _note_store(backend, self._store_label)
+        else:
+            _note_cache(backend, self._name)
+
+    def _as_store(self, label: str) -> None:
+        """Mark this cache as the store `label`, which scopes its own keys.
+
+        `Idempotency` and `CachedResponses` call it on the cache they hold.
+        Their keys already carry their name, so they keep them in 0.47.0
+        and never warn, while a `clear()` beside them still does.
+        """
+        self._store_label = label
+        if self._noted is not None:
+            _note_store(self._noted, label, was_cache=self._name)
 
     def _bind_serializer(self) -> CacheSerializer[T]:
         """Resolve the serializer from the type parameter, once.
@@ -917,7 +1057,11 @@ class TTLCache(Generic[T]):
 
     async def clear(self) -> None:
         """Remove all entries from the cache."""
-        await self._get_backend().clear()
+        backend = self._get_backend()
+        if not self._clear_warned and self._store_label is None:
+            self._clear_warned = True
+            _warn_clear(backend, self._name)
+        await backend.clear()
         self._keys.clear()
 
     def cache_info(self) -> CacheInfo:

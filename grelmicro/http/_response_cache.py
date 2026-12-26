@@ -1883,6 +1883,9 @@ class CachedResponses(AnswersAtRoute, Reconfigurable[CachedResponsesConfig]):
                 serializer=JsonSerializer(),
             )
         )
+        # Its keys carry the namespace already and stay as they are in
+        # 0.47.0, so the cache warns as a store, never as a cache.
+        self._cache._as_store(f"`CachedResponses {name!r}`")  # noqa: SLF001
         self._tag = f"grelmicro:{namespace}:{name}"
         self._policies = _Policies(config.include)
         self._routed = AtRoute(self.asgi_middleware)

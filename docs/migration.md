@@ -175,6 +175,7 @@ with more than a master name and a database index after its hosts, and
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
+- Two `TTLCache` instances with different names on one backend still share their keys, and `clear()` still removes every entry on its backend. Both now warn with `Grelmicro047Warning`. From 0.47.0 a cache keeps its keys under its name and clears only its own entries. [Name your caches](#0-46-cache-names).
 
 ### Changes that raise {#0-46-raising}
 
@@ -787,6 +788,48 @@ cache = TTLCache(maxsize=128, ttl=60, name="sessions")
 
 `micro.cache.ttl()` and `TTLCache.from_config()` already take them by keyword
 and change nothing.
+
+### A cache keeps its keys under its name in 0.47.0 {#0-46-cache-names}
+
+Until 0.47.0 the `name` of a `TTLCache` only labels its metrics. Every cache on
+one backend shares one keyspace, so two caches with different names read and
+overwrite each other's keys. `clear()` removes every entry on the backend: the
+entries of other caches, the records of an `Idempotency`, the responses
+`CachedResponses` keeps, and on Redis or Postgres the entries of other
+processes. An `Idempotency` whose record is gone runs the request again.
+
+From 0.47.0 a cache keeps its keys under its name, and its `clear()` removes
+only its own entries. Two situations warn with `Grelmicro047Warning` now, once
+each, at the line of your code that reached them:
+
+- the first use of a second cache with another name on a backend, such as
+  `micro.cache.ttl(name="orders")` beside `micro.cache.ttl(name="users")`
+- a `clear()` on a backend another cache or store uses, or one shared beyond
+  the process
+
+On the switch, a named cache starts empty once, since its keys move. A cache
+left at the name `default`, or one alone on a backend, is not affected.
+
+`Idempotency` and `CachedResponses` keep the keys they store today. Their keys
+already carry their own name, so they never warn, and across the upgrade every
+record they stored is still found: no request runs twice. A `TTLCache` you pass
+to them as `cache=` counts as theirs.
+
+```python title="fragment"
+from grelmicro.cache import TTLCache
+
+# Before: one keyspace, so "42" is the same entry in both
+users = TTLCache(name="users")
+orders = TTLCache(name="orders")  # warns at its first use
+
+# Keep sharing the keys: give both one name
+users = TTLCache(name="shared")
+orders = TTLCache(name="shared")
+
+# Remove only your own entries now, instead of clear()
+await users.delete_many(["42", "43"])
+await users.delete_tags("user")
+```
 
 ## 0.45
 
