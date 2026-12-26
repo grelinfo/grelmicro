@@ -1668,3 +1668,18 @@ def test_url_query_redacts_every_semconv_sensitive_parameter() -> None:
     assert recorded == (
         "&".join(f"{name}=REDACTED" for name in names) + "&page=2"
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["access_token", "token", "code", "password", "api_key", "client_secret"],
+)
+def test_url_query_redacts_a_credential_the_access_log_masks(
+    name: str,
+) -> None:
+    """A credential in the query never reaches a span in clear."""
+    # Act
+    recorded = _query(f"{name}=s3cr3t&page=2".encode())
+
+    # Assert
+    assert recorded == f"{name}=REDACTED&page=2"

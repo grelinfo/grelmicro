@@ -22,6 +22,7 @@ from opentelemetry import metrics, propagate, trace
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, StatusCode
 
+from grelmicro._redact import _is_credential_query_key
 from grelmicro.integrations._fastapi_internals import TELEMETRY_KEY
 from grelmicro.trace._otel import exceptions_on_spans
 
@@ -285,15 +286,24 @@ _SERVER_ERROR: Final = 500
 
 
 def _query(query_string: bytes) -> str:
-    """Return the query with every sensitive value redacted."""
+    """Return the query with every sensitive value redacted.
+
+    The parameters the OpenTelemetry conventions name are redacted, and so
+    is every name the access log reads as a credential, such as `code`.
+    """
     return urlencode(
         [
-            (key, "REDACTED" if key in _SENSITIVE_QUERY_PARAMETERS else value)
+            (key, "REDACTED" if _is_sensitive(key) else value)
             for key, value in parse_qsl(
                 query_string.decode("latin-1"), keep_blank_values=True
             )
         ]
     )
+
+
+def _is_sensitive(key: str) -> bool:
+    """Return whether the span records `REDACTED` for a query parameter."""
+    return key in _SENSITIVE_QUERY_PARAMETERS or _is_credential_query_key(key)
 
 
 class _HeadersGetter(Getter["Scope"]):
