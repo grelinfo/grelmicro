@@ -1,6 +1,7 @@
 """Test which values the text log formats open as a `dict`."""
 
 import builtins
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Final
@@ -8,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from grelmicro.errors import Grelmicro047Warning
 from grelmicro.log._shared import (
     logfmt_dumps,
     render_pretty_lines,
@@ -40,7 +42,7 @@ def _record(mapping: type) -> dict[str, Any]:
 
 
 @needs_frozendict
-@pytest.mark.parametrize("renderer", list(_RENDERERS))
+@pytest.mark.parametrize("renderer", ["text", "pretty"])
 def test_a_frozendict_error_renders_as_a_dict_error(renderer: str) -> None:
     """The type, message and stack of a `frozendict` error are shown."""
     # Arrange
@@ -54,12 +56,37 @@ def test_a_frozendict_error_renders_as_a_dict_error(renderer: str) -> None:
     assert rendered == render(_record(dict))
 
 
+@pytest.fixture
+def _logfmt_warns_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Forget that a `frozendict` in a `logfmt` line warned before."""
+    monkeypatch.setattr("grelmicro.log._shared._LOGFMT_FROZENDICT_WARNED", [])
+
+
 @needs_frozendict
-def test_logfmt_flattens_a_frozendict_value() -> None:
-    """A `frozendict` value, and one inside it, use dot notation."""
+@pytest.mark.usefixtures("_logfmt_warns_again")
+@pytest.mark.parametrize("key", ["ctx", "error"])
+def test_logfmt_writes_a_frozendict_as_its_text_and_warns(key: str) -> None:
+    """Until 0.47.0, `logfmt` writes a `frozendict` as before, and warns once."""
     # Arrange
     assert _FROZENDICT is not None
-    record = {"msg": "m", "ctx": _FROZENDICT(a=1, b=_FROZENDICT(c="x"))}
+    value = _FROZENDICT(a=1)
+    record = {"msg": "m", key: value}
+
+    # Act
+    with pytest.warns(Grelmicro047Warning, match="`frozendict` value"):
+        rendered = logfmt_dumps(record)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = logfmt_dumps(record)
+
+    # Assert
+    assert rendered == again == f'msg=m {key}="{value}"'
+
+
+def test_logfmt_writes_a_dict_in_dot_notation() -> None:
+    """A dict, and one inside it, use dot notation."""
+    # Arrange
+    record = {"msg": "m", "ctx": {"a": 1, "b": {"c": "x"}}}
 
     # Act
     rendered = logfmt_dumps(record)

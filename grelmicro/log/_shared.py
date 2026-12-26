@@ -419,6 +419,41 @@ def _opened(value: object) -> TypeIs[Mapping[Any, Any]]:
     return issubclass(type(value), DICTS)
 
 
+def _logfmt_opened(value: object) -> TypeIs[dict[Any, Any]]:
+    """Return whether `logfmt` writes `value` in dot notation.
+
+    A `dict` is found by its real type. A `frozendict` is written as its
+    text and warns once, until 0.47.0 opens it too. Switched in 0.47.0.
+    """
+    if issubclass(type(value), dict):
+        return True
+    if _opened(value):
+        _warn_logfmt_frozendict()
+    return False
+
+
+_LOGFMT_FROZENDICT_WARNED: list[bool] = []
+"""Holds `True` once a `frozendict` in a `logfmt` line warned.
+
+Switched in 0.47.0.
+"""
+
+
+def _warn_logfmt_frozendict() -> None:
+    """Warn once per process that `logfmt` opens a `frozendict` in 0.47.0.
+
+    A warning cannot fail a log call, so an error from it is dropped.
+    Switched in 0.47.0.
+    """
+    if _LOGFMT_FROZENDICT_WARNED:
+        return
+    _LOGFMT_FROZENDICT_WARNED.append(True)
+    with contextlib.suppress(Exception):
+        from grelmicro._deprecation import LOGFMT_FROZENDICT  # noqa: PLC0415
+
+        LOGFMT_FROZENDICT.warn(outside=True)
+
+
 def _logfmt_flatten(
     record: Mapping[str, Any],
     prefix: str = "",
@@ -433,7 +468,7 @@ def _logfmt_flatten(
         full_key = f"{prefix}.{key}" if prefix else key
         if value is None:
             continue
-        if _opened(value):
+        if _logfmt_opened(value):
             pairs.extend(_logfmt_flatten(value, full_key))
         else:
             pairs.append((full_key, _logfmt_format_value(value)))
@@ -453,7 +488,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
         value = record[key]
         if value is None:
             continue
-        if _opened(value):
+        if _logfmt_opened(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
@@ -461,7 +496,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
     for key, value in record.items():
         if key in _CORE_KEYS or value is None:
             continue
-        if _opened(value):
+        if _logfmt_opened(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
