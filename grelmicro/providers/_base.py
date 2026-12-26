@@ -12,6 +12,7 @@ if TYPE_CHECKING:
         LockBackend,
         ReadWriteLockBackend,
         ScheduleBackend,
+        SemaphoreBackend,
     )
     from grelmicro.health._types import HealthDetails
     from grelmicro.outbox._protocol import OutboxBackend
@@ -28,6 +29,7 @@ PATTERNS: Final = (
     "leaderelection",
     "schedule",
     "job",
+    "semaphore",
     "cache",
     "outbox",
     "ratelimiter",
@@ -264,6 +266,20 @@ class Provider(AbstractAsyncContextManager["Provider"]):
         msg = (
             f"{type(self).__name__} has no job adapter. "
             "Pass a JobBackend instance to Coordination(job=...) directly."
+        )
+        raise NotImplementedError(msg)
+
+    def semaphore_backend(self, **kwargs: Any) -> SemaphoreBackend:  # noqa: ANN401
+        """Return the matching `SemaphoreBackend` adapter for this Provider.
+
+        Raises:
+            NotImplementedError: If this Provider does not ship a semaphore
+                adapter.
+        """
+        msg = (
+            f"{type(self).__name__} has no semaphore adapter. "
+            "Pass a SemaphoreBackend instance to "
+            "Coordination(semaphore=...) directly."
         )
         raise NotImplementedError(msg)
 

@@ -1,4 +1,4 @@
-"""Coordination primitives for distributed locking and leader election.
+"""Coordination primitives: locks, semaphores and leader election.
 
 Each name loads its submodule on first access.
 """
@@ -17,6 +17,7 @@ if _typing.TYPE_CHECKING:
         ReadWriteLockBackend,
         ReadWriteLockState,
         ScheduleBackend,
+        SemaphoreBackend,
         WriteGrant,
     )
     from grelmicro.coordination.errors import (
@@ -42,6 +43,11 @@ if _typing.TYPE_CHECKING:
     from grelmicro.coordination.readwritelock import (
         ReadWriteLock,
         ReadWriteLockConfig,
+    )
+    from grelmicro.coordination.semaphore import (
+        Semaphore,
+        SemaphoreConfig,
+        SemaphorePermit,
     )
     from grelmicro.coordination.tasklock import TaskLock, TaskLockConfig
     from grelmicro.task._protocol import JobBackend
@@ -76,6 +82,10 @@ __all__ = [
     "ReadWriteLockConfig",
     "ReadWriteLockState",
     "ScheduleBackend",
+    "Semaphore",
+    "SemaphoreBackend",
+    "SemaphoreConfig",
+    "SemaphorePermit",
     "TaskLock",
     "TaskLockConfig",
     "WouldBlockError",
@@ -113,6 +123,10 @@ _LAZY: dict[str, str] = {
     "ReadWriteLockConfig": "grelmicro.coordination.readwritelock",
     "ReadWriteLockState": "grelmicro.coordination._protocol",
     "ScheduleBackend": "grelmicro.coordination._protocol",
+    "Semaphore": "grelmicro.coordination.semaphore",
+    "SemaphoreBackend": "grelmicro.coordination._protocol",
+    "SemaphoreConfig": "grelmicro.coordination.semaphore",
+    "SemaphorePermit": "grelmicro.coordination.semaphore",
     "TaskLock": "grelmicro.coordination.tasklock",
     "TaskLockConfig": "grelmicro.coordination.tasklock",
     "WouldBlockError": "grelmicro.coordination.errors",

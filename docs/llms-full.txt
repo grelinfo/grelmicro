@@ -29,6 +29,7 @@
 - [Coordination](https://grelmicro.grel.info/coordination/): pick a backend for the distributed primitives.
 - [Lock](https://grelmicro.grel.info/coordination/lock/): mutual exclusion, bounded acquire, lease extension, fencing tokens.
 - [Read-Write Lock](https://grelmicro.grel.info/coordination/read-write-lock/): many readers, one writer, typed guards.
+- [Semaphore](https://grelmicro.grel.info/coordination/semaphore/): up to N holders at once across replicas, permits as leases.
 - [Task Lock](https://grelmicro.grel.info/coordination/task-lock/): a lock that holds past completion to stop re-execution.
 - [Leader Election](https://grelmicro.grel.info/coordination/leader-election/): elect one worker for a long-lived role.
 - [Outbox](https://grelmicro.grel.info/outbox/): a transactional outbox that delivers after your transaction commits.

@@ -166,6 +166,23 @@ _KINDS: Final = (
         _COORDINATION,
     ),
     _KindRef(
+        "grelmicro.coordination._protocol.SemaphoreBackend",
+        frozenset(
+            {
+                "__aenter__",
+                "__aexit__",
+                "_loop",
+                "acquire_permit",
+                "owns_permit",
+                "permits_held",
+                "release_permit",
+                "renew_permit",
+            }
+        ),
+        "Coordination(semaphore=...)",
+        _COORDINATION,
+    ),
+    _KindRef(
         "grelmicro.outbox._protocol.OutboxBackend",
         frozenset(
             {

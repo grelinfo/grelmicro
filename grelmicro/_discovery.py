@@ -9,7 +9,7 @@ is no special case.
 - `grelmicro.{kind}.adapters` maps a short name to an Adapter class for one
   component kind (`coordination`, `coordination.readwritelock`,
   `coordination.leaderelection`, `coordination.schedule`, `coordination.job`,
-  `cache`, `ratelimiter`, `circuitbreaker`).
+  `coordination.semaphore`, `cache`, `ratelimiter`, `circuitbreaker`).
 
 Listing entry points does not import anything. The target module loads only
 when `load_provider` or `load_adapter` resolves a name, via `ep.load()`.

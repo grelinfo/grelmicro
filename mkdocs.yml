@@ -85,6 +85,7 @@ nav:
         - coordination/index.md
         - coordination/lock.md
         - coordination/read-write-lock.md
+        - coordination/semaphore.md
         - coordination/task-lock.md
         - coordination/leader-election.md
     - Outbox:

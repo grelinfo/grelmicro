@@ -33,11 +33,13 @@ from grelmicro.coordination._protocol import (
     LockBackend,
     ReadWriteLockBackend,
     ScheduleBackend,
+    SemaphoreBackend,
 )
 from grelmicro.coordination.errors import CoordinationBackendError
 from grelmicro.coordination.leaderelection import LeaderElection
 from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.readwritelock import ReadWriteLock
+from grelmicro.coordination.semaphore import NO_KUBERNETES, Semaphore
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.providers._base import (
     Provider,
@@ -88,6 +90,7 @@ COORDINATION_BACKENDS: Final = (
     CoordinationBackend(
         "job", "job_backend", "grelmicro.task._protocol.JobBackend"
     ),
+    CoordinationBackend("semaphore", "semaphore_backend", SemaphoreBackend),
 )
 """Every backend a `Coordination` holds, in wiring order.
 
@@ -127,8 +130,9 @@ class Coordination:
     """Coordination component: wraps backends and exposes coordination primitives.
 
     Registered as `micro.coordination` after `Grelmicro.use(Coordination(...))`.
-    Exposes `lock(...)`, `tasklock(...)`, and `leaderelection(...)` so users do
-    not need to pass `backend=` on every primitive.
+    Exposes `lock(...)`, `tasklock(...)`, `readwritelock(...)`, `semaphore(...)`,
+    and `leaderelection(...)` so users do not need to pass `backend=` on every
+    primitive.
 
     A single positional `Provider` resolves every primitive: the component calls
     `provider.lock_backend()` for the lock backend,
@@ -172,6 +176,7 @@ class Coordination:
             | LeaderElectionBackend
             | ScheduleBackend
             | JobBackend
+            | SemaphoreBackend
             | type[
                 Provider
                 | LockBackend
@@ -179,6 +184,7 @@ class Coordination:
                 | LeaderElectionBackend
                 | ScheduleBackend
                 | JobBackend
+                | SemaphoreBackend
             ]
             | None,
             Doc(
@@ -263,6 +269,21 @@ class Coordination:
                 """,
             ),
         ] = None,
+        semaphore: Annotated[
+            Provider
+            | SemaphoreBackend
+            | type[Provider | SemaphoreBackend]
+            | None,
+            Doc(
+                """
+                The semaphore backend, which holds the permits of every
+                `Semaphore`. A `Provider` resolves it via
+                `provider.semaphore_backend()`, a `SemaphoreBackend` instance
+                is used directly, and a zero-arg class is instantiated for
+                you. Overrides the semaphore backend resolved from `source`.
+                """,
+            ),
+        ] = None,
         requires: Annotated[
             BackendScope | None,
             Doc(
@@ -296,6 +317,7 @@ class Coordination:
         self._leaderelection_backend: LeaderElectionBackend | None = None
         self._schedule_backend: ScheduleBackend | None = None
         self._job_backend: JobBackend | None = None
+        self._semaphore_backend: SemaphoreBackend | None = None
 
         if source is not None:
             resolved = resolve_source(
@@ -362,6 +384,16 @@ class Coordination:
                 resolved_job.job_backend()
                 if isinstance(resolved_job, Provider)
                 else resolved_job
+            )
+
+        if semaphore is not None:
+            resolved_semaphore = cast(  # ty: ignore[redundant-cast]
+                "Provider | SemaphoreBackend", instantiate_if_class(semaphore)
+            )
+            self._semaphore_backend = (
+                resolved_semaphore.semaphore_backend()
+                if isinstance(resolved_semaphore, Provider)
+                else resolved_semaphore
             )
 
     def _fill_from_provider(self, provider: Provider) -> None:
@@ -487,6 +519,27 @@ class Coordination:
             raise CoordinationBackendError(msg)
         return self._job_backend
 
+    @property
+    def semaphore_backend(self) -> SemaphoreBackend:
+        """The underlying `SemaphoreBackend`, which holds the permits.
+
+        Raises:
+            CoordinationBackendError: If no semaphore backend is wired.
+                The message says why when the lock backend is Kubernetes.
+        """
+        if self._semaphore_backend is None:
+            if type(self._lock_backend).__module__.startswith(
+                "grelmicro.coordination.kubernetes"
+            ):
+                raise CoordinationBackendError(NO_KUBERNETES)
+            msg = (
+                "Coordination has no semaphore backend. "
+                "Pass a semaphore provider as Coordination(provider) or "
+                "Coordination(semaphore=...)."
+            )
+            raise CoordinationBackendError(msg)
+        return self._semaphore_backend
+
     def lock(self, name: str, **kwargs: Any) -> Lock:  # noqa: ANN401
         """Construct a `Lock` bound to this component's lock backend.
 
@@ -515,6 +568,16 @@ class Coordination:
             self.readwritelock_backend,
             "readwritelock",
             kwargs,
+        )
+
+    def semaphore(self, name: str, **kwargs: Any) -> Semaphore:  # noqa: ANN401
+        """Construct a `Semaphore` bound to this component's semaphore backend.
+
+        Raises:
+            CoordinationBackendError: If no semaphore backend is wired.
+        """
+        return self._build(
+            Semaphore, name, self.semaphore_backend, "semaphore", kwargs
         )
 
     def leaderelection(
@@ -571,6 +634,7 @@ class Coordination:
                 self._leaderelection_backend,
                 self._schedule_backend,
                 self._job_backend,
+                self._semaphore_backend,
             ):
                 if backend is not None:
                     await stack.enter_async_context(backend)
@@ -606,5 +670,13 @@ class Coordination:
                                 exc_type, exc, tb
                             )
                     finally:
-                        if self._job_backend is not None:
-                            await self._job_backend.__aexit__(exc_type, exc, tb)
+                        try:
+                            if self._job_backend is not None:
+                                await self._job_backend.__aexit__(
+                                    exc_type, exc, tb
+                                )
+                        finally:
+                            if self._semaphore_backend is not None:
+                                await self._semaphore_backend.__aexit__(
+                                    exc_type, exc, tb
+                                )

@@ -16,6 +16,7 @@ from grelmicro.coordination._protocol import (
     ReadWriteLockBackend,
     ReadWriteLockState,
     ScheduleBackend,
+    SemaphoreBackend,
     WriteGrant,
 )
 
@@ -238,6 +239,80 @@ class MemoryReadWriteLockAdapter(ReadWriteLockBackend):
     async def owned_write(self, *, name: str, token: str) -> bool:
         """Check whether `token` holds the live write lease."""
         return self._reap(name).writer == token
+
+
+class MemorySemaphoreAdapter(SemaphoreBackend):
+    """Memory Semaphore Adapter.
+
+    Runs the same permit leases as the distributed backends against a
+    process-local dict, with the process clock as the store clock. State
+    disappears on restart and does not coordinate across processes, so each
+    process grants its own `limit`. Use a Redis, Valkey, Postgres, or SQLite
+    backend across processes.
+    """
+
+    scope: ClassVar[BackendScope] = "process"
+    """State lives in this process and is not shared beyond it."""
+
+    def __init__(self) -> None:
+        """Initialize the semaphore backend."""
+        self._permits: dict[str, dict[str, float]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def __aenter__(self) -> Self:
+        """Open the semaphore backend."""
+        self._loop = asyncio.get_running_loop()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the semaphore backend."""
+        self._permits.clear()
+
+    def _reap(self, name: str) -> dict[str, float]:
+        """Return the live permits of `name`, with every expired one dropped."""
+        permits = self._permits.setdefault(name, {})
+        now = monotonic()
+        for token, expire_at in list(permits.items()):
+            if expire_at <= now:
+                del permits[token]
+        return permits
+
+    async def acquire_permit(
+        self, *, name: str, token: str, limit: int, duration: timedelta
+    ) -> bool:
+        """Take a permit, or renew the one `token` holds."""
+        permits = self._reap(name)
+        if token not in permits and len(permits) >= limit:
+            return False
+        permits[token] = monotonic() + duration.total_seconds()
+        return True
+
+    async def renew_permit(
+        self, *, name: str, token: str, duration: timedelta
+    ) -> bool:
+        """Extend the live permit `token` holds."""
+        permits = self._reap(name)
+        if token not in permits:
+            return False
+        permits[token] = monotonic() + duration.total_seconds()
+        return True
+
+    async def release_permit(self, *, name: str, token: str) -> bool:
+        """Drop the live permit `token` holds."""
+        return self._reap(name).pop(token, None) is not None
+
+    async def permits_held(self, *, name: str) -> int:
+        """Return how many live permits `name` holds."""
+        return len(self._reap(name))
+
+    async def owns_permit(self, *, name: str, token: str) -> bool:
+        """Check whether `token` holds a live permit."""
+        return token in self._reap(name)
 
 
 class MemoryScheduleAdapter(ScheduleBackend):

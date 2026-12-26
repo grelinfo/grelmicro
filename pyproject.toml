@@ -86,6 +86,12 @@ postgres = "grelmicro.coordination.postgres:PostgresReadWriteLockAdapter"
 sqlite = "grelmicro.coordination.sqlite:SQLiteReadWriteLockAdapter"
 kubernetes = "grelmicro.coordination.kubernetes:KubernetesReadWriteLockAdapter"
 
+[project.entry-points."grelmicro.coordination.semaphore.adapters"]
+memory = "grelmicro.coordination.memory:MemorySemaphoreAdapter"
+redis = "grelmicro.coordination.redis:RedisSemaphoreAdapter"
+postgres = "grelmicro.coordination.postgres:PostgresSemaphoreAdapter"
+sqlite = "grelmicro.coordination.sqlite:SQLiteSemaphoreAdapter"
+
 [project.entry-points."grelmicro.coordination.leaderelection.adapters"]
 memory = "grelmicro.coordination.memory:MemoryLeaderElectionAdapter"
 redis = "grelmicro.coordination.redis:RedisLeaderElectionAdapter"

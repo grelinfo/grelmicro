@@ -1,13 +1,15 @@
 # Coordination
 
 The `coordination` package gives you distributed `Lock`, `ReadWriteLock`,
-`TaskLock`, and `LeaderElection`: the primitives that keep work correct when your
+`Semaphore`, `TaskLock`, and `LeaderElection`: the primitives that keep work correct when your
 service runs as many replicas.
 
 - **[Lock](lock.md)**: mutual exclusion across workers. Hold a shared resource one
   caller at a time.
 - **[Read-Write Lock](read-write-lock.md)**: many readers at once, one writer
   alone. For a resource read far more often than it is written.
+- **[Semaphore](semaphore.md)**: up to N holders at once across every replica.
+  For a downstream with a hard limit of concurrent calls. Not on Kubernetes.
 - **[Task Lock](task-lock.md)**: a lock for scheduled tasks. It holds long enough to
   stop another worker re-running the same tick.
 - **[Leader Election](leader-election.md)**: elect one worker to play a long-lived
@@ -95,7 +97,7 @@ A `Provider` resolves every primitive in one line: `Coordination(redis)` calls
 `redis.lock_backend()` for the lock backend, `redis.readwritelock_backend()`
 for the read-write lock backend, and `redis.leaderelection_backend()` for the
 election backend. Set each backend on its own with `lock=`, `readwritelock=`,
-`leaderelection=`, and `schedule=`, so locks can run on one vendor and leader
+`semaphore=`, `leaderelection=`, and `schedule=`, so locks can run on one vendor and leader
 election on another. Each argument accepts a `Provider`, a backend instance,
 or a zero-arg class. See [Providers](../providers/index.md).
 

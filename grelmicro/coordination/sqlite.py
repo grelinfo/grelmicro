@@ -27,6 +27,7 @@ from grelmicro.coordination._protocol import (
     ReadWriteLockBackend,
     ReadWriteLockState,
     ScheduleBackend,
+    SemaphoreBackend,
     WriteGrant,
 )
 from grelmicro.errors import SettingsValidationError
@@ -713,6 +714,215 @@ class SQLiteReadWriteLockAdapter(ReadWriteLockBackend):
         ):
             row = await cursor.fetchone()
         return row is not None and row[0] == token and bool(row[3])
+
+
+class SQLiteSemaphoreAdapter(SemaphoreBackend):
+    """SQLite Semaphore Adapter.
+
+    Borrows the connection and a shared lock from a `SQLiteProvider` and
+    implements the `SemaphoreBackend` protocol on a single host. One row per
+    live permit holds its token and its expiry.
+
+    A grant runs inside a `BEGIN IMMEDIATE` transaction, so the reap, the
+    count, and the insert apply as one step. The provider's lock serializes
+    the single connection within the process, and the transaction's write
+    lock serializes across processes sharing the file. Every expiry is read
+    from SQLite's own `'now'`, so each process on the host uses one clock.
+
+    Lease durations are rounded up to the millisecond, the resolution
+    SQLite date functions work at.
+    """
+
+    scope: ClassVar[BackendScope] = "host"
+    """State is shared by the processes that open the same file."""
+
+    _SQL_CREATE_TABLE = """
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            name TEXT NOT NULL,
+            token TEXT NOT NULL,
+            expire_at TEXT NOT NULL,
+            PRIMARY KEY (name, token)
+        );
+    """
+
+    _SQL_REAP = """
+        DELETE FROM {table_name} WHERE name = ? AND expire_at <= {now};
+    """
+
+    _SQL_RENEW = """
+        UPDATE {table_name} SET expire_at = {expire_after}
+        WHERE name = ? AND token = ? AND expire_at > {now}
+        RETURNING 1;
+    """
+
+    _SQL_COUNT = """
+        SELECT count(*) FROM {table_name} WHERE name = ? AND expire_at > {now};
+    """
+
+    _SQL_INSERT = """
+        INSERT INTO {table_name} (name, token, expire_at)
+        VALUES (?, ?, {expire_after});
+    """
+
+    _SQL_RELEASE = """
+        DELETE FROM {table_name}
+        WHERE name = ? AND token = ? AND expire_at > {now}
+        RETURNING 1;
+    """
+
+    _SQL_OWNS = """
+        SELECT 1 FROM {table_name}
+        WHERE name = ? AND token = ? AND expire_at > {now};
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: Annotated[
+            SQLiteProvider | None,
+            Doc(
+                """
+                A pre-built `SQLiteProvider`. When set, the adapter borrows
+                the provider's connection and does not manage its lifecycle.
+                """,
+            ),
+        ] = None,
+        env_prefix: Annotated[
+            str,
+            Doc(
+                """
+                Environment variable prefix used by the implicit
+                `SQLiteProvider` when `provider` is not set. Resolves the
+                path from `SQLITE_PATH` by default.
+                """,
+            ),
+        ] = "SQLITE_",
+        table_name: Annotated[
+            str,
+            Doc("The table that stores one row per live permit."),
+        ] = "grelmicro_semaphores",
+    ) -> None:
+        """Initialize the semaphore backend."""
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
+            msg = f"Table name '{table_name}' is not a valid SQL identifier"
+            raise SettingsValidationError(msg)
+
+        if provider is None:
+            self._provider = SQLiteProvider(env_prefix=env_prefix)
+            self._owns_provider = True
+        else:
+            self._provider = provider
+            self._owns_provider = False
+        self._env_prefix = env_prefix
+        self._table_name = table_name
+        self._sql = {
+            key: template.format(table_name=table_name, **_TIME_SQL)
+            for key, template in {
+                "reap": self._SQL_REAP,
+                "renew": self._SQL_RENEW,
+                "count": self._SQL_COUNT,
+                "insert": self._SQL_INSERT,
+                "release": self._SQL_RELEASE,
+                "owns": self._SQL_OWNS,
+            }.items()
+        }
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def provider(self) -> SQLiteProvider:
+        """The bound `SQLiteProvider`."""
+        return self._provider
+
+    def _rebind_provider(self, provider: SQLiteProvider) -> None:
+        """Swap the underlying provider (used by `Grelmicro` for sharing)."""
+        self._provider = provider
+        self._owns_provider = False
+
+    async def __aenter__(self) -> Self:
+        """Open the adapter and its provider when owned."""
+        if self._owns_provider:
+            await self._provider.__aenter__()
+        try:
+            self._loop = asyncio.get_running_loop()
+            async with self._provider.connection_lock:
+                await self._provider.client.execute(
+                    self._SQL_CREATE_TABLE.format(table_name=self._table_name)
+                )
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the provider when owned. External providers are left alone."""
+        if self._owns_provider:
+            await self._provider.__aexit__(exc_type, exc_value, traceback)
+
+    async def _fetch(
+        self, conn: Connection, key: str, params: tuple[object, ...]
+    ) -> Any:  # noqa: ANN401
+        """Run a statement and return its first row."""
+        async with conn.execute(self._sql[key], params) as cursor:
+            return await cursor.fetchone()
+
+    async def acquire_permit(
+        self, *, name: str, token: str, limit: int, duration: timedelta
+    ) -> bool:
+        """Take a permit, or renew the one `token` holds."""
+        seconds = _seconds_text(duration)
+        async with _immediate(self._provider) as conn:
+            await conn.execute(self._sql["reap"], (name,))
+            if await self._fetch(conn, "renew", (seconds, name, token)):
+                return True
+            held = await self._fetch(conn, "count", (name,))
+            assert held is not None  # noqa: S101
+            if int(held[0]) >= limit:
+                return False
+            await conn.execute(self._sql["insert"], (name, token, seconds))
+            return True
+
+    async def renew_permit(
+        self, *, name: str, token: str, duration: timedelta
+    ) -> bool:
+        """Extend the live permit `token` holds."""
+        seconds = _seconds_text(duration)
+        async with _immediate(self._provider) as conn:
+            row = await self._fetch(conn, "renew", (seconds, name, token))
+            return row is not None
+
+    async def release_permit(self, *, name: str, token: str) -> bool:
+        """Drop the live permit `token` holds."""
+        async with _immediate(self._provider) as conn:
+            row = await self._fetch(conn, "release", (name, token))
+            return row is not None
+
+    async def permits_held(self, *, name: str) -> int:
+        """Return how many live permits `name` holds."""
+        conn = self._provider.client
+        async with (
+            self._provider.connection_lock,
+            conn.execute(self._sql["count"], (name,)) as cursor,
+        ):
+            row = await cursor.fetchone()
+        assert row is not None  # noqa: S101
+        return int(row[0])
+
+    async def owns_permit(self, *, name: str, token: str) -> bool:
+        """Check whether `token` holds a live permit."""
+        conn = self._provider.client
+        async with (
+            self._provider.connection_lock,
+            conn.execute(self._sql["owns"], (name, token)) as cursor,
+        ):
+            return await cursor.fetchone() is not None
 
 
 class SQLiteScheduleAdapter(ScheduleBackend):

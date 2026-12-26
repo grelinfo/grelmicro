@@ -157,7 +157,7 @@
   },
   "grelmicro.coordination": {
     "Coordination": {
-      "()": "(source=None, *, lock=None, leaderelection=None, readwritelock=None, schedule=None, job=None, requires=None, name='default') -> 'None'"
+      "()": "(source=None, *, lock=None, leaderelection=None, readwritelock=None, schedule=None, job=None, semaphore=None, requires=None, name='default') -> 'None'"
     },
     "CoordinationBackendError": null,
     "CoordinationError": null,
@@ -239,6 +239,19 @@
     },
     "ScheduleBackend": {
       "()": "(*args, **kwargs)"
+    },
+    "Semaphore": {
+      "()": "(name, *, limit=None, backend=None, worker=None, lease_duration=None, retry_interval=None, retry_jitter=None, env_prefix=None, env_load=None) -> 'None'",
+      ".from_config": "(name, config, *, backend=None) -> 'Self'"
+    },
+    "SemaphoreBackend": {
+      "()": "(*args, **kwargs)"
+    },
+    "SemaphoreConfig": {
+      "()": "(*, worker=<factory>, lease_duration=datetime.timedelta(seconds=60), retry_interval=0.1, retry_jitter=0.1, limit) -> None"
+    },
+    "SemaphorePermit": {
+      "()": "(name, token, limit) -> None"
     },
     "TaskLock": {
       "()": "(name=None, *, backend=None, worker=None, min_hold_duration=None, lease_duration=None, env_prefix=None, env_load=None) -> None",

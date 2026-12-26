@@ -42,6 +42,7 @@ _FACTORIES = {
     "TaskLock": "lock_backend",
     "Idempotency": "cache_backend",
     "ReadWriteLock": "readwritelock_backend",
+    "Semaphore": "semaphore_backend",
     "LeaderElection": "leaderelection_backend",
     "@tasks.cron": "schedule_backend",
     "TTLCache": "cache_backend",

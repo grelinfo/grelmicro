@@ -383,6 +383,122 @@ class ReadWriteLockBackend(Protocol):
         ...
 
 
+@runtime_checkable
+class SemaphoreBackend(Protocol):
+    """Semaphore Backend Protocol.
+
+    The low-level API behind `Semaphore`, platform agnostic. A semaphore
+    name holds up to `limit` permits at once. Every permit is a lease under
+    its own token, so a holder that died frees its permit once its lease
+    expires.
+
+    Every call reads the time from the store, never from the caller, and
+    drops the permits whose lease expired before it decides.
+
+    Implementations capture the running event loop on `__aenter__` in a
+    `_loop` attribute, mirroring `LockBackend`.
+    """
+
+    _loop: asyncio.AbstractEventLoop | None
+
+    async def __aenter__(self) -> Self:
+        """Open the semaphore backend."""
+        ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the semaphore backend."""
+        ...
+
+    async def acquire_permit(
+        self,
+        *,
+        name: Annotated[
+            str,
+            Doc("Identifier of the semaphore to take a permit of."),
+        ],
+        token: Annotated[
+            str,
+            Doc("Caller-supplied permit token, unique per acquisition."),
+        ],
+        limit: Annotated[
+            int,
+            Doc(
+                "How many live permits this call allows, its own included."
+                " Each call passes its own limit, nothing is stored."
+            ),
+        ],
+        duration: Annotated[
+            timedelta,
+            Doc(
+                "How long the permit is held before it expires, rounded up"
+                " to the backend's resolution."
+            ),
+        ],
+    ) -> bool:
+        """Take a permit.
+
+        Returns `True` when granted: fewer than `limit` live permits were
+        held, or `token` already held a live one, which is renewed. Returns
+        `False` when `limit` or more live permits are held by other tokens.
+        """
+        ...
+
+    async def renew_permit(
+        self,
+        *,
+        name: Annotated[str, Doc("Identifier of the semaphore.")],
+        token: Annotated[str, Doc("Permit token previously granted.")],
+        duration: Annotated[
+            timedelta,
+            Doc(
+                "How long the permit is held from now, rounded up to the"
+                " backend's resolution."
+            ),
+        ],
+    ) -> bool:
+        """Extend a live permit.
+
+        Returns `False` when `token` holds no live permit. An expired
+        permit is never granted again here, so a holder learns it lost it.
+        """
+        ...
+
+    async def release_permit(
+        self,
+        *,
+        name: Annotated[str, Doc("Identifier of the semaphore.")],
+        token: Annotated[str, Doc("Permit token previously granted.")],
+    ) -> bool:
+        """Drop the permit `token` holds.
+
+        Returns `True` when a live permit was dropped, `False` when `token`
+        held none. Only `token`'s own permit is ever dropped.
+        """
+        ...
+
+    async def permits_held(
+        self,
+        *,
+        name: Annotated[str, Doc("Identifier of the semaphore.")],
+    ) -> int:
+        """Return how many live permits the semaphore holds."""
+        ...
+
+    async def owns_permit(
+        self,
+        *,
+        name: Annotated[str, Doc("Identifier of the semaphore.")],
+        token: Annotated[str, Doc("Permit token to look for.")],
+    ) -> bool:
+        """Return `True` when `token` holds a live permit."""
+        ...
+
+
 Seconds = PositiveFloat
 
 

@@ -24,6 +24,7 @@ from grelmicro.coordination._protocol import (
     ReadWriteLockBackend,
     ReadWriteLockState,
     ScheduleBackend,
+    SemaphoreBackend,
     WriteGrant,
 )
 from grelmicro.errors import SettingsValidationError
@@ -852,6 +853,272 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
                 _storable_key(name),
                 _storable_key(token),
             )
+        )
+
+
+_SEMAPHORE_ADVISORY_NAMESPACE = 0x67726C73_656D6170
+"""Advisory-lock namespace for semaphores.
+
+A distinct `hashtextextended` seed gives semaphore names their own 64-bit
+lock id space, isolated from read-write locks, leader elections, and any
+other advisory lock in the same database.
+"""
+
+
+_SEMAPHORE_TABLE_NAME_MAX = _longest_table_name("_acquire_v1")
+"""The longest table name that keeps every name built from it whole."""
+
+
+class PostgresSemaphoreAdapter(SemaphoreBackend):
+    """PostgreSQL Semaphore Adapter.
+
+    Wraps a `PostgresProvider` and implements the `SemaphoreBackend`
+    protocol. One row per live permit holds its token and its expiry.
+
+    A grant runs inside a PL/pgSQL function that takes
+    `pg_advisory_xact_lock` for the semaphore name first, so the reap, the
+    count, and the insert apply as one step across replicas. Every expiry is
+    computed from the database clock, never the caller's.
+    """
+
+    scope: ClassVar[BackendScope] = "cluster"
+    """State is shared by every process that connects to it."""
+
+    _SQL_CREATE_TABLE = """
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            name TEXT NOT NULL,
+            token TEXT NOT NULL,
+            expire_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (name, token)
+        );
+    """
+
+    _SQL_CREATE_FN_ACQUIRE = """
+        CREATE OR REPLACE FUNCTION {table_name}_acquire_v1(
+            p_name TEXT, p_token TEXT, p_limit INT, p_duration_us BIGINT
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_now TIMESTAMPTZ;
+            v_expire_at TIMESTAMPTZ;
+            v_held INT;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
+            v_now := clock_timestamp();
+            v_expire_at := v_now + p_duration_us * INTERVAL '1 microsecond';
+            DELETE FROM {table_name}
+                WHERE name = p_name AND expire_at <= v_now;
+            UPDATE {table_name} SET expire_at = v_expire_at
+                WHERE name = p_name AND token = p_token;
+            IF FOUND THEN
+                RETURN TRUE;
+            END IF;
+            SELECT count(*) INTO v_held FROM {table_name}
+                WHERE name = p_name;
+            IF v_held >= p_limit THEN
+                RETURN FALSE;
+            END IF;
+            INSERT INTO {table_name} (name, token, expire_at)
+                VALUES (p_name, p_token, v_expire_at);
+            RETURN TRUE;
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+
+    _SQL_ACQUIRE = (
+        "SELECT {table_name}_acquire_v1($1, $2, $3::int, $4::bigint);"
+    )
+
+    _SQL_RENEW = """
+        UPDATE {table_name}
+        SET expire_at = clock_timestamp() + $3::bigint * INTERVAL '1 microsecond'
+        WHERE name = $1 AND token = $2 AND expire_at > clock_timestamp()
+        RETURNING 1;
+    """
+
+    _SQL_RELEASE = """
+        DELETE FROM {table_name}
+        WHERE name = $1 AND token = $2 AND expire_at > clock_timestamp()
+        RETURNING 1;
+    """
+
+    _SQL_HELD = """
+        SELECT count(*) FROM {table_name}
+        WHERE name = $1 AND expire_at > clock_timestamp();
+    """
+
+    _SQL_OWNS = """
+        SELECT 1 FROM {table_name}
+        WHERE name = $1 AND token = $2 AND expire_at > clock_timestamp();
+    """
+
+    def __init__(
+        self,
+        *,
+        provider: Annotated[
+            PostgresProvider | None,
+            Doc(
+                """
+                A pre-built `PostgresProvider`. When set, the adapter
+                borrows the provider's pool and does not manage its
+                lifecycle.
+                """,
+            ),
+        ] = None,
+        env_prefix: Annotated[
+            str,
+            Doc(
+                """
+                Environment variable prefix used by the implicit
+                `PostgresProvider` when `provider` is not set. Defaults
+                to `POSTGRES_`. Use a custom prefix to split pools.
+                """,
+            ),
+        ] = "POSTGRES_",
+        table_name: Annotated[
+            str,
+            Doc(
+                """
+                Table that stores one row per live permit. Auto-created on
+                first connect (set `auto_migrate=False` to opt out).
+                """
+            ),
+        ] = "grelmicro_semaphores",
+        auto_migrate: Annotated[
+            bool,
+            Doc(
+                """
+                When True (the default), the adapter creates the table and
+                its SQL function on `__aenter__`. Set to False when the
+                schema is managed by your own migration tool.
+                """
+            ),
+        ] = True,
+    ) -> None:
+        """Initialize the adapter."""
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", table_name):
+            msg = f"Table name '{table_name}' is not a valid SQL identifier"
+            raise SettingsValidationError(msg)
+        _check_long_table_name(
+            table_name,
+            adapter="PostgresSemaphoreAdapter",
+            argument="table_name",
+            longest=_SEMAPHORE_TABLE_NAME_MAX,
+        )
+
+        if provider is None:
+            self._provider = PostgresProvider(env_prefix=env_prefix)
+            self._owns_provider = True
+        else:
+            self._provider = provider
+            self._owns_provider = False
+        self._env_prefix = env_prefix
+        self._table_name = table_name
+        self._auto_migrate = auto_migrate
+        self._sql = {
+            key: template.format(table_name=table_name)
+            for key, template in {
+                "acquire": self._SQL_ACQUIRE,
+                "renew": self._SQL_RENEW,
+                "release": self._SQL_RELEASE,
+                "held": self._SQL_HELD,
+                "owns": self._SQL_OWNS,
+            }.items()
+        }
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def provider(self) -> PostgresProvider:
+        """The bound `PostgresProvider`."""
+        return self._provider
+
+    def _rebind_provider(self, provider: PostgresProvider) -> None:
+        """Swap the underlying provider (used by `Grelmicro` for sharing)."""
+        self._provider = provider
+        self._owns_provider = False
+
+    async def __aenter__(self) -> Self:
+        """Open the adapter and install the schema when `auto_migrate=True`."""
+        if self._owns_provider:
+            await self._provider.__aenter__()
+        try:
+            self._loop = asyncio.get_running_loop()
+            if self._auto_migrate:
+                await self._migrate()
+        except BaseException as error:
+            if self._owns_provider:
+                await self._provider.__aexit__(
+                    type(error), error, error.__traceback__
+                )
+            raise
+        return self
+
+    async def _migrate(self) -> None:
+        """Install the schema, guarded so replicas do not race."""
+        async with (
+            self._provider.client.acquire() as conn,
+            conn.transaction(),
+        ):
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
+            )
+            for sql in (self._SQL_CREATE_TABLE, self._SQL_CREATE_FN_ACQUIRE):
+                await conn.execute(
+                    sql.format(
+                        table_name=self._table_name,
+                        lock_namespace=_SEMAPHORE_ADVISORY_NAMESPACE,
+                    )
+                )
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the provider when owned. External providers are left alone."""
+        if self._owns_provider:
+            await self._provider.__aexit__(exc_type, exc_value, traceback)
+
+    async def acquire_permit(
+        self, *, name: str, token: str, limit: int, duration: timedelta
+    ) -> bool:
+        """Take a permit, or renew the one `token` holds."""
+        return bool(
+            await self._provider.client.fetchval(
+                self._sql["acquire"], name, token, limit, microseconds(duration)
+            )
+        )
+
+    async def renew_permit(
+        self, *, name: str, token: str, duration: timedelta
+    ) -> bool:
+        """Extend the live permit `token` holds."""
+        return bool(
+            await self._provider.client.fetchval(
+                self._sql["renew"], name, token, microseconds(duration)
+            )
+        )
+
+    async def release_permit(self, *, name: str, token: str) -> bool:
+        """Drop the live permit `token` holds."""
+        return bool(
+            await self._provider.client.fetchval(
+                self._sql["release"], name, token
+            )
+        )
+
+    async def permits_held(self, *, name: str) -> int:
+        """Return how many live permits `name` holds."""
+        return int(
+            await self._provider.client.fetchval(self._sql["held"], name)
+        )
+
+    async def owns_permit(self, *, name: str, token: str) -> bool:
+        """Check whether `token` holds a live permit."""
+        return bool(
+            await self._provider.client.fetchval(self._sql["owns"], name, token)
         )
 
 

@@ -10,6 +10,7 @@ grelmicro is not a web framework and has no ORM. It runs inside FastAPI, Starlet
 | `->onOneServer()` | `gate="claim"` on a task | [Task Scheduler](../task.md#claim) |
 | `->withoutOverlapping()` | Nothing to add on one worker. Across workers, `gate="claim"` on an interval task | [Task Scheduler](../task.md#interval-task) |
 | `Cache::lock('name', 10)` | `Lock("name", lease_duration=10)` | [Lock](../coordination/lock.md) |
+| `Cache::funnel(name)->limit(3)->releaseAfter(60)->block(10)` | `Semaphore("name", limit=3, lease_duration=60)` with `hold(timeout=10)` | [Semaphore](../coordination/semaphore.md) |
 | `Cache::remember(...)` | `@cached(cache)`, `cache.get_or_set(...)` | [@cached](../cache/cached.md) |
 | `Cache::flexible(...)` | `@cached(cache, early=0.1)`, a fraction of the TTL, not seconds | [Stampede protection](../cache/cached.md#stampede-protection) |
 | `Cache::tags([...])->flush()` | `cache.delete_tags(...)` | [@cached](../cache/cached.md) |
@@ -150,7 +151,6 @@ Pass `key=` to `RateLimitedRequests` to count per user instead of per client add
 - **Cookie sessions for a single-page app**: keep them in your framework. grelmicro authenticates bearer tokens.
 - **Gates and policies**: check ownership in the handler, with `CurrentPrincipal`, and answer `403` when the caller may not act.
 - **A job queue, Horizon and batches**: use the [Outbox](../outbox/index.md) for work after a commit, and Celery, Dramatiq, taskiq or FastStream for a queue.
-- **`Cache::funnel()` across servers**: `Bulkhead` limits concurrency in one process. Use a `Lock` for one at a time across replicas.
 - **Pulse and Telescope**: send [Metrics](../metrics.md) to Prometheus and [Tracing](../tracing.md) to any OpenTelemetry backend.
 - **Eloquent**: use SQLAlchemy or SQLModel. `Outbox.publish` takes their `AsyncSession`.
 - **Artisan commands**: use Typer or Click. `python -m grelmicro check` checks your wiring in CI.

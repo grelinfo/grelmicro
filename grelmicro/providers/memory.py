@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         MemoryLockAdapter,
         MemoryReadWriteLockAdapter,
         MemoryScheduleAdapter,
+        MemorySemaphoreAdapter,
     )
     from grelmicro.outbox.memory import MemoryOutboxAdapter
     from grelmicro.resilience.circuitbreaker.memory import (
@@ -71,6 +72,7 @@ class MemoryProvider(Provider):
         self._schedule: MemoryScheduleAdapter | None = None
         self._job: MemoryJobAdapter | None = None
         self._rwlock: MemoryReadWriteLockAdapter | None = None
+        self._semaphore: MemorySemaphoreAdapter | None = None
         self._cache: MemoryCacheAdapter | None = None
         self._outbox: MemoryOutboxAdapter | None = None
         self._ratelimiter: MemoryRateLimiterAdapter | None = None
@@ -133,6 +135,19 @@ class MemoryProvider(Provider):
 
             self._job = MemoryJobAdapter(**kwargs)
         return self._job
+
+    def semaphore_backend(
+        self,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> MemorySemaphoreAdapter:
+        """Return the shared `MemorySemaphoreAdapter` for this provider."""
+        if self._semaphore is None:
+            from grelmicro.coordination.memory import (  # noqa: PLC0415
+                MemorySemaphoreAdapter,
+            )
+
+            self._semaphore = MemorySemaphoreAdapter(**kwargs)
+        return self._semaphore
 
     def cache_backend(self, **kwargs: Any) -> MemoryCacheAdapter:  # noqa: ANN401
         """Return the shared `MemoryCacheAdapter` for this provider."""

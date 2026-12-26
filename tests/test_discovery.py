@@ -102,6 +102,7 @@ COORDINATION_GROUPS = {
     "leaderelection": "coordination.leaderelection",
     "schedule": "coordination.schedule",
     "job": "coordination.job",
+    "semaphore": "coordination.semaphore",
 }
 """The adapter group each coordination backend resolves through."""
 
