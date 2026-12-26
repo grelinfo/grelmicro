@@ -159,10 +159,11 @@ See the [Installation guide](https://grelmicro.grel.info/installation/) for `uv`
 
 ## Run the demo
 
-Want to see every pattern running against real Redis and Postgres? The [FastAPI demo](https://github.com/grelinfo/grelmicro/tree/main/examples/fastapi-demo) starts in three commands:
+Want to see every pattern running against real Redis and Postgres? The [FastAPI demo](https://github.com/grelinfo/grelmicro/tree/main/examples/fastapi-demo) starts from a clone of the repository:
 
 ```bash
-cd examples/fastapi-demo
+git clone https://github.com/grelinfo/grelmicro.git
+cd grelmicro/examples/fastapi-demo
 docker compose up --wait
 open http://localhost:8000/docs
 ```
