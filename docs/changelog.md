@@ -63,6 +63,7 @@
 * 🐛 The `logfmt`, `text` and `pretty` formats write a value whose `__class__` claims a dict, such as `Mock(spec=dict)`, as its text. Before, `logfmt` lost the line or the field, and `text` and `pretty` the line for such an error.
 * 🐛 A `TaskLock` that resolves no backend counts an `error` attempt in `grelmicro.lock.attempts`, as a `Lock` does.
 * 🐛 A Postgres job store whose `<table>__end_order_seq` name is a sequence another column owns, such as one of another table, leaves it to that column. It keeps the old order and warns as for a name another relation takes. Before, the migration moved the sequence to the job table. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
+* 🐛 A SQLite job store runs where another object has the name of its `<table>_end_order_idx` index, such as a table or an index of another table. It keeps `end_order` without that index and logs the name to free, with the SQL to run. Before, a table of that name failed every job call, and an index of another table was taken for its own. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
 
 ### Docs
 * 📝 The quick start says that Python 3.13 or older installs 0.41, and the logging page installs `loguru` by name, as no extra pulls it in. Each page with Redis or PostgreSQL examples says once what to install and start. The cache, Wiring and Frameworks examples run as pasted, with their sample names defined and no `uses=[...]` placeholder. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))
