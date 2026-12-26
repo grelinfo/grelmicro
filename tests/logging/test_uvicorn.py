@@ -180,6 +180,33 @@ class TestUvicornAccessFormatter:
             == "GET /api/v1/meals?from=2026-03-30&to=2026-04-05 200"
         )
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/invites/preview?code=s3cr3t",
+            "/verify?token=s3cr3t&lang=fr",
+            "/login?redirect=/fr/welcome?code=s3cr3t",
+            "/login?redirect=%2Ffr%2Fwelcome%3Fcode%3Ds3cr3t",
+        ],
+    )
+    def test_access_log_redacts_a_credential_in_the_query(
+        self, access_formatter: UvicornAccessFormatter, path: str
+    ) -> None:
+        """A credential in the query stays out of the access log."""
+        # Arrange
+        record = _make_record(
+            args=("10.0.0.1:12345", "GET", path, "1.1", HTTPStatus.OK),
+        )
+
+        # Act
+        line = access_formatter.format(record)
+
+        # Assert
+        assert "s3cr3t" not in line
+        assert _parse(line)["full_path"].startswith(
+            path.partition("?")[0] + "?"
+        )
+
     def test_access_log_various_status_codes(
         self, access_formatter: UvicornAccessFormatter
     ) -> None:

@@ -6,6 +6,7 @@ import sys
 from copy import copy
 from typing import TYPE_CHECKING, Any, cast
 
+from grelmicro._redact import redact_url
 from grelmicro.log._queue import QueueWriter, get_stream
 from grelmicro.log._shared import (
     as_log_config,
@@ -192,7 +193,8 @@ class UvicornAccessFormatter(UvicornFormatter):
 
     Parses uvicorn's access log tuple arguments into structured fields
     (``client_addr``, ``method``, ``full_path``, ``http_version``,
-    ``status_code``).
+    ``status_code``). A credential in the path's query is masked, as
+    the access log masks it.
     """
 
     def format(self, record: logging.LogRecord) -> str:
@@ -218,6 +220,8 @@ class UvicornAccessFormatter(UvicornFormatter):
             return super().format(record)
 
         client_addr, method, full_path, http_version, status_code, *_ = args
+        if isinstance(full_path, str):
+            full_path = redact_url(full_path)
         access = copy(record)
         access.__dict__.update(
             {
