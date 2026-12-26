@@ -15,7 +15,9 @@ uv run python benchmarks/cache_benchmark.py
 uv run python benchmarks/lock_benchmark.py
 ```
 
-Every number on this page came from those conditions: CPython 3.12, Apple Silicon, a developer machine shared with other work. Treat them as an order of magnitude.
+The cache and lock benchmark results below were measured on an Apple M4, macOS 26.3.1 arm64, using CPython 3.14.10 on a developer machine shared with other work. Treat them as an order of magnitude. Other measurements on this page retain their original benchmark conditions.
+
+The in-memory TTLCache benchmark measured 348.2 ns per cache hit, 247.4 ns per cache miss, and 540.1 ns per set operation. The in-memory sync lock benchmark measured 47,874.3 ns per acquire-and-release cycle.
 
 ## Install the standard extra
 
