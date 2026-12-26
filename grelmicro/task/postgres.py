@@ -253,6 +253,22 @@ _SQL_SCHEMA = """
                       SELECT relnamespace FROM pg_class WHERE oid = job.oid
                   )
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_depend AS d
+                  WHERE d.classid = 'pg_class'::regclass
+                    AND d.objid = c.oid
+                    AND d.refclassid = 'pg_class'::regclass
+                    AND d.deptype IN ('a', 'i')
+                    AND (d.refobjid, d.refobjsubid) IS DISTINCT FROM (
+                        job.oid,
+                        (
+                            SELECT attnum FROM pg_attribute
+                            WHERE attrelid = job.oid
+                              AND attname = 'end_order'
+                              AND NOT attisdropped
+                        )
+                    )
+              )
         ) AS sequence ON true;
 """
 """Whether the job table exists, has `end_order`, has its sequence, and
@@ -261,7 +277,9 @@ write `end_order`, then that
 role's name, quoted for SQL, whether a relation that is not that
 sequence takes its name, and the schema of the table, quoted for SQL.
 
-The sequence is a sequence in the schema of the table.
+The sequence is a sequence in the schema of the table that no other column
+owns. One that another column owns, such as the column of another table,
+takes the name as any other relation does.
 """
 
 _INDEXES = (

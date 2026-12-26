@@ -359,6 +359,46 @@ async def test_job_postgres_auto_migrate_off_creates_no_table(
     assert table_name not in await _tables(provider)
 
 
+_SQL_SEQUENCE_COLUMN = """
+    SELECT d.refobjid::regclass::text, a.attname
+    FROM pg_depend AS d
+    JOIN pg_attribute AS a
+      ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+    WHERE d.objid = $1::text::regclass AND d.deptype = 'a';
+"""
+"""The table and column that own a sequence."""
+
+
+@pytest.mark.integration
+async def test_job_postgres_leaves_a_sequence_another_column_owns(
+    provider: PostgresProvider, table_name: str
+) -> None:
+    """A sequence of its name that another table owns stays that table's.
+
+    The store keeps the old order and warns, as when another relation
+    takes the name.
+    """
+    # Arrange
+    other = f"{table_name}_other"
+    sequence = f"{table_name}__end_order_seq"
+    client = provider.client
+    await client.execute(f"CREATE TABLE {other} (id bigint)")
+    await client.execute(f"CREATE SEQUENCE {sequence} OWNED BY {other}.id")
+    try:
+        # Act
+        async with provider.job_backend(table_name=table_name) as backend:
+            with pytest.warns(Grelmicro047Warning, match="another relation"):
+                await backend.submit(**_submit_args("j"))
+            ordered = backend._ordered
+
+        # Assert
+        owner = await client.fetch(_SQL_SEQUENCE_COLUMN, sequence)
+        assert [tuple(row) for row in owner] == [(other, "id")]
+        assert ordered is False
+    finally:
+        await client.execute(f"DROP TABLE IF EXISTS {table_name}, {other}")
+
+
 @pytest.mark.integration
 async def test_job_postgres_purge_deletes_up_to_its_limit(
     provider: PostgresProvider, table_name: str
