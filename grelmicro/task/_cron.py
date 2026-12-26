@@ -434,6 +434,8 @@ class CronTask(Task):
             self._watch = LeaderWatch(chosen, self._name)
         # Set when a leader-gated tick skipped a fire as a follower.
         self._owes_catchup = False
+        # The last fire a gated tick claimed, ran or reported.
+        self._ticked_due: float | None = None
         self._gate_label = gate_label
         self._sync = sync
 
@@ -744,14 +746,19 @@ class CronTask(Task):
             # running, so only later fires count as missed and replay. No
             # fire was ever due here, so nothing is reported.
             await backend.claim(self.name, due)
+            self._ticked_due = due
             return
         if due <= last:
             # Already handled (coalesce: only the most recent fire matters).
             # On a scheduled tick that means a peer claimed this fire while
-            # this worker was reading, which is where most losers land.
-            if not catchup:
+            # this worker was reading, which is where most losers land. A
+            # wake before the fire, the wall clock stepped back or slow,
+            # reads the fire before, which this worker handled already.
+            if not catchup and due != self._ticked_due:
                 self._fire.unrun(now, FireOutcome.SKIPPED)
+                self._ticked_due = due
             return
+        self._ticked_due = due
         if (
             self._misfire_grace is not None
             and now.astimezone(UTC) - due_dt.astimezone(UTC)
