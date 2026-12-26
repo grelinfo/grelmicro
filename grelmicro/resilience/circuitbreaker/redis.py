@@ -19,6 +19,7 @@ from grelmicro.resilience._protocol import (
 from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
+    _window,
 )
 
 if TYPE_CHECKING:
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
 
     from grelmicro.resilience.circuitbreaker.consecutive_count import (
         ConsecutiveCountConfig,
+    )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (
+        FailureRateConfig,
     )
     from grelmicro.types import BackendScope
 
@@ -43,8 +47,9 @@ class RedisCircuitBreakerAdapter(CircuitBreakerBackend):
     concurrent replicas converge to the same state without
     coordination locks.
 
-    Today the consecutive-count algorithm is the only strategy. Future
-    algorithm configs plug in through the same `bind` entry point.
+    Runs the consecutive-count and the failure-rate algorithms. Both keep
+    the same hash, so a replica of an earlier release reads a failure-rate
+    circuit's state and ignores its window.
 
     `last_error` and `last_error_time` stay per-replica.
 
@@ -159,15 +164,20 @@ class RedisCircuitBreakerAdapter(CircuitBreakerBackend):
         self,
         *,
         name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
     ) -> CircuitBreakerStrategy:
         """Build a strategy for the named breaker and config.
 
-        Dispatches on the `config.kind` discriminator. Today only
-        `consecutive_count` is supported.
+        Dispatches on the `config.kind` discriminator.
         """
         if config.kind == "consecutive_count":
             return _RedisConsecutiveCountStrategy(
+                client=self._provider.client,
+                key=f"{self._key_prefix}{name}",
+                config=config,
+            )
+        if config.kind == "failure_rate":
+            return _RedisFailureRateStrategy(
                 client=self._provider.client,
                 key=f"{self._key_prefix}{name}",
                 config=config,
@@ -615,6 +625,184 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
             consecutive_success_count=int(result[2]),
             retry_after=float(result[4]),
         )
+
+
+class _RedisFailureRateStrategy(_RedisConsecutiveCountStrategy):
+    """Redis failure-rate strategy.
+
+    Admits, gives back, transitions and reads as the consecutive-count
+    strategy does, on the same hash. An outcome runs its own script,
+    which adds one field:
+
+    - `fr_window` - the recent outcomes of a closed circuit, as integers
+      joined by commas: the bucket width in microseconds, then one
+      `bucket,calls,failures` triple per bucket, oldest first. Every
+      close deletes the hash, so the window starts empty again.
+
+    Buckets are counted on the Redis server clock.
+    """
+
+    _LUA_RECORD = (
+        _RedisConsecutiveCountStrategy._LUA_TIME  # noqa: SLF001
+        + """
+        local key = KEYS[1]
+        local failed = tonumber(ARGV[1]) == 1
+        local threshold = tonumber(ARGV[2])
+        local reset_us = tonumber(ARGV[3])
+        local ttl = tonumber(ARGV[4])
+        local admission = tonumber(ARGV[5])
+        local rate = tonumber(ARGV[6])
+        local minimum = tonumber(ARGV[7])
+        local width_us = tonumber(ARGV[8])
+        local buckets = tonumber(ARGV[9])
+
+        local stored = redis.call(
+            "HMGET", key, "state", "opened_at", "cool_down", "ho_admit",
+            "fr_window"
+        )
+        local state = stored[1]
+        if state == false then state = "CLOSED" end
+        local opened_us = to_us(stored[2], 0)
+        local cool_us = to_us(stored[3], reset_us)
+
+        if state == "FORCED_OPEN" or state == "FORCED_CLOSED" or state == "OPEN" then
+            return {
+                state, 0, 0, to_seconds(opened_us),
+                remaining(state, opened_us, cool_us)
+            }
+        end
+
+        if outside_its_round(admission, state) then
+            return counters(key, state, opened_us)
+        end
+
+        local function open_circuit()
+            local opened_at = to_seconds(now_us())
+            local cool_down = to_seconds(reset_us)
+            redis.call(
+                "HSET", key,
+                "state", "OPEN", "opened_at", opened_at,
+                "cool_down", cool_down,
+                "cerr", 0, "csucc", 0, "ho_admit", 0
+            )
+            redis.call("HDEL", key, "fr_window")
+            redis.call("EXPIRE", key, ttl)
+            return {"OPEN", 0, 0, opened_at, cool_down}
+        end
+
+        if state == "HALF_OPEN" then
+            if (tonumber(stored[4]) or 0) > 0 then
+                redis.call("HINCRBY", key, "ho_admit", -1)
+            end
+            if failed then
+                return open_circuit()
+            end
+            local csucc = redis.call("HINCRBY", key, "csucc", 1)
+            redis.call("HSET", key, "cerr", 0)
+            if csucc >= threshold then
+                close(key, ttl)
+                return {"CLOSED", 0, 0, "0", "0"}
+            end
+            redis.call("EXPIRE", key, ttl)
+            return {state, 0, csucc, to_seconds(opened_us), "0"}
+        end
+
+        local bucket = math.floor(now_us() / width_us)
+        local values = {}
+        if stored[5] then
+            for value in string.gmatch(stored[5], "[^,]+") do
+                values[#values + 1] = tonumber(value)
+            end
+        end
+        local kept = {}
+        if #values >= 4 and #values % 3 == 1 and values[1] == width_us then
+            -- A clock that steps back adds to the newest bucket.
+            bucket = math.max(bucket, values[#values - 2])
+            for at = 2, #values, 3 do
+                if values[at] > bucket - buckets then
+                    kept[#kept + 1] = values[at]
+                    kept[#kept + 1] = values[at + 1]
+                    kept[#kept + 1] = values[at + 2]
+                end
+            end
+        end
+        local failure = 0
+        if failed then failure = 1 end
+        if #kept > 0 and kept[#kept - 2] == bucket then
+            kept[#kept - 1] = kept[#kept - 1] + 1
+            kept[#kept] = kept[#kept] + failure
+        else
+            kept[#kept + 1] = bucket
+            kept[#kept + 1] = 1
+            kept[#kept + 1] = failure
+        end
+
+        local calls, failures = 0, 0
+        local out = {string.format("%d", width_us)}
+        for at = 1, #kept, 3 do
+            calls = calls + kept[at + 1]
+            failures = failures + kept[at + 2]
+            out[#out + 1] = string.format(
+                "%d,%d,%d", kept[at], kept[at + 1], kept[at + 2]
+            )
+        end
+        if calls >= minimum and failures / calls >= rate then
+            return open_circuit()
+        end
+        redis.call("HSET", key, "fr_window", table.concat(out, ","))
+        redis.call("EXPIRE", key, ttl)
+        return {state, 0, 0, to_seconds(opened_us), "0"}
+    """
+    )
+    """Record one outcome of a failure-rate circuit and apply any transition."""
+
+    def __init__(
+        self,
+        *,
+        client: Redis,
+        key: str,
+        config: FailureRateConfig,
+    ) -> None:
+        """Bind the strategy to the breaker's key and config.
+
+        Times reach the scripts in whole microseconds, and the lifetime
+        in whole seconds, rounded up, as for consecutive-count.
+        """
+        self._client = client
+        self._key = key
+        self._success_threshold = config.success_threshold
+        self._reset_timeout_us = microseconds(config.reset_timeout)
+        self._half_open_capacity = config.half_open_capacity
+        self._ttl_seconds = _lifetime_seconds(config.reset_timeout)
+        self._failure_rate = config.failure_rate
+        self._minimum_calls = config.minimum_calls
+        self._buckets, self._width_us = _window.plan(config.window)
+        self._lua_try_acquire = client.register_script(self._LUA_TRY_ACQUIRE)
+        self._lua_record = client.register_script(self._LUA_RECORD)
+        self._lua_transition = client.register_script(self._LUA_TRANSITION)
+        self._lua_get_state = client.register_script(self._LUA_GET_STATE)
+        self._lua_abandon = client.register_script(self._LUA_ABANDON)
+
+    async def _record(
+        self, *, success: bool, admission: _Admission
+    ) -> CircuitBreakerSnapshot:
+        """Atomic outcome record with conditional state transition."""
+        result: list[Any] = await self._lua_record(
+            keys=[self._key],
+            args=[
+                0 if success else 1,
+                self._success_threshold,
+                self._reset_timeout_us,
+                self._ttl_seconds,
+                admission.value,
+                repr(self._failure_rate),
+                self._minimum_calls,
+                self._width_us,
+                self._buckets,
+            ],
+            client=self._client,
+        )
+        return self._unpack(result)
 
 
 def _lifetime_seconds(cool_down: timedelta) -> int:

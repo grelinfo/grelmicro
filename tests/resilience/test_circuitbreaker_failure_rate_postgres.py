@@ -1,0 +1,267 @@
+"""Tests for the failure-rate algorithm on Postgres."""
+
+import asyncio
+from collections.abc import AsyncGenerator, Generator
+
+import pytest
+from testcontainers.community.postgres import PostgresContainer
+
+from grelmicro.errors import SettingsValidationError
+from grelmicro.providers.postgres import PostgresProvider
+from grelmicro.resilience import (
+    CircuitBreaker,
+    CircuitBreakerState,
+    ConsecutiveCountConfig,
+    FailureRateConfig,
+)
+from grelmicro.resilience.circuitbreaker.postgres import (
+    PostgresCircuitBreakerAdapter,
+)
+from tests.resilience._failure_rate import (
+    PAST_RESET,
+    RESET_TIMEOUT,
+    SCENARIOS,
+    Scenario,
+    breaker,
+    calls,
+)
+
+pytestmark = [pytest.mark.timeout(30)]
+
+TABLE = "grelmicro_circuit_breaker"
+
+MAX_STORED = 1 + 3 * 3
+"""Integers a three-second window stores at most: the width, three triples."""
+
+OLD_ERRORS = 3
+"""Consecutive errors a 0.45 row holds before the table is widened."""
+
+_TABLE_0_45 = """
+    CREATE TABLE {table} (
+        name TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'CLOSED',
+        opened_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cool_down DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cerr INT NOT NULL DEFAULT 0,
+        csucc INT NOT NULL DEFAULT 0,
+        ho_admit INT NOT NULL DEFAULT 0,
+        updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    );
+"""
+"""The table as 0.45 created it, with no window column."""
+
+
+def test_bind_without_the_schema_refuses_with_the_sql() -> None:
+    """A schema the app manages without the window raises with the SQL."""
+    # Arrange
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=PostgresProvider("postgresql://test:test@localhost:1/test"),
+        table_name="my_breakers",
+        auto_migrate=False,
+    )
+
+    # Act
+    with pytest.raises(SettingsValidationError) as raised:
+        adapter.bind(name="pay", config=FailureRateConfig())
+
+    # Assert
+    message = str(raised.value)
+    assert (
+        "ALTER TABLE my_breakers ADD COLUMN IF NOT EXISTS fr_window BIGINT[];"
+        in message
+    )
+    assert "CREATE OR REPLACE FUNCTION my_breakers_cb_fr_record_v1(" in message
+
+
+@pytest.fixture(scope="module")
+def container() -> Generator[PostgresContainer]:
+    """Docker container running Postgres."""
+    with PostgresContainer() as pg_container:
+        yield pg_container
+
+
+def _url(container: PostgresContainer) -> str:
+    return f"postgresql://test:test@localhost:{container.get_exposed_port(5432)}/test"
+
+
+@pytest.fixture
+async def backend(
+    container: PostgresContainer,
+) -> AsyncGenerator[PostgresCircuitBreakerAdapter]:
+    """Postgres circuit breaker adapter on a clean table."""
+    provider = PostgresProvider(_url(container))
+    async with (
+        provider,
+        PostgresCircuitBreakerAdapter(
+            provider=provider, table_name=TABLE, cleanup_interval=None
+        ) as adapter,
+    ):
+        await provider.client.execute(f"TRUNCATE {TABLE};")
+        yield adapter
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+async def _stored_window(
+    backend: PostgresCircuitBreakerAdapter, name: str
+) -> list[int] | None:
+    return await backend.provider.client.fetchval(
+        f"SELECT fr_window FROM {TABLE} WHERE name = $1;",  # noqa: S608
+        f"{backend._key_prefix}{name}",
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scenario", SCENARIOS)
+async def test_scenario(
+    scenario: Scenario, backend: PostgresCircuitBreakerAdapter
+) -> None:
+    """The Postgres adapter runs every failure-rate scenario on its clock."""
+    await scenario(backend, _sleep)
+
+
+@pytest.mark.integration
+async def test_stored_window_stays_bounded(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A busy circuit stores one triple per bucket, never more."""
+    # Arrange
+    cb = breaker(backend, name="busy", window=3, minimum_calls=1000)
+
+    # Act
+    for _ in range(10):
+        await calls(cb, "SF")
+        await asyncio.sleep(0.5)
+
+    # Assert
+    stored = await _stored_window(backend, "busy")
+    assert stored is not None
+    assert len(stored) <= MAX_STORED
+
+
+@pytest.mark.integration
+async def test_a_consecutive_count_breaker_on_the_same_name_shares_the_state(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A replica still on consecutive-count obeys the open circuit.
+
+    It is what a replica of an earlier release runs during a rolling
+    deploy that switches the algorithm. Its close deletes the row, so the
+    window starts empty again.
+    """
+    # Arrange
+    rate = breaker(backend, name="switch")
+    count = CircuitBreaker.consecutive_count(
+        "switch",
+        error_threshold=5,
+        success_threshold=1,
+        reset_timeout=RESET_TIMEOUT,
+        backend=backend,
+        env_load=False,
+    )
+    await calls(rate, "FFFF")
+
+    # Act
+    await calls(count, "S")
+    refused = count.state
+    await asyncio.sleep(PAST_RESET)
+    await calls(count, "S")
+
+    # Assert
+    assert refused is CircuitBreakerState.OPEN
+    assert count.state is CircuitBreakerState.CLOSED
+    assert await _stored_window(backend, "switch") is None
+    await calls(rate, "FFF")
+    assert rate.state is CircuitBreakerState.CLOSED, "3 calls since the close"
+
+
+@pytest.mark.integration
+async def test_a_consecutive_count_row_stores_no_window(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """Consecutive-count writes the same columns as before."""
+    count = CircuitBreaker.consecutive_count(
+        "count", error_threshold=5, backend=backend, env_load=False
+    )
+
+    await calls(count, "FF")
+
+    assert await _stored_window(backend, "count") is None
+
+
+@pytest.mark.integration
+async def test_auto_migrate_adds_the_window_to_a_0_45_table(
+    container: PostgresContainer,
+) -> None:
+    """A 0.45 table gains `fr_window`, and keeps its consecutive-count rows."""
+    # Arrange
+    table = "grelmicro_cb_window_migrate"
+    provider = PostgresProvider(_url(container))
+    async with provider:
+        await provider.client.execute(f"DROP TABLE IF EXISTS {table} CASCADE;")
+        await provider.client.execute(_TABLE_0_45.format(table=table))
+        await provider.client.execute(
+            f"INSERT INTO {table} (name, state, cerr, updated_at) "  # noqa: S608
+            "VALUES ('cb:old', 'CLOSED', $1, EXTRACT(EPOCH FROM now()));",
+            OLD_ERRORS,
+        )
+
+        # Act
+        async with PostgresCircuitBreakerAdapter(
+            provider=provider, table_name=table, cleanup_interval=None
+        ) as adapter:
+            rate = breaker(adapter)
+            await calls(rate, "FFFF")
+            old = await adapter.bind(
+                name="old", config=ConsecutiveCountConfig()
+            ).get_snapshot()
+
+    # Assert
+    assert rate.state is CircuitBreakerState.OPEN
+    assert old.consecutive_error_count == OLD_ERRORS
+
+
+@pytest.mark.integration
+async def test_the_sql_in_the_refusal_turns_the_algorithm_on(
+    container: PostgresContainer,
+) -> None:
+    """Running the SQL the refusal gives makes the next start work."""
+    # Arrange
+    table = "grelmicro_cb_window_manual"
+    provider = PostgresProvider(_url(container))
+    async with provider:
+        await provider.client.execute(f"DROP TABLE IF EXISTS {table} CASCADE;")
+        async with PostgresCircuitBreakerAdapter(
+            provider=provider, table_name=table, cleanup_interval=None
+        ):
+            pass
+        await provider.client.execute(
+            f"ALTER TABLE {table} DROP COLUMN fr_window;"
+        )
+        await provider.client.execute(f"DROP FUNCTION {table}_cb_fr_record_v1;")
+        manual = PostgresCircuitBreakerAdapter(
+            provider=provider,
+            table_name=table,
+            cleanup_interval=None,
+            auto_migrate=False,
+        )
+        async with manual:
+            with pytest.raises(SettingsValidationError) as raised:
+                manual.bind(name="pay", config=FailureRateConfig())
+        sql = str(raised.value).split("auto_migrate=True`:\n", 1)[1]
+
+        # Act
+        await provider.client.execute(sql)
+        async with PostgresCircuitBreakerAdapter(
+            provider=provider,
+            table_name=table,
+            cleanup_interval=None,
+            auto_migrate=False,
+        ) as adapter:
+            rate = breaker(adapter)
+            await calls(rate, "FFFF")
+
+    # Assert
+    assert rate.state is CircuitBreakerState.OPEN

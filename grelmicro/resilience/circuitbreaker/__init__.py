@@ -197,16 +197,18 @@ if TYPE_CHECKING:
     from grelmicro.resilience.circuitbreaker.consecutive_count import (
         ConsecutiveCountConfig,
     )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (
+        FailureRateConfig,
+    )
     from grelmicro.types import LogLevel
 
     CircuitBreakerConfig = Annotated[
-        ConsecutiveCountConfig, Discriminator("kind")
+        ConsecutiveCountConfig | FailureRateConfig, Discriminator("kind")
     ]
     """Discriminated union of supported circuit-breaker algorithm configurations.
 
-    Single-arm today. Future algorithms (failure-rate, slow-call) join
-    the union via the `kind` discriminator without breaking existing
-    serialized configs.
+    Future algorithms, such as slow-call detection, join the union via
+    the `kind` discriminator without breaking existing serialized configs.
     """
 
     _StateConfig = CircuitBreakerConfig
@@ -220,6 +222,7 @@ __all__ = [
     "CircuitBreakerState",
     "ConsecutiveCountConfig",
     "ErrorDetails",
+    "FailureRateConfig",
 ]
 
 logger = getLogger("grelmicro")
@@ -241,14 +244,14 @@ if not TYPE_CHECKING:
             )
 
             value: object = ConsecutiveCountConfig
-        elif name == "CircuitBreakerConfig":
-            from pydantic import Discriminator  # noqa: PLC0415
-
-            from grelmicro.resilience.circuitbreaker.consecutive_count import (  # noqa: PLC0415
-                ConsecutiveCountConfig,
+        elif name == "FailureRateConfig":
+            from grelmicro.resilience.circuitbreaker.failure_rate import (  # noqa: PLC0415
+                FailureRateConfig,
             )
 
-            value = Annotated[ConsecutiveCountConfig, Discriminator("kind")]
+            value = FailureRateConfig
+        elif name == "CircuitBreakerConfig":
+            value = _union_for_env()
         else:
             msg = f"module {__name__!r} has no attribute {name!r}"
             raise AttributeError(msg)
@@ -275,6 +278,8 @@ class _TransitionCause(StrEnum):
 
     ERROR_THRESHOLD = "error_threshold"
     """Transition due to reaching the error threshold."""
+    FAILURE_RATE = "failure_rate"
+    """Transition due to reaching the failure rate."""
     SUCCESS_THRESHOLD = "success_threshold"
     """Transition due to reaching the success threshold."""
     RESET_TIMEOUT = "reset_timeout"
@@ -341,20 +346,25 @@ def _resolve_algorithm(
     kwargs: dict[str, object | None],
     *,
     env_load: bool | None,
+    config_cls: type[ConsecutiveCountConfig | FailureRateConfig] | None = None,
 ) -> CircuitBreakerConfig:
-    """Resolve the consecutive-count fields from kwargs and the environment.
+    """Resolve one algorithm's fields from kwargs and the environment.
 
-    The algorithm is chosen by the caller. The environment only fills the
-    fields that algorithm declares, so a variable naming another
-    algorithm's field is reported rather than applied.
+    The algorithm is chosen by the caller, `config_cls`, and defaults to
+    consecutive-count. The environment only fills the fields that
+    algorithm declares, so a variable naming another algorithm's field
+    is reported rather than applied.
     """
-    from grelmicro.resilience.circuitbreaker.consecutive_count import (  # noqa: PLC0415
-        ConsecutiveCountConfig,
-    )
+    if config_cls is None:
+        from grelmicro.resilience.circuitbreaker.consecutive_count import (  # noqa: PLC0415
+            ConsecutiveCountConfig,
+        )
+
+        config_cls = ConsecutiveCountConfig
 
     instance_prefix, kind_prefix = env_prefixes("CIRCUITBREAKER", name)
     return resolve_config(
-        ConsecutiveCountConfig,
+        config_cls,
         explicit=None,
         kwargs=kwargs,
         env_prefix=instance_prefix,
@@ -375,8 +385,13 @@ def _union_for_env() -> object:
     from grelmicro.resilience.circuitbreaker.consecutive_count import (  # noqa: PLC0415
         ConsecutiveCountConfig,
     )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (  # noqa: PLC0415
+        FailureRateConfig,
+    )
 
-    return Annotated[ConsecutiveCountConfig, Discriminator("kind")]
+    return Annotated[
+        ConsecutiveCountConfig | FailureRateConfig, Discriminator("kind")
+    ]
 
 
 class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
@@ -578,6 +593,138 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
                     "log_level": log_level,
                 },
                 env_load=env_load,
+            ),
+            backend,
+            register=True,
+            maxsize=maxsize,
+        )
+        return instance
+
+    @classmethod
+    def failure_rate(  # noqa: PLR0913
+        cls,
+        name: Annotated[
+            str,
+            Doc("Name of the circuit breaker instance."),
+        ],
+        *,
+        failure_rate: Annotated[
+            float | None,
+            Doc(
+                "Share of failed calls in the window that opens the "
+                "circuit, above `0` and at most `1`. Default: 0.5."
+            ),
+        ] = None,
+        window: Annotated[
+            int | timedelta | None,
+            Doc(
+                "How far back the failure rate looks, in whole seconds or "
+                "as a `timedelta`, from one second up to one day. A float "
+                "is refused. Default: 60."
+            ),
+        ] = None,
+        minimum_calls: Annotated[
+            PositiveInt | None,
+            Doc(
+                "Calls the window must hold before the failure rate can "
+                "open the circuit. Default: 20."
+            ),
+        ] = None,
+        when: Annotated[
+            WhenInput | None,
+            Doc(
+                "Outcome filter naming the errors that count as failures. "
+                "Pass a [`Match`][grelmicro.resilience.Match] or a "
+                "shorthand (exception class, tuple, callable). A raised "
+                "exception it does not match counts as a success. "
+                "Default: every `Exception` counts as a failure."
+            ),
+        ] = None,
+        success_threshold: Annotated[
+            PositiveInt | None,
+            Doc(
+                "Consecutive successes in `HALF_OPEN` before the breaker closes. Default: 2."
+            ),
+        ] = None,
+        reset_timeout: Annotated[
+            int | timedelta | None,
+            Doc(
+                "How long the breaker stays `OPEN` before transitioning"
+                " to `HALF_OPEN`, in whole seconds or as a `timedelta`."
+                " A float is refused. Default: 30."
+            ),
+        ] = None,
+        half_open_capacity: Annotated[
+            PositiveInt | None,
+            Doc(
+                "Maximum concurrent calls allowed in the `HALF_OPEN` state. Default: 1."
+            ),
+        ] = None,
+        log_level: Annotated[
+            LogLevel | None,
+            Doc("Logging level for state-change messages. Default: `WARNING`."),
+        ] = None,
+        backend: Annotated[
+            CircuitBreakerBackend | str | None,
+            Doc("The circuit breaker backend."),
+        ] = None,
+        maxsize: Annotated[
+            int,
+            Doc(
+                "Per-key circuits kept resident by `keyed`. `0` keeps every key."
+            ),
+        ] = _KEYED_MAXSIZE,
+        env_load: Annotated[
+            bool | None,
+            Doc(
+                """
+                Whether to read `GREL_CIRCUITBREAKER_*` environment
+                variables. When `None` (the default), follow
+                `GREL_ENV_LOAD`.
+                """
+            ),
+        ] = None,
+    ) -> Self:
+        """Construct a `CircuitBreaker` running the failure-rate algorithm.
+
+        It opens when the share of failed calls over the last `window`
+        reaches `failure_rate`, once the window holds `minimum_calls`
+        calls. A success between two failures resets nothing, unlike
+        [`consecutive_count`][grelmicro.resilience.CircuitBreaker.consecutive_count].
+        Fields not passed here resolve from `GREL_CIRCUITBREAKER_{NAME}_*`,
+        then `GREL_CIRCUITBREAKER_*`, then the model default, when env
+        loading is on.
+
+        Example:
+        ```python
+        from grelmicro.resilience import CircuitBreaker
+
+        payments = CircuitBreaker.failure_rate(
+            "payments", failure_rate=0.5, window=60, minimum_calls=20
+        )
+        ```
+        """
+        from grelmicro.resilience.circuitbreaker.failure_rate import (  # noqa: PLC0415
+            FailureRateConfig,
+        )
+
+        instance = cls.__new__(cls)
+        instance._setup(  # noqa: SLF001
+            name,
+            _resolve_algorithm(
+                name,
+                {
+                    "failure_rate": failure_rate,
+                    "window": window,
+                    "minimum_calls": minimum_calls,
+                    "when": when,
+                    "success_threshold": success_threshold,
+                    "reset_timeout": reset_timeout,
+                    "half_open_capacity": half_open_capacity,
+                    "log_level": log_level,
+                },
+                env_load=env_load,
+                config_cls=FailureRateConfig,
             ),
             backend,
             register=True,
@@ -979,7 +1126,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
                 },
                 unit="{transition}",
             )
-            self._log_transition(new, _derive_cause(previous, new))
+            self._log_transition(
+                new, _derive_cause(previous, new, self._state.config.kind)
+            )
 
     def _log_transition(
         self,
@@ -1210,14 +1359,18 @@ class _KeyedCircuitBreaker(CircuitBreaker):
 def _derive_cause(
     previous: CircuitBreakerState,
     new: CircuitBreakerState,
+    kind: str = "consecutive_count",
 ) -> _TransitionCause:
     """Infer the cause of an automatic transition from the direction.
 
     Manual transitions go through ``_transition`` with an explicit
     cause. This helper only covers transitions surfaced via a strategy
-    snapshot.
+    snapshot. `kind` is the breaker's algorithm, which names why a
+    circuit opened.
     """
     if new == CircuitBreakerState.OPEN:
+        if kind == "failure_rate":
+            return _TransitionCause.FAILURE_RATE
         return _TransitionCause.ERROR_THRESHOLD
     if (
         new == CircuitBreakerState.HALF_OPEN

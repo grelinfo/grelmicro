@@ -7,8 +7,9 @@ Pick the front door first, the algorithm second, the backend third.
 * `RateLimiter.token_bucket(...)` or
   `RateLimiter.sliding_window(...)` for rate limiting, plus the
   `@limiter` decorator to meter a function.
-* `CircuitBreaker("name")` or
-  `CircuitBreaker.consecutive_count(...)` for circuit breaking.
+* `CircuitBreaker("name")`,
+  `CircuitBreaker.consecutive_count(...)` or
+  `CircuitBreaker.failure_rate(...)` for circuit breaking.
 * `Retry("name", backoff=..., when=...)` or the `@retry(...)` /
   `retrying(...)` decorator and block form.
 * `Fallback("name", when=..., default=...)` or the `@fallback(...)`
@@ -90,6 +91,7 @@ if _typing.TYPE_CHECKING:
         CircuitBreakerState,
         ConsecutiveCountConfig,
         ErrorDetails,
+        FailureRateConfig,
     )
     from grelmicro.resilience.circuitbreaker.memory import (
         MemoryCircuitBreakerAdapter,
@@ -163,6 +165,7 @@ __all__ = [
     "DeadlineExceededError",
     "ErrorDetails",
     "ExponentialBackoff",
+    "FailureRateConfig",
     "Fallback",
     "FallbackConfig",
     "FallbackResult",
@@ -231,6 +234,7 @@ _LAZY: dict[str, str] = {
     "DeadlineExceededError": "grelmicro.resilience.errors",
     "ErrorDetails": "grelmicro.resilience.circuitbreaker",
     "ExponentialBackoff": "grelmicro.resilience.backoffs",
+    "FailureRateConfig": "grelmicro.resilience.circuitbreaker",
     "Fallback": "grelmicro.resilience.fallback",
     "FallbackConfig": "grelmicro.resilience.fallback",
     "FallbackResult": "grelmicro.resilience.fallback",

@@ -35,6 +35,7 @@ from grelmicro.resilience.circuitbreaker import (
     _STATE_TTL,
     _STATE_TTL_RESET_FACTOR,
     CircuitBreakerState,
+    _window,
 )
 
 logger = getLogger("grelmicro")
@@ -56,6 +57,9 @@ if TYPE_CHECKING:
 
     from grelmicro.resilience.circuitbreaker.consecutive_count import (
         ConsecutiveCountConfig,
+    )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (
+        FailureRateConfig,
     )
     from grelmicro.types import BackendScope
 
@@ -115,6 +119,7 @@ _TABLE_NAME_MAX = _longest_table_name(
     "_cb_transition_v3",
     "_cb_record_error_v3",
     "_cb_record_success_v3",
+    "_cb_fr_record_v1",
 )
 """The longest table name that keeps every name built from it whole."""
 
@@ -138,8 +143,9 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
     that holds `pg_advisory_xact_lock` for the breaker, so concurrent
     replicas converge to the same state without coordination locks.
 
-    Today the consecutive-count algorithm is the only strategy. Future
-    algorithm configs plug in through the same `bind` entry point.
+    Runs the consecutive-count and the failure-rate algorithms. A
+    failure-rate circuit keeps its recent outcomes in the `fr_window`
+    column, which a replica of an earlier release leaves alone.
 
     `last_error` and `last_error_time` stay per-replica.
 
@@ -180,13 +186,16 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             csucc INT NOT NULL DEFAULT 0,
             ho_admit INT NOT NULL DEFAULT 0,
             updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-            ho_round BIGINT NOT NULL DEFAULT 0
+            ho_round BIGINT NOT NULL DEFAULT 0,
+            fr_window BIGINT[]
         );
         ALTER TABLE {table_name}
             ADD COLUMN IF NOT EXISTS updated_at DOUBLE PRECISION
             NOT NULL DEFAULT 0;
         ALTER TABLE {table_name}
             ADD COLUMN IF NOT EXISTS ho_round BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE {table_name}
+            ADD COLUMN IF NOT EXISTS fr_window BIGINT[];
         CREATE INDEX IF NOT EXISTS {table_name}_updated_at_idx
             ON {table_name} (updated_at);
     """
@@ -608,6 +617,178 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         "ADD COLUMN IF NOT EXISTS ho_round BIGINT NOT NULL DEFAULT 0;"
     )
 
+    _SQL_CREATE_FN_FR_RECORD = """
+        CREATE OR REPLACE FUNCTION {table_name}_cb_fr_record_v1(
+            p_name TEXT,
+            p_failed BOOLEAN,
+            p_admission INT,
+            p_threshold INT,
+            p_reset_timeout_us BIGINT,
+            p_rate DOUBLE PRECISION,
+            p_minimum INT,
+            p_width_us BIGINT,
+            p_buckets INT
+        ) RETURNS TABLE(
+            r_state TEXT, r_cerr INT, r_csucc INT,
+            r_opened_at DOUBLE PRECISION, r_retry_after DOUBLE PRECISION
+        ) AS $$
+        DECLARE
+            v_now_us BIGINT;
+            v_now DOUBLE PRECISION;
+            v_state TEXT;
+            v_opened_at DOUBLE PRECISION;
+            v_cool_down DOUBLE PRECISION;
+            v_ho_admit INT;
+            v_cerr INT;
+            v_csucc INT;
+            v_window BIGINT[];
+            v_kept BIGINT[] := ARRAY[]::BIGINT[];
+            v_bucket BIGINT;
+            v_calls BIGINT := 0;
+            v_failures BIGINT := 0;
+            v_len INT;
+            v_at INT;
+        BEGIN
+            -- Lock first, then read the clock: a call that waited for the
+            -- lock is timed from when it got it.
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
+            v_now_us := {now_us};
+            v_now := v_now_us / 1000000.0;
+            v_bucket := v_now_us / p_width_us;
+            DELETE FROM {table_name}
+                WHERE name = p_name
+                  AND state NOT IN ('FORCED_OPEN', 'FORCED_CLOSED')
+                  AND {lifetime_end} <= v_now_us;
+            SELECT t.state, t.opened_at, t.cool_down, t.ho_admit, t.cerr,
+                    t.csucc, t.fr_window
+                INTO v_state, v_opened_at, v_cool_down, v_ho_admit, v_cerr,
+                    v_csucc, v_window
+                FROM {table_name} t WHERE t.name = p_name;
+            IF v_state IS NULL THEN
+                v_state := 'CLOSED';
+                v_opened_at := 0;
+                v_cool_down := 0;
+                v_ho_admit := 0;
+                v_cerr := 0;
+                v_csucc := 0;
+            END IF;
+            IF v_state IN ('FORCED_OPEN', 'FORCED_CLOSED', 'OPEN') THEN
+                RETURN QUERY SELECT v_state, 0, 0, v_opened_at,
+                    {remaining};
+                RETURN;
+            END IF;
+            -- A probe belongs to a half-open circuit, any other call to a
+            -- circuit that is not. An unknown admission counts anywhere.
+            IF p_admission IN ({closed}, {probe})
+                AND (p_admission = {probe}) <> (v_state = 'HALF_OPEN') THEN
+                RETURN QUERY SELECT v_state, v_cerr, v_csucc, v_opened_at,
+                    0::double precision;
+                RETURN;
+            END IF;
+            IF v_state = 'HALF_OPEN' THEN
+                IF v_ho_admit > 0 THEN
+                    v_ho_admit := v_ho_admit - 1;
+                END IF;
+                IF NOT p_failed THEN
+                    v_csucc := LEAST(v_csucc, 2147483646) + 1;
+                    IF v_csucc >= p_threshold THEN
+                        -- A closed circuit with cleared counters is what
+                        -- a missing row already means, so store nothing.
+                        DELETE FROM {table_name} WHERE name = p_name;
+                        RETURN QUERY SELECT 'CLOSED'::TEXT, 0, 0,
+                            0::double precision, 0::double precision;
+                        RETURN;
+                    END IF;
+                    UPDATE {table_name}
+                        SET csucc = v_csucc, cerr = 0, ho_admit = v_ho_admit,
+                            updated_at = v_now
+                        WHERE name = p_name;
+                    RETURN QUERY SELECT v_state, 0, v_csucc, v_opened_at,
+                        0::double precision;
+                    RETURN;
+                END IF;
+            ELSE
+                v_len := COALESCE(array_length(v_window, 1), 0);
+                IF v_len >= 4 AND v_len % 3 = 1
+                    AND v_window[1] = p_width_us THEN
+                    -- A clock that steps back adds to the newest bucket.
+                    v_bucket := GREATEST(v_bucket, v_window[v_len - 2]);
+                    FOR v_at IN 2..v_len BY 3 LOOP
+                        IF v_window[v_at] > v_bucket - p_buckets THEN
+                            v_kept := v_kept || ARRAY[
+                                v_window[v_at], v_window[v_at + 1],
+                                v_window[v_at + 2]
+                            ];
+                        END IF;
+                    END LOOP;
+                END IF;
+                v_len := COALESCE(array_length(v_kept, 1), 0);
+                IF v_len > 0 AND v_kept[v_len - 2] = v_bucket THEN
+                    v_kept[v_len - 1] := v_kept[v_len - 1] + 1;
+                    v_kept[v_len] := v_kept[v_len] + p_failed::int;
+                ELSE
+                    v_kept := v_kept || ARRAY[v_bucket, 1, p_failed::int];
+                END IF;
+                FOR v_at IN 1..array_length(v_kept, 1) BY 3 LOOP
+                    v_calls := v_calls + v_kept[v_at + 1];
+                    v_failures := v_failures + v_kept[v_at + 2];
+                END LOOP;
+                IF v_calls < p_minimum
+                    OR v_failures::double precision / v_calls < p_rate THEN
+                    INSERT INTO {table_name}
+                        (name, state, updated_at, fr_window)
+                        VALUES (p_name, v_state, v_now,
+                                ARRAY[p_width_us] || v_kept)
+                        ON CONFLICT (name) DO UPDATE
+                            SET fr_window = EXCLUDED.fr_window,
+                                updated_at = v_now;
+                    RETURN QUERY SELECT v_state, 0, 0, v_opened_at,
+                        0::double precision;
+                    RETURN;
+                END IF;
+            END IF;
+            -- A failed probe, or a window at the failure rate, opens the
+            -- circuit, and its next window starts empty.
+            v_cool_down := p_reset_timeout_us / 1000000.0;
+            INSERT INTO {table_name}
+                (name, state, opened_at, cool_down, cerr, csucc, ho_admit,
+                 updated_at, fr_window)
+                VALUES (p_name, 'OPEN', v_now, v_cool_down, 0, 0, 0, v_now,
+                        NULL)
+                ON CONFLICT (name) DO UPDATE
+                    SET state = 'OPEN', opened_at = v_now,
+                        cool_down = EXCLUDED.cool_down,
+                        cerr = 0, csucc = 0, ho_admit = 0,
+                        updated_at = v_now, fr_window = NULL;
+            RETURN QUERY SELECT 'OPEN'::TEXT, 0, 0, v_now, v_cool_down;
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+    """Record one outcome of a failure-rate circuit and apply any transition.
+
+    The window is a flat array: the bucket width in microseconds, then one
+    `bucket, calls, failures` triple per bucket, oldest first, counted on
+    the Postgres clock. See `_window` for the steps it mirrors.
+    """
+
+    _SQL_ADD_FR_WINDOW = (
+        "ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS fr_window BIGINT[];"
+    )
+
+    _SQL_HAS_WINDOW = """
+        SELECT
+            EXISTS (
+                SELECT 1 FROM pg_attribute
+                WHERE attrelid = to_regclass($1)
+                  AND attname = 'fr_window'
+                  AND NOT attisdropped
+            )
+            AND to_regprocedure($2) IS NOT NULL;
+    """
+    """Whether the table has `fr_window` and the failure-rate function exists."""
+
     _SQL_CREATE_FN_GET_STATE = """
         CREATE OR REPLACE FUNCTION {table_name}_cb_get_state_v2(p_name TEXT)
         RETURNS TABLE(
@@ -817,9 +998,11 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
                 self._SQL_CREATE_FN_CLEANUP,
                 self._SQL_CREATE_FN_GET_STATE,
                 *self._SQL_ROUND_FUNCTIONS,
+                self._SQL_CREATE_FN_FR_RECORD,
             ):
                 await _apply_schema(conn, self._format(sql))
         self._schema.has_round = True
+        self._schema.has_window = True
 
     def _format(self, sql: str) -> str:
         """Return `sql` formatted for this adapter's table."""
@@ -835,6 +1018,8 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             record_success_locked=_round_function(
                 self._table_name, "record_success"
             ),
+            closed=_Admission.CLOSED.value,
+            probe=_Admission.PROBE.value,
             take_round=self._SQL_TAKE_ROUND.format(
                 table_name=self._table_name,
                 round_counter=_ROUND_COUNTER,
@@ -864,6 +1049,14 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             f"{_round_function(table, 'record_success')}(text, integer)",
         )
         self._schema.has_round = bool(has_column and has_functions)
+        self._schema.has_window = bool(
+            await self._provider.client.fetchval(
+                self._SQL_HAS_WINDOW,
+                table,
+                f"{table}_cb_fr_record_v1(text, boolean, integer, integer, "
+                "bigint, double precision, integer, bigint, integer)",
+            )
+        )
         if exists and not self._schema.has_round:
             from grelmicro._deprecation import (  # noqa: PLC0415
                 circuit_breaker_round,
@@ -926,15 +1119,42 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         self,
         *,
         name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
     ) -> CircuitBreakerStrategy:
         """Build a strategy for the named breaker and config.
 
-        Dispatches on the `config.kind` discriminator. Today only
-        `consecutive_count` is supported.
+        Dispatches on the `config.kind` discriminator.
+
+        Raises:
+            SettingsValidationError: If `config` is failure-rate and the
+                schema, which the app manages with `auto_migrate=False`,
+                has no `fr_window` column or no failure-rate function.
         """
         if config.kind == "consecutive_count":
             return _PostgresConsecutiveCountStrategy(
+                pool=self._provider.client,
+                name=f"{self._key_prefix}{_storable_key(name)}",
+                table_name=self._table_name,
+                config=config,
+                schema=self._schema,
+            )
+        if config.kind == "failure_rate":
+            if not self._schema.has_window:
+                statements = (
+                    self._SQL_ADD_FR_WINDOW.format(table_name=self._table_name),
+                    textwrap.dedent(
+                        self._format(self._SQL_CREATE_FN_FR_RECORD)
+                    ).strip(),
+                )
+                msg = (
+                    f"CircuitBreaker({name!r}) runs the failure-rate "
+                    f"algorithm, which needs the `fr_window` column and the "
+                    f"function {self._table_name}_cb_fr_record_v1. Run this "
+                    f"SQL and start again, or set `auto_migrate=True`:\n"
+                    + "\n".join(statements)
+                )
+                raise SettingsValidationError(msg)
+            return _PostgresFailureRateStrategy(
                 pool=self._provider.client,
                 name=f"{self._key_prefix}{_storable_key(name)}",
                 table_name=self._table_name,
@@ -1024,7 +1244,7 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
         pool: Pool,
         name: str,
         table_name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
         schema: _Schema,
     ) -> None:
         """Bind the strategy to the breaker's name and config.
@@ -1035,7 +1255,8 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
         """
         self._pool = pool
         self._name = name
-        self._error_threshold = config.error_threshold
+        if config.kind == "consecutive_count":
+            self._error_threshold = config.error_threshold
         self._success_threshold = config.success_threshold
         self._reset_timeout_us = microseconds(config.reset_timeout)
         self._half_open_capacity = config.half_open_capacity
@@ -1178,11 +1399,71 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
         )
 
 
+class _PostgresFailureRateStrategy(_PostgresConsecutiveCountStrategy):
+    """Postgres failure-rate strategy.
+
+    Admits, gives back, transitions and reads through the same functions
+    as the consecutive-count strategy, on the same row. An outcome calls
+    `_cb_fr_record_v1`, which holds the breaker's advisory lock, checks
+    the call's round, and updates the row and its `fr_window` in one
+    statement. Every close deletes the row, so the window starts empty
+    again.
+    """
+
+    _SQL_RECORD = (
+        "SELECT * FROM {table_name}_cb_fr_record_v1("
+        "$1, $2, $3, $4, $5::bigint, $6::double precision, $7, "
+        "$8::bigint, $9);"
+    )
+
+    def __init__(
+        self,
+        *,
+        pool: Pool,
+        name: str,
+        table_name: str,
+        config: FailureRateConfig,
+        schema: _Schema,
+    ) -> None:
+        """Bind the strategy and plan the window's buckets once."""
+        super().__init__(
+            pool=pool,
+            name=name,
+            table_name=table_name,
+            config=config,
+            schema=schema,
+        )
+        self._failure_rate = config.failure_rate
+        self._minimum_calls = config.minimum_calls
+        self._buckets, self._width_us = _window.plan(config.window)
+        self._record_sql = self._SQL_RECORD.format(table_name=table_name)
+
+    async def _record(
+        self, *, success: bool, admission: _Admission
+    ) -> CircuitBreakerSnapshot:
+        """Atomic outcome record with conditional state transition."""
+        row = await self._pool.fetchrow(
+            self._record_sql,
+            self._name,
+            not success,
+            admission.value,
+            self._success_threshold,
+            self._reset_timeout_us,
+            self._failure_rate,
+            self._minimum_calls,
+            self._width_us,
+            self._buckets,
+        )
+        return self._unpack(row)
+
+
 class _Schema:
     """What an adapter found in its database when it opened."""
 
-    __slots__ = ("has_round",)
+    __slots__ = ("has_round", "has_window")
 
     def __init__(self) -> None:
         self.has_round = False
         """Whether the table has `ho_round` and the `_v3` functions exist."""
+        self.has_window = False
+        """Whether the table has `fr_window` and the failure-rate function exists."""

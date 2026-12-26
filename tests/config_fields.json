@@ -207,6 +207,17 @@
     "success_threshold",
     "when"
   ],
+  "grelmicro.resilience.circuitbreaker.failure_rate.FailureRateConfig": [
+    "failure_rate",
+    "half_open_capacity",
+    "kind",
+    "log_level",
+    "minimum_calls",
+    "reset_timeout",
+    "success_threshold",
+    "when",
+    "window"
+  ],
   "grelmicro.resilience.fallback.FallbackConfig": [
     "default",
     "factory",

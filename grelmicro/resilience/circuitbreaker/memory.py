@@ -20,6 +20,7 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _next_round,
     _resolve_state_ttl,
+    _window,
 )
 
 if TYPE_CHECKING:
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
 
     from grelmicro.resilience.circuitbreaker.consecutive_count import (
         ConsecutiveCountConfig,
+    )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (
+        FailureRateConfig,
     )
     from grelmicro.types import BackendScope
 
@@ -60,6 +64,8 @@ class _BreakerState:
     half_open_admit: int = 0
     ho_round: int = 0
     """Number of the current half-open round, larger for each new round."""
+    window: list[int] | None = None
+    """Recent outcomes of a failure-rate circuit, see `_window`."""
     expires_at: float = 0.0
     """Monotonic deadline past which the entry reads as absent.
 
@@ -110,7 +116,7 @@ class MemoryCircuitBreakerAdapter(CircuitBreakerBackend):
         self,
         *,
         name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
     ) -> CircuitBreakerStrategy:
         """Build a strategy bound to this adapter's per-name state.
 
@@ -122,15 +128,22 @@ class MemoryCircuitBreakerAdapter(CircuitBreakerBackend):
         field, so an algorithm this adapter does not implement is refused
         rather than silently run as consecutive-count.
         """
-        if config.kind != "consecutive_count":
-            msg = f"Unsupported circuit breaker algorithm: {config.kind!r}"
-            raise NotImplementedError(msg)
-        return _MemoryConsecutiveCountStrategy(
-            states=self._states,
-            rounds=self._rounds,
-            name=name,
-            config=config,
-        )
+        if config.kind == "consecutive_count":
+            return _MemoryConsecutiveCountStrategy(
+                states=self._states,
+                rounds=self._rounds,
+                name=name,
+                config=config,
+            )
+        if config.kind == "failure_rate":
+            return _MemoryFailureRateStrategy(
+                states=self._states,
+                rounds=self._rounds,
+                name=name,
+                config=config,
+            )
+        msg = f"Unsupported circuit breaker algorithm: {config.kind!r}"
+        raise NotImplementedError(msg)
 
 
 class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
@@ -359,6 +372,98 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
         state = self._states.get(self._name)
         if state is None or monotonic() >= state.expires_at:
             return _DEFAULT_SNAPSHOT
+        return _snapshot_of(state)
+
+
+class _MemoryFailureRateStrategy(_MemoryConsecutiveCountStrategy):
+    """In-memory failure-rate strategy.
+
+    Admits, gives back and transitions as the consecutive-count strategy
+    does. Only the outcome differs: a closed circuit adds it to the
+    entry's window and opens once the window's failure rate is reached.
+    """
+
+    def __init__(
+        self,
+        *,
+        states: dict[str, _BreakerState],
+        rounds: _Rounds,
+        name: str,
+        config: FailureRateConfig,
+    ) -> None:
+        """Bind the strategy and plan the window's buckets once."""
+        self._states = states
+        self._rounds = rounds
+        self._name = name
+        self._success_threshold = config.success_threshold
+        self._reset_timeout_seconds = config.reset_timeout.total_seconds()
+        self._half_open_capacity = config.half_open_capacity
+        self._open_ttl_seconds = _resolve_state_ttl(
+            config.reset_timeout
+        ).total_seconds()
+        self._failure_rate = config.failure_rate
+        self._minimum_calls = config.minimum_calls
+        self._buckets, self._width_us = _window.plan(config.window)
+
+    def _open(self, state: _BreakerState, now: float) -> CircuitBreakerSnapshot:
+        """Open the circuit, which starts its next window empty."""
+        state.state = CircuitBreakerState.OPEN
+        state.opened_at = now
+        state.cool_down = self._reset_timeout_seconds
+        state.expires_at = now + self._open_ttl_seconds
+        state.consecutive_error_count = 0
+        state.consecutive_success_count = 0
+        state.half_open_admit = 0
+        state.window = None
+        return _snapshot_of(state)
+
+    async def _record(
+        self, *, success: bool, admission: _Admission
+    ) -> CircuitBreakerSnapshot:
+        """Record a call outcome and apply any state transition.
+
+        A probe success counts toward `success_threshold`, and a probe
+        failure opens the circuit again.
+        """
+        now = monotonic()
+        state = self._live(now)
+
+        if state.state in (
+            CircuitBreakerState.FORCED_OPEN,
+            CircuitBreakerState.FORCED_CLOSED,
+            CircuitBreakerState.OPEN,
+        ) or _outside_its_round(
+            admission, half_open=state.state == CircuitBreakerState.HALF_OPEN
+        ):
+            return _snapshot_of(state)
+
+        state.expires_at = now + _IDLE_TTL_SECONDS
+
+        if state.state == CircuitBreakerState.HALF_OPEN:
+            if state.half_open_admit > 0:  # pragma: no branch
+                state.half_open_admit -= 1
+            if not success:
+                return self._open(state, now)
+            state.consecutive_success_count += 1
+            if state.consecutive_success_count >= self._success_threshold:
+                return self._close()
+            return _snapshot_of(state)
+
+        window, calls, failures = _window.record(
+            state.window,
+            now_us=_microseconds(now),
+            width_us=self._width_us,
+            buckets=self._buckets,
+            failed=not success,
+        )
+        if _window.trips(
+            calls,
+            failures,
+            failure_rate=self._failure_rate,
+            minimum_calls=self._minimum_calls,
+        ):
+            return self._open(state, now)
+        state.window = window
         return _snapshot_of(state)
 
 

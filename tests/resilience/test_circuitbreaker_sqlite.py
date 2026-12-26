@@ -158,9 +158,9 @@ def test_bind_rejects_unknown_kind(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     class Fake:
-        kind = "failure_rate"
+        kind = "slow_call"
 
-    with pytest.raises(NotImplementedError, match="failure_rate"):
+    with pytest.raises(NotImplementedError, match="slow_call"):
         backend.bind(name="x", config=Fake())  # ty: ignore[invalid-argument-type]
 
 

@@ -24,6 +24,7 @@
         - ConstantBackoff
         - ErrorDetails
         - ExponentialBackoff
+        - FailureRateConfig
         - Fallback
         - FallbackConfig
         - FallbackResult

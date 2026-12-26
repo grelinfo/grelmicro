@@ -111,9 +111,9 @@ def test_bind_rejects_unknown_kind(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     class Fake:
-        kind = "failure_rate"
+        kind = "slow_call"
 
-    with pytest.raises(NotImplementedError, match="failure_rate"):
+    with pytest.raises(NotImplementedError, match="slow_call"):
         backend.bind(name="x", config=Fake())  # ty: ignore[invalid-argument-type]
 
 
@@ -1178,7 +1178,10 @@ async def test_start_without_auto_migrate_checks_the_column_and_the_functions(
     """
     # Arrange
     provider = PostgresProvider(URL)
-    client = mocker.Mock(fetchrow=mocker.AsyncMock(return_value=schema))
+    client = mocker.Mock(
+        fetchrow=mocker.AsyncMock(return_value=schema),
+        fetchval=mocker.AsyncMock(return_value=False),
+    )
     mocker.patch.object(
         PostgresProvider, "client", new=mocker.PropertyMock(return_value=client)
     )

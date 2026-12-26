@@ -53,6 +53,7 @@ NOT_MOVED_YET: frozenset[tuple[str, str]] = frozenset()
 NOT_DURATIONS = frozenset(
     {
         ("ApiShieldConfig", "max_rate"),
+        ("FailureRateConfig", "failure_rate"),
         ("InternalShieldConfig", "max_rate"),
         ("LeaderElectionConfig", "retry_jitter"),
         ("LockConfig", "retry_jitter"),
