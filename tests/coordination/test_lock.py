@@ -1821,24 +1821,24 @@ async def test_from_thread_on_another_loop_is_served(
 async def test_acquire_timeout_ends_before_the_next_retry(
     backend: LockBackend,
 ) -> None:
-    """A wait that times out raises at its deadline, not one retry later."""
+    """A wait that times out raises at its deadline, not one retry later.
+
+    The retry interval is many times the timeout, so a wait that slept to
+    the next retry is told apart from one that stopped at its deadline on
+    any machine, however busy.
+    """
     # Arrange
+    retry_interval = 5.0
     lock = Lock(
         LOCK_NAME,
         backend=backend,
-        lease_duration=5,
-        retry_interval=0.1,
+        lease_duration=60,
+        retry_interval=retry_interval,
         retry_jitter=0,
     )
     await backend.acquire(
-        name=BACKEND_LOCK_NAME, token="holder", duration=timedelta(seconds=5)
+        name=BACKEND_LOCK_NAME, token="holder", duration=timedelta(seconds=60)
     )
-
-    async def let_go() -> None:
-        await sleep(0.03)
-        await backend.release(name=BACKEND_LOCK_NAME, token="holder")
-
-    releasing = asyncio.create_task(let_go())
     started = time.monotonic()
 
     # Act
@@ -1846,8 +1846,7 @@ async def test_acquire_timeout_ends_before_the_next_retry(
         await lock.acquire(timeout=BOUNDED_WAIT)
 
     # Assert
-    assert time.monotonic() - started < 0.05  # noqa: PLR2004
-    await releasing
+    assert time.monotonic() - started < retry_interval / 5
 
 
 @pytest.mark.parametrize("nowait", [False, True])
