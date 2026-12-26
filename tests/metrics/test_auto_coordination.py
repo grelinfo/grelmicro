@@ -30,6 +30,7 @@ from grelmicro.coordination.readwritelock import ReadWriteLock
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.errors import (
     Grelmicro047Warning,
+    OutOfContextError,
     _shared_lease_error,
     _shared_lease_warning,
 )
@@ -373,6 +374,22 @@ async def test_task_lock_counts_a_backend_error(
         await lock.__aenter__()
 
     assert ("task", "error") in _outcomes(
+        metrics_reader, "grelmicro.lock.attempts"
+    )
+
+
+@pytest.mark.parametrize("kind", ["lock", "task"])
+async def test_an_unresolved_backend_counts_an_error(
+    metrics_reader: MetricsHarness, kind: str
+) -> None:
+    """A lock that resolves no backend counts an error, as a lock and a task lock."""
+    lock = Lock("sweep") if kind == "lock" else TaskLock("sweep")
+    expected = "exclusive" if kind == "lock" else "task"
+
+    with pytest.raises(OutOfContextError):
+        await lock.__aenter__()
+
+    assert (expected, "error") in _outcomes(
         metrics_reader, "grelmicro.lock.attempts"
     )
 
