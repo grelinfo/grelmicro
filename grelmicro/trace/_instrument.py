@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import inspect
 import sys
+from annotationlib import Format
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -214,7 +215,9 @@ def instrument[**P, R](
         refuse_registered(fn, "@instrument")
         span_name = name or callable_name(fn)
         extract = _make_extract_fields(
-            inspect.signature(fn), skip_set, skip_all=skip_all
+            inspect.signature(fn, annotation_format=Format.FORWARDREF),
+            skip_set,
+            skip_all=skip_all,
         )
         otel = _get_otel()
         tracer = (

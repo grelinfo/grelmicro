@@ -1,6 +1,7 @@
 """Checks on the key function and key template a component takes."""
 
 import inspect
+from annotationlib import Format
 from collections.abc import Callable, Collection
 from string import Formatter
 from typing import Any
@@ -188,7 +189,9 @@ class KeyTemplate:
         if not self._fields:
             constant = template.format_map({}) if "{" in template else template
             return lambda _args, _kwargs: constant
-        signature = inspect.signature(function)
+        signature = inspect.signature(
+            function, annotation_format=Format.FORWARDREF
+        )
         check_template_fields(
             template, self._fields, signature.parameters, function, self._what
         )
