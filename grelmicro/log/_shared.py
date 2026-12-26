@@ -410,6 +410,15 @@ _CORE_KEYS_ORDER = (
 _CORE_KEYS = frozenset(_CORE_KEYS_ORDER)
 
 
+def _opened(value: object) -> TypeIs[Mapping[Any, Any]]:
+    """Return whether a text format opens `value` as a dict.
+
+    A `dict` or a `frozendict` is found by its real type, never its
+    `__class__`, so a mock of a dict is written as its text.
+    """
+    return issubclass(type(value), DICTS)
+
+
 def _logfmt_flatten(
     record: Mapping[str, Any],
     prefix: str = "",
@@ -424,7 +433,7 @@ def _logfmt_flatten(
         full_key = f"{prefix}.{key}" if prefix else key
         if value is None:
             continue
-        if is_dict(value):
+        if _opened(value):
             pairs.extend(_logfmt_flatten(value, full_key))
         else:
             pairs.append((full_key, _logfmt_format_value(value)))
@@ -444,7 +453,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
         value = record[key]
         if value is None:
             continue
-        if is_dict(value):
+        if _opened(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
@@ -452,7 +461,7 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
     for key, value in record.items():
         if key in _CORE_KEYS or value is None:
             continue
-        if is_dict(value):
+        if _opened(value):
             pairs.extend(_logfmt_flatten(value, key))
         else:
             pairs.append((key, _logfmt_format_value(value)))
@@ -547,7 +556,7 @@ def render_text_line(
         fields.append(extras)
     error = record.get("error")
     stack = ""
-    if is_dict(error):
+    if _opened(error):
         fields.append(
             f"error.type={error.get('type', '')} "
             f"error.message={error.get('message', '')}"
@@ -637,7 +646,7 @@ def render_pretty_lines(
         lines.append(_render_pretty_field(key, value, colors=colors))
 
     error = record.get("error")
-    if error and is_dict(error):
+    if error and _opened(error):
         lines.extend(_render_pretty_error(error, colors=colors))
 
     return "\n".join(lines)

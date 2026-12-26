@@ -1,9 +1,10 @@
-"""Test that the text log formats read a `frozendict` as a `dict`."""
+"""Test which values the text log formats open as a `dict`."""
 
 import builtins
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Final
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,7 +17,7 @@ from grelmicro.log._shared import (
 _FROZENDICT: Final = getattr(builtins, "frozendict", None)
 """The builtin `frozendict`, on a Python that has it."""
 
-pytestmark = pytest.mark.skipif(
+needs_frozendict = pytest.mark.skipif(
     _FROZENDICT is None, reason="Python has no builtin frozendict"
 )
 
@@ -38,6 +39,7 @@ def _record(mapping: type) -> dict[str, Any]:
     }
 
 
+@needs_frozendict
 @pytest.mark.parametrize("renderer", list(_RENDERERS))
 def test_a_frozendict_error_renders_as_a_dict_error(renderer: str) -> None:
     """The type, message and stack of a `frozendict` error are shown."""
@@ -52,6 +54,7 @@ def test_a_frozendict_error_renders_as_a_dict_error(renderer: str) -> None:
     assert rendered == render(_record(dict))
 
 
+@needs_frozendict
 def test_logfmt_flattens_a_frozendict_value() -> None:
     """A `frozendict` value, and one inside it, use dot notation."""
     # Arrange
@@ -63,3 +66,16 @@ def test_logfmt_flattens_a_frozendict_value() -> None:
 
     # Assert
     assert rendered == "msg=m ctx.a=1 ctx.b.c=x"
+
+
+@pytest.mark.parametrize("renderer", list(_RENDERERS))
+def test_a_mock_of_a_dict_is_written_as_its_text(renderer: str) -> None:
+    """A value whose `__class__` claims a dict keeps its line."""
+    # Arrange
+    record = {**_record(dict), "ctx": Mock(spec=dict), "error": Mock(spec=dict)}
+
+    # Act
+    rendered = _RENDERERS[renderer](record)
+
+    # Assert
+    assert "Mock" in rendered
