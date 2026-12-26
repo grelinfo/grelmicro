@@ -753,6 +753,39 @@ def unchecked_issuer(name: str) -> FutureChange:
     )
 
 
+DERIVED_TASK_NAME = FutureChange(
+    change="A task gated by a claim, and a job on a shared store, raise "
+    "`SettingsValidationError` without `name=`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name=",
+)
+"""A task whose name is a stored key takes that name from code, not its function."""
+
+
+def derived_task_name(kind: str, name: str, *, keeps_key: bool) -> FutureChange:
+    """Return `DERIVED_TASK_NAME` worded for the `kind` task `name`.
+
+    `kind` is "cron task", "interval task" or "job". `keeps_key` says
+    whether passing `name=` with the derived name keeps the stored key.
+    """
+    adopt = (
+        f"Pass `name={name!r}` now to keep the key it has today."
+        if keeps_key
+        else "Pass `name=` now. Its claim moves to a key of that name once."
+    )
+    return replace(
+        DERIVED_TASK_NAME,
+        change=f"The {kind} {name!r}, named after its function, raises "
+        "`SettingsValidationError` without `name=`",
+        remedy="Until then its stored key comes from where the function "
+        "lives, so moving or renaming the function changes the key. During "
+        "a rolling deploy the old and the new code then claim under "
+        "different keys and both run, and stored jobs wait for a name no "
+        f"code serves. {adopt}",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -770,5 +803,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     CACHE_CLEAR_SCOPED,
     SHARED_WORKER,
     UNCHECKED_ISSUER,
+    DERIVED_TASK_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

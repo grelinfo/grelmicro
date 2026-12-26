@@ -17,6 +17,7 @@ from grelmicro.coordination import Coordination
 from grelmicro.coordination._protocol import LockBackend
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.task._interval import IntervalTask
+from tests._future import DERIVED_NAME
 from tests._logs import records_of
 from tests.task import samples
 from tests.task._helpers import (
@@ -28,7 +29,7 @@ from tests.task._helpers import (
 )
 from tests.task.conftest import TaskFactory
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 INTERVAL = 0.1
 WORKERS = 3

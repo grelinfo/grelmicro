@@ -16,7 +16,10 @@ from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
 from grelmicro.task._job import Job
 from grelmicro.task.errors import FunctionTypeError, TaskAddOperationError
+from tests._future import DERIVED_NAME
 from tests.task.samples import EventTask, SimpleClass, test1, test2, test3
+
+pytestmark = [pytest.mark.filterwarnings(DERIVED_NAME)]
 
 
 def test_router_init() -> None:

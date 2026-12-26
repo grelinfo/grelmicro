@@ -178,6 +178,7 @@ with more than a master name and a database index after its hosts, and
 - Two `TTLCache` instances with different names on one backend still share their keys, and `clear()` still removes every entry on its backend. Both now warn with `Grelmicro047Warning`. From 0.47.0 a cache keeps its keys under its name and clears only its own entries. [Name your caches](#0-46-cache-names).
 - A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
 - `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
+- A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
 
 ### Changes that raise {#0-46-raising}
 
@@ -893,6 +894,55 @@ JWTVerifier.jwks(
 
 # Or keep accepting any issuer, on purpose
 JWTVerifier.jwks("https://idp.example.com/jwks", audience="orders-api", issuer=[])
+```
+
+### A task with a stored key takes `name=` in 0.47.0 {#0-46-task-names}
+
+A task without `name=` is named after its function, such as
+`app.reports:send_report`. For some tasks that name is a key other workers
+read:
+
+- the claim of an interval task gated by `"claim"`, a `TaskLock` without a
+  name or a `LeaderElection`
+- the schedule of a cron task gated by `"claim"`
+- the stored jobs of a `Job` on a store shared beyond the process, such as
+  Redis, Postgres or SQLite
+
+Moving or renaming the function changes that key. During a rolling deploy the
+old and the new code then claim under different keys and both run, and jobs
+stored under the old name wait for code that no longer serves them.
+
+Such a task now warns with `Grelmicro047Warning` once, at the line that built
+it: a task when it is built, a job when it starts. From 0.47.0 the same line
+raises `SettingsValidationError`. An ungated task, a cron task gated by a
+`LeaderElection`, an interval task gated by a named `TaskLock` and a job on a
+store in the process are not affected.
+
+A cron task and a job keep their key when you pass the name they have today,
+which the warning prints. An interval task keeps its claim under a key built
+from its function name, so a `name=` moves its claim to a key of that name.
+Two workers that run the old and the new code can then each claim the same
+interval once, during the deploy only.
+
+```python
+from grelmicro.task import Tasks
+
+tasks = Tasks()
+
+
+# Before: warns, and named after where the function lives
+@tasks.every(interval=60, gate="claim")
+async def send_report() -> None: ...
+
+
+# After: the name stays when the function moves
+@tasks.every(interval=60, gate="claim", name="send-report")
+async def send_report_named() -> None: ...
+
+
+# A cron task keeps its key with the name the warning prints
+@tasks.cron("0 2 * * *", gate="claim", name="app.reports:nightly")
+async def nightly() -> None: ...
 ```
 
 ## 0.45

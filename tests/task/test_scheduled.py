@@ -18,7 +18,7 @@ from grelmicro.coordination.memory import (
 )
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.task._interval import IntervalTask
-from tests._future import SET_WORKER
+from tests._future import DERIVED_NAME, SET_WORKER
 from tests.task import samples
 from tests.task._helpers import cancel_group, start_task
 from tests.task.samples import (
@@ -33,7 +33,11 @@ async def sleep_forever() -> None:
     await asyncio.Event().wait()
 
 
-pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(SET_WORKER)]
+pytestmark = [
+    pytest.mark.timeout(10),
+    pytest.mark.filterwarnings(SET_WORKER),
+    pytest.mark.filterwarnings(DERIVED_NAME),
+]
 
 SECONDS = 0.1
 SLEEP = 0.01

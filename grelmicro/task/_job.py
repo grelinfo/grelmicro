@@ -52,6 +52,7 @@ from grelmicro._environment import (
 )
 from grelmicro._json import json_loads
 from grelmicro._task import Task
+from grelmicro._unset import call_site
 from grelmicro.clock._seam import monotonic, sleep
 from grelmicro.errors import OutOfContextError
 from grelmicro.task._fire import (
@@ -422,6 +423,9 @@ class Job[**P](Task):
                 msg = f"{what} must be an int from 0 to 2**63 - 1, got {cap!r}"
                 raise ValueError(msg)
         self._name = name or alt_name
+        # A derived name warns when the job starts on a shared store, at
+        # the line that built it.
+        self._derived_site = None if name else call_site()
         self._arguments = JobArguments(self._name, function, signature)
         self._function = function
         self._interruptible = is_async_callable(function)
@@ -507,6 +511,24 @@ class Job[**P](Task):
             kind="job",
         )
 
+    def _warn_derived_name(self) -> None:
+        """Warn once when a job named after its function starts on a shared store.
+
+        Its name is the key of every job it stored, so another name after a
+        move or a rename leaves them behind. A store in this process loses
+        them on a restart anyway, so it warns nothing.
+        """
+        site = self._derived_site
+        if (
+            site is None
+            or getattr(self._backend, "scope", "process") == "process"
+        ):
+            return
+        self._derived_site = None
+        from grelmicro._deprecation import derived_task_name  # noqa: PLC0415
+
+        derived_task_name("job", self._name, keeps_key=True).warn_at(site)
+
     def _resolve_backend(self) -> JobBackend:
         """Return the store this job runs on, read once as its tasks start.
 
@@ -549,6 +571,7 @@ class Job[**P](Task):
         self._stopping = False
         self._context = contextvars.copy_context()
         self._backend = self._resolve_backend()
+        self._warn_derived_name()
         loop = store_loop(self._backend, opens=self._backend is self._fallback)
         await loop.join(self)
         self._loop = loop

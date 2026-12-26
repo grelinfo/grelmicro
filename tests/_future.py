@@ -107,3 +107,14 @@ NO_ISSUER = (
 For tests about something else than the issuer. The warning itself is
 tested in `tests/security/test_jwks_unchecked_issuer.py`.
 """
+
+
+DERIVED_NAME = (
+    "ignore:The .+, named after its function, raises"
+    ":grelmicro.errors.Grelmicro047Warning"
+)
+"""Filter out the 0.46 warning for a claim-gated task without `name=`.
+
+For tests that build such tasks for something else than their name. The
+warning itself is tested in `tests/task/test_derived_task_name.py`.
+"""

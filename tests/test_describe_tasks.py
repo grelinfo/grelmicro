@@ -20,6 +20,9 @@ from grelmicro.providers.redis import RedisProvider
 from grelmicro.task import TaskRouter, Tasks
 from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
+from tests._future import DERIVED_NAME
+
+pytestmark = [pytest.mark.filterwarnings(DERIVED_NAME)]
 
 if TYPE_CHECKING:
     from grelmicro import Usable

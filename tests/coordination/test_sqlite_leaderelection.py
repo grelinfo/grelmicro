@@ -18,10 +18,14 @@ from grelmicro.coordination.sqlite import SQLiteLeaderElectionAdapter
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import Tasks
-from tests._future import SET_WORKER
+from tests._future import DERIVED_NAME, SET_WORKER
 from tests.task._helpers import cancel_group, start_task
 
-pytestmark = [pytest.mark.timeout(15), pytest.mark.filterwarnings(SET_WORKER)]
+pytestmark = [
+    pytest.mark.timeout(15),
+    pytest.mark.filterwarnings(SET_WORKER),
+    pytest.mark.filterwarnings(DERIVED_NAME),
+]
 
 LEASE = timedelta(milliseconds=200)
 """A lease short enough to expire inside a test."""

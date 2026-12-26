@@ -39,6 +39,7 @@ from grelmicro.errors import (
 from grelmicro.metrics import _emit as _emit_module
 from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._interval import IntervalTask
+from tests._future import DERIVED_NAME
 from tests._logs import records_of
 from tests.task import samples
 from tests.task._helpers import cancel_group, start_task
@@ -56,7 +57,7 @@ async def sleep_forever() -> None:
     await asyncio.Event().wait()
 
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 SLEEP = 0.01
 EXTENSIONS_AT_THE_NEW_PACE = 3

@@ -36,6 +36,9 @@ from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
 from grelmicro.trace import Trace
 from grelmicro.trace.config import TraceConfig
+from tests._future import DERIVED_NAME
+
+pytestmark = [pytest.mark.filterwarnings(DERIVED_NAME)]
 
 CHOICES = [
     (MetricsConfig, "exporter", "Prometheus", "prometheus"),
