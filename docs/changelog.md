@@ -11,6 +11,7 @@
 * 🐛 An `async def` factory on `@fallback`, a `Fallback` policy or an `async with falling_back(...)` block is awaited, so an async function falls back to the factory's value. Before, the caller got an unawaited coroutine.
 * 🐛 The SQLite cache reads and deletes a batch of any size. Before, `get_many`, `delete_many` or a `TTLCache` `set_many` or `delete_many` with more than about 16000 keys failed with `too many SQL variables`.
 * 🐛 `CachedResponse()` on a FastAPI route whose path `AuthenticatedRequests(exclude=...)` names installs and answers from the cache. Before, `micro.install(app)` refused it as a route that requires a caller.
+* 🐛 The liveness watchdog exits only when the event loop leaves a beat unanswered for `stall_timeout`. Before, a watchdog thread that a busy machine woke late read its own delay as a stalled loop and exited a healthy worker. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 
 ## 0.45.9 - 2026-12-24
 
