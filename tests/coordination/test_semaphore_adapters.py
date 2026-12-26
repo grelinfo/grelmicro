@@ -236,21 +236,24 @@ async def test_postgres_migrates_on_open() -> None:
     assert "{" not in statements[2]
 
 
-async def test_postgres_open_failure_closes_an_owned_provider() -> None:
-    """A migration that fails closes the provider the adapter opened."""
+@pytest.mark.parametrize("owned", [True, False])
+async def test_postgres_open_failure_closes_an_owned_provider(
+    owned: bool,  # noqa: FBT001
+) -> None:
+    """A migration that fails closes the provider the adapter opened, only that one."""
     # Arrange
     stub = _StubProvider()
     stub.client = mock_pool()
     stub.client.connection.execute.side_effect = RuntimeError("no database")
     adapter = PostgresSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
-    adapter._owns_provider = True
+    adapter._owns_provider = owned
 
     # Act
     with pytest.raises(RuntimeError, match="no database"):
         await adapter.__aenter__()
 
     # Assert
-    assert stub.exit_count == 1
+    assert stub.exit_count == int(owned)
 
 
 def test_postgres_provider_factory() -> None:
@@ -311,20 +314,23 @@ async def test_sqlite_owned_provider_opens_and_closes() -> None:
         assert await adapter.permits_held(name="semaphore:exports") == 0
 
 
-async def test_sqlite_open_failure_closes_an_owned_provider() -> None:
-    """A table that cannot be built closes the provider the adapter opened."""
+@pytest.mark.parametrize("owned", [True, False])
+async def test_sqlite_open_failure_closes_an_owned_provider(
+    owned: bool,  # noqa: FBT001
+) -> None:
+    """A table that cannot be built closes an owned provider, never a borrowed one."""
     # Arrange
     stub = _StubProvider()
     stub.client.execute.side_effect = RuntimeError("read-only file")
     adapter = SQLiteSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
-    adapter._owns_provider = True
+    adapter._owns_provider = owned
 
     # Act
     with pytest.raises(RuntimeError, match="read-only file"):
         await adapter.__aenter__()
 
     # Assert
-    assert stub.exit_count == 1
+    assert stub.exit_count == int(owned)
 
 
 def test_sqlite_provider_factory() -> None:
