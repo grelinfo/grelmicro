@@ -555,6 +555,41 @@ def test_cached_responses_protected_route_declaring_the_cache_without_shared_fai
         micro.install(app)
 
 
+def test_cached_responses_excluded_route_declaring_the_cache_is_served_from_it() -> (
+    None
+):
+    """A path in `exclude` requires no caller, so its declared cache answers."""
+    # Arrange
+    app = FastAPI(openapi_url=None)
+    calls: list[int] = []
+
+    @app.get("/feed", dependencies=[on_fastapi.CachedResponse(ttl=60)])
+    async def feed() -> dict[str, int]:
+        """Count each call the cache did not answer."""
+        calls.append(1)
+        return {"calls": len(calls)}
+
+    micro = Grelmicro(
+        uses=[
+            ErrorResponses(),
+            AuthenticatedRequests(verifier(), exclude=("/feed",)),
+            Cache(MemoryCacheAdapter()),
+            CachedResponses(),
+        ]
+    )
+
+    # Act
+    micro.install(app)
+    with StarletteClient(app) as client:
+        first = client.get("/feed")
+        second = client.get("/feed")
+
+    # Assert
+    assert first.status_code == second.status_code == OK
+    assert second.json() == {"calls": 1}
+    assert "age" in second.headers
+
+
 def test_cached_responses_anonymous_route_declaring_shared_fails_install() -> (
     None
 ):

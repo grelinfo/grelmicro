@@ -10,6 +10,7 @@
 * 🐛 A `Shield` call that succeeds returns its result when its cache key cannot be built, as when `cache_key=` or `key_template=` reads an attribute the argument lacks, or an argument's `repr()` raises. The failed write is counted on `grelmicro.shield.cache_writes` and logged like any other. On give-up, such a key counts as a failed cache read and the fallback still answers. Before, the caller got the key error for a call that had already run.
 * 🐛 An `async def` factory on `@fallback`, a `Fallback` policy or an `async with falling_back(...)` block is awaited, so an async function falls back to the factory's value. Before, the caller got an unawaited coroutine.
 * 🐛 The SQLite cache reads and deletes a batch of any size. Before, `get_many`, `delete_many` or a `TTLCache` `set_many` or `delete_many` with more than about 16000 keys failed with `too many SQL variables`.
+* 🐛 `CachedResponse()` on a FastAPI route whose path `AuthenticatedRequests(exclude=...)` names installs and answers from the cache. Before, `micro.install(app)` refused it as a route that requires a caller.
 
 ## 0.45.9 - 2026-12-24
 
