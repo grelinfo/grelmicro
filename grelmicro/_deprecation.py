@@ -825,6 +825,32 @@ def auto_otlp_protocol(component: str, variable: str) -> FutureChange | None:
     )
 
 
+ENV_OUTBOX_TABLE = FutureChange(
+    change="`Outbox` raises `SettingsValidationError` when the environment "
+    "names its table",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="table=",
+)
+"""The table an outbox stages its messages in is named in code."""
+
+
+def env_outbox_table(name: str, variable: str, table: str) -> FutureChange:
+    """Return `ENV_OUTBOX_TABLE` worded for the outbox `name`.
+
+    `variable` is the environment variable that names the table, and
+    `table` the table the outbox uses.
+    """
+    return replace(
+        ENV_OUTBOX_TABLE,
+        change=f"`Outbox {name!r}` raises `SettingsValidationError` when "
+        f"`{variable}` is set",
+        remedy="The table holds the messages it stages, so a replica given "
+        "another value writes to a table the other relays never read. Pass "
+        f"`table={table!r}` in code and remove `{variable}`.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -844,5 +870,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     UNCHECKED_ISSUER,
     DERIVED_TASK_NAME,
     AUTO_OTLP_PROTOCOL,
+    ENV_OUTBOX_TABLE,
 )
 """Every behavior change, rename and removal that currently warns."""

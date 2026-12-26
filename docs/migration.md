@@ -180,6 +180,7 @@ with more than a master name and a database index after its hosts, and
 - `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
 - A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
 - `Trace` and `Metrics` with `exporter="auto"` still export over HTTP when `OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`, and now warn with `Grelmicro047Warning`. From 0.47.0 they export over gRPC. [Name the exporter](#0-46-otlp-protocol).
+- An `Outbox` still reads its table from `GREL_OUTBOX_TABLE`, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the table in code](#0-46-outbox-table).
 
 ### Changes that raise {#0-46-raising}
 
@@ -967,6 +968,30 @@ trace = Trace(exporter="otlp-http")
 
 # Or export over gRPC now, as 0.47.0 does for auto
 metrics = Metrics(exporter="otlp-grpc")
+```
+
+### An outbox names its table in code in 0.47.0 {#0-46-outbox-table}
+
+An `Outbox` reads its table from `GREL_OUTBOX_TABLE`, or from
+`GREL_OUTBOX_{NAME}_TABLE` for a named outbox, when `table=` is not passed. The
+table holds the messages it stages. A replica given another value writes its
+messages to a table the other relays never read, so they are never delivered.
+Settings that name stored data stay in code.
+
+An outbox that takes its table from the environment now warns with
+`Grelmicro047Warning` once, at the line that built it. From 0.47.0 the same
+line raises `SettingsValidationError`. An outbox with `table=` in code, or one
+built with `Outbox.from_config`, is not affected.
+
+```python
+from grelmicro.outbox import Outbox
+from grelmicro.providers.postgres import PostgresProvider
+
+# Before: the table came from GREL_OUTBOX_TABLE=orders_outbox
+outbox = Outbox(PostgresProvider())
+
+# After: the same table, named in code. Remove GREL_OUTBOX_TABLE.
+outbox = Outbox(PostgresProvider(), table="orders_outbox")
 ```
 
 ## 0.45
