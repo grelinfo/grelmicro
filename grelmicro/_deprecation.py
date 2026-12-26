@@ -861,6 +861,14 @@ POSITIONAL_BACKOFF = FutureChange(
 """`Retry` takes only its name by position, as every other pattern does."""
 
 
+LOCK_DO_METHODS = Removal(
+    old="Lock.do_acquire",
+    use="`acquire()`, `release()` and the other public methods",
+    removed_in="0.47.0",
+)
+"""The `do_*` steps of the locks are internal, so only their public methods stay."""
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -882,5 +890,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     AUTO_OTLP_PROTOCOL,
     ENV_OUTBOX_TABLE,
     POSITIONAL_BACKOFF,
+    LOCK_DO_METHODS,
 )
 """Every behavior change, rename and removal that currently warns."""

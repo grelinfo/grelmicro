@@ -65,7 +65,7 @@ def task_lock(backend: LockBackend) -> TaskLock:
 async def held_task_lock(task_lock: TaskLock) -> TaskLock:
     """Return `task_lock` held without entering it, so its exit never runs."""
     token = generate_task_token(task_lock.config.worker, task_lock._token_nonce)
-    await task_lock.do_acquire(token, duration=task_lock.config.lease_duration)
+    await task_lock._do_acquire(token, duration=task_lock.config.lease_duration)
     task_lock._acquired_at = monotonic()
     task_lock._held_token = token
     return task_lock
@@ -448,7 +448,7 @@ async def test_tasklock_state_cleaned_up_after_failed_reacquire(
 ) -> None:
     """Test TaskLock clears state even when re-acquire fails with an exception.
 
-    do_exit() must clear _acquired_at and rotate the nonce before calling
+    _do_exit() must clear _acquired_at and rotate the nonce before calling
     the backend. This ensures the lock instance is always left in a clean
     state, regardless of backend errors. The TTL (lease_duration) acts
     as deadlock protection for the backend-side lock.

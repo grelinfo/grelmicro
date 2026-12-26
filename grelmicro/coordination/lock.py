@@ -4,10 +4,11 @@ import asyncio
 import re
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import replace
 from datetime import timedelta
 from logging import getLogger
 from types import TracebackType
-from typing import Annotated, ClassVar, Final, Self
+from typing import Annotated, Any, ClassVar, Final, Self
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -75,6 +76,27 @@ LOCK_NAME_MAX_LENGTH = 200
 """The longest name a lock, task lock or leader election takes."""
 
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]*$")
+
+
+def removed_do_method(name: str) -> Callable[..., Any]:
+    """Return a method `name` that warns, then calls `_name` on its instance.
+
+    For the `do_*` steps of `Lock`, `TaskLock` and the read-write lock modes,
+    public by mistake. They run as `_do_*` now, and `name` stays until 0.47.0.
+    """
+
+    def alias(self: object, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        from grelmicro._deprecation import LOCK_DO_METHODS  # noqa: PLC0415
+
+        replace(LOCK_DO_METHODS, old=f"{type(self).__name__}.{name}").warn()
+        return getattr(self, f"_{name}")(*args, **kwargs)
+
+    alias.__name__ = alias.__qualname__ = name
+    alias.__doc__ = (
+        "Removed in 0.47.0. Use `acquire()`, `release()` and the other "
+        "public methods."
+    )
+    return alias
 
 
 def validate_lock_name(name: str) -> None:
@@ -682,13 +704,13 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             LockAcquireError: If the backend call fails.
         """
         try:
-            return await self.do_acquire(token=token, duration=duration)
+            return await self._do_acquire(token=token, duration=duration)
         except BaseException as exc:
             # Refused before any write, so nothing to release. A release
             # by the same token frees the Lease the other name holds.
             if not _is_shared_lease(exc):
                 with suppress(LockReleaseError):
-                    await run_to_completion(self.do_release(token))
+                    await run_to_completion(self._do_release(token))
             raise
 
     async def extend(self) -> LockHandle:
@@ -772,7 +794,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         # because the distributed truth is authoritative, and so does
         # a release that ran past the lease, which the backend ended.
         try:
-            released = await self.do_release(token)
+            released = await self._do_release(token)
         except LockReleaseError as error:
             if isinstance(error.__cause__, TimeoutError):
                 self._forget(task)
@@ -803,9 +825,18 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         Raises:
             LockBackendError: If the lock cannot be checked due to an error on the backend.
         """
-        return await self.do_owned(generate_task_token(self._config.worker))
+        return await self._do_owned(generate_task_token(self._config.worker))
 
-    async def do_acquire(
+    # The `do_*` steps were public by mistake. They warn until 0.47.0.
+    do_acquire = removed_do_method("do_acquire")
+    do_release = removed_do_method("do_release")
+    do_owned = removed_do_method("do_owned")
+    do_thread_acquire = removed_do_method("do_thread_acquire")
+    do_thread_extend = removed_do_method("do_thread_extend")
+    do_thread_acquire_nowait = removed_do_method("do_thread_acquire_nowait")
+    do_thread_release = removed_do_method("do_thread_release")
+
+    async def _do_acquire(
         self, token: str, *, duration: timedelta
     ) -> int | None:
         """Acquire the lock.
@@ -883,7 +914,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             self._metrics.extension(LOST)
             if granted is not None:
                 with suppress(LockReleaseError):
-                    await run_to_completion(self.do_release(token))
+                    await run_to_completion(self._do_release(token))
             raise LockNotOwnedError(name=self._name)
         self._metrics.extension(SUCCESS)
         return granted
@@ -918,7 +949,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
                 raise LockNotOwnedError(name=self._name) from exc
             raise error(name=self._name) from exc
 
-    async def do_release(self, token: str) -> bool:
+    async def _do_release(self, token: str) -> bool:
         """Release the lock.
 
         This method should not be called directly. Use `release` instead.
@@ -939,7 +970,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         except Exception as exc:
             raise LockReleaseError(name=self._name) from exc
 
-    async def do_owned(self, token: str) -> bool:
+    async def _do_owned(self, token: str) -> bool:
         """Check if the lock is owned by the current token.
 
         This method should not be called directly. Use `owned` instead.
@@ -960,7 +991,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         """Validate the immutable `worker` field before publishing `new_config`."""
         assert_worker_unchanged(self._config, new_config)
 
-    async def do_thread_acquire(
+    async def _do_thread_acquire(
         self,
         owner: HolderIdentity,
         *,
@@ -988,7 +1019,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             name=self._name, token=token, fencing_token=fencing_token
         )
 
-    async def do_thread_extend(self, owner: HolderIdentity) -> LockHandle:
+    async def _do_thread_extend(self, owner: HolderIdentity) -> LockHandle:
         """Extend the lease from a worker thread without releasing.
 
         Runs on the event loop so the ownership check and backend acquire
@@ -1010,7 +1041,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             name=self._name, token=token, fencing_token=fencing_token
         )
 
-    async def do_thread_acquire_nowait(
+    async def _do_thread_acquire_nowait(
         self, owner: HolderIdentity
     ) -> LockHandle:
         """Acquire the lock from a worker thread (non-blocking).
@@ -1037,7 +1068,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             name=self._name, token=token, fencing_token=fencing_token
         )
 
-    async def do_thread_release(self, owner: HolderIdentity) -> None:
+    async def _do_thread_release(self, owner: HolderIdentity) -> None:
         """Release the lock from a worker thread.
 
         Runs on the event loop so the backend release is atomic with respect
@@ -1048,7 +1079,7 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             LockReleaseError: If the lock cannot be released due to an error on the backend.
         """
         token = generate_thread_token(self._config.worker, identity=owner)
-        released = await self.do_release(token)
+        released = await self._do_release(token)
         if self._held_by_threads.pop(owner, None) is not None:
             self._metrics.hold(-1)
         if not released:
@@ -1148,7 +1179,7 @@ class ThreadLockAdapter:
         """
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._lock.do_thread_acquire(
+            self._lock._do_thread_acquire(  # noqa: SLF001
                 current_thread_identity(), timeout=timeout
             ),
             loop,
@@ -1165,7 +1196,7 @@ class ThreadLockAdapter:
         """
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._lock.do_thread_extend(current_thread_identity()),
+            self._lock._do_thread_extend(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1182,7 +1213,7 @@ class ThreadLockAdapter:
         """
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._lock.do_thread_acquire_nowait(current_thread_identity()),
+            self._lock._do_thread_acquire_nowait(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1195,7 +1226,7 @@ class ThreadLockAdapter:
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._lock.do_thread_release(current_thread_identity()),
+            self._lock._do_thread_release(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1211,7 +1242,7 @@ class ThreadLockAdapter:
         """Return True if the lock is currently held by the current worker thread."""
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._lock.do_owned(
+            self._lock._do_owned(  # noqa: SLF001
                 generate_thread_token(
                     self._lock._config.worker,  # noqa: SLF001
                     identity=current_thread_identity(),

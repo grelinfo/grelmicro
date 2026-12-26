@@ -112,7 +112,7 @@ class ReadGuard(_BaseGuard):
             LockExtendError: The backend call failed.
         """
         self._check()
-        await self._owner.do_extend(self)
+        await self._owner._do_extend(self)  # noqa: SLF001
 
     def __repr__(self) -> str:
         """Return the guard representation."""
@@ -179,7 +179,7 @@ class WriteGuard(_BaseGuard):
             LockExtendError: The backend call failed.
         """
         self._check()
-        await self._owner.do_extend(self)
+        await self._owner._do_extend(self)  # noqa: SLF001
 
     async def downgrade(self) -> ReadGuard:
         """Turn this write lease into a read lease in one step.
@@ -195,7 +195,7 @@ class WriteGuard(_BaseGuard):
             LockAcquireError: The backend call failed.
         """
         self._check()
-        return await self._owner.do_downgrade(self)
+        return await self._owner._do_downgrade(self)  # noqa: SLF001
 
     def __repr__(self) -> str:
         """Return the guard representation."""

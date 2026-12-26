@@ -182,6 +182,7 @@ with more than a master name and a database index after its hosts, and
 - `Trace` and `Metrics` with `exporter="auto"` still export over HTTP when `OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`, and now warn with `Grelmicro047Warning`. From 0.47.0 they export over gRPC. [Name the exporter](#0-46-otlp-protocol).
 - An `Outbox` still reads its table from `GREL_OUTBOX_TABLE`, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the table in code](#0-46-outbox-table).
 - `Retry(name, backoff)` with `backoff` by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `backoff=`](#0-46-retry-backoff).
+- The `do_*` methods of `Lock`, `TaskLock` and the read-write lock modes still work, and now warn with `Grelmicro047Warning`. 0.47.0 removes them. [Use the public methods](#0-46-lock-do-methods).
 
 ### Changes that raise {#0-46-raising}
 
@@ -1010,6 +1011,32 @@ retry = Retry("payments", ConstantBackoff(delay=1.0), when=ValueError)
 
 # After: the same policy, and the same in 0.47.0
 retry = Retry("payments", backoff=ConstantBackoff(delay=1.0), when=ValueError)
+```
+
+### The `do_*` lock methods are removed in 0.47.0 {#0-46-lock-do-methods}
+
+`Lock`, `TaskLock` and the `read` and `write` modes of a `ReadWriteLock` had
+public methods named `do_*`, such as `Lock.do_acquire` and `TaskLock.do_exit`.
+They are internal steps of the public methods, and skip their checks and their
+bookkeeping: a lock taken with `do_acquire` is not known as held by the task
+that took it.
+
+Each `do_*` method now warns with `Grelmicro047Warning`, at the line that called
+it, and 0.47.0 removes them. Use the public methods.
+
+```python
+from grelmicro.coordination import Lock
+
+lock = Lock("report")
+
+
+async def report() -> None:
+    # Before: warns, and the lock does not know this task holds it
+    # await lock.do_acquire(token, duration=lease)
+
+    # After
+    async with lock:
+        ...
 ```
 
 ## 0.45
