@@ -34,6 +34,7 @@
 * 🐛 Past a `max_kept_succeeded` or `max_kept_failed` cap, a Postgres or SQLite job store keeps the jobs that ended last, as the memory and Redis stores do. Before, it kept the job submitted last among jobs that ended in the same clock tick. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
 * 🐛 A heartbeat on a SQLite job store that ends jobs with different caps applies each cap in the order the jobs ended. Before, the cap of an older job could forget a newer one. ([#1370](https://github.com/grelinfo/grelmicro/issues/1370))
 * 🐛 A task fire whose lock is lost before its body starts is recorded as a coordination error in `grelmicro.task.runs` and `last_fire`, and its log line says so. It was logged as a lease that ran out while the body ran, and never counted. ([#1454](https://github.com/grelinfo/grelmicro/issues/1454))
+* 🐛 The liveness watchdog exits only when the event loop leaves a beat unanswered for `stall_timeout`. Before, a watchdog thread that a busy machine woke late read its own delay as a stalled loop and exited a healthy worker. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 
 ## 0.45.9 - 2026-12-24
 
