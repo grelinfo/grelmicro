@@ -797,8 +797,12 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         config = state.config
         cache = config.cache
         if cache is not None:
-            key = self._compute_key(state, fn, args, kwargs)
+            key = ""
             try:
+                # Built inside the guard: a key that cannot be built is a
+                # cache that cannot be read, not a reason to drop the
+                # recovery paths below.
+                key = self._compute_key(state, fn, args, kwargs)
                 value = await cache.get(key)
             except Exception as error:  # noqa: BLE001 - reported, never propagated
                 # Same broken-cache condition the write path reports, and it
@@ -864,7 +868,21 @@ class Shield(Reconfigurable[_BaseShieldConfig]):
         cache = state.config.cache
         if cache is None:  # pragma: no cover
             return
-        key = self._compute_key(state, fn, args, kwargs)
+        try:
+            key = self._compute_key(state, fn, args, kwargs)
+        except Exception as error:  # noqa: BLE001 - reported, never propagated
+            # The call already ran and succeeded, so a key that cannot be
+            # built fails the write it rides along with, never the call.
+            _emit.incr(
+                "grelmicro.shield.cache_writes",
+                {
+                    **self._cache_attrs["error"],
+                    "error.type": type(error).__name__,
+                },
+                unit="{write}",
+            )
+            self._report_cache_error("", type(error).__name__)
+            return
         task = asyncio.create_task(
             _safe_cache_set(
                 cache,

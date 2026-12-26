@@ -7,6 +7,7 @@
 * 🐛 `UvicornAccessFormatter` masks a credential in the query of `full_path` and `msg`, such as `token`, `code` or a `redirect` value that carries one, with the same rules as `redact_url`. Before, it wrote the query as uvicorn passed it.
 * 🐛 `UvicornFormatter` and `UvicornAccessFormatter` mask a credential in the query of uvicorn's WebSocket handshake lines, accepted or refused, such as `/ws?token=...`. Before, they wrote the path as uvicorn passed it.
 * 🐛 An `X-Forwarded-For` longer than `TrustedProxies(max_header_bytes=)` is read from its last `max_header_bytes`, keeping its rightmost entries, as a header over `max_entries` is. Before, the whole header was dropped and the request resolved to the trusted proxy, so the rate limiter and `ClientBans` left it out.
+* 🐛 A `Shield` call that succeeds returns its result when its cache key cannot be built, as when `cache_key=` or `key_template=` reads an attribute the argument lacks, or an argument's `repr()` raises. The failed write is counted on `grelmicro.shield.cache_writes` and logged like any other. On give-up, such a key counts as a failed cache read and the fallback still answers. Before, the caller got the key error for a call that had already run.
 
 ## 0.45.9 - 2026-12-24
 
