@@ -178,7 +178,9 @@ attacker insert padding to shift which entry gets chosen.
 **A capped header says so.** Reading stops at `max_entries`, keeping the
 rightmost entries. If every entry read was a trusted proxy, the reason is
 `TOO_MANY_ENTRIES` rather than `CHAIN_EXHAUSTED`, because the entries
-past the cap were never read.
+past the cap were never read. A header longer than `max_header_bytes` is
+read the same way, from its last `max_header_bytes`, and its reason is
+`HEADER_TOO_LARGE` when every entry read was a trusted proxy.
 
 **A zone id is dropped.** `fe80::1%eth0` keys as `fe80::1`, so two hosts
 reached over different interfaces share one key. Link-local addresses are
