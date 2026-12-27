@@ -60,7 +60,10 @@ def test_a_frozendict_error_renders_as_a_dict_error(renderer: str) -> None:
 @pytest.fixture
 def _logfmt_warns_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """Forget that a `frozendict` in a `logfmt` line warned before."""
-    monkeypatch.setattr("grelmicro.log._shared._LOGFMT_FROZENDICT_WARNED", [])
+    # Not raising keeps a missing warning a failed `pytest.warns`.
+    monkeypatch.setattr(
+        "grelmicro.log._shared._LOGFMT_FROZENDICT_WARNED", [], raising=False
+    )
 
 
 @needs_frozendict
