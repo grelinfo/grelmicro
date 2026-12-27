@@ -321,11 +321,13 @@ refuses a method `require_precondition` names on every path `include=` and
 A route that requires a precondition for itself, whatever the app-wide rule
 says, declares it where it is. A request carrying neither `If-Match` nor
 `If-None-Match` is answered `428` before the handler runs, and the OpenAPI
-schema marks `If-Match` required on that route, `POST` included:
+schema marks `If-Match` required on that route, `POST` included. Each
+line runs in the full example of
+[Declared on a route](index.md#declared-on-a-route):
 
 === "FastAPI"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.integrations.fastapi import ConditionalRequired
 
 
@@ -338,7 +340,7 @@ schema marks `If-Match` required on that route, `POST` included:
 
 === "Litestar"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.http import check_precondition
     from grelmicro.integrations.litestar import ConditionalRequired
 
@@ -354,7 +356,7 @@ schema marks `If-Match` required on that route, `POST` included:
 
 === "Starlette"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.http import check_precondition
     from grelmicro.integrations.starlette import ConditionalRequired
 

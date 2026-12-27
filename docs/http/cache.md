@@ -228,11 +228,12 @@ or `None` to leave that request uncached.
 
 ## Declare it on a route
 
-Each framework declares it its own way:
+Each framework declares it its own way. Each line runs in the full
+example of [Declared on a route](index.md#declared-on-a-route):
 
 === "FastAPI"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.integrations.fastapi import CachedResponse
 
 
@@ -242,7 +243,7 @@ Each framework declares it its own way:
 
 === "Litestar"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.integrations.litestar import CachedResponse
 
 
@@ -256,7 +257,7 @@ Each framework declares it its own way:
 
 === "Starlette"
 
-    ```python
+    ```python title="fragment"
     from grelmicro.integrations.starlette import CachedResponse
 
 

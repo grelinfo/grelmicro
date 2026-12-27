@@ -393,21 +393,32 @@ key the component does not name, or one that must require it, declares
 === "FastAPI"
 
     ```python
+    from fastapi import FastAPI
+
     from grelmicro.integrations.fastapi import Idempotent
+
+    app = FastAPI()
 
 
     @app.patch("/orders/{order_id}", dependencies=[Idempotent(required=True)])
-    async def update(order_id: int) -> Order: ...
+    async def update(order_id: int) -> dict[str, int]:
+        return {"order_id": order_id}
     ```
 
 === "Litestar"
 
     ```python
+    from litestar import Litestar, patch
+
     from grelmicro.integrations.litestar import Idempotent
 
 
-    @patch("/orders/{order_id:int}", opt=Idempotent(required=True))
-    async def update(order_id: int) -> Order: ...
+    @patch("/orders", opt=Idempotent(required=True))
+    async def update() -> dict[str, bool]:
+        return {"updated": True}
+
+
+    app = Litestar(route_handlers=[update])
     ```
 
     It is an `opt` mapping, so it merges with `Anonymous()` and options of
@@ -416,11 +427,22 @@ key the component does not name, or one that must require it, declares
 === "Starlette"
 
     ```python
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
     from grelmicro.integrations.starlette import Idempotent
 
 
     @Idempotent(required=True)
-    async def update(request: Request) -> JSONResponse: ...
+    async def update(request: Request) -> JSONResponse:
+        return JSONResponse({"order_id": request.path_params["order_id"]})
+
+
+    app = Starlette(
+        routes=[Route("/orders/{order_id:int}", update, methods=["PATCH"])]
+    )
     ```
 
     On an `HTTPEndpoint`, decorate the method that takes the key.
@@ -443,6 +465,8 @@ nothing there.
 Nothing the middleware answers reaches the schema FastAPI or Litestar generates on its own. A client built from that schema never learns the header exists, and Swagger offers no field for it. `micro.install(app)` writes it there on FastAPI and Litestar, so a registered component needs nothing else. Pass `openapi=False` to leave the schema alone:
 
 ```python
+from grelmicro.http import IdempotentRequests
+
 IdempotentRequests(openapi=False)
 ```
 
