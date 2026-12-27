@@ -13,8 +13,14 @@ from grelmicro.clock import VirtualClock
 from grelmicro.log import _queue as log_queue
 from tests import _open_stores
 
-pytest_plugins = ["tests._redis_cluster", "tests._redis_sentinel"]
-"""The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures."""
+pytest_plugins = [
+    "tests._redis_cluster",
+    "tests._redis_sentinel",
+    "tests._timeouts",
+]
+"""The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures, and the
+hook that keeps a worker's session teardown out of its last test's timeout.
+"""
 
 
 @pytest.fixture
