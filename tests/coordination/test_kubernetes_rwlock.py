@@ -19,7 +19,7 @@ from lightkube.models.coordination_v1 import LeaseSpec
 from lightkube.models.meta_v1 import ObjectMeta, Status
 from lightkube.resources.coordination_v1 import Lease
 
-from grelmicro.coordination import LockAcquireError, ReadWriteLock
+from grelmicro.coordination import LockAcquireError, ReadWriteLock, kubernetes
 from grelmicro.coordination._guards import WriteGuard
 from grelmicro.coordination.kubernetes import (
     _INTENTS_ANNOTATION,
@@ -269,8 +269,11 @@ async def test_release_read_by_a_non_holder() -> None:
     assert not await adapter.release_read(name="catalog", token=TOKEN)
 
 
-async def test_release_write_raises_after_repeated_conflicts() -> None:
+async def test_release_write_raises_after_repeated_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A release that loses every write race raises, since the lease may still be live."""
+    monkeypatch.setattr(kubernetes, "_RELEASE_PATIENCE", 0.05)
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(holder=TOKEN)),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
@@ -280,8 +283,11 @@ async def test_release_write_raises_after_repeated_conflicts() -> None:
         await adapter.release_write(name="catalog", token=TOKEN)
 
 
-async def test_release_read_raises_after_repeated_conflicts() -> None:
+async def test_release_read_raises_after_repeated_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A reader release that loses every write race raises, since the lease may still be live."""
+    monkeypatch.setattr(kubernetes, "_RELEASE_PATIENCE", 0.05)
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(readers={TOKEN: _live()})),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
@@ -291,8 +297,11 @@ async def test_release_read_raises_after_repeated_conflicts() -> None:
         await adapter.release_read(name="catalog", token=TOKEN)
 
 
-async def test_downgrade_raises_after_repeated_conflicts() -> None:
+async def test_downgrade_raises_after_repeated_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A downgrade that loses every write race raises, since the writer may still hold the lease."""
+    monkeypatch.setattr(kubernetes, "_RELEASE_PATIENCE", 0.05)
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(holder=TOKEN)),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
@@ -304,8 +313,11 @@ async def test_downgrade_raises_after_repeated_conflicts() -> None:
         )
 
 
-async def test_cancel_intent_raises_after_repeated_conflicts() -> None:
+async def test_cancel_intent_raises_after_repeated_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An intent cancel that loses every write race raises, since the intent may still be live."""
+    monkeypatch.setattr(kubernetes, "_RELEASE_PATIENCE", 0.05)
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(intents={TOKEN: _live()})),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
@@ -315,11 +327,12 @@ async def test_cancel_intent_raises_after_repeated_conflicts() -> None:
         await adapter.cancel_intent(name="catalog", token=TOKEN)
 
 
-async def test_write_mode_downgrade_after_repeated_conflicts_raises_acquire_error() -> (
-    None
-):
+async def test_write_mode_downgrade_after_repeated_conflicts_raises_acquire_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A downgrade that loses every write race raises `LockAcquireError`, not "not owned"."""
     # Arrange
+    monkeypatch.setattr(kubernetes, "_RELEASE_PATIENCE", 0.05)
     adapter = _adapter(
         get=AsyncMock(return_value=_lease(holder=TOKEN)),
         replace=AsyncMock(side_effect=_api_error(HTTPStatus.CONFLICT)),
