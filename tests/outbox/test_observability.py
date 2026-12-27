@@ -306,6 +306,31 @@ async def test_a_raising_handler_counts_an_error_then_its_next_step(
     assert metrics_reader.points("grelmicro.outbox.dead_lettered")
 
 
+async def test_a_message_reclaimed_past_its_budget_counts_a_fixed_error_type(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A poison message that crashed the relay carries `max_attempts_exceeded`.
+
+    No exception is left to name, so `error.type` is a fixed value an alert
+    can match.
+    """
+    backend = MemoryOutboxAdapter()
+    outbox = Outbox(backend, poll_interval=0.05, max_attempts=3)
+
+    @outbox.handler("job")
+    async def handle(message: Message[object]) -> None:
+        pass
+
+    async with outbox:
+        await outbox.publish(None, "job", {})
+        (row,) = backend._rows.values()
+        row.attempts = 3
+        await _wait(lambda: ("error", "dead") in _deliveries(metrics_reader))
+
+    attributes = _deliveries(metrics_reader)[("error", "dead")]
+    assert attributes["error.type"] == "max_attempts_exceeded"
+
+
 async def test_a_retry_or_cancel_the_handler_asks_for_is_no_error(
     metrics_reader: MetricsHarness,
 ) -> None:

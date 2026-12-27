@@ -70,6 +70,14 @@ _RANDOM = secrets.SystemRandom()
 _MAX_BACKOFF_EXPONENT = 63
 
 
+_MAX_ATTEMPTS_EXCEEDED = "max_attempts_exceeded"
+"""The `error.type` of a message reclaimed past its attempt budget.
+
+The handler crashed the relay before the message could settle, so no
+exception is left to name.
+"""
+
+
 class Relay:
     """Background worker that delivers staged messages.
 
@@ -232,7 +240,9 @@ class Relay:
             # running the handler again, so a poison message that kills the
             # process cannot loop forever.
             await self._settle_dead(
-                record, f"exceeded max_attempts ({cfg.max_attempts})"
+                record,
+                f"exceeded max_attempts ({cfg.max_attempts})",
+                error_type=_MAX_ATTEMPTS_EXCEEDED,
             )
             return
         try:

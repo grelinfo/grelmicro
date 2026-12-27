@@ -244,7 +244,7 @@ that carried an exception, and never carries it on a success.
 | `grelmicro.outbox.dead_lettered` | counter | `grelmicro.outbox.topic` |
 | `grelmicro.outbox.handler_duration` | histogram | `grelmicro.outbox.topic` |
 
-`grelmicro.outbox.publishes` counts each `publish`: `success` when the message is staged, `error` when staging raised. `grelmicro.outbox.deliveries` counts each delivery attempt: `success` when the handler returned, `error` when it raised or its payload did not validate, `deferred` when it raised `Retry`, and `discarded` when it raised `Cancel`. An attempt that delivered nothing carries `grelmicro.outbox.next`: `retry` when the message is tried again, `dead` when it moved to the dead state. The four counters `published`, `delivered`, `retried` and `dead_lettered` count per topic only, and 0.47.0 removes them.
+`grelmicro.outbox.publishes` counts each `publish`: `success` when the message is staged, `error` when staging raised. `grelmicro.outbox.deliveries` counts each delivery attempt: `success` when the handler returned, `error` when it raised, its payload did not validate, or it was reclaimed past `max_attempts` after a crash, with `error.type` set to `max_attempts_exceeded`, `deferred` when it raised `Retry`, and `discarded` when it raised `Cancel`. An attempt that delivered nothing carries `grelmicro.outbox.next`: `retry` when the message is tried again, `dead` when it moved to the dead state. The four counters `published`, `delivered`, `retried` and `dead_lettered` count per topic only, and 0.47.0 removes them.
 
 ### Security
 
