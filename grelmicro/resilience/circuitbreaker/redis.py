@@ -191,6 +191,9 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
     - `csucc` - consecutive success count.
     - `ho_admit` - probes admitted while in HALF_OPEN. Reset on every
       state transition.
+    - `ho_round` - number of the last half-open round, larger for each
+      new round, and never below the Redis server clock in microseconds.
+      A close keeps it, alone in the hash, which reads as `CLOSED`.
 
     The scripts read both times back in whole microseconds and compare
     them with the Redis server clock in whole microseconds.
@@ -214,6 +217,25 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
 
         local function to_seconds(us)
             return string.format("%.6f", us / 1000000)
+        end
+
+        local function next_round(key)
+            -- Past the stored round, which a close keeps, and never below
+            -- the clock.
+            local previous = tonumber(redis.call("HGET", key, "ho_round")) or 0
+            return string.format("%d", math.max(previous + 1, now_us()))
+        end
+
+        local function close(key, ttl)
+            -- A closed circuit with cleared counters is what a missing key
+            -- already means. Only the round is kept, so the next round is
+            -- past it, and a hash with no state reads as CLOSED.
+            local round = redis.call("HGET", key, "ho_round")
+            redis.call("DEL", key)
+            if round then
+                redis.call("HSET", key, "ho_round", round)
+                redis.call("EXPIRE", key, ttl)
+            end
         end
 
         local function outside_its_round(admission, state)
@@ -287,7 +309,8 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
                 ho_admit = 0
                 redis.call(
                     "HSET", key,
-                    "state", state, "cerr", 0, "csucc", 0, "ho_admit", 0
+                    "state", state, "cerr", 0, "csucc", 0, "ho_admit", 0,
+                    "ho_round", next_round(key)
                 )
                 redis.call("HDEL", key, "opened_at", "cool_down")
                 redis.call("EXPIRE", key, ttl)
@@ -400,9 +423,7 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
         end
 
         if state == "HALF_OPEN" and csucc >= threshold then
-            -- A closed circuit with cleared counters is what a missing
-            -- key already means, so store nothing.
-            redis.call("DEL", key)
+            close(key, ttl)
             return {"CLOSED", 0, 0, "0", "0"}
         end
 
@@ -420,8 +441,7 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
         local ttl = tonumber(ARGV[3])
 
         if desired == "CLOSED" then
-            -- Absence already means CLOSED with cleared counters.
-            redis.call("DEL", key)
+            close(key, ttl)
             return
         end
 
@@ -433,6 +453,9 @@ class _RedisConsecutiveCountStrategy(_RoundAwareStrategy):
                 "cerr", 0, "csucc", 0, "ho_admit", 0
             )
         else
+            if desired == "HALF_OPEN" then
+                redis.call("HSET", key, "ho_round", next_round(key))
+            end
             redis.call(
                 "HSET", key,
                 "state", desired, "cerr", 0, "csucc", 0, "ho_admit", 0
