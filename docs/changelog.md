@@ -15,6 +15,7 @@
 * 🐛 A `MemoryLeaderElectionAdapter` lease runs out on the monotonic clock. Before, it read the system clock, so a clock step could end every lease at once or keep a stopped leader's lease live. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 * 🐛 A cron task with no `gate` runs each fire once when the wall clock steps back or runs slow while it waits, such as after an NTP correction or a VM resume. Before, it woke before the fire, ran the previous fire's body a second time, then ran the fire.
 * 🐛 A FastStream app wired with `micro.install(app)` stops cleanly when `app.run()` ends, such as on Ctrl+C, and its components still see `Grelmicro.current()` while they close. Before, every stop raised `ValueError` about a `ContextVar` token created in a different `Context`, because FastStream runs the startup hooks in a child task.
+* 👷 `just verify-release` checks a version published less than 3 days ago. Before, the 3-day `exclude-newer` cutoff hid that version from the install step, so the check failed right after a release.
 
 ## 0.45.9 - 2026-12-24
 
