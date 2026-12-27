@@ -31,7 +31,9 @@ enforces SELinux, such as rootless Podman on Fedora, an unprivileged
 container may not use that socket: Ryuk exits a second after it starts,
 every container start then waits on a Ryuk that never answers, and the
 integration tier fails with refused connections. Privileged, Ryuk reaches
-the socket there and on Docker alike. An explicit setting still wins.
+the socket there and on Docker alike. Only the environment variable
+overrides this default: a ryuk.container.privileged value in
+~/.testcontainers.properties is read after it, so it no longer applies.
 """
 
 

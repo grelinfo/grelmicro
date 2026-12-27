@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 import pytest
-from testcontainers.core.config import testcontainers_config
+from testcontainers.core.config import ENABLE_FLAGS, testcontainers_config
 
 
 def test_ryuk_runs_privileged_by_default() -> None:
@@ -14,6 +14,7 @@ def test_ryuk_runs_privileged_by_default() -> None:
     Unprivileged, it dies a second after it starts there, and every
     container start that waits for it is refused.
     """
-    if os.environ.get("TESTCONTAINERS_RYUK_PRIVILEGED", "true") != "true":
-        pytest.skip("TESTCONTAINERS_RYUK_PRIVILEGED is set otherwise")
+    value = os.environ.get("TESTCONTAINERS_RYUK_PRIVILEGED", "true")
+    if value.lower() not in ENABLE_FLAGS:
+        pytest.skip("TESTCONTAINERS_RYUK_PRIVILEGED turns it off")
     assert testcontainers_config.ryuk_privileged is True
