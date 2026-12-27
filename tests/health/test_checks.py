@@ -350,22 +350,39 @@ async def test_single_flight_coalesces_without_a_cache() -> None:
 async def test_a_waiter_runs_the_check_when_the_shared_run_is_cancelled() -> (
     None
 ):
-    """A caller waiting on a run that was cancelled runs the check itself."""
+    """A caller waiting on a run that was cancelled runs the check itself.
+
+    Each step waits on the event it needs, the leader's check started and
+    the waiter waiting on the leader's flight, so no step depends on how
+    fast the machine is.
+    """
     health = HealthChecks(cache_ttl=0)
-    check = SlowCounting(delay=0.1)
+    started = asyncio.Event()
+    calls = 0
+
+    async def check() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.Event().wait()
+
     health.add("db", check)
 
     leader = asyncio.create_task(health.run())
-    await asyncio.sleep(0.02)
+    await started.wait()
     waiter = asyncio.create_task(health.run())
-    await asyncio.sleep(0.02)
+    flight = health._entries["db"].inflight
+    assert flight is not None
+    while not flight.done._waiters:  # noqa: ASYNC110
+        await asyncio.sleep(0)
     leader.cancel()
 
     report = await waiter
 
     assert leader.cancelled()
     assert report["status"] == HealthStatus.OK
-    assert check.calls == TWICE
+    assert calls == TWICE
 
 
 def test_a_cancelled_sync_call_is_marked_read() -> None:
@@ -801,8 +818,14 @@ async def test_a_hung_sync_check_runs_in_one_thread_at_a_time() -> None:
 
 
 async def test_a_sync_check_that_ended_after_its_timeout_runs_again() -> None:
-    """Once the late call returns, the next run calls the check again."""
-    health = HealthChecks(timeout=0.01, cache_ttl=0)
+    """Once the late call returns, the next run calls the check again.
+
+    The test waits on the late call itself instead of a fixed sleep. The
+    first call blocks until released, so it times out whatever the timeout
+    is, and half a second leaves the second call room to start its thread
+    on a busy machine.
+    """
+    health = HealthChecks(timeout=0.5, cache_ttl=0)
     release = threading.Event()
     calls = 0
 
@@ -813,11 +836,14 @@ async def test_a_sync_check_that_ended_after_its_timeout_runs_again() -> None:
         return None
 
     health.add("late", late)
-    await health.run()
+    before = asyncio.all_tasks()
+    first = await health.run()
+    late_call = asyncio.all_tasks() - before
     release.set()
-    await asyncio.sleep(0.05)
+    await asyncio.wait(late_call, timeout=5)
 
     report = await health.run()
 
+    assert first["checks"]["late"]["status"] == HealthStatus.ERROR
     assert calls == TWICE
     assert report["checks"]["late"]["status"] == HealthStatus.OK

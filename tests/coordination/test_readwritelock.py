@@ -12,6 +12,7 @@ from pytest_mock import MockerFixture
 
 from grelmicro import Grelmicro
 from grelmicro._config import reconfigure_all
+from grelmicro.clock import VirtualClock
 from grelmicro.coordination import (
     Coordination,
     LockAcquireError,
@@ -47,6 +48,10 @@ _THREAD_READERS = 2
 _RETAKEN_FENCE = 2
 _ENV_LEASE_DURATION = 12
 _RECONFIGURED_LEASE_DURATION = timedelta(seconds=30)
+_LEASE_DURATION = 5
+"""The `lock` fixture's lease, in seconds."""
+_PASSED = 1.5
+"""Virtual seconds between taking a lease and extending it."""
 
 
 @pytest.fixture
@@ -60,7 +65,10 @@ async def backend() -> AsyncGenerator[MemoryReadWriteLockAdapter]:
 def lock(backend: MemoryReadWriteLockAdapter) -> ReadWriteLock:
     """Read-write lock bound to the in-process backend."""
     return ReadWriteLock(
-        "catalog", backend=backend, lease_duration=5, retry_interval=0.001
+        "catalog",
+        backend=backend,
+        lease_duration=_LEASE_DURATION,
+        retry_interval=0.001,
     )
 
 
@@ -505,15 +513,27 @@ async def test_guard_repr(lock: ReadWriteLock) -> None:
         assert "generation=1" in repr(reading)
 
 
-async def test_extend_renews_the_lease(lock: ReadWriteLock) -> None:
-    """Extending keeps the same token and pushes the deadline out."""
+async def test_extend_renews_the_lease(
+    lock: ReadWriteLock, mocker: MockerFixture
+) -> None:
+    """Extending keeps the same token and pushes the deadline out.
+
+    The lease runs on a virtual clock, so the deadline is exact: a busy
+    machine slowing the extend cannot move it.
+    """
+    clock = VirtualClock()
+    for module in ("_guards", "readwritelock", "memory"):
+        mocker.patch(
+            f"grelmicro.coordination.{module}.monotonic", clock.monotonic
+        )
     async with lock.write as writing:
+        await clock.advance(_PASSED)
         before = writing.expires_in
-        await asyncio.sleep(0.01)
         await writing.extend()
 
         assert writing.fencing_token == 1
-        assert writing.expires_in >= before - 0.01
+        assert before == _LEASE_DURATION - _PASSED
+        assert writing.expires_in == _LEASE_DURATION
 
     async with lock.read as reading:
         await reading.extend()
@@ -1099,30 +1119,27 @@ async def test_write_guard_expiry_counts_from_the_request(
 async def test_acquire_timeout_ends_before_the_next_retry(
     backend: MemoryReadWriteLockAdapter, mode: str
 ) -> None:
-    """A wait that times out raises at its deadline, not one retry later."""
+    """A wait that times out raises at its deadline, not one retry later.
+
+    The retry interval is 500 times the timeout, so a wait that slept to
+    the next retry is told apart from one that stopped at its deadline on
+    any machine, however busy.
+    """
     # Arrange
+    retry_interval = 5.0
     lock = ReadWriteLock(
         "catalog",
         backend=backend,
-        lease_duration=5,
-        retry_interval=0.1,
+        lease_duration=60,
+        retry_interval=retry_interval,
         retry_jitter=0,
     )
     key = lock._lock_name
-    lease = timedelta(seconds=5)
+    lease = timedelta(seconds=60)
     if mode == "read":
         await backend.acquire_write(name=key, token="holder", duration=lease)
     else:
         await backend.acquire_read(name=key, token="holder", duration=lease)
-
-    async def let_go() -> None:
-        await asyncio.sleep(0.03)
-        if mode == "read":
-            await backend.release_write(name=key, token="holder")
-        else:
-            await backend.release_read(name=key, token="holder")
-
-    releasing = asyncio.create_task(let_go())
     view = lock.read if mode == "read" else lock.write
     started = asyncio.get_running_loop().time()
 
@@ -1131,8 +1148,7 @@ async def test_acquire_timeout_ends_before_the_next_retry(
         await view.acquire(timeout=0.01)
 
     # Assert
-    assert asyncio.get_running_loop().time() - started < 0.05  # noqa: PLR2004
-    await releasing
+    assert asyncio.get_running_loop().time() - started < retry_interval / 5
 
 
 @pytest.mark.parametrize("mode", ["read", "write"])

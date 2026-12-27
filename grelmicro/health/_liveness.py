@@ -105,8 +105,10 @@ class Watchdog:
     """A thread that exits the process when the event loop stops running.
 
     It posts a callback to the loop every tick, a quarter of
-    `stall_timeout` capped at one second, and exits once none has run for
-    `stall_timeout` seconds. The loop thread's stack is logged first, so the
+    `stall_timeout` capped at one second, and exits once a callback has
+    waited `stall_timeout` seconds without running. It posts the next one
+    only after the loop ran the last, so a tick that comes late, on a
+    loaded machine, is not taken for a stalled loop. The loop thread's stack is logged first, so the
     log says where the loop was stuck. A log that blocks delays the exit by
     five seconds at most. It pauses while `watching` reads
     false or the loop is not running, stopped between two runs, and resumes
@@ -126,6 +128,7 @@ class Watchdog:
         self._tick = min(1.0, stall_timeout / 4)
         self._loop_thread = threading.get_ident()
         self._last_beat = time.monotonic()
+        self._posted_at: float | None = None
         self._stopped = threading.Event()
         self._thread = threading.Thread(
             target=self._watch, name="grelmicro-liveness-watchdog", daemon=True
@@ -145,19 +148,24 @@ class Watchdog:
 
     def _watch(self) -> None:
         while not self._stopped.wait(self._tick):
+            now = time.monotonic()
             if not self._watching() or not self._loop.is_running():
-                self._last_beat = time.monotonic()
+                self._posted_at = None
+                continue
+            posted_at = self._posted_at
+            if posted_at is not None and self._last_beat < posted_at:
+                stalled = now - posted_at
+                if stalled > self._stall_timeout:
+                    _exit_after(_REPORT_SECONDS)
+                    self._report(stalled)
+                    _exit_process()
+                    return
                 continue
             try:
                 self._loop.call_soon_threadsafe(self._beat)
             except RuntimeError:
                 return
-            stalled = time.monotonic() - self._last_beat
-            if stalled > self._stall_timeout:
-                _exit_after(_REPORT_SECONDS)
-                self._report(stalled)
-                _exit_process()
-                return
+            self._posted_at = now
 
     def _report(self, stalled: float) -> None:
         frame = sys._current_frames().get(self._loop_thread)  # noqa: SLF001

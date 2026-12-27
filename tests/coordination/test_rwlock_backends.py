@@ -33,6 +33,7 @@ from tests._redis_cluster import (
     hash_tag_prefix,
     unique_prefix,
 )
+from tests.coordination.utils import LONG_LEASE, sleep_until
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 
@@ -506,6 +507,14 @@ async def test_a_lease_is_rounded_up_never_down(
     lease = timedelta(milliseconds=1001)
     whole_seconds = backend_name == "kubernetes" and kind == "write"
     held_at, gone_at = (1.3, 2.7) if whole_seconds else (0.5, 1.6)
+    # Warm the connection and the scripts this key's calls use, so the
+    # timed window below holds warm round trips, not a cold start.
+    warm = uuid4().hex
+    await backend.acquire_write(name=name, token=warm, duration=LONG_LEASE)
+    await backend.release_write(name=name, token=warm)
+    await backend.acquire_read(name=name, token=warm, duration=LONG_LEASE)
+    await backend.release_read(name=name, token=warm)
+    await backend.state(name=name)
     before = time.monotonic()
     if kind == "read":
         await backend.acquire_read(name=name, token=token, duration=lease)
@@ -522,9 +531,9 @@ async def test_a_lease_is_rounded_up_never_down(
         await backend.downgrade(name=name, token=token, duration=lease)
     after = time.monotonic()
 
-    await sleep(held_at - (time.monotonic() - before))
+    await sleep_until(before + held_at)
     held = await backend.state(name=name)
-    await sleep(gone_at - (time.monotonic() - after))
+    await sleep_until(after + gone_at)
     gone = await backend.state(name=name)
 
     count = {

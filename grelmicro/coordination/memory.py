@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -294,6 +295,9 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
     disappears on restart and does not coordinate across nodes, so every
     process believes it leads. Use a Redis, Postgres, or Kubernetes backend
     for real elections.
+
+    A lease runs out on the monotonic clock, so a step of the system clock
+    neither ends nor stretches it. The record's times stay wall-clock UTC.
     """
 
     scope: ClassVar[BackendScope] = "process"
@@ -302,6 +306,7 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
     def __init__(self) -> None:
         """Initialize an empty record store."""
         self._records: dict[str, LeaderRecord] = {}
+        self._expires_at: dict[str, float] = {}
 
     async def __aenter__(self) -> Self:
         """Open the backend."""
@@ -318,10 +323,7 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
     def _live(self, name: str) -> LeaderRecord | None:
         """Return the record only while its lease is still valid."""
         record = self._records.get(name)
-        if record is None:
-            return None
-        expires_at = record.renewed_at + record.lease_duration
-        if datetime.now(UTC) >= expires_at:
+        if record is None or monotonic() >= self._expires_at[name]:
             return None
         return record
 
@@ -358,6 +360,7 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
                 metadata=meta,
             )
         self._records[name] = record
+        self._expires_at[name] = monotonic() + duration.total_seconds()
         return record
 
     async def release(self, *, name: str, token: str) -> bool:
@@ -368,6 +371,7 @@ class MemoryLeaderElectionAdapter(LeaderElectionBackend):
         live = self._live(name)
         if live is not None and live.holder == token:
             self._records[name] = replace(live, lease_duration=timedelta(0))
+            self._expires_at[name] = -math.inf
             return True
         return False
 

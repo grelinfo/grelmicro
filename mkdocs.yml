@@ -172,6 +172,7 @@ nav:
     - architecture/jwt.md
     - architecture/oauth.md
     - architecture/rust.md
+    - architecture/json.md
     - architecture/imports.md
     - architecture/plugins.md
     - architecture/multiple-apps.md

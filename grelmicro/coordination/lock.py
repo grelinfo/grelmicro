@@ -173,6 +173,13 @@ def validate_lock_name(name: str) -> None:
         raise SettingsValidationError(msg)
 
 
+def is_lock_name(name: str) -> bool:
+    """Return whether `name` is a valid lock name, without raising."""
+    return len(name) <= LOCK_NAME_MAX_LENGTH and bool(
+        _NAME_PATTERN.fullmatch(name)
+    )
+
+
 _NO_BACKEND: Final = (
     "Lock({name!r}) resolved no backend.",
     (

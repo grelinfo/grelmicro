@@ -189,14 +189,36 @@ async def test_acquire_blocks_other_holder_at_exact_expiry(
 async def test_live_record_expires_at_exact_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """At `now == renewed_at + lease` the record is expired (guard is `>=`)."""
+    """At `monotonic() == renewal + lease` the record is expired (guard is `>=`)."""
+    clock = {"t": _CONFIRMED_AT}
+    monkeypatch.setattr(mem_module, "monotonic", lambda: clock["t"])
+    backend = MemoryLeaderElectionAdapter()
+    await backend.acquire_or_renew(name="svc", token="w1", duration=_LEASE)
+
+    clock["t"] = _CONFIRMED_AT + _LEASE.total_seconds()
+
+    assert await backend.get(name="svc") is None
+
+
+@pytest.mark.parametrize("step", [timedelta(hours=-1), timedelta(hours=1)])
+async def test_a_system_clock_step_leaves_a_live_lease_as_it_was(
+    monkeypatch: pytest.MonkeyPatch, step: timedelta
+) -> None:
+    """A step of the wall clock neither ends nor stretches a memory lease."""
+    clock = {"t": _CONFIRMED_AT}
+    monkeypatch.setattr(mem_module, "monotonic", lambda: clock["t"])
     backend = MemoryLeaderElectionAdapter()
     _freeze_memory_datetime(monkeypatch, _EPOCH)
     await backend.acquire_or_renew(name="svc", token="w1", duration=_LEASE)
 
-    _freeze_memory_datetime(monkeypatch, _EPOCH + _LEASE)
+    _freeze_memory_datetime(monkeypatch, _EPOCH + step)
+    held = await backend.get(name="svc")
+    clock["t"] = _CONFIRMED_AT + _LEASE.total_seconds()
+    gone = await backend.get(name="svc")
 
-    assert await backend.get(name="svc") is None
+    assert held is not None
+    assert held.holder == "w1"
+    assert gone is None
 
 
 async def test_renew_forwards_renewed_at_and_lease_duration(

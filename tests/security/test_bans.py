@@ -18,7 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from grelmicro._config import reconfigure_all
-from grelmicro._duration import NANOSECONDS_PER_SECOND
+from grelmicro._duration import NANOSECONDS_PER_SECOND, nanoseconds
 from grelmicro.errors import AdmissionError, SettingsValidationError
 from grelmicro.security import (
     ABUSIVE_REASONS,
@@ -87,14 +87,20 @@ class TestBanning:
 
         assert table.banned(CLIENT) is True
 
-    def test_a_ban_expires(self) -> None:
-        """Addresses are shared, so a ban is a pause and not a verdict."""
+    def test_a_ban_expires(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Addresses are shared, so a ban is a pause and not a verdict.
+
+        The ban runs on a fake clock, so a busy machine cannot end it before
+        the first check.
+        """
+        now = 0
+        monkeypatch.setattr(bans_module, "monotonic_ns", lambda: now)
         table = bans(duration=SHORT)
         for _ in range(FAILURES):
             table.record(CLIENT, "signature")
         assert table.banned(CLIENT) is True
 
-        time.sleep(0.1)
+        now = 2 * nanoseconds(SHORT)
 
         assert table.banned(CLIENT) is False
 

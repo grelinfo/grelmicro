@@ -89,6 +89,14 @@ repos:
     pass_filenames: false
     files: '(\.py$|uv\.lock$|pyproject\.toml$)'
 
+  - id: public-api-warned
+    name: public-api-warned
+    description: "Fail a public name removed or changed with no warning at the last release tag"
+    entry: uv run python tools/release_audit.py api
+    language: system
+    pass_filenames: false
+    files: '(^grelmicro/.*\.py$|^tests/__snapshots__/test_public_api/|^tests/test_public_api\.py$|^docs/changelog\.md$|^tools/release_audit\.py$)'
+
   - id: pytest-unit
     name: pytest-unit
     description: "Run 'pytest' for unit testing"
@@ -122,4 +130,4 @@ repos:
 ci:
   autofix_commit_msg: 🎨 [pre-commit.ci] Auto format from pre-commit.com hooks
   autoupdate_commit_msg: ⬆ [pre-commit.ci] pre-commit autoupdate
-  skip: [uv-lock, rust-fmt, rust-clippy, ty-check, mypy-check, pytest-unit, pytest-integration, coverage-report, mkdocs-build]
+  skip: [uv-lock, rust-fmt, rust-clippy, ty-check, mypy-check, public-api-warned, pytest-unit, pytest-integration, coverage-report, mkdocs-build]

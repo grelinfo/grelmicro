@@ -192,6 +192,13 @@ release version:
 release-audit version:
     @uv run python tools/release_audit.py "{{version}}"
 
+# Check 2 of the release audit alone, for a branch before its pull request:
+# a public name removed or changed since the newest release tag fails unless
+# that tag's `PENDING` warned about it. Reads only local tags, no network.
+[doc("Check the public API against the last release tag, as the release audit does")]
+api-check:
+    @uv run python tools/release_audit.py api
+
 # Print a version's changelog section, which is the GitHub Release body.
 release-notes version:
     @uv run python tools/changelog.py notes "{{version}}"
