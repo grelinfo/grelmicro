@@ -11,13 +11,17 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch: {}
 permissions: {}
-# A push cancels the build of the push before it on the same ref. A nightly
-# runs in a group of its own and is never cancelled, because the release
-# audit reads only the latest scheduled run on `main`: a cancelled nightly
-# blocks a release until the next one is green.
+# A pull request push cancels the build of the push before it on the same
+# ref. A push to `main` runs in a group of its own commit and is never
+# cancelled, so every merged commit gets a full result: a group keeps only
+# one pending run and cancels the one before it, so a shared `main` group
+# would still drop runs without `cancel-in-progress`. A nightly runs in a
+# group of its own and is never cancelled, because the release audit reads
+# only the latest scheduled run on `main`: a cancelled nightly blocks a
+# release until the next one is green.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
     UV_FROZEN: 1
 jobs:
