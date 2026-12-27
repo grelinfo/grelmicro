@@ -1,6 +1,7 @@
 """grelmicro Test Config."""
 
 import logging
+import os
 from collections.abc import AsyncIterator, Generator
 from typing import Any
 
@@ -13,8 +14,27 @@ from grelmicro.clock import VirtualClock
 from grelmicro.log import _queue as log_queue
 from tests import _open_stores
 
-pytest_plugins = ["tests._redis_cluster", "tests._redis_sentinel"]
-"""The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures."""
+pytest_plugins = [
+    "tests._redis_cluster",
+    "tests._redis_sentinel",
+    "tests._timeouts",
+]
+"""The Redis Cluster, Valkey Cluster and Redis Sentinel fixtures, and the
+hook that keeps a worker's session teardown out of its last test's timeout.
+"""
+
+os.environ.setdefault("TESTCONTAINERS_RYUK_PRIVILEGED", "true")
+"""Run Ryuk, the container testcontainers cleans up with, privileged.
+
+Ryuk reads the container runtime through its socket. On a host that
+enforces SELinux, such as rootless Podman on Fedora, an unprivileged
+container may not use that socket: Ryuk exits a second after it starts,
+every container start then waits on a Ryuk that never answers, and the
+integration tier fails with refused connections. Privileged, Ryuk reaches
+the socket there and on Docker alike. Only the environment variable
+overrides this default: a ryuk.container.privileged value in
+~/.testcontainers.properties is read after it, so it no longer applies.
+"""
 
 
 @pytest.fixture
