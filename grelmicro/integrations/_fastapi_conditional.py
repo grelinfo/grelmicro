@@ -218,9 +218,11 @@ elif HAS_FASTAPI:
                 alias="If-Unmodified-Since",
                 description=(
                     "`Last-Modified` of the version being updated, for a "
-                    "client without an entity tag. The write is refused if "
-                    "the resource changed since. `If-Match` decides "
-                    "instead when both are sent."
+                    "client without an entity tag. Checked only where the "
+                    "handler passes `last_modified=`. There the write is "
+                    "refused if the resource changed since. Elsewhere it is "
+                    "ignored and does not make the write conditional. "
+                    "`If-Match` decides instead when both are sent."
                 ),
             ),
         ] = None,

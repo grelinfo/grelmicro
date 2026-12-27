@@ -594,6 +594,12 @@ are reachable from the UI rather than something a reader has to know about:
 |---|---|
 | `GET`, `HEAD` | `If-None-Match` and `If-Modified-Since` fields, and the `304` they can answer. |
 | `PUT`, `PATCH`, `DELETE` | `If-Match` and `If-Unmodified-Since` fields, plus the `412` and `428` responses. |
+
+The two date fields say in their description that they are checked only where
+the handler passes `last_modified=`. On any other route the service ignores
+them, so a write sending only `If-Unmodified-Since` is not conditional there.
+Require `If-Match` with `check_precondition()` or `require_precondition` where
+that matters.
 | `POST` | Nothing, unless the service requires a precondition there. A create has no version to match against. |
 
 The `If-Match` field is marked required exactly when the service refuses

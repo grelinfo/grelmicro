@@ -1868,9 +1868,11 @@ def describe_conditional(
                 "schema": {"type": "string"},
                 "description": (
                     "`Last-Modified` of the version the client holds, for "
-                    "a client without an entity tag. The service answers "
+                    "a client without an entity tag. Checked only where the "
+                    "service records a modification date. There it answers "
                     "`304 Not Modified` while the resource has not changed "
-                    "since. Ignored when `If-None-Match` is sent."
+                    "since. Elsewhere it is ignored, and it is ignored "
+                    "whenever `If-None-Match` is sent."
                 ),
             },
         )
@@ -1911,9 +1913,11 @@ def describe_conditional(
                 "schema": {"type": "string"},
                 "description": (
                     "`Last-Modified` of the version being updated, for a "
-                    "client without an entity tag. The write is refused if "
-                    "the resource changed since. Ignored when `If-Match` "
-                    "is sent."
+                    "client without an entity tag. Checked only where the "
+                    "service records a modification date. There the write "
+                    "is refused if the resource changed since. Elsewhere it "
+                    "is ignored and does not make the write conditional. "
+                    "Ignored when `If-Match` is sent."
                 ),
             },
         )
