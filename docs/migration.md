@@ -154,10 +154,52 @@ with more than a master name and a database index after its hosts, and
 
 ## 0.46
 
-Upgrade every replica to 0.46 before any replica runs 0.47.0. A 0.46 replica
-deletes the keys 0.47.0 reads when it writes a named cache, and 0.45.x never
-does. A replica left on 0.45.x while 0.47.0 runs then leaves 0.47.0 reading
-values it replaced or deleted.
+Do the upgrade in this order:
+
+1.  Get to 0.45.9 first. Upgrade to 0.45.9 and deploy it to every replica.
+    0.45.9 warns about every change that 0.46.0 makes, so you can find them
+    while nothing breaks yet. Every replica must run 0.45.4 or later before
+    any replica runs 0.46.0: [an idempotency record is written
+    once](#0-46-idempotency-records).
+
+2.  On 0.45.9, turn the 0.46 warnings into errors in your tests, with
+    `filterwarnings = ["error::grelmicro.Grelmicro046Warning"]` in your
+    pytest settings, and fix each failure. Also look at the startup logs of a
+    running service: some warnings come from what the database holds, not
+    from your code.
+
+3.  Upgrade to 0.46.0. [The changes that raise](#0-46-raising) stop a
+    component or the app at start, such as a store whose database holds only
+    its old table: [pick the table names](#0-46-table-prefix) before the
+    deploy.
+
+    During a rolling deploy, replicas on 0.45.4 or later and on 0.46.0 can
+    share the Redis rate limiter, the claims of cron tasks, the idempotency
+    records, the Redis circuit breaker state and the outbox table. Some
+    changes differ between the two versions while both run: a lock or
+    schedule store [left at its default table name](#0-46-table-prefix), an
+    outbox payload model [that takes its own
+    topic](#0-46-outbox-subclass-topic), [a reused idempotency key with
+    another body](#0-46-fingerprint-body) and [the order a job table keeps its
+    ended jobs in](#0-46-job-end-order).
+
+4.  Get ready for 0.47.0 now. Turn its warnings into errors in your tests:
+
+    ```toml
+    [tool.pytest.ini_options]
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+
+    Each failure is a place that 0.47.0 changes. The filter does not catch
+    [a log value pydantic_core writes differently](#0-46-log-json-values),
+    which only warns, or what cannot warn at all: [a meter provider of your
+    own](#0-46-meter-provider), [the outbox counters](#0-46-outbox-metrics)
+    and [the keys of a named cache](#0-46-cache-names).
+
+5.  Upgrade every replica to 0.46 before any replica runs 0.47.0. A 0.46
+    replica deletes the keys 0.47.0 reads when it writes a named cache, and
+    0.45.x never does. A replica left on 0.45.x while 0.47.0 runs then leaves
+    0.47.0 reading values it replaced or deleted.
 
 ### Changes that do not raise {#0-46-silent}
 
@@ -767,6 +809,11 @@ with the same arguments, and warn with `Grelmicro047Warning` at the line
 that reads them. A star import still binds them, and warns once per name at
 its line. From 0.47.0 they raise `ImportError`, and a star import no longer
 binds them.
+
+The new names do not exist in 0.45.x, so the import moves with the upgrade
+to 0.46.0, in the same change. By contrast, `name=` on a cron or interval
+task and on a job already works on 0.45.9, so [the task
+names](#0-46-task-names) can be set before the upgrade.
 
 ```python
 # Before: warns, and raises ImportError from 0.47.0
