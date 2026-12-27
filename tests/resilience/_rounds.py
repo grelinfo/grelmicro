@@ -24,6 +24,9 @@ type Scenario = Callable[
 ]
 """A round sequence run against one backend."""
 
+type ReadRound = Callable[[str], Awaitable[int]]
+"""Read the half-open round a backend stores for a breaker, by its name."""
+
 _names = count()
 
 
@@ -258,6 +261,92 @@ async def closed_admission_cancelled_frees_no_probe_slot(
     await probe.finish()
     assert cb.state is CircuitBreakerState.CLOSED
     assert decided == [_Admission.CLOSED]
+
+
+async def each_half_open_round_stores_a_larger_number(
+    backend: CircuitBreakerBackend,
+    reset_timeout: timedelta,
+    wait_out: WaitOut,
+    read_round: ReadRound,
+) -> None:
+    """Check each half-open round stores a larger number than the one before.
+
+    The circuit turns half-open on its own twice, then by a manual
+    transition. Probes still count as before.
+    """
+    cb = _breaker(backend, reset_timeout)
+    await _open_then_half_open(cb, wait_out)
+    probe = await _Call.start(cb)
+    assert probe.admitted
+    first = await read_round(cb.name)
+    await probe.finish(fail=True)
+    assert cb.state is CircuitBreakerState.OPEN
+
+    await wait_out()
+    probe = await _Call.start(cb)
+    assert probe.admitted
+    second = await read_round(cb.name)
+    await cb._bound_strategy(backend).transition(
+        desired=CircuitBreakerState.HALF_OPEN
+    )
+    third = await read_round(cb.name)
+    await probe.finish()
+
+    assert 0 < first < second < third
+    assert cb.state is CircuitBreakerState.CLOSED
+
+
+type StepClock = Callable[[], Awaitable[None]]
+"""Move the backend clock between two rounds, or leave it where it is."""
+
+
+async def rounds_never_repeat_across_a_close(
+    backend: CircuitBreakerBackend,
+    read_round: ReadRound,
+    step_clock: StepClock,
+) -> None:
+    """Check a circuit never stores a round number twice, a close between.
+
+    Each round starts by a manual transition and ends by a probe whose
+    success closes the circuit, or by a manual close, which drops the
+    stored state. `step_clock` runs between rounds, so a frozen clock or
+    one that steps back is checked too.
+    """
+    cb = _breaker(backend, timedelta(seconds=30))
+    strategy = cb._bound_strategy(backend)
+    seen: list[int] = []
+    for index in range(4):
+        await strategy.transition(desired=CircuitBreakerState.HALF_OPEN)
+        seen.append(await read_round(cb.name))
+        if index % 2:
+            await strategy.transition(desired=CircuitBreakerState.CLOSED)
+        else:
+            probe = await _Call.start(cb)
+            assert probe.admitted
+            await probe.finish()
+        assert cb.state is CircuitBreakerState.CLOSED
+        await step_clock()
+
+    assert seen == sorted(set(seen))
+
+
+async def transitions_keep_the_round(
+    backend: CircuitBreakerBackend,
+    read_round: ReadRound,
+) -> None:
+    """Check a manual transition other than to half-open keeps the round."""
+    cb = _breaker(backend, timedelta(seconds=30))
+    strategy = cb._bound_strategy(backend)
+    await strategy.transition(desired=CircuitBreakerState.HALF_OPEN)
+    stored = await read_round(cb.name)
+
+    for desired in (
+        CircuitBreakerState.OPEN,
+        CircuitBreakerState.FORCED_OPEN,
+        CircuitBreakerState.FORCED_CLOSED,
+    ):
+        await strategy.transition(desired=desired)
+        assert await read_round(cb.name) == stored, desired
 
 
 ROUND_SCENARIOS: list[Scenario] = [

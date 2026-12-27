@@ -18,6 +18,7 @@ from grelmicro.resilience._protocol import (
 from grelmicro.resilience.circuitbreaker import (
     _STATE_TTL,
     CircuitBreakerState,
+    _next_round,
     _resolve_state_ttl,
 )
 
@@ -57,6 +58,8 @@ class _BreakerState:
     consecutive_error_count: int = 0
     consecutive_success_count: int = 0
     half_open_admit: int = 0
+    ho_round: int = 0
+    """Number of the current half-open round, larger for each new round."""
     expires_at: float = 0.0
     """Monotonic deadline past which the entry reads as absent.
 
@@ -86,6 +89,7 @@ class MemoryCircuitBreakerAdapter(CircuitBreakerBackend):
         """Initialize the circuit breaker adapter."""
         self._loop: asyncio.AbstractEventLoop | None = None
         self._states: dict[str, _BreakerState] = {}
+        self._rounds = _Rounds()
 
     async def __aenter__(self) -> Self:
         """Open the adapter and capture the running loop."""
@@ -123,6 +127,7 @@ class MemoryCircuitBreakerAdapter(CircuitBreakerBackend):
             raise NotImplementedError(msg)
         return _MemoryConsecutiveCountStrategy(
             states=self._states,
+            rounds=self._rounds,
             name=name,
             config=config,
         )
@@ -139,6 +144,7 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
         self,
         *,
         states: dict[str, _BreakerState],
+        rounds: _Rounds,
         name: str,
         config: ConsecutiveCountConfig,
     ) -> None:
@@ -148,6 +154,7 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
         monotonic clock.
         """
         self._states = states
+        self._rounds = rounds
         self._name = name
         self._error_threshold = config.error_threshold
         self._success_threshold = config.success_threshold
@@ -238,6 +245,7 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
             state.consecutive_error_count = 0
             state.consecutive_success_count = 0
             state.half_open_admit = 0
+            state.ho_round = self._rounds.next(_microseconds(now))
             state.opened_at = 0.0
             state.cool_down = 0.0
             state.expires_at = now + _IDLE_TTL_SECONDS
@@ -334,6 +342,8 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
                     now + _resolve_state_ttl(cool_down).total_seconds()
                 )
         else:
+            if desired == CircuitBreakerState.HALF_OPEN:
+                state.ho_round = self._rounds.next(_microseconds(now))
             state.state = desired
             state.opened_at = 0.0
             state.cool_down = 0.0
@@ -350,6 +360,30 @@ class _MemoryConsecutiveCountStrategy(_RoundAwareStrategy):
         if state is None or monotonic() >= state.expires_at:
             return _DEFAULT_SNAPSHOT
         return _snapshot_of(state)
+
+
+class _Rounds:
+    """The last half-open round number an adapter gave out, for every name.
+
+    A closed circuit drops its entry, so the number lives on the adapter,
+    and the next round is past it even when the clock stands still or
+    steps back.
+    """
+
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = 0
+
+    def next(self, now_us: int) -> int:
+        """Return the number of a round that starts at `now_us`."""
+        self.last = _next_round(self.last, now_us)
+        return self.last
+
+
+def _microseconds(seconds: float) -> int:
+    """Return monotonic `seconds` in whole microseconds."""
+    return int(seconds * 1_000_000)
 
 
 def _snapshot_of(state: _BreakerState) -> CircuitBreakerSnapshot:
