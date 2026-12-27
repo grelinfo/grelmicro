@@ -664,7 +664,14 @@ CACHE_CLEAR_SCOPED = FutureChange(
     adopt="delete_many",
     remedy="Until then it removes every entry on its backend.",
 )
-"""A cache's `clear()` removes its own entries, and no other store's."""
+"""A cache's `clear()` removes its own entries, and no other store's.
+
+0.47.0 moves the keys of a named cache to `cache.ttl._key_in_0_47`, whose
+format 0.46 already fixes. Until then each 0.46 write also deletes that key.
+The reverse half ships with the switch: for one minor, until 0.48.0, each
+0.47.0 write also deletes the key 0.46 stores, `cache.ttl._stored_key`, so a
+replica left on 0.46 during a rolling deploy never reads a replaced value.
+"""
 
 
 def cache_clear_scoped(name: str, shared_with: str) -> FutureChange:

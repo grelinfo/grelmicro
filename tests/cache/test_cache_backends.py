@@ -1,7 +1,7 @@
 """Tests for Cache Backends (parametrized across all implementations)."""
 
 from asyncio import sleep
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from datetime import timedelta
 
 import pytest
@@ -16,7 +16,12 @@ from grelmicro.cache.postgres import PostgresCacheAdapter
 from grelmicro.cache.redis import RedisCacheAdapter
 from grelmicro.cache.serializers import _JSON_TAG, JsonSerializer
 from grelmicro.cache.sqlite import SQLiteCacheAdapter
-from grelmicro.cache.ttl import TTLCache
+from grelmicro.cache.ttl import (
+    _STALE_SUFFIX,
+    _XFETCH_SUFFIX,
+    TTLCache,
+    _key_in_0_47,
+)
 from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.providers.redis import RedisProvider
 from grelmicro.providers.sqlite import SQLiteProvider
@@ -508,6 +513,90 @@ async def test_delete_tags_spares_a_rewrite_after_the_tagged_entry_expired(
     await backend.delete_tags(tags=["expired"])
 
     assert await backend.get(key="expired_k") == b"new"
+
+
+# --- Rolling deploy to 0.47.0 (run against all backends) ---
+
+
+async def _seed_0_47(backend: CacheBackend, name: str, key: str) -> list[str]:
+    """Write what a 0.47.0 replica stores for `key`, and return its keys."""
+    stored = _key_in_0_47(name, key)
+    records = [stored, f"{stored}{_STALE_SUFFIX}", f"{stored}{_XFETCH_SUFFIX}"]
+    for record in records:
+        await backend.set(
+            key=record, value=b"0.47", ttl=timedelta(seconds=60), tags=["r047"]
+        )
+    return records
+
+
+async def _write_set(cache: TTLCache, key: str) -> None:
+    await cache.set(key, b"0.46")
+
+
+async def _write_set_stale(cache: TTLCache, key: str) -> None:
+    await cache.set(key, b"0.46", stale_ttl=60)
+
+
+async def _write_set_many(cache: TTLCache, key: str) -> None:
+    await cache.set_many({key: b"0.46", f"{key}-other": b"0.46"})
+
+
+async def _write_get_or_set(cache: TTLCache, key: str) -> None:
+    async def load() -> bytes:
+        return b"0.46"
+
+    await cache.get_or_set(key, load)
+
+
+async def _write_delete(cache: TTLCache, key: str) -> None:
+    await cache.delete(key)
+
+
+async def _write_delete_many(cache: TTLCache, key: str) -> None:
+    await cache.delete_many([key, f"{key}-other"])
+
+
+_WRITES: dict[str, Callable[[TTLCache, str], Awaitable[None]]] = {
+    "set": _write_set,
+    "set-stale": _write_set_stale,
+    "set_many": _write_set_many,
+    "get_or_set": _write_get_or_set,
+    "delete": _write_delete,
+    "delete_many": _write_delete_many,
+}
+
+
+@pytest.mark.parametrize("op", _WRITES)
+async def test_a_named_cache_write_deletes_the_copy_0_47_reads(
+    backend: CacheBackend, op: str
+) -> None:
+    """A 0.46 write leaves no 0.47.0 replica reading the value it replaced."""
+    # Until 0.47.0 every name shares one keyspace, so each case has a key
+    # of its own.
+    name, key, write = "rolling", f"rolling-{op}", _WRITES[op]
+    cache = TTLCache(name=name, ttl=60, backend=backend)
+    seeded = await _seed_0_47(backend, name, key)
+    other = await _seed_0_47(backend, name, f"{key}-other")
+
+    await write(cache, key)
+
+    assert [await backend.get(key=record) for record in seeded] == [None] * 3
+    if op in ("set_many", "delete_many"):
+        assert [await backend.get(key=record) for record in other] == [None] * 3
+
+
+async def test_a_0_46_tag_delete_reaches_the_0_47_copy(
+    backend: CacheBackend,
+) -> None:
+    """Tags keep their keys in 0.47.0, so either version's `delete_tags` reaches both."""
+    cache = TTLCache(name="rolling-tags", ttl=60, backend=backend)
+    seeded = await _seed_0_47(backend, "rolling-tags", "42")
+    await cache.set("43", b"0.46", tags=["r047"])
+
+    await cache.delete_tags("r047")
+
+    assert [await backend.get(key=record) for record in seeded] == [None] * 3
+    assert await cache.get("43") is None
 
 
 async def test_clear_reads_glob_characters_in_the_prefix_literally(

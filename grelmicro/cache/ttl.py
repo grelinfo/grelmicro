@@ -48,7 +48,7 @@ from grelmicro.metrics import _emit
 from grelmicro.types import BackendScope
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from grelmicro.cache._protocol import CacheBackend
     from grelmicro.cache.serializers import CacheSerializer
@@ -166,6 +166,36 @@ def _stored_key(key: str) -> str:
         if _RECORD_SHAPED_END.search(key):
             key = f"{key}{_ESCAPE}"
     return f"{_CACHE_PREFIX}:{key}"
+
+
+_DEFAULT_NAME: Final = "default"
+"""The name of a `TTLCache` built without one."""
+
+_PREFIX_IN_0_47 = "cache."
+"""The start of every key a named cache stores from 0.47.0.
+
+No key stored before 0.47.0 starts with it: each starts with `cache:`.
+"""
+
+
+def _key_in_0_47(name: str, key: str) -> str:
+    """Return the backend key 0.47.0 stores `key` of the cache `name` under.
+
+    It is `cache.<name>:<key>`, with `%` and `:` in the name escaped as
+    `%25` and `%3A`, so two names never share a key, and with `key` escaped
+    as `_stored_key` escapes it. The cache named `default` keeps the key it
+    has today, and so do the caches of `Idempotency` and `CachedResponses`.
+
+    Until 0.47.0 each write of a named cache also deletes this key, so a
+    replica on 0.47.0 never reads a value a 0.46 replica replaced or deleted.
+    From 0.47.0, for one minor, each write deletes the `_stored_key` of 0.46
+    in turn: `CACHE_CLEAR_SCOPED` tracks it.
+    """
+    stored = _stored_key(key)
+    if name == _DEFAULT_NAME:
+        return stored
+    escaped = name.replace("%", "%25").replace(":", "%3A")
+    return f"{_PREFIX_IN_0_47}{escaped}:{stored[len(_CACHE_PREFIX) + 1 :]}"
 
 
 _POSITIONAL: Final = ("maxsize", "ttl")
@@ -739,6 +769,7 @@ class TTLCache(Generic[T]):
                     await self._evict(backend)
 
         await backend.set(key=_stored_key(key), value=raw, ttl=ttl, tags=tags)
+        gone = self._records_in_0_47((key,))
         if stale_ttl is not None:
             # Carry the same tags so `delete_tags` invalidates the reserve
             # alongside the value it shadows.
@@ -749,7 +780,9 @@ class TTLCache(Generic[T]):
                 tags=tags,
             )
         else:
-            await backend.delete(key=f"{_stored_key(key)}{_STALE_SUFFIX}")
+            gone.append(f"{_stored_key(key)}{_STALE_SUFFIX}")
+        if gone:
+            await backend.delete_many(keys=gone)
 
         if self._maxsize > 0:
             self._promote(key)
@@ -993,6 +1026,7 @@ class TTLCache(Generic[T]):
         )
         await backend.delete_many(
             keys=[f"{_stored_key(key)}{_STALE_SUFFIX}" for key in items]
+            + self._records_in_0_47(items)
         )
 
     async def delete(
@@ -1009,6 +1043,7 @@ class TTLCache(Generic[T]):
             keys=[
                 _stored_key(key),
                 f"{_stored_key(key)}{_STALE_SUFFIX}",
+                *self._records_in_0_47((key,)),
             ]
         )
         self._keys.pop(key, None)
@@ -1028,6 +1063,7 @@ class TTLCache(Generic[T]):
         await self._get_backend().delete_many(
             keys=[_stored_key(key) for key in keys]
             + [f"{_stored_key(key)}{_STALE_SUFFIX}" for key in keys]
+            + self._records_in_0_47(keys)
         )
         for key in keys:
             self._keys.pop(key, None)
@@ -1054,6 +1090,26 @@ class TTLCache(Generic[T]):
             _warn_clear(backend, self._name)
         await backend.clear()
         self._keys.clear()
+
+    def _records_in_0_47(self, keys: Iterable[str]) -> list[str]:
+        """Return the records a 0.47.0 replica keeps for `keys`.
+
+        A write deletes them in the same backend call as the records of
+        today, so during a rolling deploy no replica on 0.47.0 reads a value
+        this one replaced. None for the cache named `default` and for a
+        store, whose keys do not move.
+        """
+        if self._name == _DEFAULT_NAME or self._store_label is not None:
+            return []
+        records: list[str] = []
+        for key in keys:
+            stored = _key_in_0_47(self._name, key)
+            records += [
+                stored,
+                f"{stored}{_STALE_SUFFIX}",
+                f"{stored}{_XFETCH_SUFFIX}",
+            ]
+        return records
 
     def cache_info(self) -> CacheInfo:
         """Return a snapshot of cache statistics."""

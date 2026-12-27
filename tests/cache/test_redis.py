@@ -212,6 +212,38 @@ class TestRedisCacheAdapterAsyncMethods:
             ANY, 3, "p:key", "p:\x1frtag:key", "p:cache:rtag:key"
         )
 
+    async def test_delete_many_runs_one_script_for_every_key(self) -> None:
+        """`delete_many` deletes every key in one round trip.
+
+        Every key of one adapter shares its prefix, and on a Redis Cluster
+        that prefix carries one hash tag, so one script reaches them all.
+        """
+        backend, client = _build(prefix="p:")
+        client.eval = AsyncMock()
+
+        await backend.delete_many(keys=["a", "\x1fb"])
+
+        client.eval.assert_awaited_once_with(
+            ANY,
+            5,
+            "p:a",
+            "p:\x1frtag:a",
+            "p:cache:rtag:a",
+            "p:\x1fkey:\x1fb",
+            "p:\x1frtag:\x1fkey:\x1fb",
+            "3",
+            "2",
+        )
+
+    async def test_delete_many_with_no_key_sends_nothing(self) -> None:
+        """An empty `delete_many` makes no round trip."""
+        backend, client = _build()
+        client.eval = AsyncMock()
+
+        await backend.delete_many(keys=[])
+
+        client.eval.assert_not_awaited()
+
     async def test_delete_missing_key_is_no_op(self) -> None:
         """`delete` on a missing key does not raise."""
         backend, client = _build()
