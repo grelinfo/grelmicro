@@ -1573,6 +1573,12 @@ def _without_pinned_keywords(
     ignored for that field. A field the mapping leaves alone already holds
     the value the code passed, and a field that only applies at startup
     never reached the new config in the first place.
+
+    The value put back is the one the component was built with, which
+    already passed the model's own validators, so it is written with
+    `model_copy` and not validated again. Revalidating it would read a
+    converter that is not idempotent a second time, and would let a value
+    the component already holds fail its own config.
     """
     keywords = instance._keywords  # noqa: SLF001
     if not keywords:

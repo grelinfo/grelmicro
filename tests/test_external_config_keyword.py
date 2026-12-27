@@ -25,11 +25,7 @@ from grelmicro._config import (
     reconfigure_all,
     same_config,
 )
-from grelmicro._deprecation import (
-    KEYWORD_OVERRIDDEN,
-    keyword_overridden,
-    mounted_json,
-)
+from grelmicro._deprecation import mounted_json
 from grelmicro._json import json_loads
 from grelmicro.config import ExternalConfig, FileConfigAdapter
 from grelmicro.coordination.leaderelection import LeaderElection
@@ -95,15 +91,6 @@ _PEM = (
 POLL_INTERVAL = 10.0
 """Poll interval, in virtual seconds."""
 
-_MESSAGE = (
-    "The `lease_duration` value passed in code to `Lock` wins over the "
-    "`GREL_LOCK_BASKET_LEASE_DURATION` key of an `ExternalConfig` source from "
-    "0.47.0. Until then the key replaces the value passed in code. Remove the "
-    "`GREL_LOCK_BASKET_LEASE_DURATION` key, or the `lease_duration` value "
-    "from the code."
-)
-"""The warning for `Lock("basket", lease_duration=60)`, word for word."""
-
 
 class _Source:
     """A ConfigBackend that returns the next queued mapping on each load.
@@ -153,19 +140,6 @@ def _ours(caught: list[warnings.WarningMessage]) -> list[str]:
         for warning in caught
         if issubclass(warning.category, Grelmicro047Warning)
     ]
-
-
-def test_message_names_the_field_the_key_and_the_keyword() -> None:
-    """The message names all three and the release that switches."""
-    entry = keyword_overridden(
-        component="Lock",
-        field="lease_duration",
-        key="GREL_LOCK_BASKET_LEASE_DURATION",
-    )
-
-    assert entry.message == _MESSAGE
-    assert entry.category is Grelmicro047Warning
-    assert KEYWORD_OVERRIDDEN.switch_in == "0.47.0"
 
 
 async def test_key_over_keyword_keeps_the_keyword_and_never_warns() -> None:
@@ -228,8 +202,8 @@ async def test_reload_keeps_the_keyword_and_never_warns() -> None:
     assert _ours(caught) == []
 
 
-async def test_secrets_source_warns_too() -> None:
-    """A key in the secrets source warns the same way."""
+async def test_secrets_source_keeps_the_keyword_too() -> None:
+    """A key in the secrets source is ignored the same way."""
     lock = _lock("secret", lease_duration=60)
     secrets = _Source({"GREL_LOCK_SECRET_LEASE_DURATION": "30"})
 
@@ -241,8 +215,8 @@ async def test_secrets_source_warns_too() -> None:
     assert _ours(caught) == []
 
 
-async def test_several_components_each_warn_once_per_field() -> None:
-    """Each component and field warns once, and the others still apply."""
+async def test_several_components_each_keep_their_keyword() -> None:
+    """Each component and field keeps the value from code, and no key applies."""
     first = _lock("first", lease_duration=60, retry_interval=1)
     second = _lock("second", lease_duration=60)
     source = _Source(
@@ -266,10 +240,8 @@ async def test_several_components_each_warn_once_per_field() -> None:
     assert second.config.lease_duration == timedelta(seconds=60)
 
 
-async def test_error_filter_raises_at_open_after_every_component_applied() -> (
-    None
-):
-    """Under an error filter, opening raises once every component is applied."""
+async def test_an_error_filter_meets_no_warning_at_open() -> None:
+    """Under an error filter, opening raises nothing and every keyword stays."""
     first = _lock("strict", lease_duration=60)
     second = _lock("strict2", lease_duration=60)
     source = _Source(
@@ -498,27 +470,30 @@ EVERY_COMPONENT = [
 
 
 @pytest.mark.parametrize(("build", "field", "value"), EVERY_COMPONENT)
-async def test_every_component_warns_once_for_a_replaced_keyword(
+async def test_every_component_keeps_the_keyword(
     monkeypatch: pytest.MonkeyPatch,
     build: Callable[[], Reconfigurable[Any]],
     field: str,
     value: str,
 ) -> None:
-    """A key over a keyword argument warns once, on every reloadable component."""
+    """A key over a keyword argument is ignored, on every reloadable component."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     # A component another test built under the same name, held only by a
-    # reference cycle, would reload and warn too.
+    # reference cycle, would reload too.
     gc.collect()
     component = build()
     prefix = component._env_prefix
     assert prefix is not None
     key = f"{prefix}{field}".upper()
+    passed = getattr(component.config, field)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         await reconfigure_all({key: value})
         await reconfigure_all({key: value})
 
+    assert getattr(component.config, field) == passed
+    assert field in (component._keywords or {})
     assert _ours(caught) == []
 
 
@@ -596,16 +571,10 @@ async def _warned_for(mapping: Mapping[str, str]) -> list[str]:
     return _ours(caught)
 
 
-def _retry_message(name: str, field: str) -> str:
-    """Return the warning for `field` of `Retry(name)`."""
-    key = f"GREL_RETRY_{name.upper()}_{field.upper()}"
-    return keyword_overridden(component="Retry", field=field, key=key).message
-
-
 async def test_a_value_a_factory_fills_in_is_not_passed_in_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`attempts` left out of a factory is not recorded, so its key never warns."""
+    """`attempts` left out of a factory is not recorded, so its key still applies."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     retry = Retry.exponential("kwfill", when=ValueError)
 
@@ -618,7 +587,7 @@ async def test_a_value_a_factory_fills_in_is_not_passed_in_code(
 async def test_a_value_written_in_a_factory_call_is_passed_in_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`attempts=` written in a factory call warns, and so does the backoff it names."""
+    """`attempts=` written in a factory call is kept, and so is the backoff it names."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     retry = Retry.constant("kwwrite", when=ValueError, attempts=4)
 
@@ -688,9 +657,10 @@ def test_differs_reads_an_unclear_comparison_as_changed(
 async def test_a_value_that_breaks_a_comparison_reads_as_a_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A value that breaks a comparison is replaced, and the next component still applies."""
+    """A value that breaks a comparison is kept, and the next component still applies."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
-    fallback = Fallback("kwodd", when=ValueError, default=_Ambiguous())
+    odd = _Ambiguous()
+    fallback = Fallback("kwodd", when=ValueError, default=odd)
     lock = _lock("kwafter", lease_duration=60)
 
     warned = await _warned_for(
@@ -702,7 +672,7 @@ async def test_a_value_that_breaks_a_comparison_reads_as_a_change(
 
     assert lock.config.lease_duration == timedelta(seconds=60)
     assert warned == []
-    assert fallback.config.default is not None
+    assert fallback.config.default is odd
 
 
 async def test_a_warning_promoted_to_an_error_propagates(
@@ -749,13 +719,13 @@ async def test_a_bug_in_a_component_propagates(
         pytest.param(2, "plain", False, id="not-json"),
     ],
 )
-async def test_a_mounted_fallback_default_over_a_keyword_warns_for_both(
+async def test_a_mounted_fallback_default_keeps_the_keyword(
     monkeypatch: pytest.MonkeyPatch,
     passed: object,
     mounted: str,
     json: bool,  # noqa: FBT001
 ) -> None:
-    """A mounted `DEFAULT` replaces the keyword as text, and warns for each change."""
+    """A mounted `DEFAULT` leaves the keyword in place, and warns for the JSON change."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     fallback = Fallback("kwdefault", when=ValueError, default=passed)
     key = "GREL_FALLBACK_KWDEFAULT_DEFAULT"

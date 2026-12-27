@@ -378,39 +378,6 @@ def generator_function(function: object, by: str) -> FutureChange:
     )
 
 
-KEYWORD_OVERRIDDEN = FutureChange(
-    change="A value passed in code wins over an `ExternalConfig` source key "
-    "that sets the same field",
-    switch_in="0.47.0",
-    keep=None,
-    adopt="field=",
-    remedy="Until then the key replaces the value passed in code. Remove "
-    "the key, or the value from the code.",
-)
-"""A value passed in code wins over a source key that sets the same field.
-
-Passed in code means written in the call, by keyword or by position, or
-named by the factory called. A value a factory fills in for a field its
-caller left out does not count.
-"""
-
-
-def keyword_overridden(*, component: str, field: str, key: str) -> FutureChange:
-    """Return `KEYWORD_OVERRIDDEN` worded for one field.
-
-    `component` is the class that took the value of `field` in code, and
-    `key` the source key that replaces it, each named as the message names
-    it.
-    """
-    return replace(
-        KEYWORD_OVERRIDDEN,
-        change=f"The `{field}` value passed in code to `{component}` wins "
-        f"over the `{key}` key of an `ExternalConfig` source",
-        remedy="Until then the key replaces the value passed in code. "
-        f"Remove the `{key}` key, or the `{field}` value from the code.",
-    )
-
-
 MOUNTED_JSON = FutureChange(
     change="An `ExternalConfig` source key that the environment variable "
     "reads as JSON is read as JSON",
@@ -718,7 +685,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     METER_PROVIDER_LEFT_IN_PLACE,
     METER_PROVIDER_AFTER_START,
     GENERATOR_FUNCTION,
-    KEYWORD_OVERRIDDEN,
     MOUNTED_JSON,
     JOB_END_ORDER,
     LOG_JSON_VALUE,
