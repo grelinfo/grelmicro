@@ -1,12 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.45.10 - 2026-12-27
 
 ### Fixed
-* 🐛 A request span records `url.query` with `REDACTED` for `token`, `code`, `password`, `api_key` and every other parameter the access log reads as a credential, and for a value that carries a credential itself, such as `redirect=/fr/bienvenue?code=...`, raw or percent-encoded, or after a `;`. Other values stay readable, such as `filter=status:open`. Before, it did so only for the parameters the OpenTelemetry conventions name, such as `X-Amz-Signature`.
-* 🐛 `UvicornAccessFormatter` masks a credential in the query of `full_path` and `msg`, such as `token`, `code` or a `redirect` value that carries one, with the same rules as `redact_url`. Before, it wrote the query as uvicorn passed it.
-* 🐛 `UvicornFormatter` and `UvicornAccessFormatter` mask a credential in the query of uvicorn's WebSocket handshake lines, accepted or refused, such as `/ws?token=...`. Before, they wrote the path as uvicorn passed it.
-* 🐛 An `X-Forwarded-For` longer than `TrustedProxies(max_header_bytes=)` is read from its last `max_header_bytes`, keeping its rightmost entries, as a header over `max_entries` is. Before, the whole header was dropped and the request resolved to the trusted proxy, so the rate limiter and `ClientBans` left it out.
 * 🐛 A `Shield` call that succeeds returns its result when its cache key cannot be built, as when `cache_key=` or `key_template=` reads an attribute the argument lacks, or an argument's `repr()` raises. The failed write is counted on `grelmicro.shield.cache_writes` and logged like any other. On give-up, such a key counts as a failed cache read and the fallback still answers. Before, the caller got the key error for a call that had already run.
 * 🐛 An `async def` factory on `@fallback`, a `Fallback` policy or an `async with falling_back(...)` block is awaited, so an async function falls back to the factory's value. Before, the caller got an unawaited coroutine.
 * 🐛 The SQLite cache reads and deletes a batch of any size. Before, `get_many`, `delete_many` or a `TTLCache` `set_many` or `delete_many` with more than about 16000 keys failed with `too many SQL variables`.
@@ -15,11 +11,19 @@
 * 🐛 A `MemoryLeaderElectionAdapter` lease runs out on the monotonic clock. Before, it read the system clock, so a clock step could end every lease at once or keep a stopped leader's lease live. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 * 🐛 A cron task with no `gate` runs each fire once when the wall clock steps back or runs slow while it waits, such as after an NTP correction or a VM resume. Before, it woke before the fire, ran the previous fire's body a second time, then ran the fire.
 * 🐛 A FastStream app wired with `micro.install(app)` stops cleanly when `app.run()` ends, such as on Ctrl+C, and its components still see `Grelmicro.current()` while they close. Before, every stop raised `ValueError` about a `ContextVar` token created in a different `Context`, because FastStream runs the startup hooks in a child task.
-* 👷 `just verify-release` checks a version published less than 3 days ago. Before, the 3-day `exclude-newer` cutoff hid that version from the install step, so the check failed right after a release.
 * 🐛 `@cached`, `@idempotent`, `@instrument`, the Starlette `Authenticated()` and a bare class in `uses=` accept a function whose type hints name a class defined later in the module. Before, on Python 3.14, they evaluated the hints at decoration time and the import failed with `NameError`. They read only the parameter names, so a hint is never evaluated.
 * 🐛 A Kubernetes `ReadWriteLock` lets many readers release at once. A release, an intent withdrawal or a downgrade retries a 409 Conflict on its Lease for 5 seconds, with a short random pause. Before, it gave up after 5 tries, so with 16 readers some releases raised `LockReleaseError` and their lease blocked writers until it expired.
-* 🐛 `Grelmicro.describe()` and `grelmicro check` mask a credential in a component config also when the config writes its field under an alias, in a nested config, a list or a mapping, and when a serializer writes a secret type in clear. A config whose serializer writes no mapping reports no settings. Before, such a value showed as written.
-* 🐛 On Postgres, a cache key or tag and a rate limiter key can hold a NUL character, as on the other backends. Before, such a key raised a database error. A key without a NUL keeps the row it has.
+
+### Security
+* 🔒 A request span records `url.query` with `REDACTED` for `token`, `code`, `password`, `api_key` and every other parameter the access log reads as a credential, and for a value that carries a credential itself, such as `redirect=/fr/bienvenue?code=...`, raw or percent-encoded, or after a `;`. Other values stay readable, such as `filter=status:open`. Before, it did so only for the parameters the OpenTelemetry conventions name, such as `X-Amz-Signature`.
+* 🔒 `UvicornAccessFormatter` masks a credential in the query of `full_path` and `msg`, such as `token`, `code` or a `redirect` value that carries one, with the same rules as `redact_url`. Before, it wrote the query as uvicorn passed it.
+* 🔒 `UvicornFormatter` and `UvicornAccessFormatter` mask a credential in the query of uvicorn's WebSocket handshake lines, accepted or refused, such as `/ws?token=...`. Before, they wrote the path as uvicorn passed it.
+* 🔒 An `X-Forwarded-For` longer than `TrustedProxies(max_header_bytes=)` is read from its last `max_header_bytes`, keeping its rightmost entries, as a header over `max_entries` is. Before, the whole header was dropped and the request resolved to the trusted proxy, so the rate limiter and `ClientBans` left it out.
+* 🔒 `Grelmicro.describe()` and `grelmicro check` mask a credential in a component config also when the config writes its field under an alias, in a nested config, a list or a mapping, and when a serializer writes a secret type in clear. A config whose serializer writes no mapping reports no settings. Before, such a value showed as written.
+* 🔒 On Postgres, a cache key or tag and a rate limiter key can hold a NUL character, as on the other backends. Before, such a key raised a database error. A key without a NUL keeps the row it has.
+
+### Internal
+* 👷 `just verify-release` checks a version published less than 3 days ago. Before, the 3-day `exclude-newer` cutoff hid that version from the install step, so the check failed right after a release.
 
 ## 0.45.9 - 2026-12-24
 
