@@ -19,6 +19,7 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
     _longest_table_name,
+    _storable_key,
     _warn_long_table_name,
 )
 
@@ -325,7 +326,7 @@ class PostgresCacheAdapter(CacheBackend):
         Returns None if the key is missing or expired.
         """
         row = await self._provider.client.fetchrow(
-            self._get_sql, f"{self._key_prefix}{key}"
+            self._get_sql, f"{self._key_prefix}{_storable_key(key)}"
         )
         return row["value"] if row is not None else None
 
@@ -342,7 +343,7 @@ class PostgresCacheAdapter(CacheBackend):
         The TTL is kept to the microsecond. The value upsert and the tag
         rows commit in one transaction.
         """
-        full_key = f"{self._key_prefix}{key}"
+        full_key = f"{self._key_prefix}{_storable_key(key)}"
         whole = microseconds(ttl)
         async with self._provider.client.acquire() as conn, conn.transaction():
             await conn.execute(self._set_sql, full_key, value, whole)
@@ -350,17 +351,18 @@ class PostgresCacheAdapter(CacheBackend):
             if tags:
                 await conn.executemany(
                     self._insert_tag_sql,
-                    [(full_key, tag) for tag in tags],
+                    [(full_key, _storable_key(tag)) for tag in tags],
                 )
 
     async def get_many(self, *, keys: Sequence[str]) -> dict[str, bytes]:
         """Get raw bytes for many keys, returning only found entries."""
-        full_keys = [f"{self._key_prefix}{key}" for key in keys]
-        if not full_keys:
+        asked = {f"{self._key_prefix}{_storable_key(key)}": key for key in keys}
+        if not asked:
             return {}
-        rows = await self._provider.client.fetch(self._get_many_sql, full_keys)
-        plen = len(self._key_prefix)
-        return {row["key"][plen:]: row["value"] for row in rows}
+        rows = await self._provider.client.fetch(
+            self._get_many_sql, list(asked)
+        )
+        return {asked[row["key"]]: row["value"] for row in rows}
 
     async def set_many(
         self,
@@ -379,13 +381,13 @@ class PostgresCacheAdapter(CacheBackend):
         whole = microseconds(ttl)
         async with self._provider.client.acquire() as conn, conn.transaction():
             for key, value in items.items():
-                full_key = f"{self._key_prefix}{key}"
+                full_key = f"{self._key_prefix}{_storable_key(key)}"
                 await conn.execute(self._set_sql, full_key, value, whole)
                 await conn.execute(self._delete_tags_of_key_sql, full_key)
                 if tags:
                     await conn.executemany(
                         self._insert_tag_sql,
-                        [(full_key, tag) for tag in tags],
+                        [(full_key, _storable_key(tag)) for tag in tags],
                     )
 
     async def delete(self, *, key: str) -> None:
@@ -394,12 +396,12 @@ class PostgresCacheAdapter(CacheBackend):
         The cascade removes the key's tag rows.
         """
         await self._provider.client.execute(
-            self._delete_sql, f"{self._key_prefix}{key}"
+            self._delete_sql, f"{self._key_prefix}{_storable_key(key)}"
         )
 
     async def delete_many(self, *, keys: Sequence[str]) -> None:
         """Delete many keys. The cascade removes their tag rows."""
-        full_keys = [f"{self._key_prefix}{key}" for key in keys]
+        full_keys = [f"{self._key_prefix}{_storable_key(key)}" for key in keys]
         if not full_keys:
             return
         await self._provider.client.execute(self._delete_many_sql, full_keys)
@@ -413,7 +415,9 @@ class PostgresCacheAdapter(CacheBackend):
         if not tags:
             return
         await self._provider.client.execute(
-            self._delete_by_tags_sql, list(tags), self._key_prefix
+            self._delete_by_tags_sql,
+            [_storable_key(tag) for tag in tags],
+            self._key_prefix,
         )
 
     async def clear(self) -> None:

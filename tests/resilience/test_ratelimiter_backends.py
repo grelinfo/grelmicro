@@ -195,6 +195,23 @@ async def test_acquire_independent_keys(strategy: RateLimiterStrategy) -> None:
     assert result.allowed is True
 
 
+async def test_acquire_limits_a_key_with_a_nul(
+    strategy: RateLimiterStrategy,
+) -> None:
+    """A key with a NUL, which Postgres text refuses, is limited apart."""
+    # Arrange
+    for _ in range(LIMIT):
+        await strategy.acquire(key="nul\x00a", cost=1)
+
+    # Act
+    refused = await strategy.acquire(key="nul\x00a", cost=1)
+    other = await strategy.acquire(key="nul\x00b", cost=1)
+
+    # Assert
+    assert refused.allowed is False
+    assert other.allowed is True
+
+
 async def test_acquire_cost(strategy: RateLimiterStrategy) -> None:
     """Test cost parameter consumes multiple tokens."""
     # Act

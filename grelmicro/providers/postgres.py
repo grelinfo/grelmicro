@@ -850,6 +850,26 @@ def _compose_url(
     )
 
 
+_STORED_FORM_MARK = "\x1f\x1d"
+"""Leads the stored form of a key that Postgres text cannot hold."""
+
+
+def _storable_key(key: str) -> str:
+    """Return the form of `key` that a Postgres `TEXT` column stores.
+
+    Postgres refuses the NUL character in text, which the other backends
+    take. A key with a NUL is stored as two control characters and the
+    key's SHA-256, so it keeps a row of its own. Every other key is stored
+    as it is, so no row stored before moves.
+    """
+    if "\x00" in key:
+        import hashlib  # noqa: PLC0415 - only a key with a NUL needs it
+
+        digest = hashlib.sha256(key.encode("utf-8", "surrogatepass"))
+        return f"{_STORED_FORM_MARK}{digest.hexdigest()}"
+    return key
+
+
 _IDENTIFIER_MAX = 63
 """The longest identifier Postgres keeps, in bytes. It cuts a longer one."""
 

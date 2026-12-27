@@ -19,6 +19,7 @@
 * 🐛 `@cached`, `@idempotent`, `@instrument`, the Starlette `Authenticated()` and a bare class in `uses=` accept a function whose type hints name a class defined later in the module. Before, on Python 3.14, they evaluated the hints at decoration time and the import failed with `NameError`. They read only the parameter names, so a hint is never evaluated.
 * 🐛 A Kubernetes `ReadWriteLock` lets many readers release at once. A release, an intent withdrawal or a downgrade retries a 409 Conflict on its Lease for 5 seconds, with a short random pause. Before, it gave up after 5 tries, so with 16 readers some releases raised `LockReleaseError` and their lease blocked writers until it expired.
 * 🐛 `Grelmicro.describe()` and `grelmicro check` mask a credential in a component config also when the config writes its field under an alias, in a nested config, a list or a mapping, and when a serializer writes a secret type in clear. A config whose serializer writes no mapping reports no settings. Before, such a value showed as written.
+* 🐛 On Postgres, a cache key or tag and a rate limiter key can hold a NUL character, as on the other backends. Before, such a key raised a database error. A key without a NUL keeps the row it has.
 
 ## 0.45.9 - 2026-12-24
 
