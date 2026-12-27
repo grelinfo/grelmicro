@@ -42,7 +42,7 @@ from starlette.testclient import TestClient as StarletteTestClient
 import grelmicro
 from grelmicro import Grelmicro
 from grelmicro.cache import JsonSerializer, TTLCache, cached
-from grelmicro.coordination import Lock, ReadWriteLock, TaskLock
+from grelmicro.coordination import Lock, ReadWriteLock, Semaphore, TaskLock
 from grelmicro.health import HealthChecks
 from grelmicro.http import (
     PROBLEM_MEDIA_TYPE,
@@ -202,6 +202,12 @@ async def _readwritelock() -> dict[str, Any]:
         }
 
 
+async def _semaphore() -> dict[str, Any]:
+    semaphore = Semaphore("parity", limit=2)
+    async with semaphore as permit:
+        return {"limit": permit.limit, "holders": await semaphore.holders()}
+
+
 async def _tasklock() -> dict[str, Any]:
     async with TaskLock("parity"):
         return {"held": True}
@@ -276,6 +282,7 @@ EXERCISES: dict[str, Exercise] = {
     "Outbox": _outbox,
     "RateLimiter": _ratelimiter,
     "ReadWriteLock": _readwritelock,
+    "Semaphore": _semaphore,
     "TTLCache": _ttlcache,
     "TaskLock": _tasklock,
     "cached": _cached,

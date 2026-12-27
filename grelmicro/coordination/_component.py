@@ -39,7 +39,6 @@ from grelmicro.coordination.errors import CoordinationBackendError
 from grelmicro.coordination.leaderelection import LeaderElection
 from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.readwritelock import ReadWriteLock
-from grelmicro.coordination.semaphore import NO_KUBERNETES, Semaphore
 from grelmicro.coordination.tasklock import TaskLock
 from grelmicro.providers._base import (
     Provider,
@@ -52,6 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from types import TracebackType
 
+    from grelmicro.coordination.semaphore import Semaphore
     from grelmicro.task._protocol import JobBackend
 
 
@@ -528,6 +528,10 @@ class Coordination:
                 The message says why when the lock backend is Kubernetes.
         """
         if self._semaphore_backend is None:
+            from grelmicro.coordination.semaphore import (  # noqa: PLC0415
+                NO_KUBERNETES,
+            )
+
             if type(self._lock_backend).__module__.startswith(
                 "grelmicro.coordination.kubernetes"
             ):
@@ -576,6 +580,10 @@ class Coordination:
         Raises:
             CoordinationBackendError: If no semaphore backend is wired.
         """
+        from grelmicro.coordination.semaphore import (  # noqa: PLC0415
+            Semaphore,
+        )
+
         return self._build(
             Semaphore, name, self.semaphore_backend, "semaphore", kwargs
         )

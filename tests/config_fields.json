@@ -27,6 +27,13 @@
     "retry_jitter",
     "worker"
   ],
+  "grelmicro.coordination.semaphore.SemaphoreConfig": [
+    "lease_duration",
+    "limit",
+    "retry_interval",
+    "retry_jitter",
+    "worker"
+  ],
   "grelmicro.coordination.tasklock.TaskLockConfig": [
     "lease_duration",
     "min_hold_duration",
