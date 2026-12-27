@@ -514,6 +514,10 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         DECLARE
             v_round BIGINT;
         BEGIN
+            -- Lock first: `_v2` reads the clock when it is called.
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
             PERFORM {table_name}_cb_transition_v2(
                 p_name, p_desired, p_cool_down_us
             );
@@ -521,7 +525,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         END;
         $$ LANGUAGE plpgsql;
     """
-    """Transition as `_cb_transition_v2` does, and number a half-open round."""
+    """Transition as `_cb_transition_v2` does, timed after the lock, and number a round."""
 
     _SQL_CREATE_FN_RECORD_ERROR_LOCKED = """
         CREATE OR REPLACE FUNCTION {record_error_locked}(
