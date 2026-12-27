@@ -1299,3 +1299,50 @@ async def test_transitions_keep_the_round(
     await transitions_keep_the_round(
         backend, _round_reader(backend, "grelmicro_circuit_breaker")
     )
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+@pytest.mark.parametrize("opening", ["record_outcome", "transition"])
+async def test_opening_that_waits_for_the_lock_counts_from_when_it_gets_it(
+    backend: PostgresCircuitBreakerAdapter, opening: str
+) -> None:
+    """A circuit opened by a call queued behind the breaker lock opens when it runs.
+
+    The cool-down is two seconds. The opening call waits 1.5 seconds for
+    the lock, so the circuit is still open 0.6 seconds after it.
+    """
+    from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415
+        postgres as pg_mod,
+    )
+
+    strategy = _bind(backend, error_threshold=1, reset_timeout=2)
+    provider = backend.provider
+
+    # Arrange: another session holds the breaker lock.
+    async with provider.client.acquire() as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            "cb:api",
+            pg_mod._CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+        )
+        if opening == "record_outcome":
+            opened = asyncio.create_task(strategy.record_outcome(success=False))
+        else:
+            opened = asyncio.create_task(
+                strategy.transition(
+                    desired=CircuitBreakerState.OPEN,
+                    cool_down=timedelta(seconds=2),
+                )
+            )
+        await asyncio.sleep(1.5)
+        await transaction.rollback()
+
+    # Act
+    await opened
+    await asyncio.sleep(0.6)
+
+    # Assert
+    assert await strategy.try_acquire() is False
