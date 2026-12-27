@@ -2,7 +2,7 @@
 
 import builtins
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
 from unittest.mock import Mock
@@ -82,6 +82,45 @@ def test_logfmt_writes_a_frozendict_as_its_text_and_warns(key: str) -> None:
 
     # Assert
     assert rendered == again == f'msg=m {key}="{value}"'
+
+
+class _StandIn(Mapping[str, Any]):
+    """A mapping that is no `dict`, read as a dict the way `frozendict` is."""
+
+    def __init__(self, **items: Any) -> None:  # noqa: ANN401
+        self._items = items
+
+    def __getitem__(self, key: str) -> Any:  # noqa: ANN401
+        return self._items[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __repr__(self) -> str:
+        return f"_StandIn({self._items!r})"
+
+
+@pytest.mark.usefixtures("_logfmt_warns_again")
+def test_logfmt_writes_another_dict_type_as_its_text_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On any Python, a dict type other than `dict` warns and keeps its text."""
+    # Arrange
+    monkeypatch.setattr("grelmicro.log._shared.DICTS", (dict, _StandIn))
+    value = _StandIn(a=1)
+
+    # Act
+    with pytest.warns(Grelmicro047Warning, match="`frozendict` value"):
+        rendered = logfmt_dumps({"msg": "m", "ctx": value})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        again = logfmt_dumps({"msg": "m", "ctx": value})
+
+    # Assert
+    assert rendered == again == f'msg=m ctx="{value}"'
 
 
 def test_logfmt_writes_a_dict_in_dot_notation() -> None:
