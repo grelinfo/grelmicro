@@ -151,6 +151,22 @@ def test_a_generated_pod_name_does_not_warn(
         LeaderElection("election", worker=pod, env_load=False)
 
 
+def test_a_shared_hostname_shaped_like_a_generated_name_is_spared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `spec.hostname` such as `worker-1` reads as a StatefulSet pod name.
+
+    It cannot be told apart from one, so it does not warn, and the guide says
+    never to set the worker to a shared `spec.hostname`.
+    """
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setattr("socket.gethostname", lambda: "worker-1")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        LeaderElection("election", worker="worker-1", env_load=False)
+
+
 @pytest.mark.parametrize("hostname", ["orders", "web-api", "orders-cache"])
 def test_a_hostname_set_for_every_pod_still_warns(
     monkeypatch: pytest.MonkeyPatch, hostname: str

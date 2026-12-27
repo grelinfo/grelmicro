@@ -154,6 +154,11 @@ with more than a master name and a database index after its hosts, and
 
 ## 0.46
 
+Upgrade every replica to 0.46 before any replica runs 0.47.0. A 0.46 replica
+deletes the keys 0.47.0 reads when it writes a named cache, and 0.45.x never
+does. A replica left on 0.45.x while 0.47.0 runs then leaves 0.47.0 reading
+values it replaced or deleted.
+
 ### Changes that do not raise {#0-46-silent}
 
 - The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `SplitTablesWarning`. [Pick the table names](#0-46-table-prefix).
@@ -824,9 +829,10 @@ with no warning before:
 
 During a rolling deploy, replicas on 0.46 and on 0.47.0 read different keys
 for a named cache. Each `set`, `set_many`, `get_or_set`, `delete` and
-`delete_many` on 0.46 also deletes the key 0.47.0 reads, in the same backend
-call, so no 0.47.0 replica keeps reading a value a 0.46 replica replaced or
-deleted. 0.47.0 does the same for the key of 0.46, so a write on either
+`delete_many` on 0.46 also deletes the key 0.47.0 reads: a delete in the same
+backend call, a set in the call that follows its write. So no 0.47.0 replica
+keeps reading a value a 0.46 replica replaced or deleted. 0.47.0 is planned
+to do the same for the key of 0.46 until 0.48.0, so that a write on either
 version reaches both. Tags keep their keys, so `delete_tags` on either
 version reaches both copies. Two cases still read an old value until it
 expires:
@@ -834,6 +840,10 @@ expires:
 - A replica that loads a value while another replica on the other version
   writes it can store what it loaded after that write.
 - `clear()` on 0.47.0 removes only the entries 0.47.0 wrote.
+
+During the deploy, remove entries with `delete_many` or `delete_tags`, which
+reach both versions. To empty a cache, call `clear()` once after the last 0.46
+replica stops.
 
 A cache left at the name `default` is not affected.
 
@@ -878,8 +888,9 @@ taking it back at once.
 
 In Kubernetes, a worker equal to the pod's own hostname is the pod name, when
 Kubernetes generated it. It is unique to the pod, so it does not warn. A
-Deployment that sets `spec.hostname` gives every pod that one hostname, which
-ends in no suffix Kubernetes generates, so a worker set to it still warns.
+Deployment that sets `spec.hostname` gives every pod that one hostname, so a
+worker set to it still warns, unless it ends like a generated name, such as
+`worker-1`. Never set the worker to a shared `spec.hostname`.
 
 `Lock`, `ReadWriteLock` and `TaskLock` add an identity of their own task to the
 worker already, so two replicas with one worker never share a lock. They do
