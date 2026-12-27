@@ -29,9 +29,6 @@ MAX_BUCKETS = 60
 _SHORTEST = 4
 """Length of the shortest stored window: the width and one triple."""
 
-MAX_WINDOW_SECONDS = 86_400
-"""Longest window, one day, the idle lifetime of a stored circuit."""
-
 
 def plan(window: timedelta) -> tuple[int, int]:
     """Return the bucket count and the bucket width in microseconds.

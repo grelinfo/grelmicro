@@ -29,6 +29,7 @@ def test_bare_constructor_uses_consecutive_count_defaults() -> None:
     """`CircuitBreaker("name")` builds with `ConsecutiveCountConfig()` defaults."""
     cb = CircuitBreaker("payments")
     assert cb.name == "payments"
+    assert isinstance(cb.config, ConsecutiveCountConfig)
     assert cb.config.error_threshold == DEFAULT_ERROR
     assert cb.config.success_threshold == DEFAULT_SUCCESS
     assert cb.config.reset_timeout == DEFAULT_RESET
@@ -49,6 +50,7 @@ def test_from_config_uses_given_config() -> None:
 def test_consecutive_count_factory_with_no_kwargs_uses_defaults() -> None:
     """`CircuitBreaker.consecutive_count(name)` builds with all defaults."""
     cb = CircuitBreaker.consecutive_count("payments")
+    assert isinstance(cb.config, ConsecutiveCountConfig)
     assert cb.config.error_threshold == DEFAULT_ERROR
     assert cb.config.success_threshold == DEFAULT_SUCCESS
     assert cb.config.reset_timeout == DEFAULT_RESET
@@ -68,6 +70,7 @@ def test_consecutive_count_factory_with_every_kwarg() -> None:
         half_open_capacity=_FACTORY_HALF_OPEN,
         log_level="DEBUG",
     )
+    assert isinstance(cb.config, ConsecutiveCountConfig)
     assert cb.config.error_threshold == ERROR_KWARG
     assert cb.config.success_threshold == _FACTORY_SUCCESS
     assert cb.config.reset_timeout == _FACTORY_RESET

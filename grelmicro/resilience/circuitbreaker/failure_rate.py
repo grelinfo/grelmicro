@@ -10,8 +10,10 @@ from grelmicro._config import any_case
 from grelmicro._duration import SECOND, Duration
 from grelmicro.resilience._match import Match
 from grelmicro.resilience._when import OutcomeFilter
-from grelmicro.resilience.circuitbreaker._window import MAX_WINDOW_SECONDS
 from grelmicro.types import LogLevel
+
+MAX_WINDOW_SECONDS = 86_400
+"""Longest window, one day, the idle lifetime of a stored circuit."""
 
 
 class FailureRateConfig(BaseModel, frozen=True, extra="forbid"):

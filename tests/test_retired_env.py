@@ -21,7 +21,7 @@ import grelmicro
 from grelmicro._config import reconfigure_all, retired_fields
 from grelmicro.errors import SettingsValidationError
 from grelmicro.http import IdempotentRequests
-from grelmicro.resilience import CircuitBreaker, Shield
+from grelmicro.resilience import CircuitBreaker, ConsecutiveCountConfig, Shield
 
 FIELDS_FILE = Path(__file__).parent / "config_fields.json"
 """Every field each `*Config` class has shipped, keyed by its import path."""
@@ -190,6 +190,7 @@ async def test_a_retired_key_refuses_the_reload_of_its_instance_only(
 
     # Assert
     assert built.config == before
+    assert isinstance(other.config, ConsecutiveCountConfig)
     assert other.config.error_threshold == 7  # noqa: PLR2004
     assert f"{prefix}{retired}" in caplog.text
     assert replacement in caplog.text

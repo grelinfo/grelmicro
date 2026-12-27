@@ -30,7 +30,7 @@ STRATEGY_PROTOCOLS = frozenset({"CircuitBreakerBackend", "RateLimiterBackend"})
 _MIN_BACKENDS = 8
 """Floor for the sweep, so an empty scan cannot pass silently."""
 
-UNKNOWN_KIND = "failure_rate"
+UNKNOWN_KIND = "slow_call"
 """A planned algorithm no shipped adapter implements yet.
 
 The config union grows over time, so an adapter that predates a new arm has

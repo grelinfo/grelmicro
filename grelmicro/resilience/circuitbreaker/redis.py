@@ -19,7 +19,6 @@ from grelmicro.resilience._protocol import (
 from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _resolve_state_ttl,
-    _window,
 )
 
 if TYPE_CHECKING:
@@ -776,6 +775,10 @@ class _RedisFailureRateStrategy(_RedisConsecutiveCountStrategy):
         self._ttl_seconds = _lifetime_seconds(config.reset_timeout)
         self._failure_rate = config.failure_rate
         self._minimum_calls = config.minimum_calls
+        from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415 - only a failure-rate breaker needs it
+            _window,
+        )
+
         self._buckets, self._width_us = _window.plan(config.window)
         self._lua_try_acquire = client.register_script(self._LUA_TRY_ACQUIRE)
         self._lua_record = client.register_script(self._LUA_RECORD)

@@ -35,7 +35,6 @@ from grelmicro.resilience.circuitbreaker import (
     _STATE_TTL,
     _STATE_TTL_RESET_FACTOR,
     CircuitBreakerState,
-    _window,
 )
 
 logger = getLogger("grelmicro")
@@ -1435,6 +1434,10 @@ class _PostgresFailureRateStrategy(_PostgresConsecutiveCountStrategy):
         )
         self._failure_rate = config.failure_rate
         self._minimum_calls = config.minimum_calls
+        from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415 - only a failure-rate breaker needs it
+            _window,
+        )
+
         self._buckets, self._width_us = _window.plan(config.window)
         self._record_sql = self._SQL_RECORD.format(table_name=table_name)
 
