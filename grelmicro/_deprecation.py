@@ -668,9 +668,11 @@ CACHE_CLEAR_SCOPED = FutureChange(
 
 0.47.0 moves the keys of a named cache to `cache.ttl._key_in_0_47`, whose
 format 0.46 already fixes. Until then each 0.46 write also deletes that key.
-The reverse half ships with the switch: for one minor, until 0.48.0, each
-0.47.0 write also deletes the key 0.46 stores, `cache.ttl._stored_key`, so a
-replica left on 0.46 during a rolling deploy never reads a replaced value.
+The reverse half must ship with the switch: for one minor, until 0.48.0,
+each 0.47.0 write also deletes the key 0.46 stores, `cache.ttl._stored_key`,
+so a replica left on 0.46 during a rolling deploy never reads a replaced
+value. `test_a_write_on_either_side_of_the_switch_leaves_one_current_copy`
+fails on a switch without it.
 """
 
 

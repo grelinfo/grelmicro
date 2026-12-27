@@ -101,3 +101,34 @@ async def test_the_default_cache_has_no_other_key_to_delete() -> None:
     await cache.delete("42")
 
     assert [await backend.get(key=record) for record in seeded] == [b"0.47"] * 3
+
+
+async def _both_keys(backend: MemoryCacheAdapter, name: str, key: str) -> set:
+    """Return the values under the key of 0.46 and the key of 0.47.0."""
+    return {
+        await backend.get(key=_stored_key(key)),
+        await backend.get(key=_key_in_0_47(name, key)),
+    }
+
+
+async def test_a_write_on_either_side_of_the_switch_leaves_one_current_copy() -> (
+    None
+):
+    """After a write, the key the other version reads holds no old value.
+
+    It holds until 0.48.0, on both sides of the 0.47.0 switch: 0.46 deletes
+    the key of 0.47.0, and 0.47.0 must delete the key of 0.46. A switch that
+    moves the keys without that half fails here, since the key it no longer
+    writes still holds the old value.
+    """
+    backend = MemoryCacheAdapter()
+    cache = TTLCache(name="users", ttl=60, backend=backend)
+    for record in (_stored_key("42"), _key_in_0_47("users", "42")):
+        await backend.set(key=record, value=b"old", ttl=_MINUTE)
+
+    await cache.set("42", b"new")
+    after_set = await _both_keys(backend, "users", "42")
+    await cache.delete("42")
+
+    assert after_set == {b"new", None}
+    assert await _both_keys(backend, "users", "42") == {None}
