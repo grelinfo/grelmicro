@@ -144,3 +144,14 @@ async def test_an_override_that_calls_super_runs_the_step_once(
     assert released is True
     assert calls == ["token"]
     step.assert_awaited_once_with(lock, "token")
+
+
+def test_a_do_method_of_its_own_is_left_alone() -> None:
+    """A `do_*` name no base class had is the subclass's own, and is silent."""
+
+    class ReportingLock(Lock):
+        def do_report(self) -> str:
+            return "held"
+
+    assert "_do_report" not in vars(ReportingLock)
+    assert ReportingLock("report").do_report() == "held"
