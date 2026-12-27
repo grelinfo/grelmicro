@@ -116,9 +116,12 @@ slot and the semaphores spread across shards without a hash tag. The key is
 `Lock`, `ReadWriteLock` or `LeaderElection`. The key expires with its last
 permit.
 
-Postgres creates its table and function on first connect. Pass
-`auto_migrate=False` to `PostgresSemaphoreAdapter` when your own migrations own
-the schema. Pass `table_name=` to either SQL adapter to move the table.
+Postgres and SQLite create the `grelmicro_semaphores` table at the first permit
+call, not when the app starts. Postgres also creates the function
+`grelmicro_semaphores_acquire_v1`. An app that takes no semaphore adds nothing
+to its database. Pass `auto_migrate=False` to `PostgresSemaphoreAdapter` when
+your own migrations own the schema. Pass `table_name=` to either SQL adapter to
+move the table.
 
 A Kubernetes Lease holds one holder, so it cannot share a limit of N.
 `Coordination(KubernetesLockAdapter())` raises `CoordinationBackendError`

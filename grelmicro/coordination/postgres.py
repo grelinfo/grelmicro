@@ -879,6 +879,9 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
     `pg_advisory_xact_lock` for the semaphore name first, so the reap, the
     count, and the insert apply as one step across replicas. Every expiry is
     computed from the database clock, never the caller's.
+
+    The table and its function are created at the first permit call, not on
+    open, so an app that takes no semaphore adds nothing to its database.
     """
 
     scope: ClassVar[BackendScope] = "cluster"
@@ -980,8 +983,8 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
             str,
             Doc(
                 """
-                Table that stores one row per live permit. Auto-created on
-                first connect (set `auto_migrate=False` to opt out).
+                Table that stores one row per live permit. Auto-created at
+                the first permit call (set `auto_migrate=False` to opt out).
                 """
             ),
         ] = "grelmicro_semaphores",
@@ -990,8 +993,9 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
             Doc(
                 """
                 When True (the default), the adapter creates the table and
-                its SQL function on `__aenter__`. Set to False when the
-                schema is managed by your own migration tool.
+                its SQL function at its first permit call after it opens.
+                Set to False when the schema is managed by your own
+                migration tool.
                 """
             ),
         ] = True,
@@ -1027,6 +1031,8 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
             }.items()
         }
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._migrated = not auto_migrate
+        self._migrate_lock = asyncio.Lock()
 
     @property
     def provider(self) -> PostgresProvider:
@@ -1039,20 +1045,25 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the adapter and install the schema when `auto_migrate=True`."""
+        """Open the adapter and its provider when owned.
+
+        The schema waits for the first permit call.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
-        try:
-            self._loop = asyncio.get_running_loop()
-            if self._auto_migrate:
-                await self._migrate()
-        except BaseException as error:
-            if self._owns_provider:
-                await self._provider.__aexit__(
-                    type(error), error, error.__traceback__
-                )
-            raise
+        self._loop = asyncio.get_running_loop()
+        self._migrated = not self._auto_migrate
+        self._migrate_lock = asyncio.Lock()
         return self
+
+    async def _ensure_schema(self) -> None:
+        """Install the schema once, before the first permit call runs."""
+        if self._migrated:
+            return
+        async with self._migrate_lock:
+            if not self._migrated:
+                await self._migrate()
+                self._migrated = True
 
     async def _migrate(self) -> None:
         """Install the schema, guarded so replicas do not race."""
@@ -1085,6 +1096,7 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         self, *, name: str, token: str, limit: int, duration: timedelta
     ) -> bool:
         """Take a permit, or renew the one `token` holds."""
+        await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
                 self._sql["acquire"], name, token, limit, microseconds(duration)
@@ -1095,6 +1107,7 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         self, *, name: str, token: str, duration: timedelta
     ) -> bool:
         """Extend the live permit `token` holds."""
+        await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
                 self._sql["renew"], name, token, microseconds(duration)
@@ -1103,6 +1116,7 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
 
     async def release_permit(self, *, name: str, token: str) -> bool:
         """Drop the live permit `token` holds."""
+        await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
                 self._sql["release"], name, token
@@ -1111,12 +1125,14 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
 
     async def permits_held(self, *, name: str) -> int:
         """Return how many live permits `name` holds."""
+        await self._ensure_schema()
         return int(
             await self._provider.client.fetchval(self._sql["held"], name)
         )
 
     async def owns_permit(self, *, name: str, token: str) -> bool:
         """Check whether `token` holds a live permit."""
+        await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(self._sql["owns"], name, token)
         )

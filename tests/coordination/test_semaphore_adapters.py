@@ -1,9 +1,13 @@
 """Test the semaphore adapter wiring outside the conformance suite."""
 
+from datetime import timedelta
+from functools import partial
 from types import TracebackType
 from typing import Self
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import anyio
+import anyio.lowlevel
 import pytest
 
 from grelmicro.coordination import Semaphore
@@ -37,6 +41,43 @@ POSTGRES_URL = "postgresql://test:test@test_host:5432/test"
 
 NAMES = ("exports", "exports:r", "exports:i", "fence:exports", "le_us:x", "a")
 """Names that end or start like the keys other patterns build."""
+
+PERMIT_CALLS = (
+    "acquire_permit",
+    "renew_permit",
+    "release_permit",
+    "permits_held",
+    "owns_permit",
+)
+"""Every `SemaphoreBackend` call that reads or writes permits."""
+
+MIGRATION = 3
+"""Statements one Postgres migration runs: the guard, the table, the function."""
+
+
+async def _yield(*_args: object) -> None:
+    """Stand in for a statement that hands the loop to another task."""
+    await anyio.lowlevel.checkpoint()
+
+
+async def _call(adapter: PostgresSemaphoreAdapter, call: str) -> object:
+    """Run one permit call with valid arguments."""
+    lease = timedelta(seconds=5)
+    match call:
+        case "acquire_permit":
+            return await adapter.acquire_permit(
+                name="exports", token="t", limit=1, duration=lease
+            )
+        case "renew_permit":
+            return await adapter.renew_permit(
+                name="exports", token="t", duration=lease
+            )
+        case "release_permit":
+            return await adapter.release_permit(name="exports", token="t")
+        case "permits_held":
+            return await adapter.permits_held(name="exports")
+        case _:
+            return await adapter.owns_permit(name="exports", token="t")
 
 
 class _StubProvider:
@@ -217,8 +258,8 @@ async def test_postgres_owned_provider_opens_and_closes() -> None:
     assert stub.exit_count == 1
 
 
-async def test_postgres_migrates_on_open() -> None:
-    """Opening installs the table and the grant function, under a guard."""
+async def test_postgres_opens_without_touching_the_schema() -> None:
+    """Opening runs no SQL, so an app that takes no semaphore adds nothing."""
     # Arrange
     stub = _StubProvider()
     stub.client = mock_pool()
@@ -229,31 +270,90 @@ async def test_postgres_migrates_on_open() -> None:
         pass
 
     # Assert
+    assert executed_statements(stub.client) == []
+
+
+@pytest.mark.parametrize("call", PERMIT_CALLS)
+async def test_postgres_first_permit_call_migrates_once(call: str) -> None:
+    """Each permit call installs the table and the grant function first, once."""
+    # Arrange
+    stub = _StubProvider()
+    stub.client = mock_pool()
+    stub.client.fetchval = AsyncMock(return_value=0)
+    adapter = PostgresSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
+
+    # Act
+    calls = (call, call)
+    async with adapter:
+        for each in calls:
+            await _call(adapter, each)
+
+    # Assert
     statements = executed_statements(stub.client)
+    assert len(statements) == MIGRATION
     assert "pg_advisory_xact_lock" in statements[0]
     assert "CREATE TABLE IF NOT EXISTS grelmicro_semaphores" in statements[1]
     assert "grelmicro_semaphores_acquire_v1" in statements[2]
     assert "{" not in statements[2]
+    assert stub.client.fetchval.await_count == len(calls)
 
 
-@pytest.mark.parametrize("owned", [True, False])
-async def test_postgres_open_failure_closes_an_owned_provider(
-    owned: bool,  # noqa: FBT001
-) -> None:
-    """A migration that fails closes the provider the adapter opened, only that one."""
+async def test_postgres_concurrent_first_calls_migrate_once() -> None:
+    """Two first calls racing in one process install the schema once."""
     # Arrange
     stub = _StubProvider()
     stub.client = mock_pool()
-    stub.client.connection.execute.side_effect = RuntimeError("no database")
+    stub.client.fetchval = AsyncMock(return_value=0)
+    stub.client.connection.execute.side_effect = _yield
     adapter = PostgresSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
-    adapter._owns_provider = owned
 
     # Act
-    with pytest.raises(RuntimeError, match="no database"):
-        await adapter.__aenter__()
+    async with adapter, anyio.create_task_group() as group:
+        group.start_soon(_call, adapter, "permits_held")
+        group.start_soon(_call, adapter, "permits_held")
 
     # Assert
-    assert stub.exit_count == int(owned)
+    assert len(executed_statements(stub.client)) == MIGRATION
+
+
+async def test_postgres_without_auto_migrate_never_migrates() -> None:
+    """With `auto_migrate=False`, permit calls run no DDL."""
+    # Arrange
+    stub = _StubProvider()
+    stub.client = mock_pool()
+    stub.client.fetchval = AsyncMock(return_value=0)
+    adapter = PostgresSemaphoreAdapter(
+        provider=stub,  # ty: ignore[invalid-argument-type]
+        auto_migrate=False,
+    )
+
+    # Act
+    for call in PERMIT_CALLS:
+        await _call(adapter, call)
+
+    # Assert
+    assert executed_statements(stub.client) == []
+
+
+async def test_postgres_failed_migration_is_retried() -> None:
+    """A migration that fails raises at the call, and the next call tries again."""
+    # Arrange
+    stub = _StubProvider()
+    stub.client = mock_pool()
+    stub.client.fetchval = AsyncMock(return_value=0)
+    stub.client.connection.execute.side_effect = [RuntimeError("no rights")]
+    adapter = PostgresSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
+
+    async with adapter:
+        # Act
+        with pytest.raises(RuntimeError, match="no rights"):
+            await adapter.permits_held(name="exports")
+        stub.client.connection.execute.side_effect = None
+        held = await adapter.permits_held(name="exports")
+
+    # Assert
+    assert held == 0
+    assert len(executed_statements(stub.client)) == 1 + MIGRATION
 
 
 def test_postgres_provider_factory() -> None:
@@ -314,23 +414,73 @@ async def test_sqlite_owned_provider_opens_and_closes() -> None:
         assert await adapter.permits_held(name="semaphore:exports") == 0
 
 
-@pytest.mark.parametrize("owned", [True, False])
-async def test_sqlite_open_failure_closes_an_owned_provider(
-    owned: bool,  # noqa: FBT001
-) -> None:
-    """A table that cannot be built closes an owned provider, never a borrowed one."""
+async def test_sqlite_opens_without_touching_the_schema() -> None:
+    """Opening runs no SQL, so an app that takes no semaphore adds nothing."""
     # Arrange
     stub = _StubProvider()
-    stub.client.execute.side_effect = RuntimeError("read-only file")
     adapter = SQLiteSemaphoreAdapter(provider=stub)  # ty: ignore[invalid-argument-type]
-    adapter._owns_provider = owned
 
     # Act
-    with pytest.raises(RuntimeError, match="read-only file"):
-        await adapter.__aenter__()
+    async with adapter:
+        pass
 
     # Assert
-    assert stub.exit_count == int(owned)
+    stub.client.execute.assert_not_called()
+
+
+async def test_sqlite_failed_table_is_retried() -> None:
+    """A table that cannot be built raises at the call, and the next call tries again."""
+    # Arrange
+    provider = SQLiteProvider(":memory:")
+    adapter = SQLiteSemaphoreAdapter(provider=provider)
+    async with provider, adapter:
+        real = provider.client.execute
+        provider.client.execute = AsyncMock(  # ty: ignore[invalid-assignment]
+            side_effect=RuntimeError("read-only file")
+        )
+
+        # Act
+        with pytest.raises(RuntimeError, match="read-only file"):
+            await adapter.permits_held(name="exports")
+        provider.client.execute = real  # ty: ignore[invalid-assignment]
+        held = await adapter.permits_held(name="exports")
+
+    # Assert
+    assert held == 0
+
+
+async def test_sqlite_concurrent_first_calls_build_the_table_once() -> None:
+    """Two first calls racing in one process build the table once."""
+    # Arrange
+    provider = SQLiteProvider(":memory:")
+    adapter = SQLiteSemaphoreAdapter(provider=provider)
+    owns = partial(adapter.owns_permit, name="exports", token="t")
+    async with provider, adapter:
+        execute = MagicMock(wraps=provider.client.execute)
+        provider.client.execute = execute  # ty: ignore[invalid-assignment]
+
+        # Act
+        async with anyio.create_task_group() as group:
+            group.start_soon(owns)
+            group.start_soon(owns)
+
+    # Assert
+    creates = [
+        call
+        for call in execute.call_args_list
+        if "CREATE TABLE" in call.args[0]
+    ]
+    assert len(creates) == 1
+
+
+async def test_sqlite_reopen_builds_the_table_again() -> None:
+    """A new in-memory file after a reopen gets its table at the next call."""
+    provider = SQLiteProvider(":memory:")
+    adapter = SQLiteSemaphoreAdapter(provider=provider)
+    async with provider, adapter:
+        assert await adapter.permits_held(name="exports") == 0
+    async with provider, adapter:
+        assert await adapter.permits_held(name="exports") == 0
 
 
 def test_sqlite_provider_factory() -> None:

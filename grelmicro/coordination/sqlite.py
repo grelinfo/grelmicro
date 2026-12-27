@@ -731,6 +731,9 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
 
     Lease durations are rounded up to the millisecond, the resolution
     SQLite date functions work at.
+
+    The table is created at the first permit call, not on open, so an app
+    that takes no semaphore adds nothing to its file.
     """
 
     scope: ClassVar[BackendScope] = "host"
@@ -827,6 +830,7 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
             }.items()
         }
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._migrated = False
 
     @property
     def provider(self) -> SQLiteProvider:
@@ -839,22 +843,26 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
         self._owns_provider = False
 
     async def __aenter__(self) -> Self:
-        """Open the adapter and its provider when owned."""
+        """Open the adapter and its provider when owned.
+
+        The table waits for the first permit call.
+        """
         if self._owns_provider:
             await self._provider.__aenter__()
-        try:
-            self._loop = asyncio.get_running_loop()
-            async with self._provider.connection_lock:
+        self._loop = asyncio.get_running_loop()
+        self._migrated = False
+        return self
+
+    async def _ensure_schema(self) -> None:
+        """Create the table once, before the first permit call runs."""
+        if self._migrated:
+            return
+        async with self._provider.connection_lock:
+            if not self._migrated:
                 await self._provider.client.execute(
                     self._SQL_CREATE_TABLE.format(table_name=self._table_name)
                 )
-        except BaseException as error:
-            if self._owns_provider:
-                await self._provider.__aexit__(
-                    type(error), error, error.__traceback__
-                )
-            raise
-        return self
+                self._migrated = True
 
     async def __aexit__(
         self,
@@ -877,6 +885,7 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
         self, *, name: str, token: str, limit: int, duration: timedelta
     ) -> bool:
         """Take a permit, or renew the one `token` holds."""
+        await self._ensure_schema()
         seconds = _seconds_text(duration)
         async with _immediate(self._provider) as conn:
             await conn.execute(self._sql["reap"], (name,))
@@ -893,6 +902,7 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
         self, *, name: str, token: str, duration: timedelta
     ) -> bool:
         """Extend the live permit `token` holds."""
+        await self._ensure_schema()
         seconds = _seconds_text(duration)
         async with _immediate(self._provider) as conn:
             row = await self._fetch(conn, "renew", (seconds, name, token))
@@ -900,12 +910,14 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
 
     async def release_permit(self, *, name: str, token: str) -> bool:
         """Drop the live permit `token` holds."""
+        await self._ensure_schema()
         async with _immediate(self._provider) as conn:
             row = await self._fetch(conn, "release", (name, token))
             return row is not None
 
     async def permits_held(self, *, name: str) -> int:
         """Return how many live permits `name` holds."""
+        await self._ensure_schema()
         conn = self._provider.client
         async with (
             self._provider.connection_lock,
@@ -917,6 +929,7 @@ class SQLiteSemaphoreAdapter(SemaphoreBackend):
 
     async def owns_permit(self, *, name: str, token: str) -> bool:
         """Check whether `token` holds a live permit."""
+        await self._ensure_schema()
         conn = self._provider.client
         async with (
             self._provider.connection_lock,
