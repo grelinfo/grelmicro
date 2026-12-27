@@ -15,11 +15,10 @@ A field takes the first of these that supplies it:
    reconfigures a running component when the file changes.
 4. The field's default.
 
-In 0.46, a file key still replaces a keyword argument once the app opens.
-It warns with `Grelmicro047Warning` once per field, at the line that built
-the component. From 0.47.0 the keyword argument wins, as the order above
-says. Remove the key or the keyword argument to settle which one applies.
-See [the migration guide](migration.md#0-46-keyword-over-file).
+A key in a file that sets a field you passed in code is ignored, so the
+value from code keeps applying, as the order above says. Leave the field out
+of the call to let the file set it. See
+[the migration guide](migration.md#0-46-keyword-over-file).
 
 A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
 

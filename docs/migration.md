@@ -169,7 +169,7 @@ with more than a master name and a database index after its hosts, and
 - `micro.metrics.meter()` returns a grelmicro meter, not the SDK one, and two `create_counter("x")` calls on it return two objects. [Compare values, not objects](#0-46-metrics-meter).
 - From 0.47.0, `metrics.get_meter_provider()` returns grelmicro's own provider, not an SDK `MeterProvider`. Nothing warns. [Read `micro.metrics.provider`](#0-46-meter-provider).
 - From 0.47.0, OpenTelemetry refuses a meter provider installed between two runs of the app. Nothing warns. [Install it before the app starts](#0-46-meter-provider).
-- A key in an `ExternalConfig` source that sets a field passed as a keyword argument still replaces it once the app opens, and now warns with `Grelmicro047Warning`. From 0.47.0 the keyword argument wins. [Keep one of the two](#0-46-keyword-over-file).
+- A key in an `ExternalConfig` source that sets a field passed as a keyword argument replaces that value in 0.46, and warns with `Grelmicro047Warning`. From 0.47.0 the keyword argument wins and the key is ignored. [Keep one of the two](#0-46-keyword-over-file).
 - A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as text, and now warns with `Grelmicro047Warning` when JSON reads it as another value. From 0.47.0 it is read as JSON. [Check the value](#0-46-mounted-json).
 - A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
@@ -465,22 +465,23 @@ The [configuration page](config.md#how-a-value-is-resolved) puts a keyword
 argument before a file read through `ExternalConfig`. Until 0.46, a key in the
 file replaced the keyword argument when the app opened, with no warning.
 
-Such a key now warns with `Grelmicro047Warning` once per component and field,
-at the line that built the component. The warning names the field, the key and
-the component. The file value still applies. A key that holds the same
-value as the keyword argument warns nothing. From 0.47.0 the keyword argument
-wins and the key is ignored for that field.
+**In 0.47.0 the keyword argument wins.** A key that sets a field the code
+passes is ignored for that field, and the value from code keeps applying. The
+key still applies to every other instance it addresses. The
+`Grelmicro047Warning` that 0.46 emitted is gone.
+
+Nothing to change if the file already holds the value you want: remove the key.
+To let the file set the field, leave it out of the call.
 
 ```python
 from grelmicro import ExternalConfig, Grelmicro
 from grelmicro.coordination import Lock
 
 # Before: app.env holds GREL_LOCK_CART_LEASE_DURATION=30.
-# Warns, and the lease is 30 seconds once the app opens.
-# From 0.47.0 the lease stays 60 seconds.
+# The lease stays 60 seconds once the app opens, and the key is ignored.
 lock = Lock("cart", lease_duration=60)
 
-# After: the file sets the lease, the same in 0.47.0
+# After: the file sets the lease
 lock = Lock("cart")
 
 micro = Grelmicro(uses=[ExternalConfig("app.env")])
@@ -490,9 +491,9 @@ To keep the value in code, remove the key from the file instead.
 
 A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
 
-Under a filter that turns `Grelmicro047Warning` into an error, the app fails
-to open once every component has the file values. A reload in the background
-logs the error and keeps polling.
+A key for a field passed in code changes nothing, so it warns nothing either:
+the `Grelmicro047Warning` that 0.46 emitted at the line that built the component
+is gone, and no filter can turn it into an error at open or on a reload.
 
 ### A mounted fallback default is read as JSON in 0.47.0 {#0-46-mounted-json}
 

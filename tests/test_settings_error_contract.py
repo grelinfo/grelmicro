@@ -323,16 +323,23 @@ _KEPT_SECONDS = 5
 """The value an instance keeps when its own key is refused."""
 
 
-def test_reconfigure_all_survives_a_value_pydantic_never_converts() -> None:
+def test_reconfigure_all_survives_a_value_pydantic_never_converts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One bad key must not stop every other instance from updating.
 
     `Match.exception` raised `TypeError`, which pydantic does not convert,
     so it escaped `reconfigure_all` and aborted the whole resync cycle.
+
+    `seconds` is left to the environment at construction, so the key that
+    follows the bad one applies: a key that sets a field the call writes is
+    ignored from 0.47.0.
     """
+    monkeypatch.setenv("GREL_TIMEOUT_RESYNC_OTHER_SECONDS", str(_KEPT_SECONDS))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         retry = Retry("resync", when=ValueError, attempts=_KEPT_ATTEMPTS)
-        other = Timeout("resync-other", seconds=5)
+        other = Timeout("resync-other")
         anyio.run(
             reconfigure_all,
             {

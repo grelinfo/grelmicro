@@ -44,7 +44,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import TracebackType
 
-# A source key still replaces a keyword argument until 0.47.0, and warns.
+# A source key that sets a field passed in code is ignored, and warns nothing.
+# A mounted fallback default still applies as text and warns once.
 pytestmark = [
     pytest.mark.timeout(5),
     pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning"),
@@ -67,6 +68,21 @@ def _prefixes() -> set[str]:
         for i in reconfigurable_instances()
         if i._env_prefix is not None
     }
+
+
+def _limiter(
+    name: str, monkeypatch: pytest.MonkeyPatch, *, limit: int = 10
+) -> RateLimiter:
+    """Return a sliding-window limiter whose `limit` a source key can set.
+
+    A key that sets a field the call writes is ignored, as the resolution
+    order says. These tests tune `limit` through a source, so the call
+    leaves that field out and the environment supplies it, exactly as a
+    deployed service reads it. `window=1` stays a keyword, so no key sets
+    it either.
+    """
+    monkeypatch.setenv(f"GREL_RATELIMITER_{name.upper()}_LIMIT", str(limit))
+    return RateLimiter.sliding_window(name, window=1)
 
 
 # --- Task 1: registration reaches every named Reconfigurable ---
@@ -133,14 +149,40 @@ def test_from_config_instances_stay_unregistered() -> None:
     assert len(decls) == 4  # noqa: PLR2004
 
 
-async def test_reconfigure_all_reaches_ratelimiter() -> None:
+async def test_reconfigure_all_reaches_ratelimiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A mounted mapping addresses a RateLimiter by its name-as-namespace prefix."""
-    rl = RateLimiter.sliding_window("orders", limit=10, window=1)
+    rl = _limiter("orders", monkeypatch)
     await reconfigure_all(
         {"GREL_RATELIMITER_ORDERS_LIMIT": "99"},
     )
     assert isinstance(rl.config, SlidingWindowConfig)
     assert rl.config.limit == 99  # noqa: PLR2004
+
+
+async def test_reconfigure_all_ignores_a_key_for_a_field_passed_in_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key for a field the call writes is ignored for that field alone.
+
+    The mapping carries `limit`, which the call writes, and `window`, which
+    it leaves to the source. The `limit` key is ignored, so the value passed
+    in code keeps applying, and the `window` key applies as before.
+    """
+    monkeypatch.setenv("GREL_RATELIMITER_PINNED_WINDOW", "1")
+    rl = RateLimiter.sliding_window("pinned", limit=10)
+
+    await reconfigure_all(
+        {
+            "GREL_RATELIMITER_PINNED_LIMIT": "99",
+            "GREL_RATELIMITER_PINNED_WINDOW": "30",
+        },
+    )
+
+    assert isinstance(rl.config, SlidingWindowConfig)
+    assert rl.config.limit == 10  # noqa: PLR2004
+    assert rl.config.window == timedelta(seconds=30)
 
 
 async def test_reconfigure_all_applies_mutable_beside_immutable_worker() -> (
@@ -157,7 +199,6 @@ async def test_reconfigure_all_applies_mutable_beside_immutable_worker() -> (
         backend=MemoryLockAdapter(),
         name="cart",
         worker="w1",
-        lease_duration=15,
     )
 
     # Act
@@ -198,9 +239,10 @@ def test_resolve_config_from_mapping_logs_unmatched_prefixed_keys(
 
 async def test_reconfigure_all_never_logs_offending_value(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rejected value is logged by field and error type, never the value."""
-    rl = RateLimiter.sliding_window("secretsvc", limit=10, window=1)
+    rl = _limiter("secretsvc", monkeypatch)
     secret = "s3cr3t-should-not-appear"
     with caplog.at_level(logging.WARNING, logger="grelmicro"):
         await reconfigure_all(
@@ -284,9 +326,11 @@ class _GatedBackend(_ScriptedBackend):
         return step
 
 
-async def test_overlapping_reloads_keep_the_newest_mapping() -> None:
+async def test_overlapping_reloads_keep_the_newest_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A slow unchanged load cannot put back the mapping a later load replaced."""
-    rl = RateLimiter.sliding_window("overlap", limit=10, window=1)
+    rl = _limiter("overlap", monkeypatch)
     backend = _GatedBackend(
         [
             {"GREL_RATELIMITER_OVERLAP_LIMIT": "1"},
@@ -305,9 +349,11 @@ async def test_overlapping_reloads_keep_the_newest_mapping() -> None:
         assert rl.config.limit == 2  # noqa: PLR2004
 
 
-async def test_reload_applies_immediately() -> None:
+async def test_reload_applies_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Reload performs one deterministic load-and-apply pass."""
-    rl = RateLimiter.sliding_window("deterministic", limit=10, window=1)
+    rl = _limiter("deterministic", monkeypatch)
     backend = _ScriptedBackend([{"GREL_RATELIMITER_DETERMINISTIC_LIMIT": "42"}])
     external = ExternalConfig(config=backend, reload_interval=999.0)
     async with external:
@@ -318,9 +364,10 @@ async def test_reload_applies_immediately() -> None:
 
 async def test_reload_keeps_last_good_config_on_adapter_error(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An adapter exception is logged and the last good config is kept."""
-    rl = RateLimiter.sliding_window("resilient", limit=10, window=1)
+    rl = _limiter("resilient", monkeypatch)
     backend = _ScriptedBackend(
         [
             {"GREL_RATELIMITER_RESILIENT_LIMIT": "20"},
@@ -348,9 +395,10 @@ async def test_reload_raising_backend_does_not_raise() -> None:
 
 async def test_reload_failure_names_failing_config_source(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A config-source failure names the config source and keeps last good."""
-    rl = RateLimiter.sliding_window("namedcfg", limit=10, window=1)
+    rl = _limiter("namedcfg", monkeypatch)
     config = _ScriptedBackend(
         [
             {"GREL_RATELIMITER_NAMEDCFG_LIMIT": "20"},
@@ -376,9 +424,10 @@ async def test_reload_failure_names_failing_config_source(
 
 async def test_reload_failure_names_failing_secrets_source(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A secrets-source failure names the secrets source, config still applies."""
-    rl = RateLimiter.sliding_window("namedsec", limit=10, window=1)
+    rl = _limiter("namedsec", monkeypatch)
     config = _ScriptedBackend(
         [
             {"GREL_RATELIMITER_NAMEDSEC_LIMIT": "20"},
@@ -594,9 +643,11 @@ def test_external_config_requires_a_source() -> None:
 # --- ExternalConfig merge, secrets, and poll loop ---
 
 
-async def test_secrets_override_config_on_collision() -> None:
+async def test_secrets_override_config_on_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The secrets source wins over config on a shared key."""
-    rl = RateLimiter.sliding_window("merged", limit=10, window=1)
+    rl = _limiter("merged", monkeypatch)
     config = _ScriptedBackend([{"GREL_RATELIMITER_MERGED_LIMIT": "1"}])
     secrets = _ScriptedBackend([{"GREL_RATELIMITER_MERGED_LIMIT": "2"}])
     async with ExternalConfig(
@@ -606,18 +657,22 @@ async def test_secrets_override_config_on_collision() -> None:
         assert rl.config.limit == 2  # noqa: PLR2004
 
 
-async def test_secrets_only_source_applies() -> None:
+async def test_secrets_only_source_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A secrets-only ExternalConfig applies with no config source."""
-    rl = RateLimiter.sliding_window("secretsonly", limit=10, window=1)
+    rl = _limiter("secretsonly", monkeypatch)
     secrets = _ScriptedBackend([{"GREL_RATELIMITER_SECRETSONLY_LIMIT": "7"}])
     async with ExternalConfig(secrets=secrets, reload_interval=999.0):
         assert isinstance(rl.config, SlidingWindowConfig)
         assert rl.config.limit == 7  # noqa: PLR2004
 
 
-async def test_config_only_source_applies() -> None:
+async def test_config_only_source_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A config-only ExternalConfig applies with no secrets source."""
-    rl = RateLimiter.sliding_window("configonly", limit=10, window=1)
+    rl = _limiter("configonly", monkeypatch)
     config = _ScriptedBackend([{"GREL_RATELIMITER_CONFIGONLY_LIMIT": "8"}])
     async with ExternalConfig(config=config, reload_interval=999.0):
         assert isinstance(rl.config, SlidingWindowConfig)
@@ -630,9 +685,11 @@ async def test_aexit_before_aenter_is_a_noop() -> None:
     await external.__aexit__(None, None, None)
 
 
-async def test_load_merged_skips_apply_when_no_source_has_data() -> None:
+async def test_load_merged_skips_apply_when_no_source_has_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """No source with data yet returns None and applies nothing."""
-    rl = RateLimiter.sliding_window("nodata", limit=10, window=1)
+    rl = _limiter("nodata", monkeypatch)
     config = _ScriptedBackend([None, None])
     async with ExternalConfig(config=config, reload_interval=999.0) as external:
         await external.reload()
@@ -640,9 +697,11 @@ async def test_load_merged_skips_apply_when_no_source_has_data() -> None:
         assert rl.config.limit == 10  # noqa: PLR2004
 
 
-async def test_secrets_unchanged_keeps_config_only_merge() -> None:
+async def test_secrets_unchanged_keeps_config_only_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A secrets source reporting None still merges the config data."""
-    rl = RateLimiter.sliding_window("mixmerge", limit=10, window=1)
+    rl = _limiter("mixmerge", monkeypatch)
     config = _ScriptedBackend([{"GREL_RATELIMITER_MIXMERGE_LIMIT": "4"}])
     secrets = _ScriptedBackend([None])
     async with ExternalConfig(
@@ -652,9 +711,11 @@ async def test_secrets_unchanged_keeps_config_only_merge() -> None:
         assert rl.config.limit == 4  # noqa: PLR2004
 
 
-async def test_unchanged_source_keeps_last_seen_mapping() -> None:
+async def test_unchanged_source_keeps_last_seen_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A source reporting None reuses its last seen mapping."""
-    rl = RateLimiter.sliding_window("sticky", limit=10, window=1)
+    rl = _limiter("sticky", monkeypatch)
     config = _ScriptedBackend([{"GREL_RATELIMITER_STICKY_LIMIT": "5"}, None])
     async with ExternalConfig(config=config, reload_interval=999.0) as external:
         assert isinstance(rl.config, SlidingWindowConfig)
@@ -666,9 +727,10 @@ async def test_unchanged_source_keeps_last_seen_mapping() -> None:
 
 async def test_poll_loop_applies_on_each_interval(
     clock: VirtualClock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The background poll loop applies the next scripted value per interval."""
-    rl = RateLimiter.sliding_window("polled", limit=10, window=1)
+    rl = _limiter("polled", monkeypatch)
     config = _ScriptedBackend(
         [
             {"GREL_RATELIMITER_POLLED_LIMIT": "1"},

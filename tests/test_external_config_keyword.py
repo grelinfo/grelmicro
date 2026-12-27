@@ -1,4 +1,4 @@
-"""A source key that replaces a keyword argument warns, until 0.47.0 keeps the keyword."""
+"""A source key that sets a field passed in code is ignored, so the keyword wins."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import importlib
 import logging
 import pickle
 import pkgutil
-import sys
 import warnings
 import weakref
 from collections import OrderedDict
@@ -26,11 +25,7 @@ from grelmicro._config import (
     reconfigure_all,
     same_config,
 )
-from grelmicro._deprecation import (
-    KEYWORD_OVERRIDDEN,
-    keyword_overridden,
-    mounted_json,
-)
+from grelmicro._deprecation import mounted_json
 from grelmicro._json import json_loads
 from grelmicro.config import ExternalConfig, FileConfigAdapter
 from grelmicro.coordination.leaderelection import LeaderElection
@@ -84,17 +79,17 @@ def _fresh_mounted_json(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("grelmicro._config._warned_mounted_json", set())
 
 
+_PEM = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
+    "ZtR0sYpWFQyKX0f0lHdwq0HJ5wNSp2ZIG8oEgWpI0b2o5wnf9Bf6dKJiA7mR2k9C"
+    "pHqf7cJm4vhdC6lH3+H2Bw==\n"
+    "-----END PUBLIC KEY-----\n"
+)
+"""A P-256 public key, only parsed."""
+
 POLL_INTERVAL = 10.0
 """Poll interval, in virtual seconds."""
-
-_MESSAGE = (
-    "The `lease_duration` value passed in code to `Lock` wins over the "
-    "`GREL_LOCK_BASKET_LEASE_DURATION` key of an `ExternalConfig` source from "
-    "0.47.0. Until then the key replaces the value passed in code. Remove the "
-    "`GREL_LOCK_BASKET_LEASE_DURATION` key, or the `lease_duration` value "
-    "from the code."
-)
-"""The warning for `Lock("basket", lease_duration=60)`, word for word."""
 
 
 class _Source:
@@ -147,33 +142,17 @@ def _ours(caught: list[warnings.WarningMessage]) -> list[str]:
     ]
 
 
-def test_message_names_the_field_the_key_and_the_keyword() -> None:
-    """The message names all three and the release that switches."""
-    entry = keyword_overridden(
-        component="Lock",
-        field="lease_duration",
-        key="GREL_LOCK_BASKET_LEASE_DURATION",
-    )
-
-    assert entry.message == _MESSAGE
-    assert entry.category is Grelmicro047Warning
-    assert KEYWORD_OVERRIDDEN.switch_in == "0.47.0"
-
-
-async def test_key_over_keyword_warns_once_and_applies_the_key() -> None:
-    """The source value applies as before, with one warning at the build line."""
+async def test_key_over_keyword_keeps_the_keyword_and_never_warns() -> None:
+    """A key that sets a field passed in code is ignored, as the order says."""
     lock = Lock("basket", backend=MemoryLockAdapter(), lease_duration=60)
-    built_at = sys._getframe().f_lineno - 1
     source = _Source({"GREL_LOCK_BASKET_LEASE_DURATION": "30"})
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
-            assert lock.config.lease_duration == timedelta(seconds=30)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert _ours(caught) == [_MESSAGE]
-    (warning,) = [w for w in caught if w.category is Grelmicro047Warning]
-    assert (warning.filename, warning.lineno) == (__file__, built_at)
+    assert _ours(caught) == []
 
 
 async def test_field_not_passed_as_keyword_never_warns() -> None:
@@ -202,8 +181,8 @@ async def test_key_equal_to_the_keyword_never_warns() -> None:
     assert _ours(caught) == []
 
 
-async def test_reload_does_not_warn_again() -> None:
-    """A reload that applies the key again, or a new value, does not re-warn."""
+async def test_reload_keeps_the_keyword_and_never_warns() -> None:
+    """A reload applies no key for a field passed in code, at any value."""
     lock = _lock("again", lease_duration=60)
     source = _Source(
         {"GREL_LOCK_AGAIN_LEASE_DURATION": "30"},
@@ -218,32 +197,26 @@ async def test_reload_does_not_warn_again() -> None:
         ) as external:
             await external.reload()
             await external.reload()
-            assert lock.config.lease_duration == timedelta(seconds=40)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert len(_ours(caught)) == 1
+    assert _ours(caught) == []
 
 
-async def test_secrets_source_warns_too() -> None:
-    """A key in the secrets source warns the same way."""
+async def test_secrets_source_keeps_the_keyword_too() -> None:
+    """A key in the secrets source is ignored the same way."""
     lock = _lock("secret", lease_duration=60)
     secrets = _Source({"GREL_LOCK_SECRET_LEASE_DURATION": "30"})
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(secrets=secrets, reload_interval=999.0):
-            assert lock.config.lease_duration == timedelta(seconds=30)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert _ours(caught) == [
-        keyword_overridden(
-            component="Lock",
-            field="lease_duration",
-            key="GREL_LOCK_SECRET_LEASE_DURATION",
-        ).message
-    ]
+    assert _ours(caught) == []
 
 
-async def test_several_components_each_warn_once_per_field() -> None:
-    """Each component and field warns once, and the others still apply."""
+async def test_several_components_each_keep_their_keyword() -> None:
+    """Each component and field keeps the value from code, and no key applies."""
     first = _lock("first", lease_duration=60, retry_interval=1)
     second = _lock("second", lease_duration=60)
     source = _Source(
@@ -261,23 +234,14 @@ async def test_several_components_each_warn_once_per_field() -> None:
         ) as external:
             await external.reload()
 
-    assert sorted(_ours(caught)) == sorted(
-        keyword_overridden(component="Lock", field=field, key=key).message
-        for field, key in (
-            ("lease_duration", "GREL_LOCK_FIRST_LEASE_DURATION"),
-            ("retry_interval", "GREL_LOCK_FIRST_RETRY_INTERVAL"),
-            ("lease_duration", "GREL_LOCK_SECOND_LEASE_DURATION"),
-        )
-    )
-    assert first.config.lease_duration == timedelta(seconds=30)
-    assert first.config.retry_interval == 2.0  # noqa: PLR2004
-    assert second.config.lease_duration == timedelta(seconds=20)
+    assert _ours(caught) == []
+    assert first.config.lease_duration == timedelta(seconds=60)
+    assert first.config.retry_interval == 1.0
+    assert second.config.lease_duration == timedelta(seconds=60)
 
 
-async def test_error_filter_raises_at_open_after_every_component_applied() -> (
-    None
-):
-    """Under an error filter, opening raises once every component is applied."""
+async def test_an_error_filter_meets_no_warning_at_open() -> None:
+    """Under an error filter, opening raises nothing and every keyword stays."""
     first = _lock("strict", lease_duration=60)
     second = _lock("strict2", lease_duration=60)
     source = _Source(
@@ -289,47 +253,11 @@ async def test_error_filter_raises_at_open_after_every_component_applied() -> (
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        with pytest.raises(Grelmicro047Warning):
-            async with ExternalConfig(config=source, reload_interval=999.0):
-                pass  # pragma: no cover
+        async with ExternalConfig(config=source, reload_interval=999.0):
+            pass
 
-    assert first.config.lease_duration == timedelta(seconds=30)
-    assert second.config.lease_duration == timedelta(seconds=20)
-
-
-async def test_error_filter_keeps_the_reload_loop_running(
-    clock: VirtualClock,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A warning raised by an error filter is logged and the loop polls on."""
-    lock = _lock("loop", lease_duration=60)
-    source = _Source(
-        {},
-        {"GREL_LOCK_LOOP_LEASE_DURATION": "30"},
-        {"GREL_LOCK_LOOP_LEASE_DURATION": "40"},
-    )
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        async with ExternalConfig(config=source, reload_interval=POLL_INTERVAL):
-            assert lock.config.lease_duration == timedelta(seconds=60)
-            with caplog.at_level(logging.WARNING, logger="grelmicro"):
-                await run_passes(clock, POLL_INTERVAL)
-            assert lock.config.lease_duration == timedelta(seconds=30)
-            assert "Grelmicro047Warning" in caplog.text
-
-            await run_passes(clock, POLL_INTERVAL)
-            assert lock.config.lease_duration == timedelta(seconds=40)
-
-
-_PEM = (
-    "-----BEGIN PUBLIC KEY-----\n"
-    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"
-    "ZtR0sYpWFQyKX0f0lHdwq0HJ5wNSp2ZIG8oEgWpI0b2o5wnf9Bf6dKJiA7mR2k9C"
-    "pHqf7cJm4vhdC6lH3+H2Bw==\n"
-    "-----END PUBLIC KEY-----\n"
-)
-"""A P-256 public key, only parsed."""
+    assert first.config.lease_duration == timedelta(seconds=60)
+    assert second.config.lease_duration == timedelta(seconds=60)
 
 
 def _jwt_keys(**options: Any) -> JWTVerifier:  # noqa: ANN401
@@ -542,32 +470,31 @@ EVERY_COMPONENT = [
 
 
 @pytest.mark.parametrize(("build", "field", "value"), EVERY_COMPONENT)
-async def test_every_component_warns_once_for_a_replaced_keyword(
+async def test_every_component_keeps_the_keyword(
     monkeypatch: pytest.MonkeyPatch,
     build: Callable[[], Reconfigurable[Any]],
     field: str,
     value: str,
 ) -> None:
-    """A key over a keyword argument warns once, on every reloadable component."""
+    """A key over a keyword argument is ignored, on every reloadable component."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     # A component another test built under the same name, held only by a
-    # reference cycle, would reload and warn too.
+    # reference cycle, would reload too.
     gc.collect()
     component = build()
     prefix = component._env_prefix
     assert prefix is not None
     key = f"{prefix}{field}".upper()
+    passed = getattr(component.config, field)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         await reconfigure_all({key: value})
         await reconfigure_all({key: value})
 
-    assert _ours(caught) == [
-        keyword_overridden(
-            component=type(component).__name__, field=field, key=key
-        ).message
-    ]
+    assert getattr(component.config, field) == passed
+    assert field in (component._keywords or {})
+    assert _ours(caught) == []
 
 
 @pytest.mark.parametrize(
@@ -644,16 +571,10 @@ async def _warned_for(mapping: Mapping[str, str]) -> list[str]:
     return _ours(caught)
 
 
-def _retry_message(name: str, field: str) -> str:
-    """Return the warning for `field` of `Retry(name)`."""
-    key = f"GREL_RETRY_{name.upper()}_{field.upper()}"
-    return keyword_overridden(component="Retry", field=field, key=key).message
-
-
 async def test_a_value_a_factory_fills_in_is_not_passed_in_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`attempts` left out of a factory is not recorded, so its key never warns."""
+    """`attempts` left out of a factory is not recorded, so its key still applies."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     retry = Retry.exponential("kwfill", when=ValueError)
 
@@ -666,7 +587,7 @@ async def test_a_value_a_factory_fills_in_is_not_passed_in_code(
 async def test_a_value_written_in_a_factory_call_is_passed_in_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`attempts=` written in a factory call warns, and so does the backoff it names."""
+    """`attempts=` written in a factory call is kept, and so is the backoff it names."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     retry = Retry.constant("kwwrite", when=ValueError, attempts=4)
 
@@ -677,10 +598,8 @@ async def test_a_value_written_in_a_factory_call_is_passed_in_code(
         }
     )
 
-    assert sorted(warned) == sorted(
-        _retry_message("kwwrite", field) for field in ("attempts", "backoff")
-    )
-    assert retry.config.attempts == 5  # noqa: PLR2004
+    assert warned == []
+    assert retry.config.attempts == 4  # noqa: PLR2004
 
 
 async def test_a_positional_argument_is_passed_in_code(
@@ -694,8 +613,8 @@ async def test_a_positional_argument_is_passed_in_code(
         {"GREL_RETRY_KWPOS_BACKOFF": '{"kind": "constant", "delay": 2}'}
     )
 
-    assert warned == [_retry_message("kwpos", "backoff")]
-    assert retry.config.backoff == ConstantBackoff(delay=2.0)
+    assert warned == []
+    assert retry.config.backoff == ConstantBackoff(delay=1.0)
 
 
 class _Ambiguous:
@@ -738,9 +657,10 @@ def test_differs_reads_an_unclear_comparison_as_changed(
 async def test_a_value_that_breaks_a_comparison_reads_as_a_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A value that breaks a comparison is replaced, and the next component still applies."""
+    """A value that breaks a comparison is kept, and the next component still applies."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
-    fallback = Fallback("kwodd", when=ValueError, default=_Ambiguous())
+    odd = _Ambiguous()
+    fallback = Fallback("kwodd", when=ValueError, default=odd)
     lock = _lock("kwafter", lease_duration=60)
 
     warned = await _warned_for(
@@ -750,22 +670,9 @@ async def test_a_value_that_breaks_a_comparison_reads_as_a_change(
         }
     )
 
-    assert lock.config.lease_duration == timedelta(seconds=30)
-    assert fallback.config.default == "plain"
-    assert sorted(warned) == sorted(
-        [
-            keyword_overridden(
-                component="Lock",
-                field="lease_duration",
-                key="GREL_LOCK_KWAFTER_LEASE_DURATION",
-            ).message,
-            keyword_overridden(
-                component="Fallback",
-                field="default",
-                key="GREL_FALLBACK_KWODD_DEFAULT",
-            ).message,
-        ]
-    )
+    assert lock.config.lease_duration == timedelta(seconds=60)
+    assert warned == []
+    assert fallback.config.default is odd
 
 
 async def test_a_warning_promoted_to_an_error_propagates(
@@ -812,24 +719,21 @@ async def test_a_bug_in_a_component_propagates(
         pytest.param(2, "plain", False, id="not-json"),
     ],
 )
-async def test_a_mounted_fallback_default_over_a_keyword_warns_for_both(
+async def test_a_mounted_fallback_default_keeps_the_keyword(
     monkeypatch: pytest.MonkeyPatch,
     passed: object,
     mounted: str,
     json: bool,  # noqa: FBT001
 ) -> None:
-    """A mounted `DEFAULT` replaces the keyword as text, and warns for each change."""
+    """A mounted `DEFAULT` leaves the keyword in place, and warns for the JSON change."""
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     fallback = Fallback("kwdefault", when=ValueError, default=passed)
     key = "GREL_FALLBACK_KWDEFAULT_DEFAULT"
 
     warned = await _warned_for({key: mounted})
 
-    assert fallback.config.default == mounted
-    message = keyword_overridden(
-        component="Fallback", field="default", key=key
-    ).message
-    assert warned == [message, *([_json_message(key)] if json else [])]
+    assert fallback.config.default == passed
+    assert warned == ([_json_message(key)] if json else [])
 
 
 async def test_a_mounted_fallback_default_equal_to_the_keyword_never_warns(
@@ -910,7 +814,7 @@ async def test_a_deep_mounted_default_applies_as_text_at_open(
     source = _Source({"GREL_FALLBACK_KWDEEP_DEFAULT": _DEEP})
 
     async with ExternalConfig(config=source, reload_interval=999.0):
-        assert fallback.config.default == _DEEP
+        assert fallback.config.default == 2  # noqa: PLR2004
 
 
 @pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
@@ -1020,9 +924,9 @@ async def test_a_comparison_that_fails_never_stops_the_reload(
             }
         )
 
-    assert fallback.config.default == "plain"
-    assert lock.config.lease_duration == timedelta(seconds=30)
-    assert len(_ours(caught)) == 2  # noqa: PLR2004
+    assert fallback.config.default is odd
+    assert lock.config.lease_duration == timedelta(seconds=60)
+    assert _ours(caught) == []
     assert differs(odd, 1) is True
 
 
@@ -1056,7 +960,7 @@ _BUILDS = [
 ]
 """The builder of every component in `EVERY_COMPONENT`."""
 
-_RECORD = ("_keywords", "_built_at", "_warned_keywords")
+_RECORD = ("_keywords",)
 """The attributes that hold the record of values passed in code."""
 
 
@@ -1098,48 +1002,8 @@ def test_a_component_built_with_keywords_deep_copies(
     assert copy.deepcopy(component) is component
 
 
-async def test_a_pickled_component_keeps_its_record_and_warns() -> None:
-    """A restored copy warns at the line that built the original."""
-    timeout = Timeout("kwpickle", seconds=5, env_load=False)
-    built_at = sys._getframe().f_lineno - 1
-    restored = pickle.loads(pickle.dumps(timeout))  # noqa: S301
-    original = weakref.ref(timeout)
-    del timeout
-    gc.collect()
-    assert original() is None
-    # An unpickled component is not registered for reload on its own.
-    restored._track_reconfigure(restored._env_prefix)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        await reconfigure_all({"GREL_TIMEOUT_KWPICKLE_SECONDS": "9"})
-
-    ours = [w for w in caught if w.category is Grelmicro047Warning]
-    assert [(w.filename, w.lineno) for w in ours] == [(__file__, built_at)]
-    assert restored.config.seconds == 9  # noqa: PLR2004
-
-
 class _Large:
     """A value a test can watch being freed."""
-
-
-async def test_a_replaced_keyword_value_is_not_kept_after_it_warns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Once a key replaced it and it warned, the value passed in code is freed."""
-    monkeypatch.setenv("GREL_ENV_LOAD", "0")
-    large = _Large()
-    fallback = Fallback("kwfree", when=ValueError, default=large)
-    freed = weakref.ref(large)
-    del large
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", Grelmicro047Warning)
-        await reconfigure_all({"GREL_FALLBACK_KWFREE_DEFAULT": "2"})
-    gc.collect()
-
-    assert not isinstance(fallback.config.default, _Large)
-    assert freed() is None
 
 
 @pytest.mark.parametrize(
@@ -1256,24 +1120,6 @@ async def test_a_value_reconfigure_replaces_is_not_kept(
     assert "default" not in (fallback._keywords or {})
 
 
-async def test_a_reload_still_warns_when_it_replaces_a_kept_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The reload finds what it replaces before it reconfigures, so it still warns."""
-    monkeypatch.setenv("GREL_ENV_LOAD", "0")
-    lock = _lock("kwbefore", lease_duration=60)
-    key = "GREL_LOCK_KWBEFORE_LEASE_DURATION"
-
-    warned = await _warned_for({key: "30"})
-
-    assert lock.config.lease_duration == timedelta(seconds=30)
-    assert warned == [
-        keyword_overridden(
-            component="Lock", field="lease_duration", key=key
-        ).message
-    ]
-
-
 async def test_the_documented_text_spelling_reaches_the_decoder_as_a_string(
     tmp_path: Path,
 ) -> None:
@@ -1288,37 +1134,6 @@ async def test_the_documented_text_spelling_reaches_the_decoder_as_a_string(
     value = loaded["GREL_FALLBACK_PRICES_DEFAULT"]
     assert value == '"[]"'
     assert json_loads(value) == "[]"
-
-
-async def test_every_replaced_keyword_is_reported_under_an_error_filter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One error per pass, and the next pass reports the next replaced keyword."""
-    monkeypatch.setenv("GREL_ENV_LOAD", "0")
-    first = _lock("kwerrone", lease_duration=60)
-    second = _lock("kwerrtwo", lease_duration=60)
-    mapping = {
-        "GREL_LOCK_KWERRONE_LEASE_DURATION": "30",
-        "GREL_LOCK_KWERRTWO_LEASE_DURATION": "20",
-    }
-    reported: list[str] = []
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", Grelmicro047Warning)
-        for _ in range(3):
-            try:
-                await reconfigure_all(mapping)
-            except Grelmicro047Warning as error:
-                reported.append(str(error))
-
-    assert sorted(reported) == sorted(
-        keyword_overridden(
-            component="Lock", field="lease_duration", key=key
-        ).message
-        for key in mapping
-    )
-    assert first.config.lease_duration == timedelta(seconds=30)
-    assert second.config.lease_duration == timedelta(seconds=20)
 
 
 class _ListEq:

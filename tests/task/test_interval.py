@@ -1050,15 +1050,21 @@ async def test_interval_task_cancel_survives_a_claim_lost_on_release(
     assert handle.cancelled()
 
 
-# A source key still replaces a keyword argument until 0.47.0, and warns.
-@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
-async def test_interval_task_unnamed_gate_reloads_under_its_task() -> None:
-    """An unnamed gate lock takes external config under its task name."""
+async def test_interval_task_unnamed_gate_reloads_under_its_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unnamed gate lock takes external config under its task name.
+
+    `min_hold_duration` is left to the environment at construction, so no
+    key sets a field the call writes: a key that did is ignored from
+    0.47.0. The kind-wide key then reaches every gate, and the key named
+    after a task reaches only the gate under that task.
+    """
+    monkeypatch.setenv("GREL_ENV_LOAD", "1")
+    monkeypatch.setenv("GREL_TASKLOCK_MIN_HOLD_DURATION", str(RELOAD_INTERVAL))
     first, second = (
         TaskLock(
             lease_duration=timedelta(seconds=RELOAD_INTERVAL * 10),
-            min_hold_duration=timedelta(seconds=RELOAD_INTERVAL),
-            env_load=False,
         )
         for _ in range(2)
     )
