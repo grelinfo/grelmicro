@@ -873,17 +873,31 @@ async def test_environment_configuration_env_load_false(
     assert lock.config.lease_duration == ReadWriteLockConfig().lease_duration
 
 
-# A source key still replaces a keyword argument until 0.47.0, and warns.
-@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
 async def test_external_config_reloads_the_lock(
-    backend: MemoryReadWriteLockAdapter,
+    backend: MemoryReadWriteLockAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A reload keyed on the lock's own prefix reconfigures it."""
-    lock = ReadWriteLock("catalog", backend=backend, lease_duration=5)
+    """A reload keyed on the lock's own prefix reconfigures it.
+
+    `lease_duration` is left to the environment at construction, so no key
+    sets a field the call writes: a key that did is ignored from 0.47.0.
+    """
+    monkeypatch.setenv("GREL_READWRITELOCK_CATALOG_LEASE_DURATION", "5")
+    lock = ReadWriteLock("catalog", backend=backend)
 
     await reconfigure_all({"GREL_READWRITELOCK_CATALOG_LEASE_DURATION": "30"})
 
     assert lock.config.lease_duration == _RECONFIGURED_LEASE_DURATION
+
+
+async def test_external_config_keeps_a_lease_passed_in_code(
+    backend: MemoryReadWriteLockAdapter,
+) -> None:
+    """A key that sets a field passed in code is ignored, so the code wins."""
+    lock = ReadWriteLock("catalog", backend=backend, lease_duration=5)
+
+    await reconfigure_all({"GREL_READWRITELOCK_CATALOG_LEASE_DURATION": "30"})
+
+    assert lock.config.lease_duration == timedelta(seconds=5)
 
 
 async def test_reconfigure_keeps_the_worker(

@@ -919,14 +919,29 @@ class TestConfig:
         expected_ttl = timedelta(seconds=10)
         assert idem.config.ttl == expected_ttl
 
-    # A source key still replaces a keyword argument until 0.47.0, and warns.
-    @pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
-    async def test_reconfigure_via_mapping(self, cache: TTLCache) -> None:
-        """A ConfigMap-style mapping reconfigures the tracked instance."""
-        idem = Idempotency("charge-reload", ttl=3600, cache=cache)
+    async def test_reconfigure_via_mapping(
+        self,
+        cache: TTLCache,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A ConfigMap-style mapping reconfigures the tracked instance.
+
+        `ttl` is left to the environment at construction, so no key sets a
+        field the call writes: a key that did is ignored from 0.47.0.
+        """
+        monkeypatch.setenv("GREL_IDEMPOTENCY_CHARGE_RELOAD_TTL", "3600")
+        idem = Idempotency("charge-reload", cache=cache)
         await reconfigure_all({"GREL_IDEMPOTENCY_CHARGE_RELOAD_TTL": "42"})
         expected_ttl = timedelta(seconds=42)
         assert idem.config.ttl == expected_ttl
+
+    async def test_reconfigure_keeps_a_ttl_passed_in_code(
+        self, cache: TTLCache
+    ) -> None:
+        """A key that sets a field passed in code is ignored, so the code wins."""
+        idem = Idempotency("charge-pinned", ttl=3600, cache=cache)
+        await reconfigure_all({"GREL_IDEMPOTENCY_CHARGE_PINNED_TTL": "42"})
+        assert idem.config.ttl == timedelta(seconds=3600)
 
 
 # ---------------------------------------------------------------------------
