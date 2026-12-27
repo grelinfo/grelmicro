@@ -790,7 +790,6 @@ def warn_ignored_env(
                 or is_service_link(name, os.environ[name])
             ):
                 continue
-            _warned_ignored_env.add(name)
             # A sibling field is a mistake only at an instance address,
             # which names one object whose algorithm is known. At the kind
             # address it is a broadcast that legitimately tunes the other
@@ -807,10 +806,17 @@ def warn_ignored_env(
                 if foreign
                 else _ignored_env_message(name)
             )
-            warnings.warn(
+            from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+            # One more frame than a direct call: `warn_once` calls
+            # `warnings.warn`.
+            warn_once(
+                _warned_ignored_env,
+                name,
+                warnings.warn,
                 diagnostic(ENV_LOAD_OFF, message),
                 EnvLoadOffWarning,
-                stacklevel=4,
+                stacklevel=5,
             )
             if _logging_configured:
                 _log_ignored_env(name, message)
@@ -1370,13 +1376,15 @@ def _json_switched(
 def _warn_json_switched(key: str) -> None:
     """Warn that 0.47.0 reads the mounted `key` as JSON.
 
-    Marks the key first, so a filter that turns the warning into an error
-    still reports it once.
+    Marks the key once the warning is out, so a filter that turns the
+    warning into an error raises again on the next read.
     """
     from grelmicro._deprecation import mounted_json  # noqa: PLC0415
+    from grelmicro._warn_once import warn_once  # noqa: PLC0415
 
-    _warned_mounted_json.add(key)
-    mounted_json(key=key).warn(outside=True)
+    warn_once(
+        _warned_mounted_json, key, mounted_json(key=key).warn, outside=True
+    )
 
 
 def _decode_external(annotation: object, value: str) -> object:

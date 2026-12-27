@@ -592,10 +592,9 @@ _process = _Process()
 
 def _warn_once(change: FutureChange, site: CallSite) -> None:
     """Warn `change` at `site`, the line that built `Metrics`, once per process."""
-    if change in _process.warned:
-        return
-    _process.warned.add(change)
-    change.warn_at(site)
+    from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+    warn_once(_process.warned, change, change.warn_at, site)
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109

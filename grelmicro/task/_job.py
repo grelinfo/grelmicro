@@ -426,6 +426,7 @@ class Job[**P](Task):
         # A derived name warns when the job starts on a shared store, at
         # the line that built it.
         self._derived_site = None if name else call_site()
+        self._warned: set[str] = set()
         self._arguments = JobArguments(self._name, function, signature)
         self._function = function
         self._interruptible = is_async_callable(function)
@@ -524,10 +525,15 @@ class Job[**P](Task):
             or getattr(self._backend, "scope", "process") == "process"
         ):
             return
-        self._derived_site = None
         from grelmicro._deprecation import derived_task_name  # noqa: PLC0415
+        from grelmicro._warn_once import warn_once  # noqa: PLC0415
 
-        derived_task_name("job", self._name, keeps_key=True).warn_at(site)
+        warn_once(
+            self._warned,
+            "derived name",
+            derived_task_name("job", self._name, keeps_key=True).warn_at,
+            site,
+        )
 
     def _resolve_backend(self) -> JobBackend:
         """Return the store this job runs on, read once as its tasks start.

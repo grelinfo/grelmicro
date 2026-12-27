@@ -305,13 +305,22 @@ def _report_unknown_environment(value: str) -> None:
     """Report a value that names no tier, on both channels, once."""
     if value in _reported_unknown:
         return
-    _reported_unknown.add(value)
     known = ", ".join(ENVIRONMENTS)
     message = diagnostic(
         UNKNOWN_ENVIRONMENT,
         _UNKNOWN_ENVIRONMENT_MESSAGE % (ENVIRONMENT_VAR, known),
     )
-    warnings.warn(message, UnknownEnvironmentWarning, stacklevel=4)
+    from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+    # One more frame than a direct call: `warn_once` calls `warnings.warn`.
+    warn_once(
+        _reported_unknown,
+        value,
+        warnings.warn,
+        message,
+        UnknownEnvironmentWarning,
+        stacklevel=5,
+    )
     defer_report(
         partial(
             logger.warning,

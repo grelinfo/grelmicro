@@ -113,6 +113,9 @@ class LeaderWatch:
             return
         if monotonic() - since < election.config.lease_duration.total_seconds():
             return
+        # Settled before the report, unlike `warn_once`, on purpose: the
+        # warning is suppressed below so it never ends the task loop, and the
+        # log record carries the report.
         self._settled = True
         msg = diagnostic(
             LEADER_NOT_RUNNING,

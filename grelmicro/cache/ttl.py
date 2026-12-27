@@ -48,7 +48,14 @@ from grelmicro.metrics import _emit
 from grelmicro.types import BackendScope
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Hashable,
+        Iterable,
+        Mapping,
+        Sequence,
+    )
 
     from grelmicro.cache._protocol import CacheBackend
     from grelmicro.cache.serializers import CacheSerializer
@@ -469,10 +476,10 @@ class TTLCache(Generic[T]):
         self._hits = 0
         self._misses = 0
         # The backend this cache last recorded itself on, for the 0.47.0
-        # key change, and whether its `clear()` already warned.
+        # key change, and the warnings it already gave.
         self._store_label: str | None = None
         self._noted: CacheBackend | None = None
-        self._clear_warned = False
+        self._warned: set[Hashable] = set()
         self._evictions = 0
         # LRU tracking (OrderedDict for O(1) move_to_end / popitem). Each
         # key maps to the backend keys of the records stored for it
@@ -1097,9 +1104,10 @@ class TTLCache(Generic[T]):
     async def clear(self) -> None:
         """Remove all entries from the cache."""
         backend = self._get_backend()
-        if not self._clear_warned and self._store_label is None:
-            self._clear_warned = True
-            _warn_clear(backend, self._name)
+        if self._store_label is None:
+            from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+            warn_once(self._warned, "clear", _warn_clear, backend, self._name)
         await backend.clear()
         self._keys.clear()
 
