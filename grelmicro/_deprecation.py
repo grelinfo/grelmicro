@@ -683,6 +683,36 @@ def json_write(kind: str) -> FutureChange:
     return replace(JSON_WRITE, change=change, remedy=remedy)
 
 
+COLLIDING_COORDINATION_NAME = FutureChange(
+    change="A coordination name that reaches the Redis key of another lock "
+    "is refused",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Rename the lock or task.",
+)
+"""A coordination name that reaches another lock's Redis key is refused."""
+
+
+def colliding_coordination_name(
+    name: str, *, kind: str, reached: str
+) -> FutureChange:
+    """Return `COLLIDING_COORDINATION_NAME` worded for `name`.
+
+    `kind` names what took `name`, such as a `ReadWriteLock` or a `cron task`, and
+    `reached` is the key of the other lock it reaches, as the message names
+    it.
+    """
+    renamed = "task" if kind == "cron task" else "lock"
+    return replace(
+        COLLIDING_COORDINATION_NAME,
+        change=f"The {kind} name {name!r} reaches {reached} on Redis, and "
+        "is refused",
+        remedy="Until then both can take the same Redis key and break each "
+        f"other. Rename the {renamed}.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -697,5 +727,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     CIRCUIT_BREAKER_ROUND,
     SHIELD_METHOD_KEY,
     JSON_WRITE,
+    COLLIDING_COORDINATION_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

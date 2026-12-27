@@ -45,6 +45,9 @@ class RedisLockAdapter(LockBackend):
     Redis master.
     """
 
+    _FAMILY: ClassVar[str] = "lock"
+    """The key family this adapter builds, for the shared-key check."""
+
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
 
@@ -142,9 +145,29 @@ class RedisLockAdapter(LockBackend):
         self._key_prefix = store_prefix(
             self._provider, self._prefix, kind="lock"
         )
+        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_release = client.register_script(self._LUA_RELEASE)
         self._lua_acquire = client.register_script(self._LUA_ACQUIRE_OR_EXTEND)
+
+    def _warn_if_shared(self, name: str, key: str) -> None:
+        """Warn once per name when `key` is the key of another lock.
+
+        The name counts as checked only once the check returns, so a warning
+        turned into an error raises on every use.
+        """
+        if name in self._checked:
+            return
+        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
+
+        _shared_keys.warn_if_shared(
+            self._provider,
+            family=self._FAMILY,
+            prefix=self._key_prefix,
+            name=name,
+            key=key,
+        )
+        self._checked.add(name)
 
     def _rebind_provider(self, provider: RedisProvider) -> None:
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
@@ -181,6 +204,7 @@ class RedisLockAdapter(LockBackend):
         self, *, name: str, token: str, duration: timedelta
     ) -> int | None:
         """Acquire the lock, returning the fencing token or `None`."""
+        self._warn_if_shared(name, self._key(name))
         fence = await self._lua_acquire(
             keys=[self._key(name), self._fence_key(name)],
             args=[token, _duration_ms(duration)],
@@ -230,6 +254,9 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
     own acquire drops the readers that expired instead of waiting for a
     whole-key TTL.
     """
+
+    _FAMILY: ClassVar[str] = "rwlock"
+    """The key family this adapter builds, for the shared-key check."""
 
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
@@ -442,6 +469,7 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
         self._key_prefix = store_prefix(
             self._provider, self._prefix, kind="rwlock"
         )
+        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_acquire_read = client.register_script(self._LUA_ACQUIRE_READ)
         self._lua_acquire_write = client.register_script(
@@ -458,6 +486,25 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
         self._lua_state = client.register_script(self._LUA_STATE)
         self._lua_owned_read = client.register_script(self._LUA_OWNED_READ)
         self._lua_owned_write = client.register_script(self._LUA_OWNED_WRITE)
+
+    def _warn_if_shared(self, name: str, key: str) -> None:
+        """Warn once per name when `key` is the key of another lock.
+
+        The name counts as checked only once the check returns, so a warning
+        turned into an error raises on every use.
+        """
+        if name in self._checked:
+            return
+        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
+
+        _shared_keys.warn_if_shared(
+            self._provider,
+            family=self._FAMILY,
+            prefix=self._key_prefix,
+            name=name,
+            key=key,
+        )
+        self._checked.add(name)
 
     def _rebind_provider(self, provider: RedisProvider) -> None:
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
@@ -491,6 +538,7 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
         self, *, name: str, token: str, duration: timedelta
     ) -> int | None:
         """Acquire a read lease, returning the generation or `None`."""
+        self._warn_if_shared(name, self._keys(name)[0])
         generation = await self._lua_acquire_read(
             keys=self._keys(name),
             args=[token, _duration_ms(duration)],
@@ -502,6 +550,7 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
         self, *, name: str, token: str, duration: timedelta, intent: bool = True
     ) -> WriteGrant | None:
         """Acquire the write lease, returning the grant or `None`."""
+        self._warn_if_shared(name, self._keys(name)[0])
         result = await self._lua_acquire_write(
             keys=self._keys(name),
             args=[token, _duration_ms(duration), "1" if intent else "0"],
@@ -599,6 +648,9 @@ class RedisScheduleAdapter(ScheduleBackend):
     rely on the default `env_prefix=` to build one from environment variables.
     """
 
+    _FAMILY: ClassVar[str] = "schedule"
+    """The key family this adapter builds, for the shared-key check."""
+
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
 
@@ -667,8 +719,28 @@ class RedisScheduleAdapter(ScheduleBackend):
         self._key_prefix = store_prefix(
             self._provider, self._prefix, kind="schedule", tag=False
         )
+        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_claim = client.register_script(self._LUA_CLAIM)
+
+    def _warn_if_shared(self, name: str, key: str) -> None:
+        """Warn once per name when `key` is the key of another lock.
+
+        The name counts as checked only once the check returns, so a warning
+        turned into an error raises on every use.
+        """
+        if name in self._checked:
+            return
+        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
+
+        _shared_keys.warn_if_shared(
+            self._provider,
+            family=self._FAMILY,
+            prefix=self._key_prefix,
+            name=name,
+            key=key,
+        )
+        self._checked.add(name)
 
     def _rebind_provider(self, provider: RedisProvider) -> None:
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
@@ -699,6 +771,7 @@ class RedisScheduleAdapter(ScheduleBackend):
 
     async def claim(self, name: str, due: float) -> bool:
         """Atomically claim the fire at `due`."""
+        self._warn_if_shared(name, self._key(name))
         return bool(
             await self._lua_claim(
                 keys=[self._key(name)],
@@ -734,6 +807,9 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
     rely on the default `env_prefix=` to build one from environment
     variables.
     """
+
+    _FAMILY: ClassVar[str] = "election"
+    """The key family this adapter builds, for the shared-key check."""
 
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
@@ -898,10 +974,30 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
     def _bind_scripts(self) -> None:
         """(Re)register the Lua scripts against the current client."""
         self._key_prefix = store_prefix(self._provider, self._prefix)
+        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_acquire = client.register_script(self._LUA_ACQUIRE_OR_RENEW)
         self._lua_release = client.register_script(self._LUA_RELEASE)
         self._lua_get = client.register_script(self._LUA_GET)
+
+    def _warn_if_shared(self, name: str, key: str) -> None:
+        """Warn once per name when `key` is the key of another lock.
+
+        The name counts as checked only once the check returns, so a warning
+        turned into an error raises on every use.
+        """
+        if name in self._checked:
+            return
+        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
+
+        _shared_keys.warn_if_shared(
+            self._provider,
+            family=self._FAMILY,
+            prefix=self._key_prefix,
+            name=name,
+            key=key,
+        )
+        self._checked.add(name)
 
     def _rebind_provider(self, provider: RedisProvider) -> None:
         """Swap the underlying provider (used by `Grelmicro` for sharing)."""
@@ -958,6 +1054,7 @@ class RedisLeaderElectionAdapter(LeaderElectionBackend):
         metadata: Mapping[str, str] | None = None,
     ) -> LeaderRecord:
         """Acquire or renew the lease, returning the resulting record."""
+        self._warn_if_shared(name, self._key(name))
         raw = await self._lua_acquire(
             keys=[self._key(name)],
             args=[

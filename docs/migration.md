@@ -179,6 +179,7 @@ with more than a master name and a database index after its hosts, and
 - A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, still keys its copy as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass a key template](#0-46-shield-method-key).
 - grelmicro writes JSON with `pydantic_core`: cached values, outbox payloads, job data, config values, health and error bodies. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. The written text can differ where it reads back the same. A small float such as `1e-05` is written as `0.00001`, a DEL character is written as is, not escaped, and job arguments and results are written without spaces. An int with more than 4300 digits, which raised before, is now written.
 - A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
+- On Redis, a `ReadWriteLock` or gated cron task name that takes the key of another lock still works as before, and now warns with `Grelmicro047Warning` the first time it is used. From 0.47.0 the lock's acquire raises `LockAcquireError`, and the cron task records each fire as `coordination_error` and runs nothing. [Rename the lock or task](#0-46-colliding-names).
 
 ### Changes that raise {#0-46-raising}
 
@@ -901,6 +902,52 @@ place before upgrading, turn the warning into an error in your tests:
 
 ```toml
 filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+```
+
+### A name that reaches another lock's Redis key warns {#0-46-colliding-names}
+
+On Redis, each primitive stores under its own namespace, after the key
+prefix of its adapter. That prefix depends on the provider `prefix` and on
+whether the server is a Redis Cluster. Two names still share a key in these
+cases:
+
+| Name | Reaches | Where |
+| --- | --- | --- |
+| `ReadWriteLock("orders:r")`, `ReadWriteLock("orders:i")` | The readers or intents of `ReadWriteLock("orders")`, which add `:r` and `:i` after its key | Every Redis layout |
+| A cron task named `lock:orders`, `tasklock:orders`, `fence:lock:orders`, `fence:tasklock:orders` or `rwlock:orders` | The key of that lock, because a gated cron task keeps its schedule under its bare name | A single server with no provider `prefix` |
+| A cron task named `le_us:leader:orders` | The record of `LeaderElection("orders")` | Any server with no provider `prefix` |
+| `Lock("x")` on `RedisLockAdapter(prefix="rwlock:")` | The state of `ReadWriteLock("lock:x")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
+| `LeaderElection("main")` on `RedisLeaderElectionAdapter(prefix="lock:")` | The key of `Lock("le_us:leader:main")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
+
+An adapter given its own `prefix` is compared with the other families'
+default prefixes, so it can warn or miss.
+
+Two locks on one key break each other, for example with a `WRONGTYPE` error
+from Redis. Postgres, SQLite and the memory backends keep each name apart,
+so no name warns there.
+
+The Redis adapter checks each name the first time it builds its key, with
+the prefix in effect then, so a provider shared by `Grelmicro()` counts. The
+provider `prefix` is never read from the environment. Such a name warns with
+`Grelmicro047Warning`, once per key. The warning points at the line that took
+the lock. A cron task is run by the scheduler, so its warning names the task.
+From 0.47.0 Redis refuses such a name. The lock's acquire raises
+`LockAcquireError`, caused by `SettingsValidationError`. A gated cron task
+records each fire as `coordination_error` and runs nothing. Every other key
+stays where it is.
+
+Rename the lock, or the task. A renamed lock takes another key, so a
+replica on the old name and one on the new name each hold their own lock.
+Stop every replica on the old name before one on the new name starts.
+
+```python
+from grelmicro.coordination import ReadWriteLock
+
+# Before: warns on Redis, and shares the readers key of ReadWriteLock("orders")
+ReadWriteLock("orders:r")
+
+# After: reaches no other lock's key, and the same in 0.47.0
+ReadWriteLock("orders-reader")
 ```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
