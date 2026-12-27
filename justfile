@@ -223,7 +223,8 @@ verify-release version:
         echo "  verified $(basename "$artifact")"
     done
     echo "== verifying the version resolves, imports, and points at its docs"
-    # The project holds every package back 3 days, a fresh release too.
+    # The `exclude-newer` cutoff in pyproject.toml would hide a version
+    # published less than 3 days ago, so it does not apply to grelmicro here.
     uv run --refresh --no-project --exclude-newer-package grelmicro=false \
         --with "grelmicro=={{version}}" --with httpx \
         -- python tools/verify_release.py "{{version}}"
