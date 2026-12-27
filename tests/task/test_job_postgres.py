@@ -25,6 +25,7 @@ from grelmicro.errors import (
 )
 from grelmicro.providers.postgres import PostgresProvider
 from grelmicro.task import JobStatus
+from grelmicro.task import postgres as postgres_module
 from grelmicro.task._protocol import Beat, JobBackend
 from grelmicro.task.postgres import (
     _MIGRATE_RETRY_MAX,
@@ -2577,15 +2578,57 @@ async def test_job_postgres_role_that_may_not_migrate_runs_as_before(
         )
 
 
+_PAST_EVERY_STATEMENT = 2.0
+"""Seconds a timeout leaves each statement in the migration timeout tests.
+
+Far past what any statement of a job call takes on a slow runner, so only
+the migration's lock wait, which never ends by itself there, reaches it.
+"""
+
+_PAST_EVERY_STATEMENT_MS = int(_PAST_EVERY_STATEMENT * 1000)
+"""`_PAST_EVERY_STATEMENT` as the server's `statement_timeout` takes it."""
+
+
+def _migration_ends_only_at_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[BaseException]:
+    """Make the migration wait for its table lock until a timeout ends it.
+
+    Its own lock wait outlasts any test, and a round makes one try. Return
+    the list of errors a round gives up on, which the migration fills.
+    """
+    monkeypatch.setattr(postgres_module, "_MIGRATE_LOCK_TIMEOUT", "1h")
+    monkeypatch.setattr(postgres_module, "_MIGRATE_TRIES", 1)
+    gave_up_on: list[BaseException] = []
+    give_up = PostgresJobAdapter._give_up
+
+    async def record(
+        self: PostgresJobAdapter,
+        conn: asyncpg.Connection,
+        error: BaseException,
+    ) -> None:
+        gave_up_on.append(error)
+        await give_up(self, conn, error)
+
+    monkeypatch.setattr(PostgresJobAdapter, "_give_up", record)
+    return gave_up_on
+
+
 @pytest.mark.integration
 async def test_job_postgres_first_call_runs_under_a_short_command_timeout(
-    provider: PostgresProvider, postgres_url: str, table_name: str
+    provider: PostgresProvider,
+    postgres_url: str,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A reader that holds up the migration past `command_timeout` fails no call."""
     # Arrange
+    gave_up_on = _migration_ends_only_at_a_timeout(monkeypatch)
     await provider.client.execute(_table_before_end_order(table_name))
     async with (
-        PostgresProvider(postgres_url, command_timeout=0.05) as app,
+        PostgresProvider(
+            postgres_url, command_timeout=_PAST_EVERY_STATEMENT
+        ) as app,
         provider.client.acquire() as other,
     ):
         backend = app.job_backend(table_name=table_name)
@@ -2601,17 +2644,24 @@ async def test_job_postgres_first_call_runs_under_a_short_command_timeout(
     assert backend._migrated is False
     assert backend._ordered is False
     assert await _ids(provider, table_name) == ["before", "during"]
+    assert [type(error) for error in gave_up_on] == [TimeoutError]
 
 
 @pytest.mark.integration
 async def test_job_postgres_first_call_runs_under_a_short_statement_timeout(
-    provider: PostgresProvider, postgres_url: str, table_name: str
+    provider: PostgresProvider,
+    postgres_url: str,
+    table_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A server `statement_timeout` that ends the migration fails no call."""
     # Arrange
+    gave_up_on = _migration_ends_only_at_a_timeout(monkeypatch)
     await provider.client.execute(_table_before_end_order(table_name))
     async with (
-        PostgresProvider(f"{postgres_url}?statement_timeout=50") as app,
+        PostgresProvider(
+            f"{postgres_url}?statement_timeout={_PAST_EVERY_STATEMENT_MS}"
+        ) as app,
         provider.client.acquire() as other,
     ):
         backend = app.job_backend(table_name=table_name)
@@ -2627,6 +2677,7 @@ async def test_job_postgres_first_call_runs_under_a_short_statement_timeout(
     assert backend._migrated is False
     assert backend._ordered is False
     assert await _ids(provider, table_name) == ["before", "during"]
+    assert [type(error) for error in gave_up_on] == [asyncpg.QueryCanceledError]
 
 
 @pytest.mark.integration
