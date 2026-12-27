@@ -465,6 +465,14 @@ The [configuration page](config.md#how-a-value-is-resolved) puts a keyword
 argument before a file read through `ExternalConfig`. Until 0.46, a key in the
 file replaced the keyword argument when the app opened, with no warning.
 
+**In 0.47.0 the keyword argument wins.** A key that sets a field the code
+passes is ignored for that field, and the value from code keeps applying. The
+key still applies to every other instance it addresses. The
+`Grelmicro047Warning` that 0.46 emitted is gone.
+
+Nothing to change if the file already holds the value you want: remove the key.
+To let the file set the field, leave it out of the call.
+
 Such a key now warns with `Grelmicro047Warning` once per component and field,
 at the line that built the component. The warning names the field, the key and
 the component. The file value still applies. A key that holds the same

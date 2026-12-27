@@ -60,7 +60,7 @@ Editing the `ConfigMap` now updates the lock's lease and retry interval on the n
 
 ## A key and a keyword argument for the same field
 
-The [resolution order](../config.md#how-a-value-is-resolved) puts a keyword argument before a file. In 0.46, a key still replaces a keyword argument for the same field once the app opens:
+The [resolution order](../config.md#how-a-value-is-resolved) puts a keyword argument before a file, and it holds: a key that sets a field passed in code is ignored for that field, so the value from code keeps applying.
 
 ```python
 lock = Lock("cart", lease_duration=60)
@@ -69,9 +69,7 @@ micro = Grelmicro(uses=[ExternalConfig("app.env")])
 # The lease is 60 seconds before the app opens and 30 seconds after.
 ```
 
-The key applies, and warns with `Grelmicro047Warning` once per field, at the line that built the component. The warning names the field, the key and the component. A later reload does not warn again. A key that holds the same value as the keyword argument does not warn.
-
-From 0.47.0 the keyword argument wins and the key is ignored for that field. Remove the key or the keyword argument now, whichever should not apply. Leave a field out of the constructor to let the file set it.
+The key is ignored for that field, on the first apply and on every reload, so the lease stays 60 seconds. Remove the key, or leave the field out of the constructor to let the file set it.
 
 A value counts as passed in code when the call writes it, by keyword or by position, or when the factory called names it, as `Retry.constant` names its backoff. A value a factory fills in for an argument you left out, such as the `attempts` of `Retry.exponential`, does not count.
 
