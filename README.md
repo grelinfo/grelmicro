@@ -72,7 +72,7 @@ fastapi run main.py
 fastapi run main.py --port 8001
 ```
 
-grelmicro needs Python 3.14 or newer. On Python 3.13 or older, `pip` installs an old 0.41 release instead, and this example fails with a `TypeError`.
+grelmicro needs Python 3.14 or newer. On Python 3.12 or 3.13, `pip` installs the old 0.41.1 release instead, and this example fails with a `TypeError`. Older Python versions get an even older release.
 
 Each minute the report is sent once, by whichever copy claims it. `micro.install(app)` opens grelmicro when the app starts and closes it when the app stops. Already pass a `lifespan` to `FastAPI(...)`? It keeps running.
 
