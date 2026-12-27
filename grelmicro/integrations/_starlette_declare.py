@@ -76,6 +76,7 @@ def Anonymous() -> Callable[[Endpoint], Endpoint]:  # noqa: N802
     """
 
     def decorate(endpoint: Endpoint) -> Endpoint:
+        refuse_registered(endpoint, "@Anonymous")
         return mark_anonymous(_copied(endpoint))
 
     return decorate
@@ -133,6 +134,7 @@ def CachedResponse(  # noqa: N802
     mark_cached(_Marks(), ttl, shared=shared)
 
     def decorate(endpoint: Endpoint) -> Endpoint:
+        refuse_registered(endpoint, "@CachedResponse")
         return mark_cached(_copied(endpoint), ttl, shared=shared)
 
     return decorate
@@ -170,6 +172,7 @@ def Idempotent(  # noqa: N802
     """
 
     def decorate(endpoint: Endpoint) -> Endpoint:
+        refuse_registered(endpoint, "@Idempotent")
         return declare_idempotent(_copied(endpoint), required=required)
 
     return decorate
