@@ -7,7 +7,7 @@ blocks anyone.
 """
 
 import time
-from asyncio import sleep
+from asyncio import gather, sleep
 from collections.abc import AsyncGenerator, Generator
 from datetime import timedelta
 from uuid import uuid4
@@ -200,6 +200,30 @@ async def test_readers_share(backend: ReadWriteLockBackend) -> None:
     state = await backend.state(name=name)
     assert state.readers == _READERS
     assert not state.writing
+
+
+async def test_concurrent_reader_releases_all_succeed(
+    backend: ReadWriteLockBackend,
+) -> None:
+    """Many readers that release at once each drop their lease.
+
+    On Kubernetes each release is a write that races the others for the one
+    Lease, so most of them lose the first write and retry.
+    """
+    name = "test_concurrent_reader_releases_all_succeed"
+    tokens = [uuid4().hex for _ in range(16)]
+    for token in tokens:
+        assert (
+            await backend.acquire_read(name=name, token=token, duration=LEASE)
+            is not None
+        )
+
+    released = await gather(
+        *(backend.release_read(name=name, token=token) for token in tokens)
+    )
+
+    assert released == [True] * len(tokens)
+    assert (await backend.state(name=name)).readers == 0
 
 
 async def test_writer_excludes_readers(backend: ReadWriteLockBackend) -> None:
