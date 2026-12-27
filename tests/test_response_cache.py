@@ -68,6 +68,7 @@ from grelmicro.http._response_cache import (
 )
 from grelmicro.integrations.fastapi import CachedResponse, route_declarations
 from tests._logs import records_of
+from tests._routing import NEWLINE_MATCHES_ROUTE
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -4555,6 +4556,9 @@ def test_a_trailing_newline_never_caches_a_gated_read() -> None:
         without_key = client.get("/users/me%0A")
 
     # Assert
+    if not NEWLINE_MATCHES_ROUTE:
+        assert allowed.json() == without_key.json() == {"user": "me\n"}
+        return
     assert allowed.json() == {"calls": 1}
     assert without_key.status_code != allowed.status_code
     assert "age" not in without_key.headers
