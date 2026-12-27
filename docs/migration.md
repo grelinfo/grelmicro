@@ -175,7 +175,7 @@ with more than a master name and a database index after its hosts, and
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
-- Two `TTLCache` instances with different names on one backend still share their keys, and `clear()` still removes every entry on its backend. Both now warn with `Grelmicro047Warning`. From 0.47.0 a cache keeps its keys under its name and clears only its own entries. [Name your caches](#0-46-cache-names).
+- `TTLCache.clear()` still removes every entry on its backend, and now warns with `Grelmicro047Warning` when that reaches more than the cache's own entries. From 0.47.0 a cache keeps its keys under its name and clears only its own entries, and caches with different names stop sharing entries, with no warning before. [Read what changes](#0-46-cache-names).
 - A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
 - `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
 - A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
@@ -808,16 +808,24 @@ entries of other caches, the records of an `Idempotency`, the responses
 processes. An `Idempotency` whose record is gone runs the request again.
 
 From 0.47.0 a cache keeps its keys under its name, and its `clear()` removes
-only its own entries. Two situations warn with `Grelmicro047Warning` now, once
-each, at the line of your code that reached them:
+only its own entries. A `clear()` on a backend another cache or store uses, or
+one shared beyond the process, now warns with `Grelmicro047Warning` once per
+cache, at the line of your code that called it.
 
-- the first use of a second cache with another name on a backend, such as
-  `micro.cache.ttl(name="orders")` beside `micro.cache.ttl(name="users")`
-- a `clear()` on a backend another cache or store uses, or one shared beyond
-  the process
+Two caches with different names on one backend warn nothing, since a name per
+cache is what the guide recommends. Two things change for them at the upgrade,
+with no warning before:
 
-On the switch, a named cache starts empty once, since its keys move. A cache
-left at the name `default`, or one alone on a backend, is not affected.
+- Each named cache starts empty once, since its keys move. A cache that holds
+  data no loader can rebuild, such as sessions kept only in the cache, loses
+  it then.
+- Caches with different names no longer share entries. Code that writes
+  through one name and reads through another must give both the same name.
+
+During a rolling deploy, replicas on 0.46 and on 0.47.0 read different keys
+for a named cache, so a `delete` on one does not reach the entry the other
+reads. Plan the upgrade as a cold start of every named cache. A cache left at
+the name `default` is not affected.
 
 `Idempotency` and `CachedResponses` keep the keys they store today. Their keys
 already carry their own name, so they never warn, and across the upgrade every
@@ -827,13 +835,16 @@ to them as `cache=` counts as theirs.
 ```python title="fragment"
 from grelmicro.cache import TTLCache
 
-# Before: one keyspace, so "42" is the same entry in both
+# Until 0.47.0: one keyspace, so "42" is the same entry in both
 users = TTLCache(name="users")
-orders = TTLCache(name="orders")  # warns at its first use
+orders = TTLCache(name="orders")
 
-# Keep sharing the keys: give both one name
+# To keep sharing the entries in 0.47.0: give both one name
 users = TTLCache(name="shared")
 orders = TTLCache(name="shared")
+
+# Warns: removes the entries of every cache on the backend
+await users.clear()
 
 # Remove only your own entries now, instead of clear()
 await users.delete_many(["42", "43"])

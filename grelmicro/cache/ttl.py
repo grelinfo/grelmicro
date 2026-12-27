@@ -205,11 +205,9 @@ def _warns_positional_size[F: Callable[..., None]](init: F) -> F:
 # From 0.47.0 a `TTLCache` keeps its keys under its name and its `clear()`
 # removes only its own entries. Until then every cache on one backend shares
 # one keyspace. The functions below record, per backend, the names of the
-# caches that used it in this process, so the two situations the change reaches warn once:
-#
-# - a second cache with another name on the same backend, whose keys move
-#   apart from the first cache's keys
-# - a `clear()` that removes more than the cache's own entries
+# caches that used it in this process, so a `clear()` that removes more than
+# the cache's own entries warns once. Two names on one backend warn nothing:
+# the guide asks for a name per cache, and their keys only move apart.
 #
 # A store that already scopes its keys, such as `Idempotency`, registers as a
 # store. It keeps its keys in 0.47.0, so it never warns, but a `clear()` of a
@@ -225,9 +223,6 @@ class _Users:
 
     stores: dict[str, None] = field(default_factory=dict)
     """The names of the stores that scope their own keys."""
-
-    warned: set[str] = field(default_factory=set)
-    """The cache names a key warning was already given for."""
 
 
 _users: WeakKeyDictionary[object, _Users] = WeakKeyDictionary()
@@ -248,20 +243,13 @@ def _users_of(backend: CacheBackend) -> _Users | None:
 
 
 def _note_cache(backend: CacheBackend, name: str) -> None:
-    """Record the cache `name` on `backend`, and warn on a second name.
+    """Record the cache `name` on `backend`, for a later `clear()` to read.
 
     Called once per cache and backend, never on a read or a write.
     """
     users = _users_of(backend)
-    if users is None or name in users.caches:
-        return
-    others = [other for other in users.caches if other != name]
-    users.caches[name] = None
-    if others and name not in users.warned:
-        users.warned.add(name)
-        from grelmicro._deprecation import cache_keys_by_name  # noqa: PLC0415
-
-        cache_keys_by_name(name, others[0]).warn(outside=True)
+    if users is not None:
+        users.caches.setdefault(name, None)
 
 
 def _note_store(
@@ -378,7 +366,10 @@ class TTLCache(Generic[T]):
                 The cache name, carried by every metric this cache emits.
 
                 Name each cache an app builds, so a hit rate can be read
-                per cache rather than for the process as a whole.
+                per cache rather than for the process as a whole. From
+                0.47.0 the cache also keeps its keys under its name, so
+                caches with different names never share an entry, and
+                `clear()` removes only its own.
                 """,
             ),
         ] = "default",

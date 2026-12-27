@@ -655,30 +655,6 @@ def positional_cache_size(passed: Mapping[str, object]) -> FutureChange:
     )
 
 
-CACHE_KEYS_BY_NAME = FutureChange(
-    change="Two `TTLCache` instances with different names keep their keys "
-    "apart on one backend",
-    switch_in="0.47.0",
-    keep=None,
-    adopt="name",
-    remedy="Until then they read and overwrite each other's keys. To keep "
-    "sharing the keys, give both caches the same name.",
-)
-"""A cache keeps its keys under its name, so two named caches never collide."""
-
-
-def cache_keys_by_name(name: str, other: str) -> FutureChange:
-    """Return `CACHE_KEYS_BY_NAME` worded for the caches `name` and `other`."""
-    return replace(
-        CACHE_KEYS_BY_NAME,
-        change=f"`TTLCache {name!r}` keeps its keys apart from those of "
-        f"`TTLCache {other!r}` on the backend they share",
-        remedy="Until then the two caches read and overwrite each other's "
-        "keys, and each `clear()` removes the entries of both. To keep "
-        "sharing the keys, give both caches the same name.",
-    )
-
-
 CACHE_CLEAR_SCOPED = FutureChange(
     change="`TTLCache.clear()` removes only the entries of that cache",
     switch_in="0.47.0",
@@ -882,7 +858,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     COLLIDING_LEASE_NAME,
     *RENAMED_MIDDLEWARE.values(),
     POSITIONAL_CACHE_SIZE,
-    CACHE_KEYS_BY_NAME,
     CACHE_CLEAR_SCOPED,
     SHARED_WORKER,
     UNCHECKED_ISSUER,

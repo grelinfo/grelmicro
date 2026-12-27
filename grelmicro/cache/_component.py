@@ -152,7 +152,9 @@ class Cache:
             name: The cache name, carried by every metric it emits.
                 Defaults to this component's registration name. Name each
                 cache when an app builds more than one, so a hit rate can
-                be read per cache.
+                be read per cache. From 0.47.0 a cache also keeps its keys
+                under its name, so caches with different names never share
+                an entry, and `clear()` removes only its own.
             serializer: Serialization strategy, or a type to serialize with
                 `PydanticSerializer`. By default bytes are stored raw and
                 other values as JSON.

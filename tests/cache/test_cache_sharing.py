@@ -66,28 +66,23 @@ async def test_probe_two_named_caches_collide_on_one_key() -> None:
     orders: TTLCache[str] = TTLCache(name="orders", backend=backend)
 
     await users.set("42", "alice")
-    with pytest.warns(Grelmicro047Warning, match="keeps its keys apart"):
-        await orders.set("42", "order 42")
+    await orders.set("42", "order 42")
 
     assert await users.get("42") == "order 42"
 
 
-async def test_second_name_warns_once_and_names_both_caches() -> None:
-    """The second name warns at its first use, and names the first."""
+async def test_two_named_caches_on_one_backend_do_not_warn() -> None:
+    """Two names on one backend warn nothing, only a `clear()` beside them does.
+
+    The guide recommends a name per cache, and from 0.47.0 their keys simply
+    stop sharing entries, so there is nothing to silence until a `clear()`
+    removes the entries of the other.
+    """
     backend = MemoryCacheAdapter()
-    await TTLCache(name="users", backend=backend).get("k")
-    with pytest.warns(Grelmicro047Warning) as caught:
-        await TTLCache(name="orders", backend=backend).get("k")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        await TTLCache(name="users", backend=backend).set("k", "a")
         await TTLCache(name="orders", backend=backend).get("k")
-
-    message = str(caught[0].message)
-    assert "`TTLCache 'orders'`" in message
-    assert "`TTLCache 'users'`" in message
-    assert "from 0.47.0" in message
-    assert "give both caches the same name" in message
-    assert caught[0].filename == __file__
 
 
 async def test_caches_with_one_name_do_not_warn() -> None:
@@ -117,8 +112,7 @@ async def test_clear_beside_another_cache_warns_once() -> None:
     users: TTLCache[int] = TTLCache(name="users", backend=backend)
     orders: TTLCache[int] = TTLCache(name="orders", backend=backend)
     await users.get("u")
-    with pytest.warns(Grelmicro047Warning):
-        await orders.set("o", 1)
+    await orders.set("o", 1)
 
     with pytest.warns(
         Grelmicro047Warning, match="entries of `TTLCache 'orders'`"
