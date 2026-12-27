@@ -35,8 +35,8 @@ async def test_calls_the_function_of_this_release() -> None:
     pool = _Pool("new")
     call = _CurrentOrEarlierCall("new", "old")
 
-    assert await call.fetchrow(pool) == "new"  # type: ignore[arg-type]
-    await call.execute(pool)  # type: ignore[arg-type]
+    assert await call.fetchrow(pool) == "new"  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    await call.execute(pool)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     assert pool.calls == ["new", "new"]
 
 
