@@ -60,7 +60,8 @@ def _creates_an_empty_container(call: ast.Call) -> bool:
     """Return whether `call` is a `setdefault(key, <empty container>)`.
 
     Such a call only makes room for the keys of one owner, such as one set
-    per provider, and marks nothing.
+    per provider. It marks nothing unless the same function also tests
+    whether that owner is in the mapping.
     """
     func = call.func
     if (
@@ -83,6 +84,11 @@ def _creates_an_empty_container(call: ast.Call) -> bool:
     )
 
 
+def _is_marked(name: str) -> bool:
+    """Return whether `name` reads as a warned-set, such as `_WARNED`."""
+    return any(m in name.lower() for m in _MARKS)
+
+
 class _Marks(ast.NodeVisitor):
     """Collect the innermost function that adds to a warned-set."""
 
@@ -90,26 +96,46 @@ class _Marks(ast.NodeVisitor):
         self.relative = relative
         self.functions: list[str] = []
         self.found: set[tuple[str, str]] = set()
+        self.made_room: list[set[tuple[str, str]]] = []
+        self.tested: list[set[tuple[str, str]]] = []
 
     def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self.functions.append(node.name)
+        self.made_room.append(set())
+        self.tested.append(set())
         self.generic_visit(node)
+        if self.made_room[-1] & self.tested[-1]:
+            self.found.add((self.relative, node.name))
+        self.made_room.pop()
+        self.tested.pop()
         self.functions.pop()
 
     visit_FunctionDef = _enter  # noqa: N815
     visit_AsyncFunctionDef = _enter  # noqa: N815
 
     def _note(self, name: str | None) -> None:
-        if name and self.functions and any(m in name.lower() for m in _MARKS):
+        if name and self.functions and _is_marked(name):
             self.found.add((self.relative, self.functions[-1]))
 
     def visit_Call(self, node: ast.Call) -> None:
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"add", "append", "setdefault"}
-            and not _creates_an_empty_container(node)
-        ):
-            self._note(_target(node.func.value))
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {
+            "add",
+            "append",
+            "setdefault",
+        }:
+            name = _target(node.func.value)
+            if not _creates_an_empty_container(node):
+                self._note(name)
+            elif name and self.functions and _is_marked(name):
+                self.made_room[-1].add((name, ast.dump(node.args[0])))
+        self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if self.functions:
+            for op, right in zip(node.ops, node.comparators, strict=True):
+                name = _target(right)
+                if name and isinstance(op, ast.In | ast.NotIn):
+                    self.tested[-1].add((name, ast.dump(node.left)))
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -156,6 +182,30 @@ def test_a_setdefault_that_only_makes_room_is_no_mark(default: str) -> None:
     """One empty set per owner, as `_WARNED.setdefault(provider, set())`."""
     source = (
         f"def check(provider):\n    _WARNED.setdefault(provider, {default})\n"
+    )
+
+    assert _marks_in(source) == set()
+
+
+def test_a_setdefault_whose_owner_is_tested_first_is_a_mark() -> None:
+    """Testing the owner turns the empty container into the mark itself."""
+    source = (
+        "def check(provider):\n"
+        "    if provider in _WARNED:\n"
+        "        return\n"
+        "    _WARNED.setdefault(provider, set())\n"
+    )
+
+    assert _marks_in(source) == {("example.py", "check")}
+
+
+def test_a_setdefault_next_to_a_test_of_another_key_is_no_mark() -> None:
+    """Only a test of the same owner counts, as in `warn_if_shared`."""
+    source = (
+        "def check(provider, key):\n"
+        "    warned = _WARNED.setdefault(provider, set())\n"
+        "    if key in warned:\n"
+        "        return\n"
     )
 
     assert _marks_in(source) == set()

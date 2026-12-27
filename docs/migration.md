@@ -192,7 +192,7 @@ Do the upgrade in this order:
 
     Each failure is a place that 0.47.0 changes. The filter does not catch
     [a log value pydantic_core writes differently](#0-46-log-json-values),
-    which only warns, or what cannot warn at all: [a meter provider of your
+    which never raises, or what cannot warn at all: [a meter provider of your
     own](#0-46-meter-provider), [the outbox counters](#0-46-outbox-metrics)
     and [the keys of a named cache](#0-46-cache-names).
 
