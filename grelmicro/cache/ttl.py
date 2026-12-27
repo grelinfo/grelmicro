@@ -1025,8 +1025,14 @@ class TTLCache(Generic[T]):
             tags=tags,
         )
         await backend.delete_many(
-            keys=[f"{_stored_key(key)}{_STALE_SUFFIX}" for key in items]
-            + self._records_in_0_47(items)
+            keys=[
+                record
+                for key in items
+                for record in (
+                    f"{_stored_key(key)}{_STALE_SUFFIX}",
+                    *self._records_in_0_47((key,)),
+                )
+            ]
         )
 
     async def delete(
@@ -1061,9 +1067,15 @@ class TTLCache(Generic[T]):
         if not keys:
             return
         await self._get_backend().delete_many(
-            keys=[_stored_key(key) for key in keys]
-            + [f"{_stored_key(key)}{_STALE_SUFFIX}" for key in keys]
-            + self._records_in_0_47(keys)
+            keys=[
+                record
+                for key in keys
+                for record in (
+                    _stored_key(key),
+                    f"{_stored_key(key)}{_STALE_SUFFIX}",
+                    *self._records_in_0_47((key,)),
+                )
+            ]
         )
         for key in keys:
             self._keys.pop(key, None)
@@ -1094,8 +1106,8 @@ class TTLCache(Generic[T]):
     def _records_in_0_47(self, keys: Iterable[str]) -> list[str]:
         """Return the records a 0.47.0 replica keeps for `keys`.
 
-        A write deletes them in the same backend call as the records of
-        today, so during a rolling deploy no replica on 0.47.0 reads a value
+        A write deletes them with the records of today, key by key in one
+        `delete_many`, so during a rolling deploy no replica on 0.47.0 reads a value
         this one replaced. None for the cache named `default` and for a
         store, whose keys do not move.
         """

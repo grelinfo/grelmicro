@@ -120,9 +120,18 @@ redis.call('UNLINK', KEYS[1], KEYS[2])
 return 1
 """
 
+_DELETE_MANY_BATCH = 600
+"""The most value keys one delete script takes.
+
+A script holds Redis while it runs, so a big batch goes in chunks. 600 is a
+multiple of every count of records `TTLCache` deletes for one key in one call,
+1 to 6, and it lists them key by key, so no key's records straddle two chunks.
+"""
+
 # Delete many value keys and clean their reverse-tag membership, in one
-# round trip. Every key of one adapter shares its prefix, and on a Redis
-# Cluster that prefix carries one hash tag, so all of them sit in one slot.
+# round trip per chunk of `_DELETE_MANY_BATCH`. Every key of one adapter
+# shares its prefix, and on a Redis Cluster that prefix carries one hash
+# tag, so all of them sit in one slot.
 #
 # KEYS         for each value key, in order: the value key, its reverse-tag
 #              set, and the reverse-tag set of 0.45.1 and earlier when the
@@ -439,16 +448,24 @@ class RedisCacheAdapter(CacheBackend):
         await self._run_script(_DELETE_WITH_TAGS_SCRIPT, len(records), *records)
 
     async def delete_many(self, *, keys: Sequence[str]) -> None:
-        """Delete many keys and clean their tag membership, in one round trip."""
-        groups = [self._record_keys(key) for key in keys]
-        if not groups:
-            return
-        await self._run_script(
-            _DELETE_MANY_WITH_TAGS_SCRIPT,
-            sum(len(group) for group in groups),
-            *(record for group in groups for record in group),
-            *(str(len(group)) for group in groups),
-        )
+        """Delete many keys and clean their tag membership.
+
+        One round trip per `_DELETE_MANY_BATCH` keys, in order. Each chunk
+        is atomic, and the batch is not: a chunk that fails leaves the
+        chunks after it in place.
+        """
+        keys = list(keys)
+        for start in range(0, len(keys), _DELETE_MANY_BATCH):
+            groups = [
+                self._record_keys(key)
+                for key in keys[start : start + _DELETE_MANY_BATCH]
+            ]
+            await self._run_script(
+                _DELETE_MANY_WITH_TAGS_SCRIPT,
+                sum(len(group) for group in groups),
+                *(record for group in groups for record in group),
+                *(str(len(group)) for group in groups),
+            )
 
     async def delete_tags(self, *, tags: Sequence[str]) -> None:
         """Delete every key associated with any of the given tags."""

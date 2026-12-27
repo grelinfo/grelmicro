@@ -13,7 +13,7 @@ from grelmicro.cache._protocol import CacheBackend
 from grelmicro.cache.cached import cached
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.cache.postgres import PostgresCacheAdapter
-from grelmicro.cache.redis import RedisCacheAdapter
+from grelmicro.cache.redis import _DELETE_MANY_BATCH, RedisCacheAdapter
 from grelmicro.cache.serializers import _JSON_TAG, JsonSerializer
 from grelmicro.cache.sqlite import SQLiteCacheAdapter
 from grelmicro.cache.ttl import (
@@ -363,6 +363,20 @@ async def test_delete_many_removes_all(backend: CacheBackend) -> None:
 
     assert await backend.get(key="dm_a") is None
     assert await backend.get(key="dm_b") is None
+
+
+async def test_delete_many_deletes_a_batch_over_one_script(
+    backend: CacheBackend,
+) -> None:
+    """A batch bigger than one Redis delete script still deletes every key."""
+    keys = [f"big-{i}" for i in range(2 * _DELETE_MANY_BATCH + 7)]
+    await backend.set_many(
+        items=dict.fromkeys(keys, b"v"), ttl=timedelta(seconds=60), tags=["big"]
+    )
+
+    await backend.delete_many(keys=keys)
+
+    assert await backend.get_many(keys=keys) == {}
 
 
 async def test_delete_many_empty_is_no_op(backend: CacheBackend) -> None:
