@@ -319,3 +319,53 @@ async def test_acquire_that_waits_for_the_key_lock_counts_from_when_it_gets_it(
                 # Assert
                 assert admitted.allowed, prefix
                 assert not second.allowed, prefix
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+async def test_schema_with_only_earlier_functions_warns_and_still_limits() -> (
+    None
+):
+    """`auto_migrate=False` on a schema an earlier release installed warns and limits."""
+    from testcontainers.community.postgres import (  # noqa: PLC0415
+        PostgresContainer,
+    )
+
+    from grelmicro.errors import Grelmicro047Warning  # noqa: PLC0415
+
+    table = "grelmicro_rate_limiter"
+    with PostgresContainer() as container:
+        port = container.get_exposed_port(5432)
+        provider = PostgresProvider(
+            f"postgresql://test:test@localhost:{port}/test"
+        )
+        async with provider:
+            # Arrange: the schema as an earlier release left it.
+            async with PostgresRateLimiterAdapter(
+                provider=provider, table_name=table
+            ):
+                pass
+            await provider.client.execute(
+                f"DROP FUNCTION {table}_tb_acquire_v2, {table}_gcra_acquire_v2"
+            )
+            for sql in RATE_LIMITER:
+                await provider.client.execute(sql)
+            async with PostgresRateLimiterAdapter(
+                provider=provider, table_name=table, auto_migrate=False
+            ) as adapter:
+                for config in (
+                    TokenBucketConfig(capacity=1, refill_rate=0.001),
+                    SlidingWindowConfig(limit=1, window=60),
+                ):
+                    strategy = adapter.bind(config)
+
+                    # Act
+                    with pytest.warns(
+                        Grelmicro047Warning, match="auto_migrate"
+                    ):
+                        first = await strategy.acquire(key="old", cost=1)
+                    second = await strategy.acquire(key="old", cost=1)
+
+                    # Assert
+                    assert first.allowed
+                    assert not second.allowed

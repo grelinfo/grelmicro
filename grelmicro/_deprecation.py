@@ -578,6 +578,19 @@ ORJSON_SERIALIZER_REFUSED = FutureChange(
 """The orjson log serializer, warned since 0.45.7, is refused."""
 
 
+POSTGRES_EARLIER_FUNCTIONS = FutureChange(
+    change="A Postgres rate limiter raises when its schema lacks the stored "
+    "functions of this release",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="auto_migrate=True",
+    remedy="Until then it calls the functions an earlier release installed, "
+    "which time a call that waited for the lock from when it arrived. Start "
+    "one replica with `auto_migrate=True` to install them.",
+)
+"""A schema without the 0.46 rate limiter functions is refused."""
+
+
 POSTGRES_RESERVED_KEY = FutureChange(
     change="A Postgres cache or rate limiter key that starts with the "
     "control characters U+001F U+001D is stored under a form of its own",
@@ -1116,5 +1129,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     COLLIDING_COORDINATION_NAME,
     RATE_LIMITER_NAME_COLON,
     POSTGRES_RESERVED_KEY,
+    POSTGRES_EARLIER_FUNCTIONS,
 )
 """Every behavior change, rename and removal that currently warns."""

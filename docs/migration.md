@@ -224,6 +224,7 @@ Do the upgrade in this order:
 - On Python 3.15, a `frozendict` value or error in a `logfmt` line is still written as its text, and now warns with `Grelmicro047Warning`. From 0.47.0 it is written in dot notation. [Log a dict](#0-46-logfmt-frozendict).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - A Postgres cache or rate limiter key that starts with the control characters U+001F U+001D is still stored as it is, and now warns with `Grelmicro047Warning`. From 0.47.0 it is stored under a form of its own. [Pick another key](#0-46-postgres-reserved-key).
+- A Postgres rate limiter with `auto_migrate=False`, on a schema without the stored functions of this release, still calls the functions an earlier release installed, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises. [Install the new functions](#0-46-postgres-functions).
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
@@ -805,6 +806,13 @@ replica on an earlier release that starts during a rolling deploy or a
 rollback installs its own functions under their own names, which changes
 nothing for replicas on this release. Both read and write the same rows
 and take the same lock, so they never count a key or a circuit twice.
+
+With `auto_migrate=False`, nothing installs the new functions. Until
+0.47.0 a rate limiter that finds them missing calls the functions of the
+earlier release, with their timing, and warns with `Grelmicro047Warning`.
+From 0.47.0 it raises. A circuit breaker without its `_v3` functions warns
+at start with the SQL to run, and calls its `_v2` functions. Start one
+replica with `auto_migrate=True` once to install them.
 
 The rate limiter functions of earlier releases stay in the database for
 those replicas. Drop them once no replica runs an earlier release, here

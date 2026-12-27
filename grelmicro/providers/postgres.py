@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from asyncpg import InterfaceError, Pool, create_pool
+from asyncpg.exceptions import UndefinedFunctionError
 from pydantic import (
     BeforeValidator,
     ConfigDict,
@@ -878,6 +879,51 @@ def _storable_key(key: str) -> str:
 
         POSTGRES_RESERVED_KEY.warn(outside=True)
     return key
+
+
+class _CurrentOrEarlierCall:
+    """A statement that calls a stored function of this release.
+
+    A schema that `auto_migrate=False` left without the function, because
+    an earlier release installed it, gets the statement that calls the
+    function of that release instead, with a warning. From 0.47.0 the call
+    raises.
+    """
+
+    __slots__ = ("_earlier", "_sql")
+
+    def __init__(self, sql: str, earlier: str) -> None:
+        self._sql = sql
+        self._earlier = earlier
+
+    async def fetchrow(self, pool: Pool, *args: Any) -> Any:  # noqa: ANN401
+        """Run the statement and return its first row."""
+        try:
+            return await pool.fetchrow(self._sql, *args)
+        except UndefinedFunctionError:
+            if self._sql == self._earlier:
+                raise
+            self._fall_back()
+            return await pool.fetchrow(self._sql, *args)
+
+    async def execute(self, pool: Pool, *args: Any) -> None:  # noqa: ANN401
+        """Run the statement."""
+        try:
+            await pool.execute(self._sql, *args)
+        except UndefinedFunctionError:
+            if self._sql == self._earlier:
+                raise
+            self._fall_back()
+            await pool.execute(self._sql, *args)
+
+    def _fall_back(self) -> None:
+        """Call the earlier release's function from now on, and warn."""
+        from grelmicro._deprecation import (  # noqa: PLC0415 - rare path
+            POSTGRES_EARLIER_FUNCTIONS,
+        )
+
+        POSTGRES_EARLIER_FUNCTIONS.warn(outside=True)
+        self._sql = self._earlier
 
 
 _IDENTIFIER_MAX = 63

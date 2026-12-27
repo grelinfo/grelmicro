@@ -11,6 +11,7 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
     _check_long_table_name,
+    _CurrentOrEarlierCall,
     _longest_table_name,
     _storable_key,
 )
@@ -471,6 +472,9 @@ class _PostgresGCRA(RateLimiterStrategy):
     _ALGO_PREFIX = "gcra_us:"
 
     _SQL_ACQUIRE = "SELECT * FROM {table_name}_gcra_acquire_v2($1, $2, $3, $4);"
+    _SQL_EARLIER_ACQUIRE = (
+        "SELECT * FROM {table_name}_gcra_us_acquire($1, $2, $3, $4);"
+    )
     _SQL_PEEK = "SELECT * FROM {table_name}_gcra_us_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
@@ -483,7 +487,10 @@ class _PostgresGCRA(RateLimiterStrategy):
     ) -> None:
         self._pool = pool
         self._key_prefix = f"{prefix}{self._ALGO_PREFIX}"
-        self._acquire_sql = self._SQL_ACQUIRE.format(table_name=table_name)
+        self._acquire = _CurrentOrEarlierCall(
+            self._SQL_ACQUIRE.format(table_name=table_name),
+            self._SQL_EARLIER_ACQUIRE.format(table_name=table_name),
+        )
         self._peek_sql = self._SQL_PEEK.format(table_name=table_name)
         self._delete_sql = self._SQL_DELETE.format(table_name=table_name)
         self._limit = config.limit
@@ -491,8 +498,8 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (GCRA)."""
-        row = await self._pool.fetchrow(
-            self._acquire_sql,
+        row = await self._acquire.fetchrow(
+            self._pool,
             f"{self._key_prefix}{_storable_key(key)}",
             self._limit,
             self._emission,
@@ -547,6 +554,9 @@ class _PostgresTokenBucket(RateLimiterStrategy):
     _ALGO_PREFIX = "tb:"
 
     _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire_v2($1, $2, $3, $4);"
+    _SQL_EARLIER_ACQUIRE = (
+        "SELECT * FROM {table_name}_tb_acquire($1, $2, $3, $4);"
+    )
     _SQL_PEEK = "SELECT * FROM {table_name}_tb_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
@@ -559,7 +569,10 @@ class _PostgresTokenBucket(RateLimiterStrategy):
     ) -> None:
         self._pool = pool
         self._key_prefix = f"{prefix}{self._ALGO_PREFIX}"
-        self._acquire_sql = self._SQL_ACQUIRE.format(table_name=table_name)
+        self._acquire = _CurrentOrEarlierCall(
+            self._SQL_ACQUIRE.format(table_name=table_name),
+            self._SQL_EARLIER_ACQUIRE.format(table_name=table_name),
+        )
         self._peek_sql = self._SQL_PEEK.format(table_name=table_name)
         self._delete_sql = self._SQL_DELETE.format(table_name=table_name)
         self._capacity = config.capacity
@@ -567,8 +580,8 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (token bucket)."""
-        row = await self._pool.fetchrow(
-            self._acquire_sql,
+        row = await self._acquire.fetchrow(
+            self._pool,
             f"{self._key_prefix}{_storable_key(key)}",
             float(self._capacity),
             float(self._refill_rate),
