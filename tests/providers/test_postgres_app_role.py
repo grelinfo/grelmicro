@@ -16,6 +16,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro.coordination import Coordination
 from grelmicro.coordination.postgres import (
+    _READ_WRITE_ADVISORY_NAMESPACE,
     PostgresLeaderElectionAdapter,
     PostgresReadWriteLockAdapter,
     PostgresSemaphoreAdapter,
@@ -210,15 +211,16 @@ async def test_outdated_function_names_the_sql_to_run(
 ) -> None:
     """A function body that differs from this release fails with the SQL to run."""
     table = f"rw_{secrets.token_hex(4)}"
+    current = PostgresReadWriteLockAdapter._SQL_CREATE_FN_DOWNGRADE.format(
+        table_name=table, lock_namespace=_READ_WRITE_ADVISORY_NAMESPACE
+    )
     async with PostgresProvider(postgres_url) as owner:
         async with PostgresReadWriteLockAdapter(
             provider=owner, table_name=table
         ):
             pass
         await owner.client.execute(
-            f"CREATE OR REPLACE FUNCTION {table}_downgrade_v2("
-            "p_name TEXT, p_token TEXT, p_duration_us BIGINT)"
-            " RETURNS BOOLEAN AS $$ BEGIN RETURN FALSE; END; $$ LANGUAGE plpgsql;"
+            current.replace("BEGIN", "BEGIN\n-- an older release", 1)
         )
     async with (
         _app_role(postgres_url, "create-not-owner") as url,
@@ -261,8 +263,11 @@ async def test_missing_table_rights_are_not_hidden(postgres_url: str) -> None:
             url = postgres_url.replace("test:test@", f"{role}:app@")
             async with PostgresProvider(url) as app:
                 backend = app.lock_backend()
-                async with backend:
-                    with pytest.raises(InsufficientPrivilegeError):
+                with pytest.raises(
+                    InsufficientPrivilegeError,
+                    match="permission denied for table grelmicro_locks",
+                ):
+                    async with backend:
                         await backend.acquire(
                             name="exports",
                             token="t",
