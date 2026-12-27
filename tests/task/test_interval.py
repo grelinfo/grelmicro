@@ -1061,9 +1061,7 @@ async def test_interval_task_unnamed_gate_reloads_under_its_task(
     after a task reaches only the gate under that task.
     """
     monkeypatch.setenv("GREL_ENV_LOAD", "1")
-    monkeypatch.setenv(
-        "GREL_TASKLOCK_MIN_HOLD_DURATION", str(RELOAD_INTERVAL)
-    )
+    monkeypatch.setenv("GREL_TASKLOCK_MIN_HOLD_DURATION", str(RELOAD_INTERVAL))
     first, second = (
         TaskLock(
             lease_duration=timedelta(seconds=RELOAD_INTERVAL * 10),
