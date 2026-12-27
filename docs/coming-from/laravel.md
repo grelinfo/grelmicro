@@ -79,6 +79,8 @@ Sanctum and Passport issue tokens. grelmicro only verifies them: it checks a JWT
 
 ### A rate limit
 
+--8<-- "needs_redis.md"
+
 === "Laravel"
 
     ```php
@@ -96,6 +98,8 @@ Sanctum and Passport issue tokens. grelmicro only verifies them: it checks a JWT
 Pass `key=` to `RateLimitedRequests` to count per user instead of per client address.
 
 ### Work after the commit
+
+--8<-- "needs_postgres.md"
 
 === "Laravel"
 

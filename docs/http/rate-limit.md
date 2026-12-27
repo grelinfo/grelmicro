@@ -7,6 +7,8 @@ writes the same `429` by hand, and most write it wrong: no `Retry-After`, no
 quota, a body that does not match what the rest of the app answers with, and a
 bucket keyed on the socket peer, which behind an ingress is the ingress.
 
+--8<-- "needs_redis.md"
+
 Take the decision to the edge instead:
 
 ```python
@@ -122,7 +124,7 @@ anew with each token or session is refused where it is written: `jti`,
 
 The same key works on a route:
 
-```python
+```python title="fragment"
 @app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
 ```
 
@@ -196,7 +198,7 @@ error naming it, and it keeps metering by address.
 `RateLimitedRequests` meters the app. A route that costs more than the rest,
 or has a quota of its own, declares it:
 
-```python
+```python title="fragment"
 from grelmicro.integrations.fastapi import RateLimited
 
 

@@ -42,6 +42,13 @@
 * 🐛 A `MemoryLeaderElectionAdapter` lease runs out on the monotonic clock. Before, it read the system clock, so a clock step could end every lease at once or keep a stopped leader's lease live. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 * 🐛 The liveness watchdog exits only when the event loop leaves a beat unanswered for `stall_timeout`. Before, a watchdog thread that a busy machine woke late read its own delay as a stalled loop and exited a healthy worker. ([#958](https://github.com/grelinfo/grelmicro/issues/958))
 
+### Docs
+* 📝 The quick start says that Python 3.13 or older installs 0.41, and the logging page installs `loguru` by name, as no extra pulls it in. Each page with Redis or PostgreSQL examples says once what to install and start. The cache, Wiring and Frameworks examples run as pasted, with their sample names defined and no `uses=[...]` placeholder. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))
+* 📝 The outbox pages no longer say that keying a handler on `message.id` with `@idempotent` makes it exactly-once. They say what an idempotency key passed to an external API, `@idempotent` and `Idempotency.run_within` each guarantee when a message is delivered again. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))
+
+### Internal
+* ✅ The snippet tests run every inline example on the pages, after the one above it when it has no import, with the network refused. A block that needs the page around it is labelled `fragment`, and the few that cannot run are listed with the reason. ([#1584](https://github.com/grelinfo/grelmicro/pull/1584))
+
 ## 0.45.9 - 2026-12-24
 
 ### Changed

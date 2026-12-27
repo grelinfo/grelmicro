@@ -134,7 +134,7 @@ Two subsystems resolving the client separately will drift, and one will
 end up recording the proxy. `ClientAddressMiddleware` resolves once and
 caches the result on the request:
 
-```python
+```python title="fragment"
 from grelmicro.security import ClientAddressMiddleware, TrustedProxies
 
 app.add_middleware(

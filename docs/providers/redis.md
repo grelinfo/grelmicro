@@ -4,6 +4,8 @@
 RateLimiter, and CircuitBreaker. It wraps a `redis.asyncio` client and opens the
 pool on `__aenter__`.
 
+--8<-- "needs_redis.md"
+
 ```python
 from grelmicro import Grelmicro
 from grelmicro.providers.redis import RedisProvider
@@ -35,7 +37,7 @@ different prefix, see [Recipe 2](index.md#recipe-2-split-pools-by-env-prefix).
 
 ## Construction forms
 
-```python
+```python title="fragment"
 RedisProvider("redis://localhost:6379")      # positional URL
 RedisProvider(url="redis://...")             # keyword URL
 RedisProvider(host="x", port=6379, db=0)     # decomposed kwargs
@@ -263,7 +265,7 @@ Set `VALKEY_URL` (or `VALKEY_HOST` + `VALKEY_PORT` + `VALKEY_DB` +
 
 Construction forms:
 
-```python
+```python title="fragment"
 ValkeyProvider("redis://localhost:6379")     # positional URL
 ValkeyProvider(url="redis://...")            # keyword URL
 ValkeyProvider(host="x", port=6379, db=0)   # decomposed kwargs

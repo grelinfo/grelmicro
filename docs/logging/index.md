@@ -96,19 +96,19 @@ in grelmicro's text format instead.
 
     === "Loguru"
         ```bash
-        pip install grelmicro[standard]
+        pip install grelmicro loguru
         ```
 
     === "structlog"
         ```bash
-        pip install grelmicro[structlog]
+        pip install "grelmicro[structlog]"
         ```
 
     === "With OpenTelemetry"
         ```bash
-        pip install grelmicro[standard,opentelemetry]
+        pip install "grelmicro[opentelemetry]" loguru
         # or
-        pip install grelmicro[structlog,opentelemetry]
+        pip install "grelmicro[structlog,opentelemetry]"
         ```
 
 Every level and an exception, on the loguru backend:

@@ -34,6 +34,8 @@ The limit counts the calls through one `Bulkhead` object in one process. Build i
 
 `uses=` scopes Providers and Components to the bulkhead, in the same shape as `Grelmicro(uses=[...])`. Inside the scope, a Pattern that resolves its *default* backend (a bare `Lock("k")`, a `cache.get(...)`, ...) picks up the bulkhead's Component instead of the app's. A Pattern with an explicit `backend=` is unaffected, so explicit choices always win. This isolates a business context (checkout, reporting) onto its own connection pool, so one context cannot exhaust another's.
 
+--8<-- "needs_redis.md"
+
 ```python
 --8<-- "resilience/bulkhead_uses.py"
 ```

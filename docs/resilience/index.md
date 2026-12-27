@@ -56,6 +56,8 @@ The lifespan opens the shared Redis provider once, and every kind it serves
 rides along. A handler can then hold a per-key `Lock` and consume rate-limit
 tokens before the actual work runs.
 
+--8<-- "needs_redis.md"
+
 ```python
 --8<-- "resilience/faststream_app.py"
 ```

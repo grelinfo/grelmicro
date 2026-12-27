@@ -180,7 +180,7 @@ not.
 
 All merging happens once in `grelmicro._config.resolve_config()`:
 
-```python
+```python title="fragment"
 config = resolve_config(
     LockConfig,
     explicit=None,

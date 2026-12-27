@@ -66,9 +66,15 @@ The Postgres adapter stores messages in a single `grelmicro_outbox` table. The r
 
 Delivery is **at least once**. The relay runs the handler, then marks the message done. A crash in between runs the handler again. Handlers must therefore be idempotent, and every message carries a stable `id` to use as the idempotency key.
 
-To make the side effect itself exactly-once, pass `message.id` as the idempotency key to an external API that accepts one, or wrap the handler with the [idempotency](../idempotency/index.md) primitive keyed on `message.id`. The idempotency store rides the [cache](../cache/index.md) backend, so add a `Cache` component alongside the outbox:
+Keying the handler on `message.id` does not make it exactly-once. What it guarantees depends on where the side effect lands:
 
-```python
+- **An external API that accepts an idempotency key.** Pass `message.id` as that key. A repeated call then has no second effect, for as long as the API keeps the key. This is the only option for a side effect outside your database, such as a payment or an email.
+- **The [`@idempotent`](../idempotency/index.md) decorator keyed on `message.id`.** It stores the handler's result after the handler returns. A redelivery after that replays the result and skips the work. A crash between the work and the store stores nothing, so the redelivery runs the work again. It cuts most duplicates, and the handler can still run twice. A key replays only within `ttl`.
+- **[`Idempotency.run_within`](../idempotency/index.md#in-your-transaction) in your own transaction, on Postgres.** The database work and its record commit together or not at all, so at most one delivery's database work commits per key within `ttl`. A crash before the commit undoes both, and the redelivery runs the work again. An email or a payment call made in the block is not undone, so it still needs the external key.
+
+The `@idempotent` store uses the [cache](../cache/index.md) backend, so add a `Cache` component alongside the outbox:
+
+```python title="fragment"
 from grelmicro.idempotency import Idempotency, idempotent
 from grelmicro.outbox import Message
 
@@ -78,7 +84,31 @@ charges = Idempotency("charges")
 @outbox.handler(ChargeCard)
 @idempotent(charges, key_template="{message.id}")
 async def charge(message: Message[ChargeCard]) -> None:
-    await payments.charge(message.data)
+    await payments.charge(message.data, idempotency_key=message.id)
+```
+
+The payment API gets `message.id` too, so a payment repeated after a crash is not taken twice, as long as the API keeps the key. For database work, claim the key in the transaction that does the work:
+
+```python title="fragment"
+from grelmicro.idempotency import Idempotency
+from grelmicro.outbox import Message
+
+store = postgres.idempotency_backend()  # pass it in uses= so the app opens it
+credits = Idempotency("credits", backend=store)
+
+
+@outbox.handler(CreditAdded)
+async def add_credit(message: Message[CreditAdded]) -> None:
+    async with postgres.client.acquire() as conn, conn.transaction():
+        await credits.run_within(
+            conn,
+            str(message.id),
+            lambda: conn.execute(
+                "UPDATE accounts SET credit = credit + $1 WHERE id = $2",
+                message.data.amount,
+                message.data.account_id,
+            ),
+        )
 ```
 
 A failed delivery is retried with backoff and eventually dead-lettered. See

@@ -94,6 +94,8 @@ An [on-demand job](task.md#where-jobs-live) requires `cluster` too, because a
 poll or a cancel can reach any replica. It is checked even when the app has no
 job store, since it then keeps its jobs in the process.
 
+--8<-- "needs_redis.md"
+
 Say what you want with `requires=` and the default no longer applies:
 
 ```python

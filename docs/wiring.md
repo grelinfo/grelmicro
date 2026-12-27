@@ -6,6 +6,8 @@ call.
 
 ## One provider, one line
 
+--8<-- "needs_redis.md"
+
 A provider owns the connection. Pass it to `uses=` and grelmicro registers a
 default component for every kind the provider serves, `Outbox` aside:
 
@@ -98,7 +100,7 @@ entries is `list[Usable | None]`, which `uses=` accepts just the same.
 `micro.use(item)` registers one item after construction and rejects `None`,
 because a single call can be guarded with `if` instead:
 
-```python
+```python title="fragment"
 if os.getenv("STORE_BACKEND") == "redis":
     micro.use(RedisProvider())
 ```
@@ -108,7 +110,7 @@ if os.getenv("STORE_BACKEND") == "redis":
     component claims. Explicit wins, the provider fills the rest. `uses=[...]`
     and `micro.use(...)` follow the same rule, in any order:
 
-    ```python
+    ```python title="fragment"
     micro = Grelmicro(uses=[redis])
     micro.use(Coordination(redis))  # wins coordination, as in uses=[redis, Coordination(redis)]
     ```
@@ -150,7 +152,7 @@ patterns like `Lock("cart")` and `RateLimiter.sliding_window(...)` resolve their
 backends inside route handlers with no `backend=` argument. Pass `ambient=False`
 when your handlers always pass an explicit `backend=` and do not need it:
 
-```python
+```python title="fragment"
 micro.install(app, ambient=False)
 ```
 
@@ -180,7 +182,7 @@ only because the component is in `uses=[...]`. The
     bound inside the sub-application. A sub-application that forgot `install`
     therefore resolves against the **host's** components instead of raising:
 
-    ```python
+    ```python title="fragment"
     host_micro = Grelmicro(uses=[Cache(host_backend)])
     sub_micro = Grelmicro(uses=[Cache(sub_backend)])
 
@@ -211,21 +213,27 @@ The same call wires a FastStream app:
 ```python
 from faststream import FastStream
 from faststream.redis import RedisBroker
+from pydantic import BaseModel
 
 from grelmicro import Grelmicro
 from grelmicro.coordination import Lock
+from grelmicro.providers.redis import RedisProvider
 
 broker = RedisBroker("redis://localhost:6379/0")
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 
 app = FastStream(broker)
 micro.install(app)
 
 
+class Order(BaseModel):
+    id: int
+
+
 @broker.subscriber("orders")
 async def handle(order: Order) -> None:
     async with Lock("orders"):
-        ...
+        print("handling order", order.id)
 ```
 
 `install` opens `micro` on startup, closes it after shutdown, and binds the app
@@ -242,8 +250,9 @@ from litestar import Litestar, get
 
 from grelmicro import Grelmicro
 from grelmicro.coordination import Lock
+from grelmicro.providers.redis import RedisProvider
 
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 
 
 @get("/carts")
@@ -265,7 +274,7 @@ The [Frameworks](frameworks.md) page lists every framework `install` supports.
 backend behind it, the provider it borrows, and the checks that passed or
 failed. Credential-like values are masked.
 
-```python
+```python title="fragment"
 report = micro.describe()
 
 assert report.ok

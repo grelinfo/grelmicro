@@ -147,6 +147,10 @@ List a provider on the app before using `RateLimiter`. It registers the rate lim
 !!! tip "Install"
     The Redis backend needs the `redis` extra, the Postgres backend needs the `postgres` extra, and the SQLite backend needs the `sqlite` extra: `pip install "grelmicro[redis]"`, `pip install "grelmicro[postgres]"`, or `pip install "grelmicro[sqlite]"`. See the [installation guide](../installation.md) for `uv` and `poetry`.
 
+--8<-- "needs_redis.md"
+
+--8<-- "needs_postgres.md"
+
 === "Redis"
     ```python
     --8<-- "resilience/ratelimiter_redis.py"

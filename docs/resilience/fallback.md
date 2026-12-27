@@ -39,6 +39,8 @@ The block yields a `FallbackResult`. Call `result.set(value)` on success. If a m
 `when=` accepts the same shorthand as `Retry`'s `when=`: an exception class, a tuple of classes, a predicate, or a `Match` instance.
 
 ```python
+import httpx
+
 from grelmicro.resilience import Fallback, Match
 
 Fallback("api", when=httpx.HTTPError, default=None)

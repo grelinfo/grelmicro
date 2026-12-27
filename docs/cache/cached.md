@@ -5,7 +5,18 @@ The `@cached` decorator automatically caches function results. It works on async
 For the plain "memoize this function for N seconds" case, pass `ttl=` and nothing else. The decorator builds a private process-local cache for this function alone:
 
 ```python
+from pydantic import BaseModel
+
 from grelmicro.cache import cached
+
+
+class Rates(BaseModel):
+    eur_to_chf: float
+
+
+async def fetch_rates() -> Rates:  # stands in for a slow API call
+    return Rates(eur_to_chf=0.94)
+
 
 @cached(ttl=30)
 async def get_rates() -> Rates:
@@ -15,8 +26,22 @@ async def get_rates() -> Rates:
 That private cache lives only in this process and is never shared across replicas. To share results across replicas, invalidate by tag, or reuse one store across functions, pass a [`TTLCache`](index.md#ttlcache) instead:
 
 ```python
+from pydantic import BaseModel
+
 from grelmicro.cache import TTLCache, cached
 
+
+class User(BaseModel):
+    id: int
+    name: str
+
+
+class Database:  # stands in for your database client
+    async def fetch_user(self, user_id: int) -> User:
+        return User(id=user_id, name="Alice")
+
+
+db = Database()
 cache = TTLCache[User](ttl=300)
 
 @cached(cache)
@@ -45,6 +70,8 @@ Arguments not named in the template do not affect the key, so calls that differ 
 async def get_user(user_id: int) -> User:
     return await db.fetch_user(user_id)
 ```
+
+--8<-- "needs_redis.md"
 
 ```python title="key.py"
 --8<-- "cache/key.py"
@@ -109,7 +136,7 @@ await Repo.load.refresh(repo, 42)
 
 Use it where a caller asks for fresh data, such as an endpoint honouring `Cache-Control: no-cache`:
 
-```python
+```python title="fragment"
 @app.post("/reports/{user_id}")
 async def report(user_id: int, cache_control: Annotated[str, Header()] = "") -> Report:
     if "no-cache" in cache_control:
@@ -146,7 +173,7 @@ Decorate an async generator and `@cached` caches what it yields. Iterating the r
 
 This is the shape where one result is served two ways: a streaming endpoint that yields items as they are produced, and a buffered endpoint that returns the whole thing. Both read one entry, so whichever runs first pays for the work:
 
-```python
+```python title="fragment"
 @app.get("/answer/{question_id}/stream")
 async def stream(question_id: int) -> EventSourceResponse:
     return EventSourceResponse(answer(question_id))
@@ -188,13 +215,13 @@ async def get_user(user_id: int) -> User:
 
 
 @cached(cache, lock="cluster")     # fold misses across replicas
-async def get_billing(user_id: int) -> Billing:
-    return await billing.fetch(user_id)
+async def get_account(user_id: int) -> User:
+    return await db.fetch_user(user_id)
 
 
 @cached(cache, early=0.1)          # refresh hot keys before they expire
-async def get_homepage_feed() -> Feed:
-    return await build_feed()
+async def get_admin() -> User:
+    return await db.fetch_user(1)
 ```
 
 `lock` is **per-key**: concurrent misses on different keys run in parallel. Only callers that request the same key wait in turn, so one slow computation does not block unrelated keys.
@@ -218,11 +245,11 @@ async def get_homepage_feed() -> Feed:
 Set `stale_ttl` to keep serving the last good value when a recompute fails. Each result is also kept as a fallback copy for `ttl + stale_ttl`. After the TTL, the next miss recomputes as usual, but if that recompute raises, the most recent value is served instead of propagating the error, for up to `stale_ttl` past the TTL.
 
 ```python
-cache = TTLCache[Rates](ttl=60)
+profiles = TTLCache[User](ttl=60)
 
-@cached(cache, stale_ttl=600)
-async def get_exchange_rates() -> Rates:
-    return await rates_api.fetch()   # a flaky external call
+@cached(profiles, stale_ttl=600)
+async def get_profile(user_id: int) -> User:
+    return await db.fetch_user(user_id)   # a flaky external call
 ```
 
 A flaky upstream then degrades to slightly stale data instead of an error storm. Once the recompute succeeds again, the fresh value takes over. If the upstream stays down longer than `stale_ttl`, the error propagates.

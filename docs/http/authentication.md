@@ -208,6 +208,8 @@ before it completes, which the server answers `403` with no headers.
 
 ## Checking the caller after the token verifies
 
+--8<-- "needs_redis.md"
+
 A token stays valid until its `exp`, even after the user signs out or an
 administrator revokes it. `check=` runs after the token verifies and before the
 app sees the request:

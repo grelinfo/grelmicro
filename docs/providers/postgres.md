@@ -3,6 +3,8 @@
 `PostgresProvider` ships all factory methods: `.lock_backend()`, `.leaderelection_backend()`, `.cache_backend()`, `.outbox_backend()`, `.ratelimiter_backend()`, `.circuitbreaker_backend()`, `.schedule_backend()`, and `.job_backend()`. The
 provider wraps an `asyncpg.Pool` and opens it lazily on `__aenter__`.
 
+--8<-- "needs_postgres.md"
+
 ```python
 from grelmicro import Grelmicro
 from grelmicro.coordination import Coordination
@@ -105,7 +107,7 @@ limiter each borrow one only for the length of a call.
 The engine has to use the `postgresql+asyncpg` dialect, because grelmicro
 runs asyncpg statements. Another driver is refused at construction:
 
-```python
+```python title="fragment"
 engine = create_async_engine("postgresql+psycopg://localhost/app")
 
 PostgresProvider.from_engine(engine)
@@ -164,7 +166,7 @@ SQLAlchemy instrumentor.
 
 For a writer and a reader, split by env prefix:
 
-```python
+```python title="fragment"
 write = PostgresProvider(env_prefix="WRITE_POSTGRES_")
 read = PostgresProvider(env_prefix="READ_POSTGRES_")
 
@@ -178,7 +180,7 @@ micro = Grelmicro(uses=[
 
 ## Construction forms
 
-```python
+```python title="fragment"
 PostgresProvider("postgresql://localhost/app")  # positional URL
 PostgresProvider(url="postgresql://...")        # keyword URL
 PostgresProvider(host="db", port=5432, database="app", user="u", password="pw")

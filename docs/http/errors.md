@@ -15,6 +15,8 @@ service answering to a TM Forum Open API platform.
 
 ## Wiring
 
+--8<-- "needs_redis.md"
+
 Register `ErrorResponses()`, and `micro.install(app)` wires the handler:
 
 ```python title="errors.py"
@@ -229,7 +231,7 @@ Registering a handler is how one error opts out of the shared format.
 This is the other case: your own handler *and* the shared shape.
 `error_response` builds a response in whichever format the app registered:
 
-```python
+```python title="fragment"
 from fastapi import Request, Response
 
 from grelmicro.integrations.fastapi import error_response
@@ -255,7 +257,7 @@ Litestar has the same helper in `grelmicro.integrations.litestar`.
 `ProblemDetail` is a plain Pydantic model. Use it for your own errors and the
 whole API answers in one shape:
 
-```python
+```python title="fragment"
 from fastapi import Response
 
 from grelmicro.http import PROBLEM_MEDIA_TYPE, ProblemDetail
@@ -325,7 +327,7 @@ answers, publishing `ProblemDetail` or `TMFError` to match.
 
 For a route that raises a rejection itself, declare it:
 
-```python
+```python title="fragment"
 @app.get("/quote", responses={429: {"model": ProblemDetail}})
 async def quote(client: str) -> dict[str, int]: ...
 ```
