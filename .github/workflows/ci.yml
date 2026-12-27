@@ -88,6 +88,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The public API check compares with the newest release tag
+          # `HEAD` contains, so it needs the tags and the history.
+          fetch-depth: 0
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -108,6 +111,11 @@ jobs:
 
       - name: Run Mypy
         run: uv run --no-sync mypy
+
+      - name: Check the public API against the last release
+        # A public name removed or changed with no warning at the last
+        # release tag fails here, not in the release audit.
+        run: uv run --no-sync python tools/release_audit.py api
 
   docs:
     name: Docs
