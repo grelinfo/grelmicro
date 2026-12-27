@@ -53,19 +53,27 @@ def _package(name: str) -> ModuleType:
     return importlib.import_module(name)
 
 
+def _current(package: ModuleType) -> set[str]:
+    """Return the names in `__all__` that are not renamed and warned."""
+    return set(package.__all__) - set(getattr(package, "_RENAMED", ()))
+
+
 def _submodules(package: ModuleType) -> set[str]:
     return {info.name for info in pkgutil.iter_modules(package.__path__)}
 
 
 @pytest.mark.parametrize("name", _LAZY_PACKAGES)
 def test_every_public_name_resolves_to_its_submodule_object(name: str) -> None:
-    """Each name in `__all__` is the object its submodule defines."""
+    """Each current name in `__all__` is the object its submodule defines.
+
+    A renamed name resolves to its new name, and its own tests check it.
+    """
     # Arrange
     package = _package(name)
     sources = {**package._LAZY, **_EAGER.get(name, {})}
 
     # Act
-    resolved = {attr: getattr(package, attr) for attr in package.__all__}
+    resolved = {attr: getattr(package, attr) for attr in _current(package)}
 
     # Assert
     for attr, value in resolved.items():
@@ -84,7 +92,7 @@ def test_lazy_table_covers_exactly_the_public_names(name: str) -> None:
     table = set(package._LAZY)
 
     # Assert
-    assert table == set(package.__all__) - eager
+    assert table == _current(package) - eager
     assert eager <= set(package.__all__)
 
 
@@ -111,10 +119,13 @@ def test_name_shared_with_a_submodule_stays_the_function(
 
 @pytest.mark.parametrize("name", _LAZY_PACKAGES)
 def test_dir_lists_the_public_names(name: str) -> None:
-    """`dir()` shows `__all__`, the loaded submodules and private names only."""
+    """`dir()` shows `__all__`, the loaded submodules and private names only.
+
+    A renamed name stays in `__all__` for a star import, out of `dir()`.
+    """
     # Arrange
     package = _package(name)
-    listed = set(package.__all__)
+    listed = _current(package)
 
     # Act
     public = {attr for attr in dir(package) if not attr.startswith("_")}
@@ -126,19 +137,27 @@ def test_dir_lists_the_public_names(name: str) -> None:
 
 @pytest.mark.parametrize("name", _LAZY_PACKAGES)
 def test_star_import_binds_every_public_name(name: str) -> None:
-    """`from package import *` binds each name in `__all__`."""
+    """`from package import *` binds each name in `__all__`.
+
+    It warns once for each renamed name, and for no other.
+    """
     # Arrange
     namespace: dict[str, object] = {}
+    package = _package(name)
+    renamed = set(package.__all__) - _current(package)
 
     # Act
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         exec(f"from {name} import *", namespace)  # noqa: S102
 
     # Assert
-    package = _package(name)
-    for attr in package.__all__:
+    assert sorted(str(w.message).split("`")[1] for w in caught) == sorted(
+        renamed
+    )
+    for attr in _current(package):
         assert namespace[attr] is getattr(package, attr)
+    assert renamed <= set(namespace)
 
 
 @pytest.mark.parametrize("name", _LAZY_PACKAGES)

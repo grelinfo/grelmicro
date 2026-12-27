@@ -106,6 +106,7 @@ __all__ = [
     "ConditionalRequestsMiddleware",
     "ErrorResponses",
     "Gate",
+    "IdempotencyMiddleware",  # renamed; warns, leaves __all__ in 0.47.0
     "IdempotentRequests",
     "IdempotentRequestsConfig",
     "IdempotentRequestsMiddleware",
@@ -116,6 +117,7 @@ __all__ = [
     "PreconditionFailedError",
     "PreconditionRequiredError",
     "ProblemDetail",
+    "RateLimitMiddleware",  # renamed; warns, leaves __all__ in 0.47.0
     "RateLimitedRequests",
     "RateLimitedRequestsConfig",
     "RateLimitedRequestsMiddleware",
@@ -186,8 +188,9 @@ _RENAMED: frozenset[str] = frozenset(
 )
 """The old names served with a warning until 0.47.0.
 
-They stay out of `__all__` and `dir()`, so a star import and the reference
-docs see only the new names.
+They stay in `__all__` until 0.47.0, so code that uses one after a star
+import still runs, and the star import warns once per name. They stay out
+of `dir()`, so the reference docs list only the new names.
 """
 
 
@@ -218,4 +221,4 @@ if not _typing.TYPE_CHECKING:
 
 def __dir__() -> list[str]:
     """Return the loaded attributes and every public name."""
-    return sorted({*globals(), *__all__})
+    return sorted({*globals(), *__all__} - _RENAMED)

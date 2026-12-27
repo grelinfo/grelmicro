@@ -347,6 +347,9 @@
     "Gate": {
       "()": "(*args, **kwargs)"
     },
+    "IdempotencyMiddleware": {
+      "()": "(app, *, idempotency, key_header='Idempotency-Key', replay_header='Idempotent-Replayed', methods=('POST',), key=None, skip=None, require_key=False, fingerprint_body=None, max_body_size=1048576, max_response_size=None, max_wait=10.0, include=(), exclude=(), reused_status=422, live=None) -> 'None'"
+    },
     "IdempotentRequests": {
       "()": "(source=None, *, ttl=None, namespace='http', cache=None, requires=None, key_header=None, replay_header=None, methods=None, key=None, skip=None, require_key=None, fingerprint_body=None, max_body_size=None, max_response_size=None, pool_timeout=None, max_wait=None, include=None, exclude=None, reused_status=None, openapi=True, name='default', env_prefix=None, env_load=None) -> 'None'",
       ".from_config": "(config, *, source=None, name='default', namespace='http', ttl=None, cache=None, requires=None, key=None, skip=None, openapi=True) -> 'IdempotentRequests'"
@@ -375,6 +378,9 @@
     },
     "ProblemDetail": {
       "()": "(*, type='about:blank', title, status, detail=None, instance=None, **extra_data) -> None"
+    },
+    "RateLimitMiddleware": {
+      "()": "(app, *, limiters, flood=None, trusted=None, key=None, cost=1, max_wait=0.0, include=(), exclude=(), legacy_headers=False, live=None) -> 'None'"
     },
     "RateLimitedRequests": {
       "()": "(*limiters, flood=None, trusted=None, key=None, cost=None, max_wait=None, include=None, exclude=None, legacy_headers=None, openapi=True, name='default', env_prefix=None, env_load=None) -> 'None'",

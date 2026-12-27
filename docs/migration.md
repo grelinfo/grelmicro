@@ -192,7 +192,6 @@ with more than a master name and a database index after its hosts, and
 - A lock, schedule or read-write lock store left at its default table name refuses to open with `SettingsValidationError` when its database holds only the old table, such as `locks`. [Pick the table names](#0-46-table-prefix).
 - `@idempotent` or `@idem` on a `classmethod`, `staticmethod` or `property` object raises `TypeError` when decorating. Every call already failed. Put `@classmethod` above `@idempotent`.
 - A `@cached` or `RateLimiter` template that converts a field with anything but `!r`, `!s` or `!a`, such as `{user_id!z}`, raises `ValueError` when decorating. Every call already failed.
-- `from grelmicro.http import *` no longer binds `IdempotencyMiddleware` and `RateLimitMiddleware`, so code that uses them after a star import raises `NameError`, with no warning. Import the new names, or import the old ones by name to get the warning until 0.47.0. [Import the new names](#0-46-middleware-names).
 
 ### A `requires=` that names no scope raises {#0-46-unknown-requires}
 
@@ -760,8 +759,9 @@ renamed:
 
 The old names still import from `grelmicro.http` and give the same class,
 with the same arguments, and warn with `Grelmicro047Warning` at the line
-that reads them. A star import no longer binds them. From 0.47.0 they raise
-`ImportError`.
+that reads them. A star import still binds them, and warns once per name at
+its line. From 0.47.0 they raise `ImportError`, and a star import no longer
+binds them.
 
 ```python
 # Before: warns, and raises ImportError from 0.47.0

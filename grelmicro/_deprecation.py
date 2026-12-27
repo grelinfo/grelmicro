@@ -612,7 +612,9 @@ RENAMED_MIDDLEWARE: dict[str, Rename] = {
 """The `grelmicro.http` middleware renamed to `<Component>Middleware`, by old name.
 
 `IdempotentRequests` and `RateLimitedRequests` add them, like
-`CachedResponses` adds `CachedResponsesMiddleware`.
+`CachedResponses` adds `CachedResponsesMiddleware`. The old names stay in
+`grelmicro.http.__all__`, so a star import warns, and leave it in 0.47.0
+with the rest of each entry.
 """
 
 
