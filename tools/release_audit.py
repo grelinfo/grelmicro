@@ -49,6 +49,13 @@ The summary says READY or NOT READY and names every failure. The exit code
 is 0 when READY and 1 otherwise.
 
 Run via `just release-audit <version>`.
+
+`release_audit.py api`, or `just api-check`, runs check 2 alone, for a
+branch before its pull request: it reads only the local tags and needs no
+network. It compares the public surface with the snapshot at the newest
+release tag `HEAD` contains, as the release that `## Unreleased` makes: the
+next minor when it holds a Breaking entry, else the next patch. A clone with
+no release tag fails with an error, since a missing baseline proves nothing.
 """
 
 from __future__ import annotations
@@ -674,6 +681,108 @@ def api_check(
         )
     check.failures += _unwarned(old, new, retired, last)
     return check
+
+
+def public_api_check(
+    version: str,
+    last: str | None,
+    breaking: int,
+    pending_at: Callable[[str], Mapping[str, Entry]],
+) -> Check:
+    """Return check 2 for `version` against the snapshot at the `last` tag.
+
+    `breaking` is the number of Breaking entries `version` ships, and
+    `pending_at` reads the `PENDING` entries at a tag.
+    """
+    from tests.test_public_api import build_public_api  # noqa: PLC0415
+
+    old = _at_tag(last, SNAPSHOT)
+    committed = (ROOT / SNAPSHOT).read_text(encoding="utf-8")
+    return api_check(
+        version,
+        last,
+        json.loads(old) if old else None,
+        build_public_api(),
+        json.loads(committed),
+        breaking,
+        pending_at(last).values() if last else (),
+    )
+
+
+def next_release(last: str, body: str) -> str:
+    """Return the version the `## Unreleased` `body` ships as after `last`.
+
+    A Breaking entry takes the next minor before 1.0 and the next major
+    from 1.0, as the contributing guide picks the version. Anything else
+    takes the next patch.
+    """
+    parsed = parse_version(last)
+    if parsed is None:
+        msg = f"{last!r} is not MAJOR.MINOR.PATCH"
+        raise ValueError(msg)
+    major, minor, patch = parsed
+    if not entries_under(body, "Breaking"):
+        return f"{major}.{minor}.{patch + 1}"
+    if major == 0:
+        return f"0.{minor + 1}.0"
+    return f"{major + 1}.0.0"
+
+
+def contained_release() -> str:
+    """Return the newest `X.Y.Z` tag that `HEAD` contains.
+
+    Raises `GitError` when git cannot list the tags, or when the clone
+    holds no release tag, which a shallow or tagless clone does not.
+    """
+    listed = _git("tag", "--list", "--merged", "HEAD")
+    if listed.returncode != 0:
+        msg = f"git could not list the tags: {listed.stderr.strip()}"
+        raise GitError(msg)
+    released = [
+        (parsed, tag)
+        for tag in listed.stdout.split()
+        if (parsed := parse_version(tag)) is not None
+    ]
+    if not released:
+        msg = (
+            "no release tag in this clone, so there is no public API to "
+            "compare with. Fetch the tags with `git fetch --tags origin`, "
+            "or in CI check out with `fetch-depth: 0`."
+        )
+        raise GitError(msg)
+    return max(released)[1]
+
+
+def api_gate() -> int:
+    """Print check 2 for the branch at `HEAD`. Returns an exit code.
+
+    0 when the check passes or warns, 1 when it fails, and 2 when it
+    cannot run, such as in a clone without tags.
+    """
+    try:
+        last = contained_release()
+        text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    except (GitError, OSError) as error:
+        print(f"public API check could not run: {error}", file=sys.stderr)
+        return 2
+    body = changelog.sections(text).get("Unreleased", (None, ""))[1]
+    version = next_release(last, body)
+    read: dict[str, dict[str, Entry]] = {}
+
+    def pending_at(tag: str) -> dict[str, Entry]:
+        if tag not in read:
+            read[tag] = load_pending(_at_tag(tag, DEPRECATION))
+        return read[tag]
+
+    check = guarded(
+        "2. Public API diff",
+        lambda: public_api_check(
+            version, last, len(entries_under(body, "Breaking")), pending_at
+        ),
+    )
+    print(f"Public API of `HEAD` as {version}, against {last}.\n")
+    print(check.render(), end="")
+    return 1 if check.status == "FAIL" else 0
 
 
 def entry_release(entry: Entry) -> str:
@@ -1665,8 +1774,6 @@ def audit(  # noqa: C901
     ask: Callable[[list[dict[str, Any]]], Any] = osv,
 ) -> int:
     """Print the report for `version`. Returns an exit code."""
-    from tests.test_public_api import build_public_api  # noqa: PLC0415
-
     today = dt.datetime.now(tz=dt.UTC).date().isoformat()
     try:
         text, unread = changelog.CHANGELOG.read_text(encoding="utf-8"), None
@@ -1692,17 +1799,7 @@ def audit(  # noqa: C901
         return read[tag]
 
     def api() -> Check:
-        old = _at_tag(last, SNAPSHOT)
-        committed = (ROOT / SNAPSHOT).read_text(encoding="utf-8")
-        return api_check(
-            version,
-            last,
-            json.loads(old) if old else None,
-            build_public_api(),
-            json.loads(committed),
-            len(breaking),
-            pending_at(last).values() if last else (),
-        )
+        return public_api_check(version, last, len(breaking), pending_at)
 
     def changes() -> Check:
         if unread is None:
@@ -1774,9 +1871,11 @@ def audit(  # noqa: C901
 def main() -> int:
     """Parse arguments and print the report."""
     if len(sys.argv) != 2:  # noqa: PLR2004
-        print("usage: release_audit.py <version>", file=sys.stderr)
+        print("usage: release_audit.py <version> | api", file=sys.stderr)
         return 2
     version = sys.argv[1]
+    if version == "api":
+        return api_gate()
     if parse_version(version) is None:
         print(
             f"{version!r} is not a release version. Write 0.44.0, not v0.44.0.",

@@ -537,6 +537,12 @@ fails on any known advisory. Raise the minimum or update the lock to clear
 one. Missing evidence fails too, such as no earlier release tag, or an answer
 from GitHub or OSV it cannot read. It ends with READY or NOT READY.
 
+The public API part of the audit also runs on every branch, as the
+`public-api-warned` pre-commit hook or `just api-check`. A public name
+removed or changed with no warning at the last release tag then fails
+before the pull request, not on release day. It reads only local tags, so
+a clone without them fails it: run `git fetch --tags origin`.
+
 ### Cutting a release
 
 Pick the version first. Pre-1.0, `0.x.0` is the breaking position, so a
