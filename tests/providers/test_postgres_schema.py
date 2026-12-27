@@ -1,0 +1,166 @@
+"""Test how Postgres stores run their schema SQL, without a database."""
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from grelmicro.providers.postgres import (
+    _apply_schema,
+    _function_body,
+    _in_place,
+    _split_statements,
+)
+
+FUNCTION = """CREATE OR REPLACE FUNCTION app.f_v1(p TEXT) RETURNS INT AS $fn$
+BEGIN RETURN 1; END;
+$fn$ LANGUAGE plpgsql;"""
+
+
+class _PrivilegeError(Exception):
+    """Stand in for asyncpg's `InsufficientPrivilegeError`."""
+
+    sqlstate = "42501"
+
+
+def _conn(*, in_place: bool = False) -> MagicMock:
+    """Return a connection whose catalog reads answer `in_place`."""
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(return_value=in_place)
+    conn.execute = AsyncMock()
+    return conn
+
+
+def test_split_keeps_quoted_bodies_whole() -> None:
+    """A `;` in a dollar-quoted body or a string literal splits nothing."""
+    sql = (
+        "CREATE TABLE IF NOT EXISTS t (a TEXT DEFAULT 'x;''y');\n"
+        + FUNCTION
+        + "\nDO $$ BEGIN PERFORM 1; END $$;\n;\nSELECT 2"
+    )
+
+    assert _split_statements(sql) == [
+        "CREATE TABLE IF NOT EXISTS t (a TEXT DEFAULT 'x;''y');",
+        FUNCTION,
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "SELECT 2",
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT 'open;", "DO $$ BEGIN; END", "SELECT $1;"]
+)
+def test_split_reads_an_open_quote_to_the_end(sql: str) -> None:
+    """An unterminated quote keeps the rest as one statement."""
+    assert "".join(_split_statements(sql)).replace(" ", "") == sql.replace(
+        " ", ""
+    )
+
+
+def test_function_body_is_the_text_between_its_quotes() -> None:
+    """The body is what Postgres keeps as `prosrc`."""
+    assert _function_body(FUNCTION) == "\nBEGIN RETURN 1; END;\n"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT AS 'SELECT 1' LANGUAGE sql;",
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT AS $$ SELECT 1",
+    ],
+)
+async def test_function_without_a_dollar_body_always_runs(
+    statement: str,
+) -> None:
+    """A function whose body cannot be read is never taken as in place."""
+    conn = _conn(in_place=True)
+
+    assert _function_body(statement) is None
+    assert await _in_place(conn, statement) is False
+    conn.fetchval.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("statement", "args"),
+    [
+        ("CREATE TABLE IF NOT EXISTS app.t (a INT);", ("app.t",)),
+        ("CREATE UNIQUE INDEX IF NOT EXISTS t_idx ON t (a);", ("t_idx",)),
+        ("CREATE INDEX IF NOT EXISTS t_idx ON t (a);", ("t_idx",)),
+        (
+            "ALTER TABLE t\n    ADD COLUMN IF NOT EXISTS c INT NOT NULL DEFAULT 0;",
+            ("t", "c"),
+        ),
+        (FUNCTION, ("f_v1", "\nBEGIN RETURN 1; END;\n", "app")),
+        (
+            "CREATE OR REPLACE FUNCTION f() RETURNS INT AS $$ 1 $$;",
+            ("f", " 1 ", None),
+        ),
+    ],
+)
+async def test_in_place_reads_the_catalog(
+    statement: str, args: tuple[object, ...]
+) -> None:
+    """Tables, indexes, columns and functions are looked up by name."""
+    conn = _conn(in_place=True)
+
+    assert await _in_place(conn, statement) is True
+    assert conn.fetchval.await_args.args[1:] == args
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "DO $$ BEGIN END $$;",
+        "SET LOCAL lock_timeout = '2s';",
+        "ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT, DROP COLUMN d;",
+    ],
+)
+async def test_other_statements_always_run(statement: str) -> None:
+    """A statement grelmicro cannot check runs every time."""
+    conn = _conn(in_place=True)
+
+    assert await _in_place(conn, statement) is False
+
+
+async def test_apply_runs_only_what_is_missing() -> None:
+    """Statements in place are skipped, the others run in order."""
+    conn = _conn()
+    conn.fetchval.side_effect = [True, False]
+
+    await _apply_schema(
+        conn,
+        "CREATE TABLE IF NOT EXISTS t (a INT);"
+        "CREATE INDEX IF NOT EXISTS t_idx ON t (a);"
+        "SET LOCAL x = 1;",
+    )
+
+    assert [call.args[0] for call in conn.execute.await_args_list] == [
+        "CREATE INDEX IF NOT EXISTS t_idx ON t (a);",
+        "SET LOCAL x = 1;",
+    ]
+
+
+async def test_missing_right_names_the_sql_to_run() -> None:
+    """A refused statement keeps its error, with a note holding the SQL."""
+    conn = _conn()
+    conn.execute.side_effect = _PrivilegeError(
+        "permission denied for schema public"
+    )
+    sql = "CREATE TABLE IF NOT EXISTS t (a INT);"
+
+    with pytest.raises(_PrivilegeError, match="permission denied") as caught:
+        await _apply_schema(conn, sql)
+
+    (note,) = caught.value.__notes__
+    assert "Run this SQL as the schema owner" in note
+    assert note.endswith(sql)
+
+
+async def test_other_errors_pass_unchanged() -> None:
+    """An error that is not a missing right gets no note."""
+    conn = _conn()
+    conn.execute.side_effect = RuntimeError("connection lost")
+
+    with pytest.raises(RuntimeError, match="connection lost") as caught:
+        await _apply_schema(conn, "SET LOCAL x = 1;")
+
+    assert getattr(caught.value, "__notes__", None) is None
