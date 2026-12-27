@@ -11,9 +11,13 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch: {}
 permissions: {}
+# A push cancels the build of the push before it on the same ref. A nightly
+# runs in a group of its own and is never cancelled, because the release
+# audit reads only the latest scheduled run on `main`: a cancelled nightly
+# blocks a release until the next one is green.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 env:
     UV_FROZEN: 1
 jobs:
