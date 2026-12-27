@@ -11,10 +11,11 @@ binding in `Grelmicro.check_ambient_binding`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
 from typing_extensions import Doc
 
 from grelmicro._diagnostics import (
@@ -64,6 +65,12 @@ for a `TaskLock`.
 
 _SECRET_HINTS = frozenset({"password", "secret", "token", "key", "auth"})
 """Field-name fragments whose value is masked whatever its type."""
+
+_SECRET_TYPES = (Secret, SecretBytes, SecretStr)
+"""Pydantic types that hold a credential."""
+
+_PYDANTIC_MASK = "**********"
+"""How pydantic writes a value of a secret type."""
 
 
 @dataclass(frozen=True)
@@ -285,20 +292,52 @@ class AppReport:
         return _render(self)
 
 
-def _mask(name: str, value: Any) -> Any:  # noqa: ANN401
-    """Return `value` with credentials masked, by field name and by shape."""
+def _mask(name: str, value: Any, source: object = None) -> Any:  # noqa: ANN401, PLR0911
+    """Return `value` with credentials masked, by field name, type and shape.
+
+    `source` is the object `value` was written from, when known. It gives
+    the name of a field written under an alias, and the secret type of a
+    value a serializer wrote in clear.
+    """
     lowered = name.lower()
     if any(hint in lowered for hint in _SECRET_HINTS):
         return "***"
+    if isinstance(source, _SECRET_TYPES):
+        return value if value == _PYDANTIC_MASK else "***"
+    if isinstance(source, BaseModel):
+        return _mask_fields(source, value) if isinstance(value, dict) else "***"
     if isinstance(value, str) and "://" in value:
         return redact_url(value, rewritten=True)
     if isinstance(value, list):
-        return [_mask(name, item) for item in value]
+        held = list(source) if isinstance(source, Collection) else []
+        held = held if len(held) == len(value) else [None] * len(value)
+        return [
+            _mask(name, item, of) for item, of in zip(value, held, strict=True)
+        ]
     if isinstance(value, dict):
+        held = list(source.values()) if isinstance(source, dict) else []
+        held = held if len(held) == len(value) else [None] * len(value)
         return {
-            _mask("", key): _mask(str(key), item) for key, item in value.items()
+            _mask("", key): _mask(str(key), item, of)
+            for (key, item), of in zip(value.items(), held, strict=True)
         }
     return value
+
+
+def _mask_fields(model: BaseModel, written: dict[str, Any]) -> dict[str, Any]:
+    """Return the masked fields of `model`, as its dump `written` keys them."""
+    fields = type(model).model_fields
+    by_alias = type(model).model_config.get("serialize_by_alias")
+    names = {
+        (info.serialization_alias if by_alias else None) or name: name
+        for name, info in fields.items()
+    }
+    return {
+        key: _mask(f"{names[key]} {key}", item, getattr(model, names[key]))
+        if key in names
+        else _mask(key, item)
+        for key, item in written.items()
+    }
 
 
 def _config_of(component: object) -> Mapping[str, Any]:
@@ -315,7 +354,8 @@ def _config_of(component: object) -> Mapping[str, Any]:
         fields = dump(mode="json")
     except TypeError, ValueError:  # pragma: no cover
         return {}
-    return {name: _mask(name, value) for name, value in fields.items()}
+    masked = _mask("", fields, config)
+    return masked if isinstance(masked, dict) else {}
 
 
 def _backends_of(component: object) -> tuple[object, ...]:
