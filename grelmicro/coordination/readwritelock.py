@@ -56,6 +56,7 @@ from grelmicro.coordination.errors import (
 from grelmicro.coordination.lock import (
     LockConfig,
     removed_do_method,
+    route_do_overrides,
     validate_lock_name,
 )
 from grelmicro.errors import (
@@ -350,6 +351,11 @@ class ReadWriteLock(Reconfigurable[ReadWriteLockConfig]):
 
 class _Mode:
     """State and retry loop shared by the read and write views."""
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Keep calling a `do_*` override of a subclass until 0.47.0, and warn."""
+        super().__init_subclass__(**kwargs)
+        route_do_overrides(cls)
 
     __slots__ = ("_lock", "_thread_adapter")
 

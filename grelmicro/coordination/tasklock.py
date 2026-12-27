@@ -61,7 +61,11 @@ from grelmicro.coordination.errors import (
     LockReentrantError,
     LockReleaseError,
 )
-from grelmicro.coordination.lock import removed_do_method, validate_lock_name
+from grelmicro.coordination.lock import (
+    removed_do_method,
+    route_do_overrides,
+    validate_lock_name,
+)
 from grelmicro.errors import (
     SettingsValidationError,
     WouldBlockError,
@@ -153,6 +157,11 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
     change. Changing it raises `ValueError`. See
     [Live reconfiguration](../architecture/reconfigure.md).
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Keep calling a `do_*` override of a subclass until 0.47.0, and warn."""
+        super().__init_subclass__(**kwargs)
+        route_do_overrides(cls)
 
     _LOCK_PREFIX = "tasklock"
 

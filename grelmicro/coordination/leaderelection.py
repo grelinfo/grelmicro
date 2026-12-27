@@ -77,16 +77,35 @@ def _warn_invalid_metadata_keys(metadata: Mapping[str, str] | None) -> None:
     invalid_metadata_keys(invalid).warn(outside=True)
 
 
+def _is_own_pod_name(worker: str) -> bool:
+    """Return whether `worker` is the name of the Kubernetes pod this runs in.
+
+    A pod's hostname is its name, unique in its namespace, so a worker set to
+    it, as `GREL_LEADERELECTION_WORKER` from the downward API does, is held by
+    one pod. Outside Kubernetes two processes on one host share a hostname, so
+    the hostname alone proves nothing there.
+    """
+    import os  # noqa: PLC0415
+    import socket  # noqa: PLC0415
+
+    return bool(os.environ.get("KUBERNETES_SERVICE_HOST")) and (
+        worker == socket.gethostname()
+    )
+
+
 def _warn_set_worker(name: str, config: LeaderElectionConfig) -> None:
     """Warn once when `worker` was set, in code, in a config or in the environment.
 
     The lease is held as that worker alone, so every process given the same
     value, such as replicas that share one `GREL_LEADERELECTION_WORKER`, is
     one holder and leads at once. A generated worker is unique and warns
-    nothing. A lock, a read-write lock and a task lock add an identity of
-    their own task to the worker, so they never share a holder.
+    nothing, and so does the name of the Kubernetes pod it runs in. A lock,
+    a read-write lock and a task lock add an identity of their own task to
+    the worker, so they never share a holder.
     """
-    if "worker" not in config.model_fields_set:
+    if "worker" not in config.model_fields_set or _is_own_pod_name(
+        str(config.worker)
+    ):
         return
     from grelmicro._deprecation import shared_worker  # noqa: PLC0415
 

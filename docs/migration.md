@@ -866,6 +866,9 @@ as the pod name, still works, and its holder gains the suffix. A restarted
 process then waits for the lease to expire before it leads again, rather than
 taking it back at once.
 
+In Kubernetes, a worker equal to the pod's own hostname is the pod name. It is
+unique to the pod, so it does not warn.
+
 `Lock`, `ReadWriteLock` and `TaskLock` add an identity of their own task to the
 worker already, so two replicas with one worker never share a lock. They do
 not warn and do not change.
@@ -1036,6 +1039,10 @@ that took it.
 
 Each `do_*` method now warns with `Grelmicro047Warning`, at the line that called
 it, and 0.47.0 removes them. Use the public methods.
+
+A subclass that overrides a `do_*` method is still called in 0.46, and warns
+once at its class statement. From 0.47.0 the override is no longer called.
+Override the public method and call `super()` instead.
 
 ```python
 from grelmicro.coordination import Lock

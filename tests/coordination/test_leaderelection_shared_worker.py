@@ -113,3 +113,40 @@ async def test_locks_with_one_worker_still_exclude_each_other() -> None:
         # Another task stands in for another process with the same worker.
         with pytest.raises(WouldBlockError):
             await asyncio.create_task(second.acquire_nowait())
+
+
+def test_the_name_of_its_own_pod_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In Kubernetes, a worker set to the pod's own hostname warns nothing.
+
+    A pod's hostname is its name, so no other pod holds the lease as it.
+    """
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setattr("socket.gethostname", lambda: "orders-7d9f-x2k4q")
+    monkeypatch.setenv("GREL_LEADERELECTION_WORKER", "orders-7d9f-x2k4q")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        LeaderElection("election")
+
+
+@pytest.mark.parametrize(
+    ("kubernetes", "hostname"),
+    [
+        pytest.param(None, "web", id="hostname outside Kubernetes"),
+        pytest.param("10.0.0.1", "orders-7d9f-x2k4q", id="another pod name"),
+    ],
+)
+def test_a_hostname_proves_nothing_outside_its_own_pod(
+    monkeypatch: pytest.MonkeyPatch, kubernetes: str | None, hostname: str
+) -> None:
+    """Outside Kubernetes two processes share a hostname, so it still warns."""
+    if kubernetes is None:
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", kubernetes)
+    monkeypatch.setattr("socket.gethostname", lambda: hostname)
+
+    with pytest.warns(Grelmicro047Warning, match="`web.<suffix>`"):
+        LeaderElection("election", worker="web", env_load=False)

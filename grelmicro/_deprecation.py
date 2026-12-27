@@ -845,6 +845,27 @@ LOCK_DO_METHODS = Removal(
 """The `do_*` steps of the locks are internal, so only their public methods stay."""
 
 
+LOCK_DO_OVERRIDE = FutureChange(
+    change="A lock subclass that overrides a `do_*` method is no longer "
+    "called there",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="acquire()",
+)
+"""An override of an internal lock step stops running with the step's name."""
+
+
+def lock_do_override(owner: str, name: str) -> FutureChange:
+    """Return `LOCK_DO_OVERRIDE` worded for the override `owner.name`."""
+    return replace(
+        LOCK_DO_OVERRIDE,
+        change=f"`{owner}.{name}` is no longer called",
+        remedy=f"It overrides an internal step that 0.47.0 removes as "
+        f"`{name}`. Until then it is still called. Wrap the public methods, "
+        "such as `acquire()` and `release()`, instead.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -866,5 +887,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     ENV_OUTBOX_TABLE,
     POSITIONAL_BACKOFF,
     LOCK_DO_METHODS,
+    LOCK_DO_OVERRIDE,
 )
 """Every behavior change, rename and removal that currently warns."""

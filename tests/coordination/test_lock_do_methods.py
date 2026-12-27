@@ -69,7 +69,7 @@ def _instances() -> dict[str, object]:
 async def test_a_do_method_warns_and_calls_its_step(
     owner: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`do_x(...)` warns at the caller, then calls `_do_x(...)` as before."""
+    """`do_x(...)` warns at the caller, then runs the `_do_x` step as before."""
     instance = _instances()[owner]
     step = AsyncMock(return_value="result")
     monkeypatch.setattr(type(instance), f"_{name}", step)
@@ -78,7 +78,7 @@ async def test_a_do_method_warns_and_calls_its_step(
         result = await getattr(instance, name)("token", duration=5)
 
     assert result == "result"
-    step.assert_awaited_once_with("token", duration=5)
+    step.assert_awaited_once_with(instance, "token", duration=5)
     assert len(caught) == 1
     message = str(caught[0].message)
     assert f"`{owner}.{name}` is removed in 0.47.0" in message
@@ -93,3 +93,54 @@ def test_every_public_do_name_is_listed() -> None:
         assert served == sorted(NAMES[owner])
         for name in served:
             assert hasattr(type(instance), f"_{name}")
+
+
+def test_a_do_override_is_still_called_and_warns_at_its_class() -> None:
+    """A subclass override of a `do_*` step keeps running until 0.47.0.
+
+    Its class statement warns once. The override can still call the step
+    with `super()`, which warns at that call and does not call itself again.
+    """
+    with pytest.warns(Grelmicro047Warning) as caught:
+
+        class AuditedLock(Lock):
+            async def do_owned(self, token: str) -> bool:
+                calls.append(token)
+                return await super().do_owned(token)
+
+    calls: list[str] = []
+    lock = AuditedLock("report")
+
+    assert len(caught) == 1
+    message = str(caught[0].message)
+    assert "`AuditedLock.do_owned` is no longer called" in message
+    assert "from 0.47.0" in message
+    assert caught[0].filename == __file__
+    assert AuditedLock._do_owned is vars(AuditedLock)["do_owned"]
+    assert lock._do_owned.__func__ is vars(AuditedLock)["do_owned"]
+
+
+async def test_an_override_that_calls_super_runs_the_step_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the override, `super().do_x()` runs the step of the base class."""
+    with pytest.warns(Grelmicro047Warning):
+
+        class CountingTaskLock(TaskLock):
+            async def do_release(self, token: str) -> bool:
+                calls.append(token)
+                return await super().do_release(token)
+
+    calls: list[str] = []
+    step = AsyncMock(return_value=True)
+    monkeypatch.setattr(TaskLock, "_do_release", step)
+    lock = CountingTaskLock("sweep")
+
+    with pytest.warns(
+        Grelmicro047Warning, match="`CountingTaskLock.do_release`"
+    ):
+        released = await lock._do_release("token")
+
+    assert released is True
+    assert calls == ["token"]
+    step.assert_awaited_once_with(lock, "token")

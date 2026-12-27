@@ -2,10 +2,12 @@
 
 import asyncio
 import re
+import typing
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from logging import getLogger
 from types import TracebackType
 from typing import Annotated, Any, ClassVar, Final, Self
@@ -78,25 +80,75 @@ LOCK_NAME_MAX_LENGTH = 200
 _NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]*$")
 
 
-def removed_do_method(name: str) -> Callable[..., Any]:
-    """Return a method `name` that warns, then calls `_name` on its instance.
+class _RemovedDo:
+    """A public `do_*` name that warns, then runs the step it names.
 
-    For the `do_*` steps of `Lock`, `TaskLock` and the read-write lock modes,
-    public by mistake. They run as `_do_*` now, and `name` stays until 0.47.0.
+    It runs the `_do_*` step of the class that defines it, so an override of
+    `do_*` in a subclass can still call it with `super()` without calling
+    itself again.
     """
 
-    def alias(self: object, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+    __slots__ = ("_name", "_owner")
+
+    def __init__(self, name: str) -> None:
+        """Serve the step `_name` as `name`."""
+        self._name = name
+        self._owner: type | None = None
+
+    def __set_name__(self, owner: type, attr: str) -> None:
+        """Remember the class whose `_do_*` step this name runs."""
+        self._owner = owner
+
+    def __get__(self, instance: object, owner: type | None = None) -> Any:  # noqa: ANN401
+        """Return the warning call bound to `instance`, or this descriptor."""
+        if instance is None:
+            return self
+        return partial(self._call, instance)
+
+    def _call(self, instance: object, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        """Warn at the caller, then run the step of the defining class."""
         from grelmicro._deprecation import LOCK_DO_METHODS  # noqa: PLC0415
 
-        replace(LOCK_DO_METHODS, old=f"{type(self).__name__}.{name}").warn()
-        return getattr(self, f"_{name}")(*args, **kwargs)
+        replace(
+            LOCK_DO_METHODS, old=f"{type(instance).__name__}.{self._name}"
+        ).warn()
+        step = vars(self._owner)[f"_{self._name}"]
+        return step(instance, *args, **kwargs)
 
-    alias.__name__ = alias.__qualname__ = name
-    alias.__doc__ = (
-        "Removed in 0.47.0. Use `acquire()`, `release()` and the other "
-        "public methods."
-    )
-    return alias
+
+def removed_do_method(name: str) -> Any:  # noqa: ANN401
+    """Return the public `do_*` name `name`, which warns until 0.47.0.
+
+    For the `do_*` steps of `Lock`, `TaskLock` and the read-write lock modes,
+    public by mistake. They run as `_do_*` now.
+    """
+    return _RemovedDo(name)
+
+
+def route_do_overrides(cls: type) -> None:
+    """Keep calling the `do_*` overrides of the subclass `cls`, and warn.
+
+    The steps now run as `_do_*`, so an override of a `do_*` name would no
+    longer be called. It still is until 0.47.0, and the class statement warns
+    once per override.
+    """
+    for name, value in list(vars(cls).items()):
+        if not name.startswith("do_") or isinstance(value, _RemovedDo):
+            continue
+        if not any(
+            isinstance(vars(base).get(name), _RemovedDo)
+            for base in cls.__mro__[1:]
+        ):
+            continue
+        setattr(cls, f"_{name}", value)
+        from grelmicro._deprecation import lock_do_override  # noqa: PLC0415
+        from grelmicro._unset import call_site  # noqa: PLC0415
+
+        # A lock class is built through `abc` (frozen) and, when generic,
+        # `typing`: neither is the class statement the warning points at.
+        lock_do_override(cls.__name__, name).warn_at(
+            call_site(skip=("<frozen", typing.__file__))
+        )
 
 
 def validate_lock_name(name: str) -> None:
@@ -197,6 +249,11 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
     Changing it raises `ValueError`. See
     [Live reconfiguration](../architecture/reconfigure.md).
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Keep calling a `do_*` override of a subclass until 0.47.0, and warn."""
+        super().__init_subclass__(**kwargs)
+        route_do_overrides(cls)
 
     _LOCK_PREFIX = "lock"
 
