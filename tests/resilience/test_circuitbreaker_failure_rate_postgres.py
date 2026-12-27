@@ -14,6 +14,7 @@ from grelmicro.resilience import (
     ConsecutiveCountConfig,
     FailureRateConfig,
 )
+from grelmicro.resilience.circuitbreaker import postgres as pg_mod
 from grelmicro.resilience.circuitbreaker.postgres import (
     PostgresCircuitBreakerAdapter,
 )
@@ -265,3 +266,71 @@ async def test_the_sql_in_the_refusal_turns_the_algorithm_on(
 
     # Assert
     assert rate.state is CircuitBreakerState.OPEN
+
+
+def test_the_function_takes_the_lock_before_it_reads_the_clock() -> None:
+    """The failure-rate function locks the breaker, then reads the clock."""
+    # Arrange
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=PostgresProvider("postgresql://test:test@localhost:1/test"),
+        table_name=TABLE,
+    )
+
+    # Act
+    sql = adapter._format(adapter._SQL_CREATE_FN_FR_RECORD)
+
+    # Assert
+    assert sql.index("pg_advisory_xact_lock") < sql.index("clock_timestamp")
+
+
+@pytest.mark.integration
+async def test_opening_that_waits_for_the_lock_counts_from_when_it_gets_it(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A circuit opened by a call queued behind the breaker lock opens when it runs.
+
+    The cool-down is two seconds. The opening call waits 1.5 seconds for
+    the lock, so the circuit is still open 0.6 seconds after it.
+    """
+    strategy = backend.bind(
+        name="api",
+        config=FailureRateConfig(
+            failure_rate=1.0, minimum_calls=1, reset_timeout=2
+        ),
+    )
+    provider = backend.provider
+
+    # Arrange: another session holds the breaker lock.
+    async with provider.client.acquire() as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            f"{backend._key_prefix}api",
+            pg_mod._CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+        )
+        opened = asyncio.create_task(strategy.record_outcome(success=False))
+        await asyncio.sleep(1.5)
+        await transaction.rollback()
+
+    # Act
+    await opened
+    await asyncio.sleep(0.6)
+
+    # Assert
+    assert await strategy.try_acquire() is False
+
+
+@pytest.mark.integration
+async def test_a_name_with_a_nul_keeps_a_window_of_its_own(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A name with any character keeps its own circuit."""
+    config = FailureRateConfig(failure_rate=1.0, minimum_calls=1)
+    failing = backend.bind(name="api:k\x00a", config=config)
+    other = backend.bind(name="api:k\x00b", config=config)
+
+    await failing.record_outcome(success=False)
+
+    assert await failing.try_acquire() is False
+    assert await other.try_acquire() is True
