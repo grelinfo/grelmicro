@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from asyncpg import InterfaceError, Pool, create_pool
@@ -1004,3 +1005,139 @@ async def _check_default_table(
     check_default_table(
         table_name, adapter=adapter, old=row[0], new=row[1], at=at
     )
+
+
+_INSUFFICIENT_PRIVILEGE = "42501"
+"""SQLSTATE Postgres raises when the role lacks a right."""
+
+_DOLLAR_QUOTE = re.compile(r"\$(\w*)\$")
+
+_CREATE_TABLE = re.compile(
+    r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([\w.]+)", re.IGNORECASE
+)
+_CREATE_INDEX = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([\w.]+)",
+    re.IGNORECASE,
+)
+_CREATE_FUNCTION = re.compile(
+    r"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+([\w.]+)\s*\(", re.IGNORECASE
+)
+_ADD_COLUMN = re.compile(
+    r"ALTER\s+TABLE\s+([\w.]+)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)"
+    r"[^,]*$",
+    re.IGNORECASE,
+)
+
+_SQL_RELATION_EXISTS = "SELECT to_regclass($1) IS NOT NULL;"
+_SQL_COLUMN_EXISTS = """
+    SELECT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped
+    );
+"""
+_SQL_FUNCTION_CURRENT = """
+    SELECT EXISTS (
+        SELECT 1 FROM pg_proc
+        WHERE proname = $1 AND prosrc = $2
+            AND CASE WHEN $3::text IS NULL
+                THEN pg_function_is_visible(oid)
+                ELSE pronamespace = to_regnamespace($3::text)
+            END
+    );
+"""
+
+
+def _split_statements(sql: str) -> list[str]:
+    """Split schema SQL into its statements, keeping quoted bodies whole.
+
+    A `;` inside a dollar-quoted body or a string literal ends nothing.
+    """
+    statements: list[str] = []
+    start = index = 0
+    while index < len(sql):
+        char = sql[index]
+        if char == "'":
+            end = sql.find("'", index + 1)
+            while end != -1 and sql.startswith("''", end):
+                end = sql.find("'", end + 2)
+            index = len(sql) if end == -1 else end + 1
+            continue
+        if char == "$":
+            match = _DOLLAR_QUOTE.match(sql, index)
+            if match:
+                end = sql.find(match.group(0), match.end())
+                index = len(sql) if end == -1 else end + len(match.group(0))
+                continue
+        if char == ";":
+            statements.append(sql[start : index + 1].strip())
+            start = index + 1
+        index += 1
+    tail = sql[start:].strip()
+    if tail:
+        statements.append(tail)
+    return [statement for statement in statements if statement != ";"]
+
+
+def _function_body(statement: str) -> str | None:
+    """Return the dollar-quoted body of a `CREATE FUNCTION`, as Postgres keeps it."""
+    match = _DOLLAR_QUOTE.search(statement)
+    if match is None:
+        return None
+    end = statement.find(match.group(0), match.end())
+    return None if end == -1 else statement[match.end() : end]
+
+
+async def _in_place(conn: Any, statement: str) -> bool:  # noqa: ANN401
+    """Tell whether the database already holds what `statement` would make.
+
+    Only a table, an index or a column that exists, or a function whose
+    body matches to the byte, counts. Any other statement runs.
+    """
+    if match := _CREATE_TABLE.match(statement) or _CREATE_INDEX.match(
+        statement
+    ):
+        return bool(await conn.fetchval(_SQL_RELATION_EXISTS, match.group(1)))
+    if match := _ADD_COLUMN.match(statement.rstrip(";")):
+        return bool(
+            await conn.fetchval(
+                _SQL_COLUMN_EXISTS, match.group(1), match.group(2)
+            )
+        )
+    if match := _CREATE_FUNCTION.match(statement):
+        body = _function_body(statement)
+        if body is None:
+            return False
+        schema, _, name = match.group(1).rpartition(".")
+        return bool(
+            await conn.fetchval(
+                _SQL_FUNCTION_CURRENT, name, body, schema or None
+            )
+        )
+    return False
+
+
+async def _apply_schema(conn: Any, sql: str) -> None:  # noqa: ANN401
+    """Run schema SQL one statement at a time, skipping what is in place.
+
+    A role that does not own the schema reads and writes the objects its
+    owner created, but may not run `CREATE` or `CREATE OR REPLACE` on them,
+    even when they exist. A statement whose object is already in place is
+    skipped, so such a role starts once the owner created the schema.
+
+    A statement that still has to run raises the error Postgres gives.
+    When that is a missing right, a note on the error names the SQL the
+    schema owner has to run.
+    """
+    for statement in _split_statements(sql):
+        if await _in_place(conn, statement):
+            continue
+        try:
+            await conn.execute(statement)
+        except Exception as error:
+            if getattr(error, "sqlstate", None) == _INSUFFICIENT_PRIVILEGE:
+                error.add_note(
+                    "The schema is missing or outdated, and this role may "
+                    "not change it. Run this SQL as the schema owner, or "
+                    "start once with the owner role:\n" + sql.strip()
+                )
+            raise

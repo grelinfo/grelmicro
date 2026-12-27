@@ -45,6 +45,7 @@ def mock_connection() -> MagicMock:
     conn = MagicMock()
     conn.execute = AsyncMock()
     conn.executemany = AsyncMock()
+    conn.fetchval = AsyncMock(return_value=False)
     conn.transaction = _Transaction
     return conn
 

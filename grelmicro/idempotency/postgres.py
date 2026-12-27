@@ -25,6 +25,7 @@ from grelmicro.idempotency.errors import (
 from grelmicro.providers._sqlalchemy import EnginePool
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _longest_table_name,
     _storable_key,
 )
@@ -354,7 +355,7 @@ class PostgresIdempotencyAdapter:
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
             )
-            await conn.execute(self.create_table_sql(self._table_name))
+            await _apply_schema(conn, self.create_table_sql(self._table_name))
 
     def _connection(self, handle: object) -> asyncpg.Connection:
         """Return `handle` as a connection inside an open transaction.

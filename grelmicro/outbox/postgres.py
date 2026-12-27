@@ -24,6 +24,7 @@ from grelmicro.outbox.errors import OutboxHandleError, OutboxTransactionError
 from grelmicro.providers._sqlalchemy import EnginePool
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _check_long_table_name,
     _longest_table_name,
 )
@@ -305,7 +306,7 @@ class PostgresOutboxAdapter(OutboxBackend):
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table
             )
-            await conn.execute(self.create_table_sql(self._table))
+            await _apply_schema(conn, self.create_table_sql(self._table))
 
     async def _open_listener(self) -> None:
         """Hold a connection that listens for wake notifications."""

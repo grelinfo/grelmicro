@@ -31,6 +31,7 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers._table_names import resolve_table_name
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _check_default_table,
     _check_long_table_name,
     _longest_table_name,
@@ -272,14 +273,16 @@ class PostgresLockAdapter(LockBackend):
                 adapter="PostgresLockAdapter",
                 at=self._default_site,
             )
-            await conn.execute(
+            await _apply_schema(
+                conn,
                 self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
                     table_name=self._table_name
                 ),
             )
             try:
                 async with conn.transaction():
-                    await conn.execute(
+                    await _apply_schema(
+                        conn,
                         self._SQL_MIGRATE_EXPIRE_AT_TIMESTAMPTZ.format(
                             table_name=self._table_name,
                             lock_timeout=self._MIGRATE_LOCK_TIMEOUT,
@@ -730,11 +733,12 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
                 self._SQL_CREATE_FN_ACQUIRE_WRITE,
                 self._SQL_CREATE_FN_DOWNGRADE,
             ):
-                await conn.execute(
+                await _apply_schema(
+                    conn,
                     sql.format(
                         table_name=self._table_name,
                         lock_namespace=_READ_WRITE_ADVISORY_NAMESPACE,
-                    )
+                    ),
                 )
 
     async def __aexit__(
@@ -1077,11 +1081,12 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
             )
             for sql in (self._SQL_CREATE_TABLE, self._SQL_CREATE_FN_ACQUIRE):
-                await conn.execute(
+                await _apply_schema(
+                    conn,
                     sql.format(
                         table_name=self._table_name,
                         lock_namespace=_SEMAPHORE_ADVISORY_NAMESPACE,
-                    )
+                    ),
                 )
 
     async def __aexit__(
@@ -1288,7 +1293,8 @@ class PostgresScheduleAdapter(ScheduleBackend):
                 adapter="PostgresScheduleAdapter",
                 at=self._default_site,
             )
-            await conn.execute(
+            await _apply_schema(
+                conn,
                 self._SQL_CREATE_TABLE_IF_NOT_EXISTS.format(
                     table_name=self._table_name
                 ),
@@ -1602,11 +1608,12 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
                 self._SQL_CREATE_TABLE,
                 self._SQL_CREATE_FN_ACQUIRE_OR_RENEW,
             ):
-                await conn.execute(
+                await _apply_schema(
+                    conn,
                     sql.format(
                         table_name=self._table_name,
                         lock_namespace=_LEADER_ELECTION_ADVISORY_NAMESPACE,
-                    )
+                    ),
                 )
 
     async def __aexit__(

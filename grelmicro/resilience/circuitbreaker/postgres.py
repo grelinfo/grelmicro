@@ -18,6 +18,7 @@ from grelmicro.coordination._base import jittered_interval
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _check_long_table_name,
     _longest_table_name,
     _storable_key,
@@ -817,7 +818,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
                 self._SQL_CREATE_FN_GET_STATE,
                 *self._SQL_ROUND_FUNCTIONS,
             ):
-                await conn.execute(self._format(sql))
+                await _apply_schema(conn, self._format(sql))
         self._schema.has_round = True
 
     def _format(self, sql: str) -> str:
