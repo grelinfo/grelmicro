@@ -11,12 +11,18 @@ from typing import Any
 
 import pytest
 
+from grelmicro.errors import Grelmicro047Warning
+from tests.resilience.shield.test_method_key import _SpyCache
+
 pytestmark = [pytest.mark.timeout(10)]
 
 
-def _module(source: str) -> dict[str, Any]:
-    """Run `source` as a module of its own, without postponed annotations."""
-    namespace: dict[str, Any] = {"__name__": "late_hints"}
+def _module(source: str, **names: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Run `source` as a module of its own, without postponed annotations.
+
+    `names` are set in the module before it runs.
+    """
+    namespace: dict[str, Any] = {"__name__": "late_hints", **names}
     code = compile(
         textwrap.dedent(source), "<late_hints>", "exec", dont_inherit=True
     )
@@ -140,3 +146,24 @@ def test_a_bare_class_reads_a_hint_defined_later() -> None:
     )
 
     assert module["micro"].components
+
+
+def test_shield_on_a_method_reads_a_hint_defined_later() -> None:
+    """A cached `Shield` method on the default key warns before the hint exists."""
+    with pytest.warns(Grelmicro047Warning, match="Accounts.load"):
+        _module(
+            """
+            from grelmicro.resilience import Shield
+
+            guard = Shield.api("accounts", when=ValueError, cache=cache)
+
+            class Accounts:
+                @guard
+                async def load(self, account_id: Later) -> Later:
+                    return account_id
+
+            class Later:
+                pass
+            """,
+            cache=_SpyCache(),
+        )
