@@ -34,6 +34,7 @@ from grelmicro.task import FireInfo, FireOutcome
 from grelmicro.task._cron import CronTask
 from grelmicro.task._fire import _in_joined_thread
 from grelmicro.task.errors import CronError
+from tests._future import DERIVED_NAME
 from tests.task import samples
 from tests.task._helpers import cancel_group, start_task
 from tests.task.samples import (
@@ -87,7 +88,7 @@ async def sleep_forever() -> None:
     await asyncio.Event().wait()
 
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 # A cron expression that fires every minute, used so the task body runs
 # quickly when its first sleep is patched to return immediately.

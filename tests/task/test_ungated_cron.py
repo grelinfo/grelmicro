@@ -19,8 +19,9 @@ from grelmicro.coordination.memory import (
 from grelmicro.task import TaskRouter, Tasks
 from grelmicro.task._cron import CronTask
 from grelmicro.types import Environment
+from tests._future import DERIVED_NAME
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 NAME = "tests.task.test_ungated_cron:cleanup"
 """The name the cron task takes from `cleanup`."""

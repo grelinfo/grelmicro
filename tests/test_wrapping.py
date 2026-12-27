@@ -138,6 +138,12 @@ async def second_check() -> None:
 
 
 WRAPS_WITHOUT_GUARD = {
+    # Wraps `TTLCache.__init__` to warn about a positional size, never a
+    # user function.
+    "cache/ttl.py",
+    # Wraps `Retry.__init__` to warn about a positional backoff, never a
+    # user function.
+    "resilience/retry.py",
     # Records calls on a fake backend's own methods, never a user function.
     "testing.py",
 }

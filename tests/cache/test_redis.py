@@ -6,7 +6,14 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
-from grelmicro.cache.redis import RedisCacheAdapter
+from grelmicro.cache.redis import _DELETE_MANY_BATCH, RedisCacheAdapter
+from grelmicro.cache.ttl import (
+    _STALE_SUFFIX,
+    _XFETCH_SUFFIX,
+    TTLCache,
+    _key_in_0_47,
+    _stored_key,
+)
 from grelmicro.providers.redis import RedisProvider
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -211,6 +218,91 @@ class TestRedisCacheAdapterAsyncMethods:
         client.eval.assert_awaited_once_with(
             ANY, 3, "p:key", "p:\x1frtag:key", "p:cache:rtag:key"
         )
+
+    async def test_delete_many_runs_one_script_for_every_key(self) -> None:
+        """`delete_many` deletes every key in one round trip.
+
+        Every key of one adapter shares its prefix, and on a Redis Cluster
+        that prefix carries one hash tag, so one script reaches them all.
+        """
+        backend, client = _build(prefix="p:")
+        client.eval = AsyncMock()
+
+        await backend.delete_many(keys=["a", "\x1fb"])
+
+        client.eval.assert_awaited_once_with(
+            ANY,
+            5,
+            "p:a",
+            "p:\x1frtag:a",
+            "p:cache:rtag:a",
+            "p:\x1fkey:\x1fb",
+            "p:\x1frtag:\x1fkey:\x1fb",
+            "3",
+            "2",
+        )
+
+    async def test_delete_many_sends_a_big_batch_in_bounded_scripts(
+        self,
+    ) -> None:
+        """A batch over the limit takes one script per chunk of value keys.
+
+        One script holds Redis while it runs, so none takes more than
+        `_DELETE_MANY_BATCH` value keys.
+        """
+        backend, client = _build(prefix="p:")
+        client.eval = AsyncMock()
+        keys = [f"k{i}" for i in range(_DELETE_MANY_BATCH + 1)]
+
+        await backend.delete_many(keys=keys)
+
+        sent = [call.args for call in client.eval.await_args_list]
+        assert [args[1] for args in sent] == [_DELETE_MANY_BATCH * 3, 3]
+        assert [len(args) - 2 - args[1] for args in sent] == [
+            _DELETE_MANY_BATCH,
+            1,
+        ]
+
+    async def test_a_cache_key_never_straddles_two_scripts(self) -> None:
+        """Each record a named cache deletes for one key goes in one script.
+
+        So a failed chunk never leaves one version's copy deleted and the
+        other's in place.
+        """
+        backend, client = _build(prefix="p:")
+        client.eval = AsyncMock()
+        cache = TTLCache(name="users", ttl=60, backend=backend)
+        keys = [f"k{i}" for i in range(_DELETE_MANY_BATCH // 5 + 80)]
+
+        await cache.delete_many(keys)
+
+        sent = [
+            {str(key) for key in call.args[2 : 2 + call.args[1]]}
+            for call in client.eval.await_args_list
+        ]
+        assert len(sent) == -(-len(keys) * 5 // _DELETE_MANY_BATCH)
+        for key in keys:
+            old, new = _stored_key(key), _key_in_0_47("users", key)
+            records = {
+                backend._full(record)
+                for record in (
+                    old,
+                    f"{old}{_STALE_SUFFIX}",
+                    new,
+                    f"{new}{_STALE_SUFFIX}",
+                    f"{new}{_XFETCH_SUFFIX}",
+                )
+            }
+            assert [bool(records & chunk) for chunk in sent].count(True) == 1
+
+    async def test_delete_many_with_no_key_sends_nothing(self) -> None:
+        """An empty `delete_many` makes no round trip."""
+        backend, client = _build()
+        client.eval = AsyncMock()
+
+        await backend.delete_many(keys=[])
+
+        client.eval.assert_not_awaited()
 
     async def test_delete_missing_key_is_no_op(self) -> None:
         """`delete` on a missing key does not raise."""

@@ -33,7 +33,10 @@ from grelmicro.security import (
     unverified_header,
 )
 from grelmicro.security.jwt import ALGORITHMS, BEARER_PREFIX
+from tests._future import NO_ISSUER
 from tests.security.jwt_signing import Signer, loaded
+
+pytestmark = [pytest.mark.filterwarnings(NO_ISSUER)]
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -156,11 +156,58 @@ with more than a master name and a database index after its hosts, and
 
 ## 0.46
 
+Do the upgrade in this order:
+
+1.  Get to 0.45.9 first. Upgrade to 0.45.9 and deploy it to every replica.
+    0.45.9 warns about every change that 0.46.0 makes, so you can find them
+    while nothing breaks yet. Every replica must run 0.45.4 or later before
+    any replica runs 0.46.0: [an idempotency record is written
+    once](#0-46-idempotency-records).
+
+2.  On 0.45.9, turn the 0.46 warnings into errors in your tests, with
+    `filterwarnings = ["error::grelmicro.Grelmicro046Warning"]` in your
+    pytest settings, and fix each failure. Also look at the startup logs of a
+    running service: some warnings come from what the database holds, not
+    from your code.
+
+3.  Upgrade to 0.46.0. [The changes that raise](#0-46-raising) stop a
+    component or the app at start, such as a store whose database holds only
+    its old table: [pick the table names](#0-46-table-prefix) before the
+    deploy.
+
+    During a rolling deploy, replicas on 0.45.4 or later and on 0.46.0 can
+    share the Redis rate limiter, the claims of cron tasks, the idempotency
+    records, the Redis circuit breaker state and the outbox table. Some
+    changes differ between the two versions while both run: a lock or
+    schedule store [left at its default table name](#0-46-table-prefix), an
+    outbox payload model [that takes its own
+    topic](#0-46-outbox-subclass-topic), [a reused idempotency key with
+    another body](#0-46-fingerprint-body) and [the order a job table keeps its
+    ended jobs in](#0-46-job-end-order).
+
+4.  Get ready for 0.47.0 now. Turn its warnings into errors in your tests:
+
+    ```toml
+    [tool.pytest.ini_options]
+    filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+    ```
+
+    Each failure is a place that 0.47.0 changes. The filter does not catch
+    [a log value pydantic_core writes differently](#0-46-log-json-values),
+    which never raises, or what cannot warn at all: [a meter provider of your
+    own](#0-46-meter-provider), [the outbox counters](#0-46-outbox-metrics)
+    and [the keys of a named cache](#0-46-cache-names).
+
+5.  Upgrade every replica to 0.46 before any replica runs 0.47.0. A 0.46
+    replica deletes the keys 0.47.0 reads when it writes a named cache, and
+    0.45.x never does. A replica left on 0.45.x while 0.47.0 runs then leaves
+    0.47.0 reading values it replaced or deleted.
+
 ### Changes that do not raise {#0-46-silent}
 
 - The Postgres and SQLite lock and schedule stores and the SQLite read-write lock store default to `grelmicro_locks`, `grelmicro_schedules` and `grelmicro_rwlocks`. On a database with neither table, they create the new one. With both tables there, they use the new one and warn with `SplitTablesWarning`. [Pick the table names](#0-46-table-prefix).
 - An outbox payload model with no `__outbox_topic__` of its own takes its class name, not the topic of a parent. A parametrized generic model such as `Event[int]` takes `Event`. Its messages go to a new topic, and wait for a handler there. [Set the topic on the model](#0-46-outbox-subclass-topic).
-- `IdempotentRequests` and `IdempotencyMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
+- `IdempotentRequests` and `IdempotentRequestsMiddleware` answer `422` to a key reused with a different body, instead of the first response, and `413` to a body over `max_body_size`. [Choose the body check](#0-46-fingerprint-body).
 - `Idempotency` stores one record per call. A replica still on 0.45.3 or earlier no longer replays what this version stored. [Upgrade from 0.45.4 or later](#0-46-idempotency-records).
 - `Retry`, `@retry`, `Fallback` and `@fallback` on a generator function, and `CircuitBreaker` on a sync one, still wrap it and protect nothing, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `TypeError`. [Wrap the consumer](#0-46-generator-functions).
 - A `LeaderElection(metadata=)` key that is not a Kubernetes annotation name still works on every backend but Kubernetes, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename the key](#0-46-metadata-keys).
@@ -175,6 +222,17 @@ with more than a master name and a database index after its hosts, and
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
+- `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
+- `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
+- `TTLCache.clear()` still removes every entry on its backend, and now warns with `Grelmicro047Warning` when that reaches more than the cache's own entries. From 0.47.0 a cache keeps its keys under its name and clears only its own entries, and caches with different names stop sharing entries, with no warning before. [Read what changes](#0-46-cache-names).
+- A `LeaderElection` whose `worker` is set still holds its lease as that worker alone, and now warns with `Grelmicro047Warning`. From 0.47.0 it adds a suffix of its own process. [Leave the worker unset](#0-46-leader-worker).
+- `JWTVerifier.jwks()` with no issuer still accepts any issuer, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the issuer](#0-46-jwks-issuer).
+- A cron or interval task gated by a claim, and a job on a shared store, still take their name from their function without `name=`, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `SettingsValidationError`. [Name the task](#0-46-task-names).
+- `Trace` and `Metrics` with `exporter="auto"` still export over HTTP when `OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`, and now warn with `Grelmicro047Warning`. From 0.47.0 they export over gRPC. [Name the exporter](#0-46-otlp-protocol).
+- An `Outbox` still reads its table from `GREL_OUTBOX_TABLE`, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Name the table in code](#0-46-outbox-table).
+- `Retry(name, backoff)` with `backoff` by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `backoff=`](#0-46-retry-backoff).
+- The `do_*` methods of `Lock`, `TaskLock` and the read-write lock modes still work, and now warn with `Grelmicro047Warning`. 0.47.0 removes them. [Use the public methods](#0-46-lock-do-methods).
+- The outbox counters `grelmicro.outbox.published`, `delivered`, `retried` and `dead_lettered` still count, beside the new `grelmicro.outbox.publishes` and `grelmicro.outbox.deliveries`. 0.47.0 removes the old four, with no warning, since a metric cannot warn. [Move your dashboards](#0-46-outbox-metrics).
 - A Postgres or SQLite circuit breaker adds a `ho_round` column to its table on start. With `auto_migrate=False`, a table without it warns with `Grelmicro047Warning`, and from 0.47.0 the store raises `SettingsValidationError` at start. [Add the column](#0-46-circuit-breaker-round).
 - A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, still keys its copy as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass a key template](#0-46-shield-method-key).
 - grelmicro writes JSON with `pydantic_core`: cached values, outbox payloads, job data, config values, health and error bodies. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. The written text can differ where it reads back the same. A small float such as `1e-05` is written as `0.00001`, a DEL character is written as is, not escaped, and job arguments and results are written without spaces. An int with more than 4300 digits, which raised before, is now written.
@@ -951,6 +1009,377 @@ ReadWriteLock("orders-reader")
 ```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
+### Two middleware take the name of their component {#0-46-middleware-names}
+
+Each HTTP middleware is named after the component that adds it, such as
+`CachedResponsesMiddleware` for `CachedResponses`. Two did not, and are
+renamed:
+
+| Before | Now |
+| --- | --- |
+| `IdempotencyMiddleware` | `IdempotentRequestsMiddleware` |
+| `RateLimitMiddleware` | `RateLimitedRequestsMiddleware` |
+
+The old names still import from `grelmicro.http` and give the same class,
+with the same arguments, and warn with `Grelmicro047Warning` at the line
+that reads them. A star import still binds them, and warns once per name at
+its line. From 0.47.0 they raise `ImportError`, and a star import no longer
+binds them.
+
+The new names do not exist in 0.45.x, so the import moves with the upgrade
+to 0.46.0, in the same change. By contrast, `name=` on a cron or interval
+task and on a job already works on 0.45.9, so [the task
+names](#0-46-task-names) can be set before the upgrade.
+
+```python
+# Before: warns, and raises ImportError from 0.47.0
+from grelmicro.http import IdempotencyMiddleware, RateLimitMiddleware
+
+# After: the same classes
+from grelmicro.http import (
+    IdempotentRequestsMiddleware,
+    RateLimitedRequestsMiddleware,
+)
+```
+
+### `TTLCache` takes `maxsize` and `ttl` by keyword in 0.47.0 {#0-46-ttl-cache-keywords}
+
+Every pattern takes its name first, such as `Lock("cart")`. `TTLCache` took
+`maxsize` and `ttl` first, so `TTLCache("sessions")` fails. From 0.47.0 it
+takes only its name by position, and `maxsize`, `ttl` and the rest by keyword.
+
+A `TTLCache` built with `maxsize` or `ttl` by position still works, and now
+warns with `Grelmicro047Warning` at the line that built it. From 0.47.0 the
+same line raises `TypeError`. Pass them by keyword, which works the same in
+0.46 and 0.47:
+
+```python
+from grelmicro.cache import TTLCache
+
+# Before: warns, and raises TypeError from 0.47.0
+cache = TTLCache(128, 60, name="sessions")
+
+# After: the same cache in 0.46 and 0.47
+cache = TTLCache(maxsize=128, ttl=60, name="sessions")
+```
+
+`micro.cache.ttl()` and `TTLCache.from_config()` already take them by keyword
+and change nothing.
+
+### A cache keeps its keys under its name in 0.47.0 {#0-46-cache-names}
+
+Until 0.47.0 the `name` of a `TTLCache` only labels its metrics. Every cache on
+one backend shares one keyspace, so two caches with different names read and
+overwrite each other's keys. `clear()` removes every entry on the backend: the
+entries of other caches, the records of an `Idempotency`, the responses
+`CachedResponses` keeps, and on Redis or Postgres the entries of other
+processes. An `Idempotency` whose record is gone runs the request again.
+
+From 0.47.0 a cache keeps its keys under its name, and its `clear()` removes
+only its own entries. A `clear()` on a backend another cache or store uses, or
+one shared beyond the process, now warns with `Grelmicro047Warning` once per
+cache, at the line of your code that called it.
+
+Two caches with different names on one backend warn nothing, since a name per
+cache is what the guide recommends. Two things change for them at the upgrade,
+with no warning before:
+
+- Each named cache starts empty once, since its keys move. A cache that holds
+  data no loader can rebuild, such as sessions kept only in the cache, loses
+  it then.
+- Caches with different names no longer share entries. Code that writes
+  through one name and reads through another must give both the same name.
+
+During a rolling deploy, replicas on 0.46 and on 0.47.0 read different keys
+for a named cache. Each `set`, `set_many`, `get_or_set`, `delete` and
+`delete_many` on 0.46 also deletes the key 0.47.0 reads: a delete in the same
+backend call, a set in the call that follows its write. So no 0.47.0 replica
+keeps reading a value a 0.46 replica replaced or deleted. 0.47.0 is planned
+to do the same for the key of 0.46 until 0.48.0, so that a write on either
+version reaches both. Tags keep their keys, so `delete_tags` on either
+version reaches both copies. Two cases still read an old value until it
+expires:
+
+- A replica that loads a value while another replica on the other version
+  writes it can store what it loaded after that write.
+- `clear()` on 0.47.0 removes only the entries 0.47.0 wrote.
+
+During the deploy, remove entries with `delete_many` or `delete_tags`, which
+reach both versions. To empty a cache, call `clear()` once after the last 0.46
+replica stops.
+
+A cache left at the name `default` is not affected.
+
+`Idempotency` and `CachedResponses` keep the keys they store today. Their keys
+already carry their own name, so they never warn, and across the upgrade every
+record they stored is still found: no request runs twice. A `TTLCache` you pass
+to them as `cache=` counts as theirs.
+
+```python title="fragment"
+from grelmicro.cache import TTLCache
+
+# Until 0.47.0: one keyspace, so "42" is the same entry in both
+users = TTLCache(name="users")
+orders = TTLCache(name="orders")
+
+# To keep sharing the entries in 0.47.0: give both one name
+users = TTLCache(name="shared")
+orders = TTLCache(name="shared")
+
+# Warns: removes the entries of every cache on the backend
+await users.clear()
+
+# Remove only your own entries now, instead of clear()
+await users.delete_many(["42", "43"])
+await users.delete_tags("user")
+```
+
+### A leader election adds a suffix to its worker in 0.47.0 {#0-46-leader-worker}
+
+A `LeaderElection` holds its lease as its `worker`. Set it to one value for
+every replica, as a Deployment does with `GREL_LEADERELECTION_WORKER=web`, and
+every replica is the same holder: each reads the lease as its own, and all of
+them lead at once. A pre-fork server already gets a suffix per child.
+
+A worker set in code, in a `LeaderElectionConfig` or from the environment now
+warns with `Grelmicro047Warning` once, at the line that built the election.
+From 0.47.0 the lease is held as `{worker}.<suffix>`, with a suffix of its own
+process, so no two processes share a holder. A worker unique to each pod, such
+as the pod name, still works, and its holder gains the suffix. A restarted
+process then waits for the lease to expire before it leads again, rather than
+taking it back at once.
+
+In Kubernetes, a worker equal to the pod's own hostname is the pod name, when
+Kubernetes generated it. It is unique to the pod, so it does not warn. A
+Deployment that sets `spec.hostname` gives every pod that one hostname, so a
+worker set to it still warns, unless it ends like a generated name, such as
+`worker-1`. Never set the worker to a shared `spec.hostname`.
+
+`Lock`, `ReadWriteLock` and `TaskLock` add an identity of their own task to the
+worker already, so two replicas with one worker never share a lock. They do
+not warn and do not change.
+
+```python
+from grelmicro.coordination import LeaderElection
+
+# Before: every replica given "web" leads
+LeaderElection("scheduler", worker="web")
+
+# After: an identity of its own, the same in 0.47.0
+election = LeaderElection("scheduler")
+holder = election.record.holder if election.record else None
+```
+
+### A key set verifier names its issuer in 0.47.0 {#0-46-jwks-issuer}
+
+`audience=` is required, but an issuer left out leaves the `iss` claim
+unchecked. A verifier on a published key set then accepts a token from any
+issuer that key set signs for. Some identity providers publish one key set for
+all their tenants, so a token issued in another tenant passes. RFC 8725 asks a
+verifier to check the issuer.
+
+A `JWTVerifier.jwks()`, or a `from_config` with a `JWKSConfig`, that names no
+issuer in code, in the config or in `GREL_JWTVERIFIER_ISSUER` now warns with
+`Grelmicro047Warning` once, at the line that built it. From 0.47.0 the same line
+raises `SettingsValidationError`. Keys held in code (`JWTVerifier.keys()`) and
+`JWTVerifier.discover()`, which always checks the issuer it discovered, are not
+affected.
+
+```python
+from grelmicro.security import JWTVerifier
+
+# Before: warns, and accepts any issuer the key set signs for
+JWTVerifier.jwks("https://idp.example.com/jwks", audience="orders-api")
+
+# After: checked, and the same in 0.47.0
+JWTVerifier.jwks(
+    "https://idp.example.com/jwks",
+    audience="orders-api",
+    issuer="https://idp.example.com/",
+)
+
+# Or keep accepting any issuer, on purpose
+JWTVerifier.jwks("https://idp.example.com/jwks", audience="orders-api", issuer=[])
+```
+
+### A task with a stored key takes `name=` in 0.47.0 {#0-46-task-names}
+
+A task without `name=` is named after its function, such as
+`app.reports:send_report`. For some tasks that name is a key other workers
+read:
+
+- the claim of an interval task gated by `"claim"`, a `TaskLock` without a
+  name or a `LeaderElection`
+- the schedule of a cron task gated by `"claim"`
+- the stored jobs of a `Job` on a store shared beyond the process, such as
+  Redis, Postgres or SQLite
+
+Moving or renaming the function changes that key. During a rolling deploy the
+old and the new code then claim under different keys and both run, and jobs
+stored under the old name wait for code that no longer serves them.
+
+Such a task now warns with `Grelmicro047Warning` once, at the line that built
+it: a task when it is built, a job when it starts. From 0.47.0 the same line
+raises `SettingsValidationError`. An ungated task, a cron task gated by a
+`LeaderElection`, an interval task gated by a named `TaskLock` and a job on a
+store in the process are not affected.
+
+A cron task and a job keep their key when you pass the name they have today,
+which the warning prints. An interval task keeps its claim under a key built
+from its function name, so a `name=` moves its claim to a key of that name.
+Two workers that run the old and the new code can then each claim the same
+interval once, during the deploy only.
+
+```python
+from grelmicro.task import Tasks
+
+tasks = Tasks()
+
+
+# Before: warns, and named after where the function lives
+@tasks.every(interval=60, gate="claim")
+async def send_report() -> None: ...
+
+
+# After: the name stays when the function moves
+@tasks.every(interval=60, gate="claim", name="send-report")
+async def send_report_named() -> None: ...
+
+
+# A cron task keeps its key with the name the warning prints
+@tasks.cron("0 2 * * *", gate="claim", name="app.reports:nightly")
+async def nightly() -> None: ...
+```
+
+### `exporter="auto"` follows the OTLP protocol in 0.47.0 {#0-46-otlp-protocol}
+
+With an OTLP endpoint set, `exporter="auto"` exports over HTTP. It does so even
+when `OTEL_EXPORTER_OTLP_PROTOCOL`, or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` and
+`OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` for one signal, is `grpc`. A collector
+that listens only for gRPC then receives no span and no metric.
+
+`Trace` and `Metrics` in that case now warn with `Grelmicro047Warning` once,
+when they start, at the line that built them. From 0.47.0 `auto` exports over
+gRPC when the variable says `grpc`. An exporter you name, and `auto` with no
+endpoint, are not affected.
+
+```python
+from grelmicro.metrics import Metrics
+from grelmicro.trace import Trace
+
+# Keep exporting over HTTP
+trace = Trace(exporter="otlp-http")
+
+# Or export over gRPC now, as 0.47.0 does for auto
+metrics = Metrics(exporter="otlp-grpc")
+```
+
+### An outbox names its table in code in 0.47.0 {#0-46-outbox-table}
+
+An `Outbox` reads its table from `GREL_OUTBOX_TABLE`, or from
+`GREL_OUTBOX_{NAME}_TABLE` for a named outbox, when `table=` is not passed. The
+table holds the messages it stages. A replica given another value writes its
+messages to a table the other relays never read, so they are never delivered.
+Settings that name stored data stay in code.
+
+An outbox that takes its table from the environment now warns with
+`Grelmicro047Warning` once, at the line that built it. From 0.47.0 the same
+line raises `SettingsValidationError`. An outbox with `table=` in code, or one
+built with `Outbox.from_config`, is not affected.
+
+```python
+from grelmicro.outbox import Outbox
+from grelmicro.providers.postgres import PostgresProvider
+
+# Before: the table came from GREL_OUTBOX_TABLE=orders_outbox
+outbox = Outbox(PostgresProvider())
+
+# After: the same table, named in code. Remove GREL_OUTBOX_TABLE.
+outbox = Outbox(PostgresProvider(), table="orders_outbox")
+```
+
+### `Retry` takes `backoff` by keyword in 0.47.0 {#0-46-retry-backoff}
+
+Every resilience pattern takes only its name by position, except `Retry`, which
+also takes `backoff` as its second argument. A `Retry` given `backoff` by
+position now warns with `Grelmicro047Warning`, at the line that built it. From
+0.47.0 `backoff` is keyword-only, so the same line raises `TypeError`.
+
+```python
+from grelmicro.resilience import ConstantBackoff, Retry
+
+# Before: warns
+retry = Retry("payments", ConstantBackoff(delay=1.0), when=ValueError)
+
+# After: the same policy, and the same in 0.47.0
+retry = Retry("payments", backoff=ConstantBackoff(delay=1.0), when=ValueError)
+```
+
+### The `do_*` lock methods are removed in 0.47.0 {#0-46-lock-do-methods}
+
+`Lock`, `TaskLock` and the `read` and `write` modes of a `ReadWriteLock` had
+public methods named `do_*`, such as `Lock.do_acquire` and `TaskLock.do_exit`.
+They are internal steps of the public methods, and skip their checks and their
+bookkeeping: a lock taken with `do_acquire` is not known as held by the task
+that took it.
+
+Each `do_*` method now warns with `Grelmicro047Warning`, at the line that called
+it, and 0.47.0 removes them. Use the public methods.
+
+A subclass that overrides a `do_*` method is still called in 0.46, and warns
+once at its class statement. From 0.47.0 the override is no longer called.
+Override the public method and call `super()` instead.
+
+```python
+from grelmicro.coordination import Lock
+
+lock = Lock("report")
+
+
+async def report() -> None:
+    # Before: warns, and the lock does not know this task holds it
+    # await lock.do_acquire(token, duration=lease)
+
+    # After
+    async with lock:
+        ...
+```
+
+### The outbox counters merge into two in 0.47.0 {#0-46-outbox-metrics}
+
+An `Outbox` counts on four counters per topic: `grelmicro.outbox.published`,
+`grelmicro.outbox.delivered`, `grelmicro.outbox.retried` and
+`grelmicro.outbox.dead_lettered`. They carry no outbox name and no
+`grelmicro.outcome`, unlike every other grelmicro metric. Two outboxes then add
+up on one series, and a query on `grelmicro.outcome` misses the outbox.
+
+0.46 also sends two counters that follow the
+[naming rule](metrics.md#how-every-metric-is-named), each with `grelmicro.outbox.name`,
+`grelmicro.outbox.topic` and `grelmicro.outcome`:
+
+| Old counter | New counter and outcome |
+|---|---|
+| `grelmicro.outbox.published` | `grelmicro.outbox.publishes`, `success` |
+| `grelmicro.outbox.delivered` | `grelmicro.outbox.deliveries`, `success` |
+| `grelmicro.outbox.retried` | `grelmicro.outbox.deliveries`, `grelmicro.outbox.next="retry"` |
+| `grelmicro.outbox.dead_lettered` | `grelmicro.outbox.deliveries`, `grelmicro.outbox.next="dead"` |
+
+A handler that raised counts as `error`, with `error.type`, so the query on
+`grelmicro.outcome="error"` that finds a failure anywhere in grelmicro finds an
+outbox failure. A handler that raised `Retry` counts as `deferred`, and one that
+raised `Cancel` as `discarded`.
+
+0.47.0 removes the old four. A metric cannot warn, so move your dashboards and
+alerts to the new counters before you upgrade.
+
+```promql
+# Before
+rate(grelmicro_outbox_dead_lettered_total[5m])
+
+# After
+rate(grelmicro_outbox_deliveries_total{grelmicro_outbox_next="dead"}[5m])
+```
 
 ## 0.45
 

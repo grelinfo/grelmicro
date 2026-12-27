@@ -25,7 +25,7 @@ class LinearBackoff(BaseModel, frozen=True, extra="forbid"):
     # 1s, 2s, 3s, 4s, ...
     policy = Retry(
         "ramp",
-        LinearBackoff(base_delay=1.0, max_delay=10.0),
+        backoff=LinearBackoff(base_delay=1.0, max_delay=10.0),
         when=ServiceError,
         attempts=5,
     )

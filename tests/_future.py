@@ -88,3 +88,44 @@ def stale(
         )
         <= current
     ]
+
+
+SET_WORKER = "ignore:`LeaderElection .+ holds its lease as:grelmicro.errors.Grelmicro047Warning"
+"""Filter out the 0.46 warning for a `LeaderElection` given a fixed `worker`.
+
+For tests that pin a worker to read it back. The warning itself is tested
+in `tests/coordination/test_leaderelection_shared_worker.py`.
+"""
+
+
+NO_ISSUER = (
+    "ignore:`JWTVerifier .+ on a published key set with no `issuer=`"
+    ":grelmicro.errors.Grelmicro047Warning"
+)
+"""Filter out the 0.46 warning for a key set verifier that names no issuer.
+
+For tests about something else than the issuer. The warning itself is
+tested in `tests/security/test_jwks_unchecked_issuer.py`.
+"""
+
+
+DERIVED_NAME = (
+    "ignore:The .+, named after its function, raises"
+    ":grelmicro.errors.Grelmicro047Warning"
+)
+"""Filter out the 0.46 warning for a claim-gated task without `name=`.
+
+For tests that build such tasks for something else than their name. The
+warning itself is tested in `tests/task/test_derived_task_name.py`.
+"""
+
+
+POSITIONAL_BACKOFF = (
+    "ignore:`Retry` takes `backoff` by keyword only"
+    ":grelmicro.errors.Grelmicro047Warning"
+)
+"""Filter out the 0.46 warning for a `Retry` given `backoff` by position.
+
+For tests that pass it by position on purpose. The warning itself is tested
+in `tests/resilience/test_retry_positional_backoff.py`.
+"""

@@ -188,31 +188,34 @@ class Outbox(OutboxRouter):
     ) -> None:
         """Initialize the component and resolve its config and backend."""
         instance_prefix, kind_prefix = env_prefixes("OUTBOX", name)
+        config = resolve_config(
+            OutboxConfig,
+            explicit=None,
+            kwargs={
+                "relay": relay,
+                "table": table,
+                "poll_interval": poll_interval,
+                "batch_size": batch_size,
+                "lease_duration": lease_duration,
+                "max_attempts": max_attempts,
+                "retry_base": retry_base,
+                "retry_max": retry_max,
+                "retry_jitter": retry_jitter,
+                "concurrency": concurrency,
+                "dead_letter": dead_letter,
+                "keep_delivered": _keep_delivered_kwarg(keep_delivered),
+                "auto_migrate": auto_migrate,
+                "notify": notify,
+            },
+            env_prefix=instance_prefix,
+            kind_env_prefix=kind_prefix,
+            env_load=env_load,
+        )
+        if table is None and "table" in config.model_fields_set:
+            _warn_env_table(name, config.table, instance_prefix, kind_prefix)
         self._setup(
             source,
-            resolve_config(
-                OutboxConfig,
-                explicit=None,
-                kwargs={
-                    "relay": relay,
-                    "table": table,
-                    "poll_interval": poll_interval,
-                    "batch_size": batch_size,
-                    "lease_duration": lease_duration,
-                    "max_attempts": max_attempts,
-                    "retry_base": retry_base,
-                    "retry_max": retry_max,
-                    "retry_jitter": retry_jitter,
-                    "concurrency": concurrency,
-                    "dead_letter": dead_letter,
-                    "keep_delivered": _keep_delivered_kwarg(keep_delivered),
-                    "auto_migrate": auto_migrate,
-                    "notify": notify,
-                },
-                env_prefix=instance_prefix,
-                kind_env_prefix=kind_prefix,
-                env_load=env_load,
-            ),
+            config,
             requires=requires,
             routers=routers,
             name=name,
@@ -390,11 +393,32 @@ class Outbox(OutboxRouter):
             dedup_key=dedup_key,
             available_at=_resolve_available_at(delay),
         )
-        staged = await self._backend.enqueue(handle, record)
+        attributes: dict[str, str] = {
+            "grelmicro.outbox.name": self._name,
+            "grelmicro.outbox.topic": topic,
+        }
+        try:
+            staged = await self._backend.enqueue(handle, record)
+        except Exception as error:
+            _emit.incr(
+                "grelmicro.outbox.publishes",
+                {
+                    **attributes,
+                    "grelmicro.outcome": "error",
+                    "error.type": type(error).__name__,
+                },
+                unit="{message}",
+            )
+            raise
         if staged:
             _emit.incr(
                 "grelmicro.outbox.published",
                 {"grelmicro.outbox.topic": topic},
+                unit="{message}",
+            )
+            _emit.incr(
+                "grelmicro.outbox.publishes",
+                {**attributes, "grelmicro.outcome": "success"},
                 unit="{message}",
             )
         return staged
@@ -440,6 +464,7 @@ class Outbox(OutboxRouter):
                     registry=self._registry,
                     config=self._config,
                     shutdown_timeout=self._shutdown_timeout,
+                    name=self._name,
                 ).__aenter__()
         except BaseException:
             await self._backend.__aexit__(None, None, None)
@@ -487,3 +512,17 @@ def _resolve_available_at(delay: float | timedelta | None) -> datetime | None:
         return None
     span = delay if isinstance(delay, timedelta) else timedelta(seconds=delay)
     return datetime.now(UTC) + span
+
+
+def _warn_env_table(
+    name: str, table: str, instance_prefix: str, kind_prefix: str | None
+) -> None:
+    """Warn that the table of the outbox `name` came from the environment."""
+    import os  # noqa: PLC0415
+
+    from grelmicro._deprecation import env_outbox_table  # noqa: PLC0415
+
+    variable = f"{instance_prefix}TABLE"
+    if variable not in os.environ and kind_prefix is not None:
+        variable = f"{kind_prefix}TABLE"
+    env_outbox_table(name, variable, table).warn(outside=True)

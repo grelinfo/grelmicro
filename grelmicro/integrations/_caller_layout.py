@@ -18,7 +18,7 @@ from starlette.routing import Host, Mount, Router
 from grelmicro._component import authenticates
 from grelmicro.http._ratelimit import (
     METERED_BY,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
     is_rate_limit,
     refuse_unverified,
     registered_keys,
@@ -58,7 +58,7 @@ def refuse_unverified_callers(
     verified = layout.middleware(
         app.user_middleware,
         verified=False,
-        where="The app's own RateLimitMiddleware",
+        where="The app's own RateLimitedRequestsMiddleware",
     )
     verified = verified or registered
     for where, key in registered_keys(
@@ -133,9 +133,7 @@ class _Layout:
             under = (
                 f"{prefix}{route.path}" if isinstance(route, Mount) else prefix
             )
-            where = (
-                f"The RateLimitMiddleware of the app mounted at {under or '/'}"
-            )
+            where = f"The RateLimitedRequestsMiddleware of the app mounted at {under or '/'}"
             inner, verified = self.wrapped(
                 route, verified=verified, where=where
             )
@@ -176,7 +174,9 @@ class _Layout:
                 node, self.authenticating
             ):
                 verified = True
-            elif isinstance(node, RateLimitMiddleware) and not verified:
+            elif (
+                isinstance(node, RateLimitedRequestsMiddleware) and not verified
+            ):
                 refuse_unverified(where, node._key)  # noqa: SLF001
             inner = getattr(node, "app", None)
             if inner is None:

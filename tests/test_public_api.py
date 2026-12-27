@@ -60,6 +60,7 @@ import pytest
 from syrupy.extensions.json import JSONSnapshotExtension
 
 import grelmicro
+from grelmicro import Grelmicro047Warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -281,9 +282,22 @@ def _symbol_surface(obj: object) -> dict[str, str] | None:
     return surface or None
 
 
+def _renamed(module: ModuleType) -> frozenset[str]:
+    """Return the names in `__all__` kept, with a warning, under an old name."""
+    return frozenset(getattr(module, "_RENAMED", ()))
+
+
 def _export(module: ModuleType, symbol: str) -> Any:  # noqa: ANN401
-    """Return `module.symbol`, or None when it does not resolve."""
-    return getattr(module, symbol, None)
+    """Return `module.symbol`, or None when it does not resolve.
+
+    A renamed name is read without its warning: it is still on the surface
+    until the release that removes it.
+    """
+    if symbol not in _renamed(module):
+        return getattr(module, symbol, None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Grelmicro047Warning)
+        return getattr(module, symbol, None)
 
 
 def build_public_api() -> dict[str, dict[str, Any]]:
@@ -605,13 +619,20 @@ def test_every_documented_module_is_snapshotted() -> None:
 
 @pytest.mark.parametrize("module_name", PUBLIC_MODULES)
 def test_star_import_emits_no_warning(module_name: str) -> None:
-    """A star import binds every name in `__all__` and warns for none."""
+    """A star import binds every name in `__all__` and warns for none.
+
+    A renamed name is the exception: it warns once, until it is removed.
+    """
     namespace: dict[str, object] = {}
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    module = importlib.import_module(module_name)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         exec(f"from {module_name} import *", namespace)  # noqa: S102
 
-    assert set(importlib.import_module(module_name).__all__) <= set(namespace)
+    assert sorted(
+        (str(w.message).split("`")[1], w.category) for w in caught
+    ) == [(name, Grelmicro047Warning) for name in sorted(_renamed(module))]
+    assert set(module.__all__) <= set(namespace)
 
 
 @pytest.mark.parametrize("module_name", PUBLIC_MODULES)

@@ -28,7 +28,10 @@ from grelmicro.security import (
     SigningKeysUnavailableError,
     TokenRejectedError,
 )
+from tests._future import NO_ISSUER
 from tests.security.jwt_signing import Signer, loaded
+
+pytestmark = [pytest.mark.filterwarnings(NO_ISSUER)]
 
 CURRENT = Signer()
 NEXT = Signer()

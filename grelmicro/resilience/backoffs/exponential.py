@@ -31,7 +31,7 @@ class ExponentialBackoff(BaseModel, frozen=True, extra="forbid"):
 
     policy = Retry(
         "payments",
-        ExponentialBackoff(base_delay=0.2, max_delay=10.0),
+        backoff=ExponentialBackoff(base_delay=0.2, max_delay=10.0),
         when=httpx.HTTPError,
     )
     ```

@@ -10,6 +10,6 @@ leader = micro.coordination.leaderelection("worker")
 tasks.add_task(leader)
 
 
-@tasks.every(interval=10, gate=leader)
+@tasks.every(interval=10, gate=leader, name="run-once")
 async def run_once_in_the_cluster() -> None:
     print("only the leader runs this")

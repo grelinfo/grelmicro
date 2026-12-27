@@ -32,8 +32,8 @@ from grelmicro.cache.serializers import JsonSerializer
 from grelmicro.http import (
     CachedResponsesMiddleware,
     ConditionalRequestsMiddleware,
-    IdempotencyMiddleware,
     IdempotentRequests,
+    IdempotentRequestsMiddleware,
 )
 from grelmicro.idempotency import Idempotency
 from grelmicro.integrations import fastapi as on_fastapi
@@ -214,7 +214,7 @@ def cache(**options: Any) -> tuple[type, dict[str, Any]]:  # noqa: ANN401
 
 def idempotency(**options: Any) -> tuple[type, dict[str, Any]]:  # noqa: ANN401
     """Return the idempotency middleware added by hand."""
-    return IdempotencyMiddleware, {
+    return IdempotentRequestsMiddleware, {
         "idempotency": Idempotency("http", cache=_store()),
         "fingerprint_body": False,
         **options,
@@ -491,7 +491,7 @@ def test_idempotency_middleware_defined_on_litestar_replays_behind_its_authentic
         middleware=[
             DefineMiddleware(_KeyRequired),
             DefineMiddleware(
-                IdempotencyMiddleware,  # ty: ignore[invalid-argument-type]
+                IdempotentRequestsMiddleware,  # ty: ignore[invalid-argument-type]
                 idempotency=Idempotency("http"),
                 fingerprint_body=False,
             ),

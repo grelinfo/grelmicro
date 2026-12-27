@@ -61,12 +61,12 @@ def heartbeat():
 
 
 # --- Distributed Task: run once per interval across all workers ---
-@tasks.every(interval=60, gate="claim")
+@tasks.every(interval=60, gate="claim", name="cleanup")
 def cleanup():
     logger.info("cleanup")
 
 
 # --- Leader-gated Task: only the leader executes ---
-@tasks.every(interval=10, gate=leader_election)
+@tasks.every(interval=10, gate=leader_election, name="leader-task")
 def leader_only_task():
     logger.info("leader task")

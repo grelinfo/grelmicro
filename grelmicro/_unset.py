@@ -57,15 +57,18 @@ class CallSite(NamedTuple):
     """The once-per-line warning registry of the module at that line."""
 
 
-def call_site() -> CallSite:
+def call_site(*, skip: tuple[str, ...] = ()) -> CallSite:
     """Return the first line outside grelmicro that led to this call.
 
     A component calls it while it is built, so a warning it gives later,
-    such as when it opens, reports the line that built it.
+    such as when it opens, reports the line that built it. Frames of a file
+    whose path starts with one of `skip` are passed over too, such as
+    `typing` for a `TTLCache[User](...)` call.
     """
+    passed_over = (_PACKAGE_DIR, *skip)
     frame: FrameType = sys._getframe(1)  # noqa: SLF001
     while frame.f_back is not None and frame.f_code.co_filename.startswith(
-        _PACKAGE_DIR
+        passed_over
     ):
         frame = frame.f_back
     module_globals = frame.f_globals

@@ -15,8 +15,8 @@ The format comes from the factory you call, never from a variable. RFC 9457
 problem details are the default, and `ErrorResponses.tmf()` renders the TM
 Forum format for a service answering to a TM Forum Open API platform.
 
-`IdempotencyMiddleware` replays a stored response when a request repeats
-its idempotency key, and `IdempotentRequests()` registers it so
+`IdempotentRequestsMiddleware` replays a stored response when a request
+repeats its idempotency key, and `IdempotentRequests()` registers it so
 `micro.install(app)` adds it.
 
 `ConditionalRequests()` answers conditional requests: it puts an `ETag` on
@@ -53,9 +53,9 @@ if _typing.TYPE_CHECKING:
         etag_of,
     )
     from grelmicro.http._idempotency import (
-        IdempotencyMiddleware,
         IdempotentRequests,
         IdempotentRequestsConfig,
+        IdempotentRequestsMiddleware,
         StoredResponse,
         caller_scoped,
         route_scoped,
@@ -68,10 +68,13 @@ if _typing.TYPE_CHECKING:
     from grelmicro.http._ratelimit import (
         RateLimitedRequests,
         RateLimitedRequestsConfig,
-        RateLimitMiddleware,
+        RateLimitedRequestsMiddleware,
         by_caller,
         by_claim,
     )
+
+    IdempotencyMiddleware = IdempotentRequestsMiddleware
+    RateLimitMiddleware = RateLimitedRequestsMiddleware
     from grelmicro.http._response_cache import (
         CachedResponses,
         CachedResponsesConfig,
@@ -103,9 +106,10 @@ __all__ = [
     "ConditionalRequestsMiddleware",
     "ErrorResponses",
     "Gate",
-    "IdempotencyMiddleware",
+    "IdempotencyMiddleware",  # renamed; warns, leaves __all__ in 0.47.0
     "IdempotentRequests",
     "IdempotentRequestsConfig",
+    "IdempotentRequestsMiddleware",
     "OpsServer",
     "OpsServerConfig",
     "OpsServerError",
@@ -113,9 +117,10 @@ __all__ = [
     "PreconditionFailedError",
     "PreconditionRequiredError",
     "ProblemDetail",
-    "RateLimitMiddleware",
+    "RateLimitMiddleware",  # renamed; warns, leaves __all__ in 0.47.0
     "RateLimitedRequests",
     "RateLimitedRequestsConfig",
+    "RateLimitedRequestsMiddleware",
     "RenderedError",
     "RouteDeclaration",
     "StoredResponse",
@@ -147,7 +152,7 @@ _LAZY: dict[str, str] = {
     "ConditionalRequestsMiddleware": "grelmicro.http._conditional",
     "ErrorResponses": "grelmicro.http._component",
     "Gate": "grelmicro.http._routes",
-    "IdempotencyMiddleware": "grelmicro.http._idempotency",
+    "IdempotentRequestsMiddleware": "grelmicro.http._idempotency",
     "IdempotentRequests": "grelmicro.http._idempotency",
     "IdempotentRequestsConfig": "grelmicro.http._idempotency",
     "OpsServer": "grelmicro.http._server",
@@ -157,7 +162,7 @@ _LAZY: dict[str, str] = {
     "PreconditionFailedError": "grelmicro.http.errors",
     "PreconditionRequiredError": "grelmicro.http.errors",
     "ProblemDetail": "grelmicro.http._problem",
-    "RateLimitMiddleware": "grelmicro.http._ratelimit",
+    "RateLimitedRequestsMiddleware": "grelmicro.http._ratelimit",
     "RateLimitedRequests": "grelmicro.http._ratelimit",
     "RateLimitedRequestsConfig": "grelmicro.http._ratelimit",
     "RenderedError": "grelmicro.http._component",
@@ -178,11 +183,31 @@ _LAZY: dict[str, str] = {
 }
 """The submodule each public name loads from."""
 
+_RENAMED: frozenset[str] = frozenset(
+    {"IdempotencyMiddleware", "RateLimitMiddleware"}
+)
+"""The old names served with a warning until 0.47.0.
+
+They stay in `__all__` until 0.47.0, so code that uses one after a star
+import still runs, and the star import warns once per name. They stay out
+of `dir()`, so the reference docs list only the new names.
+"""
+
 
 if not _typing.TYPE_CHECKING:
 
     def __getattr__(name: str) -> object:
-        """Load `name` from its submodule and cache it on the package."""
+        """Load `name` from its submodule and cache it on the package.
+
+        An old name loads the new one and warns at the caller's line on
+        every access, so it is never cached.
+        """
+        if name in _RENAMED:
+            from grelmicro._deprecation import RENAMED_MIDDLEWARE  # noqa: PLC0415
+
+            entry = RENAMED_MIDDLEWARE[name]
+            entry.warn(outside=True)
+            return __getattr__(entry.new)
         module = _LAZY.get(name)
         if module is None:
             msg = f"module {__name__!r} has no attribute {name!r}"
@@ -196,4 +221,4 @@ if not _typing.TYPE_CHECKING:
 
 def __dir__() -> list[str]:
     """Return the loaded attributes and every public name."""
-    return sorted({*globals(), *__all__})
+    return sorted({*globals(), *__all__} - _RENAMED)

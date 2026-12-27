@@ -668,14 +668,16 @@ def _refuse_flood(app: Litestar, components: Sequence[Any]) -> None:
 
     Behind the router when the app passed it to `Litestar(middleware=[...])`
     itself, or passed authentication there. Nowhere when it passed its own
-    `RateLimitMiddleware` there, which stands in for the component's.
+    `RateLimitedRequestsMiddleware` there, which stands in for the component's.
 
     Raises:
         TypeError: If the app passed a flood limit to
             `Litestar(middleware=[...])`, or a component carrying a flood
             limit is in either case.
     """
-    limiting = _loaded("grelmicro.http._ratelimit", "RateLimitMiddleware")
+    limiting = _loaded(
+        "grelmicro.http._ratelimit", "RateLimitedRequestsMiddleware"
+    )
     declared = (
         [
             arguments
@@ -697,7 +699,7 @@ def _refuse_flood(app: Litestar, components: Sequence[Any]) -> None:
     for component in components:
         middleware, options = component.asgi_middleware()
         if options.get("flood") is not None and middleware is _loaded(
-            "grelmicro.http._ratelimit", "RateLimitMiddleware"
+            "grelmicro.http._ratelimit", "RateLimitedRequestsMiddleware"
         ):
             raise TypeError(_FLOOD_BEHIND_ROUTER)
 
@@ -713,7 +715,7 @@ def _refuse_unverified_callers(
     `RateLimitedRequests` runs behind it, or behind the app's own when the
     app declares the component's middleware. A middleware the app, a
     router, a controller or a handler declares runs in that order, so a
-    `RateLimitMiddleware` among them counts only behind authentication.
+    `RateLimitedRequestsMiddleware` among them counts only behind authentication.
     Nothing is read when no rate limit was ever built.
 
     Raises:
@@ -746,14 +748,14 @@ def _refuse_unverified_callers(
     _refuse_before(
         limiting,
         _routed_middleware(app),
-        "The RateLimitMiddleware passed to Litestar(middleware=[...])",
+        "The RateLimitedRequestsMiddleware passed to Litestar(middleware=[...])",
         verified=front,
     )
     for path, declared in _handler_middleware(app):
         _refuse_before(
             limiting,
             declared,
-            f"The RateLimitMiddleware Litestar runs for {path}",
+            f"The RateLimitedRequestsMiddleware Litestar runs for {path}",
             verified=front,
         )
 

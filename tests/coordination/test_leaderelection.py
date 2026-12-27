@@ -23,6 +23,7 @@ from grelmicro.coordination.leaderelection import (
 from grelmicro.coordination.memory import MemoryLeaderElectionAdapter
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.errors import WouldBlockError as WouldBlock
+from tests._future import SET_WORKER
 from tests._logs import records_of
 from tests.task._helpers import (
     VIRTUAL_STEP,
@@ -51,7 +52,10 @@ TEST_TIMEOUT = 15
 LEASE_DURATION = timedelta(milliseconds=100)
 RENEW_DEADLINE = timedelta(milliseconds=70)
 
-pytestmark = [pytest.mark.timeout(TEST_TIMEOUT)]
+pytestmark = [
+    pytest.mark.timeout(TEST_TIMEOUT),
+    pytest.mark.filterwarnings(SET_WORKER),
+]
 
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 """The wall-clock instant the virtual clock starts at, for the memory backend."""

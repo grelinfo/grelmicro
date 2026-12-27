@@ -70,6 +70,14 @@ _RANDOM = secrets.SystemRandom()
 _MAX_BACKOFF_EXPONENT = 63
 
 
+_MAX_ATTEMPTS_EXCEEDED = "max_attempts_exceeded"
+"""The `error.type` of a message reclaimed past its attempt budget.
+
+The handler crashed the relay before the message could settle, so no
+exception is left to name.
+"""
+
+
 class Relay:
     """Background worker that delivers staged messages.
 
@@ -86,8 +94,10 @@ class Relay:
         registry: OutboxRegistry,
         config: OutboxConfig,
         shutdown_timeout: float = 30.0,
+        name: str = "default",
     ) -> None:
-        """Initialize the relay."""
+        """Initialize the relay of the outbox `name`."""
+        self._name = name
         self._backend = backend
         self._registry = registry
         self._config = config
@@ -230,7 +240,9 @@ class Relay:
             # running the handler again, so a poison message that kills the
             # process cannot loop forever.
             await self._settle_dead(
-                record, f"exceeded max_attempts ({cfg.max_attempts})"
+                record,
+                f"exceeded max_attempts ({cfg.max_attempts})",
+                error_type=_MAX_ATTEMPTS_EXCEEDED,
             )
             return
         try:
@@ -238,11 +250,18 @@ class Relay:
         except ValidationError as error:
             # A payload that cannot validate never will, so retrying only
             # burns attempts. Dead-letter it at once.
-            await self._settle_dead(record, f"invalid payload: {error}")
+            await self._settle_dead(
+                record,
+                f"invalid payload: {error}",
+                error_type=type(error).__name__,
+            )
             return
         except Exception as error:  # noqa: BLE001  # pragma: no cover
             await self._settle_retry(
-                record, f"{type(error).__name__}: {error}", None
+                record,
+                f"{type(error).__name__}: {error}",
+                None,
+                error_type=type(error).__name__,
             )
             return
         try:
@@ -257,12 +276,17 @@ class Relay:
         except asyncio.CancelledError:
             raise
         except Cancel as cancel:
-            await self._settle_dead(record, cancel.reason)
+            await self._settle_dead(record, cancel.reason, outcome="discarded")
         except Retry as retry:
-            await self._settle_retry(record, "retry requested", retry.delay)
+            await self._settle_retry(
+                record, "retry requested", retry.delay, outcome="deferred"
+            )
         except Exception as error:  # noqa: BLE001
             await self._settle_retry(
-                record, f"{type(error).__name__}: {error}", None
+                record,
+                f"{type(error).__name__}: {error}",
+                None,
+                error_type=type(error).__name__,
             )
         else:
             _emit.record_duration(
@@ -275,6 +299,7 @@ class Relay:
                 {"grelmicro.outbox.topic": record.topic},
                 unit="{message}",
             )
+            self._count_delivery(record, "success")
             await self._settle(
                 self._backend.complete(
                     message_id=record.id,
@@ -286,9 +311,19 @@ class Relay:
             )
 
     async def _settle_retry(
-        self, record: OutboxRecord, error: str, delay: float | None
+        self,
+        record: OutboxRecord,
+        error: str,
+        delay: float | None,
+        *,
+        outcome: str = "error",
+        error_type: str | None = None,
     ) -> None:
-        """Reschedule a failed message or dead-letter it when exhausted."""
+        """Reschedule a failed message or dead-letter it when exhausted.
+
+        `outcome` is the `grelmicro.outcome` of this attempt: `error` when
+        the handler raised, `deferred` when it asked for a retry.
+        """
         cfg = self._config
         if cfg.dead_letter and record.attempts >= cfg.max_attempts:
             logger.error(
@@ -298,7 +333,9 @@ class Relay:
                 record.attempts,
                 error,
             )
-            await self._settle_dead(record, error)
+            await self._settle_dead(
+                record, error, outcome=outcome, error_type=error_type
+            )
             return
         backoff = delay if delay is not None else self._backoff(record.attempts)
         logger.warning(
@@ -314,6 +351,7 @@ class Relay:
             {"grelmicro.outbox.topic": record.topic},
             unit="{message}",
         )
+        self._count_delivery(record, outcome, error_type, next_step="retry")
         await self._settle(
             self._backend.reschedule(
                 message_id=record.id,
@@ -326,13 +364,25 @@ class Relay:
             "reschedule",
         )
 
-    async def _settle_dead(self, record: OutboxRecord, error: str) -> None:
-        """Move a message to the dead state."""
+    async def _settle_dead(
+        self,
+        record: OutboxRecord,
+        error: str,
+        *,
+        outcome: str = "error",
+        error_type: str | None = None,
+    ) -> None:
+        """Move a message to the dead state.
+
+        `outcome` is the `grelmicro.outcome` of this attempt: `error` when
+        it failed, `discarded` when the handler asked to drop it.
+        """
         _emit.incr(
             "grelmicro.outbox.dead_lettered",
             {"grelmicro.outbox.topic": record.topic},
             unit="{message}",
         )
+        self._count_delivery(record, outcome, error_type, next_step="dead")
         await self._settle(
             self._backend.reschedule(
                 message_id=record.id,
@@ -344,6 +394,31 @@ class Relay:
             record,
             "dead-letter",
         )
+
+    def _count_delivery(
+        self,
+        record: OutboxRecord,
+        outcome: str,
+        error_type: str | None = None,
+        *,
+        next_step: str | None = None,
+    ) -> None:
+        """Count one delivery attempt of `record` on `grelmicro.outbox.deliveries`.
+
+        `next_step` is `retry` or `dead` for a message not delivered, and
+        goes on `grelmicro.outbox.next`. The point is sent beside the counter
+        of each outcome, which 0.47.0 removes.
+        """
+        attributes = {
+            "grelmicro.outbox.name": self._name,
+            "grelmicro.outbox.topic": record.topic,
+            "grelmicro.outcome": outcome,
+        }
+        if next_step is not None:
+            attributes["grelmicro.outbox.next"] = next_step
+        if error_type is not None:
+            attributes["error.type"] = error_type
+        _emit.incr("grelmicro.outbox.deliveries", attributes, unit="{message}")
 
     async def _settle(
         self, action: Awaitable[None], record: OutboxRecord, what: str

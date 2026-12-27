@@ -1485,6 +1485,12 @@ class JWTVerifier(Reconfigurable[JWTKeysConfig | JWKSConfig | DiscoveryConfig]):
         name: str,
     ) -> None:
         """Hold the policy, and load the keys when they are held in code."""
+        if isinstance(config, JWKSConfig) and "issuer" not in (
+            config.model_fields_set
+        ):
+            from grelmicro._deprecation import unchecked_issuer  # noqa: PLC0415
+
+            unchecked_issuer(name).warn(outside=True)
         if fetch is not None and isinstance(config, JWTKeysConfig):
             msg = (
                 "fetch= applies to keys published at an endpoint. These keys"

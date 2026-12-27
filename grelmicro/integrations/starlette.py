@@ -130,7 +130,7 @@ def install(
     `GrelmicroMiddleware` so patterns resolve through `Grelmicro.current()`
     inside request handlers, and keeps it outside every other middleware
     however they were added, so one that resolves a backend ambiently, such
-    as `IdempotencyMiddleware`, always runs inside the request scope. The
+    as `IdempotentRequestsMiddleware`, always runs inside the request scope. The
     placement is read back on startup and raises `AmbientBindingError` if it
     did not hold.
 
@@ -142,7 +142,7 @@ def install(
     and calls this for you.
 
     Raises:
-        TypeError: If the app's own `RateLimitMiddleware` would stand in for
+        TypeError: If the app's own `RateLimitedRequestsMiddleware` would stand in for
             a registered flood limit, before anything is wired.
         RuntimeError: If a rate limit meters by `by_caller` or
             `by_claim(...)` and runs before any authentication, before
@@ -157,7 +157,7 @@ def _wire(app: Starlette, micro: Grelmicro, *, ambient: bool) -> None:
     """Chain the lifespan and add the binding, as `install` describes.
 
     Raises:
-        TypeError: If the app's own `RateLimitMiddleware` would stand in for
+        TypeError: If the app's own `RateLimitedRequestsMiddleware` would stand in for
             a registered flood limit, before anything is wired.
         RuntimeError: If a rate limit meters by `by_caller` or
             `by_claim(...)` and runs before any authentication, before
@@ -419,28 +419,28 @@ def _refuse_replaced_flood(app: Starlette, components: Sequence[Any]) -> None:
     and is not the app's.
 
     Raises:
-        TypeError: If the app added `RateLimitMiddleware` and a component
+        TypeError: If the app added `RateLimitedRequestsMiddleware` and a component
             carries a flood limit.
     """
     carried = [component.asgi_middleware() for component in components]
     if not any(options.get("flood") is not None for _, options in carried):
         return
-    from grelmicro.http import RateLimitMiddleware  # noqa: PLC0415
+    from grelmicro.http import RateLimitedRequestsMiddleware  # noqa: PLC0415
 
     limiting = [
         options
         for middleware, options in carried
-        if middleware is RateLimitMiddleware
+        if middleware is RateLimitedRequestsMiddleware
     ]
     ours = {id(options.get("live")) for options in limiting}
     if any(options.get("flood") is not None for options in limiting) and any(
-        entry.cls is RateLimitMiddleware
+        entry.cls is RateLimitedRequestsMiddleware
         and id(entry.kwargs.get("live")) not in ours
         for entry in app.user_middleware
     ):
         msg = (
             "RateLimitedRequests(flood=...) is not added: the app passed "
-            "its own RateLimitMiddleware to its middleware list, which "
+            "its own RateLimitedRequestsMiddleware to its middleware list, which "
             "stands in for the registered one. Pass flood= to that one, "
             "or remove it and keep the registered component."
         )
@@ -448,7 +448,7 @@ def _refuse_replaced_flood(app: Starlette, components: Sequence[Any]) -> None:
 
 
 _RATE_LIMIT_MODULE: Final = "grelmicro.http._ratelimit"
-"""The module of `RateLimitMiddleware`, loaded once a rate limit is built."""
+"""The module of `RateLimitedRequestsMiddleware`, loaded once a rate limit is built."""
 
 
 def _refuse_unverified_callers(
@@ -509,7 +509,7 @@ def install_middleware(
 
     Raises:
         RuntimeError: If the app already started serving.
-        TypeError: If the app's own `RateLimitMiddleware` would stand in for
+        TypeError: If the app's own `RateLimitedRequestsMiddleware` would stand in for
             a registered flood limit.
     """
     from starlette.middleware import Middleware  # noqa: PLC0415
@@ -760,7 +760,7 @@ def _check_binding_outermost(app: Starlette) -> None:
         outer = getattr(app.user_middleware[0].cls, "__name__", "A middleware")
         msg = (
             f"{outer} wraps GrelmicroMiddleware, so a middleware that "
-            f"resolves a backend ambiently, such as IdempotencyMiddleware, "
+            f"resolves a backend ambiently, such as IdempotentRequestsMiddleware, "
             f"raises OutOfContextError on every request that reaches it. "
             f"Add GrelmicroMiddleware last, or let micro.install(app) "
             f"place it."

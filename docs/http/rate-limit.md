@@ -178,11 +178,11 @@ refuse `by_caller` and `by_claim` on a rate limit that runs before
 authentication, since it would meter every request by its address:
 
 - Any of them, without `AuthenticatedRequests`.
-- On Starlette and FastAPI, a `RateLimitMiddleware` the app added itself,
+- On Starlette and FastAPI, a `RateLimitedRequestsMiddleware` the app added itself,
   unless the app added `AuthenticatedRequestsMiddleware` before it. The
   app's own middleware runs outside the registered components. Register
   `RateLimitedRequests` instead.
-- On Litestar, a `RateLimitMiddleware` the app, a controller or a handler
+- On Litestar, a `RateLimitedRequestsMiddleware` the app, a controller or a handler
   declares ahead of the authentication it runs behind, and a registered
   `RateLimitedRequests` beside an `AuthenticatedRequestsMiddleware` the app
   declares with arguments of its own.
@@ -264,7 +264,7 @@ does not name. It spends one token and never waits, whatever `cost=` and
 `max_wait=` say. Like the route limits, it meters HTTP requests and leaves
 websocket handshakes alone.
 
-An app that adds its own `RateLimitMiddleware` keeps it, and the registered
+An app that adds its own `RateLimitedRequestsMiddleware` keeps it, and the registered
 one is not added beside it. `install` then refuses a registered `flood=`,
 which would never run. On Starlette and FastAPI, pass `flood=` to the one the
 app added instead.
@@ -288,7 +288,7 @@ RateLimitedRequests(burst, trusted=..., max_wait=0.5)
 A budget that runs out is still a refusal: the caller is answered `429` with
 the same headers, not an error.
 
-On Litestar, a `RateLimitMiddleware` can also be declared in the
+On Litestar, a `RateLimitedRequestsMiddleware` can also be declared in the
 `middleware=` of a router, a controller or a handler. It spends the budget of
 the limiter it was given, so two routers given one limiter share its budget.
 
@@ -353,7 +353,7 @@ Pass `openapi=False` to leave the schema alone.
 
 ## Options
 
-Every option of `RateLimitMiddleware` is taken by `RateLimitedRequests` and
+Every option of `RateLimitedRequestsMiddleware` is taken by `RateLimitedRequests` and
 forwarded, so a registered component and a hand-added middleware answer the
 same.
 

@@ -810,6 +810,23 @@ async def test_patterns_built_inside_an_open_app_warn_once_per_shape() -> None:
 
 
 @pytest.mark.usefixtures("_undeclared")
+async def test_a_pattern_built_twice_under_an_error_filter_raises_twice() -> (
+    None
+):
+    """A shape is marked as reported only once its warning is out.
+
+    Under warnings-as-errors the second build raises too, rather than pass
+    silently with the same unmet backend.
+    """
+    async with Grelmicro():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GrelmicroConfigWarning)
+            for name in ("first", "second"):
+                with pytest.raises(GrelmicroConfigWarning, match=r"Lock\("):
+                    Lock(name, backend=MemoryLockAdapter())
+
+
+@pytest.mark.usefixtures("_undeclared")
 async def test_the_warning_for_a_pattern_names_the_line_that_built_it() -> None:
     """The warning points at user code, not inside grelmicro."""
     async with Grelmicro():

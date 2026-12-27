@@ -1,6 +1,6 @@
 """Idempotent requests.
 
-`IdempotencyMiddleware` replays a stored response when a request repeats its
+`IdempotentRequestsMiddleware` replays a stored response when a request repeats its
 idempotency key, and `IdempotentRequests` registers it through `uses=[...]`
 so `micro.install(app)` adds it.
 """
@@ -123,7 +123,11 @@ if TYPE_CHECKING:
     Send = Callable[[Message], Awaitable[None]]
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
-__all__ = ["IdempotencyMiddleware", "IdempotentRequests", "StoredResponse"]
+__all__ = [
+    "IdempotentRequests",
+    "IdempotentRequestsMiddleware",
+    "StoredResponse",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -397,7 +401,7 @@ def _replay_name(value: str) -> str:
 
 
 class StoredResponse(TypedDict):
-    """The response `IdempotencyMiddleware` is about to store.
+    """The response `IdempotentRequestsMiddleware` is about to store.
 
     Handed to `skip` so a handler's own rule decides whether a response
     replays. `headers` maps lowercased names to their value, keeping the
@@ -547,7 +551,7 @@ def _state_of(
     )
 
 
-class IdempotencyMiddleware:
+class IdempotentRequestsMiddleware:
     """Replay a stored HTTP response when a request repeats its idempotency key.
 
     A request whose method is listed in `methods` and which carries the
@@ -561,7 +565,7 @@ class IdempotencyMiddleware:
     from fastapi import FastAPI
 
     from grelmicro import Grelmicro
-    from grelmicro.http import IdempotencyMiddleware
+    from grelmicro.http import IdempotentRequestsMiddleware
     from grelmicro.cache import TTLCache
     from grelmicro.idempotency import Idempotency
 
@@ -570,7 +574,7 @@ class IdempotencyMiddleware:
     micro.install(app)
 
     app.add_middleware(
-        IdempotencyMiddleware, idempotency=Idempotency("http", ttl=3600)
+        IdempotentRequestsMiddleware, idempotency=Idempotency("http", ttl=3600)
     )
     ```
 
@@ -783,8 +787,8 @@ class IdempotencyMiddleware:
         if isinstance(methods, str):
             raise TypeError(BARE_METHOD_MESSAGE)
         check_key_function(key)
-        _refuse_ready_key(key, "IdempotencyMiddleware")
-        idempotency._refuse_backend("IdempotencyMiddleware")  # noqa: SLF001
+        _refuse_ready_key(key, "IdempotentRequestsMiddleware")
+        idempotency._refuse_backend("IdempotentRequestsMiddleware")  # noqa: SLF001
         self.app = app
         self._idempotency = idempotency
         self._key_function = key
@@ -1206,7 +1210,7 @@ def _checked_key(built: object, client_key: str) -> str:
             "key= returned a key that carries an unresolved None. Something "
             "the key reads was not set yet, so that component is the same "
             "for every caller and they share one entry. A middleware the key "
-            "depends on must run outside IdempotencyMiddleware, which means "
+            "depends on must run outside IdempotentRequestsMiddleware, which means "
             "adding it after."
         )
         raise IdempotencyKeyFunctionError(msg)
@@ -1214,14 +1218,14 @@ def _checked_key(built: object, client_key: str) -> str:
 
 
 _OUT_OF_CONTEXT_HINT = (
-    "IdempotencyMiddleware resolved no cache backend. Call micro.install(app) "
+    "IdempotentRequestsMiddleware resolved no cache backend. Call micro.install(app) "
     "so the grelmicro request scope wraps it, register a Cache component, or "
     "pass an explicit cache= to Idempotency."
 )
 """What a cache miss raises when no app is bound around the request."""
 
 _NOT_REGISTERED_HINT = (
-    "IdempotencyMiddleware resolved no cache backend. Register a Cache "
+    "IdempotentRequestsMiddleware resolved no cache backend. Register a Cache "
     "component in Grelmicro(uses=[...]), or pass an explicit cache= to "
     "Idempotency."
 )
@@ -1525,7 +1529,7 @@ class IdempotentRequests(
 ):
     """Replay repeated requests, wired by `micro.install(app)`.
 
-    Register it and `install` adds `IdempotencyMiddleware` to the app and
+    Register it and `install` adds `IdempotentRequestsMiddleware` to the app and
     describes it in the OpenAPI schema, so the container holds the whole
     wiring:
 
@@ -1547,7 +1551,7 @@ class IdempotentRequests(
     them for a day and rides the registered `Cache`. Pass an `Idempotency`
     of your own to set the lifetime, the namespace, or the cache it uses.
 
-    Every option of `IdempotencyMiddleware` is taken here and forwarded,
+    Every option of `IdempotentRequestsMiddleware` is taken here and forwarded,
     so a registered component and a hand-added middleware answer the same.
 
     A framework that serves no HTTP, such as FastStream, ignores it.
@@ -2046,7 +2050,7 @@ class IdempotentRequests(
                 "live": self._live,
                 "checked": _trusted_key if key in _READY_KEYS else _checked_key,
             }
-        return IdempotencyMiddleware, {
+        return IdempotentRequestsMiddleware, {
             "idempotency": self._idempotency,
             "key": self._key_function,
             "skip": self._skip,

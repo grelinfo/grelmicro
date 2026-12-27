@@ -481,6 +481,7 @@ class Metrics:
 
             proxy = _early.proxy_provider(otel_internal)
         self._provider, self._prometheus_registry = _build_provider(config)
+        _warn_auto_protocol(config, self._site)
         _proxy.PROVIDER.swap(self._provider)
         self._own = self._own or _proxy.PermanentMeterProvider(strict=True)
         self._own.swap(self._provider)
@@ -591,10 +592,9 @@ _process = _Process()
 
 def _warn_once(change: FutureChange, site: CallSite) -> None:
     """Warn `change` at `site`, the line that built `Metrics`, once per process."""
-    if change in _process.warned:
-        return
-    _process.warned.add(change)
-    change.warn_at(site)
+    from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+    warn_once(_process.warned, change, change.warn_at, site)
 
 
 async def _run_with_timeout(fn: Any, timeout: float) -> bool:  # noqa: ANN401, ASYNC109
@@ -681,6 +681,26 @@ def _build_provider(config: MetricsConfig) -> tuple[Any, Any]:
         export_timeout_millis=config.export_timeout * 1000.0,
     )
     return _make_provider(MeterProvider, resource, readers=[reader]), None
+
+
+def _warn_auto_protocol(config: MetricsConfig, site: CallSite) -> None:
+    """Warn once at `site` when `auto` exports over HTTP beside a `grpc` protocol.
+
+    `auto` exports over HTTP whatever protocol the environment names, and
+    follows it from 0.47.0.
+    """
+    if (
+        config.exporter != "auto"
+        or _resolve_exporter_type(config) != "otlp-http"
+    ):
+        return
+    from grelmicro._deprecation import auto_otlp_protocol  # noqa: PLC0415
+
+    change = auto_otlp_protocol(
+        "Metrics", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
+    )
+    if change is not None:
+        _warn_once(change, site)
 
 
 def _resolve_exporter_type(config: MetricsConfig) -> MetricsExporter:

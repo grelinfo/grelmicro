@@ -77,6 +77,54 @@ def _warn_invalid_metadata_keys(metadata: Mapping[str, str] | None) -> None:
     invalid_metadata_keys(invalid).warn(outside=True)
 
 
+_GENERATED_POD_NAME = r".-(?:[bcdfghjklmnpqrstvwxz2456789]{5}|[0-9]+)"
+"""The end of a pod name Kubernetes generates.
+
+A Deployment, a Job or a DaemonSet ends its pod names in five characters
+from an alphabet with no vowels, and a StatefulSet in the ordinal of the pod.
+"""
+
+
+def _is_own_pod_name(worker: str) -> bool:
+    """Return whether `worker` is the name Kubernetes gave the pod this runs in.
+
+    A pod's hostname is its name, unique in its namespace, so a worker set to
+    it, as `GREL_LEADERELECTION_WORKER` from the downward API does, is held by
+    one pod. A Deployment that sets `spec.hostname` gives every pod that one
+    hostname, so only a hostname that ends like a generated pod name counts.
+    Outside Kubernetes two processes on one host share a hostname, so the
+    hostname alone proves nothing there.
+    """
+    import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    import socket  # noqa: PLC0415
+
+    return (
+        bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+        and worker == socket.gethostname()
+        and re.fullmatch(f".*{_GENERATED_POD_NAME}", worker) is not None
+    )
+
+
+def _warn_set_worker(name: str, config: LeaderElectionConfig) -> None:
+    """Warn once when `worker` was set, in code, in a config or in the environment.
+
+    The lease is held as that worker alone, so every process given the same
+    value, such as replicas that share one `GREL_LEADERELECTION_WORKER`, is
+    one holder and leads at once. A generated worker is unique and warns
+    nothing, and so does the name of the Kubernetes pod it runs in. A lock,
+    a read-write lock and a task lock add an identity of their own task to
+    the worker, so they never share a holder.
+    """
+    if "worker" not in config.model_fields_set or _is_own_pod_name(
+        str(config.worker)
+    ):
+        return
+    from grelmicro._deprecation import shared_worker  # noqa: PLC0415
+
+    shared_worker(name, str(config.worker)).warn(outside=True)
+
+
 _NO_BACKEND: Final = (
     "LeaderElection({name!r}) resolved no backend.",
     (
@@ -449,6 +497,7 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
         """Wire the validated config and runtime deps onto the instance."""
         validate_lock_name(name)
         _warn_invalid_metadata_keys(metadata)
+        _warn_set_worker(name, config)
         self._name = name
         self._config = config
         self._metadata: dict[str, str] = dict(metadata or {})

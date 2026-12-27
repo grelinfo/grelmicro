@@ -84,8 +84,8 @@ if TYPE_CHECKING:
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 __all__ = [
-    "RateLimitMiddleware",
     "RateLimitedRequests",
+    "RateLimitedRequestsMiddleware",
     "by_caller",
     "by_claim",
 ]
@@ -365,7 +365,7 @@ def _state_of(config: RateLimitedRequestsConfig) -> _State:
     )
 
 
-class RateLimitMiddleware:
+class RateLimitedRequestsMiddleware:
     """Turn a caller away at the edge, and say what it has left.
 
     Every request spends one token of every limiter it is given, keyed by
@@ -375,12 +375,12 @@ class RateLimitMiddleware:
     every way a caller is turned away.
 
     ```python
-    from grelmicro.http import RateLimitMiddleware
+    from grelmicro.http import RateLimitedRequestsMiddleware
     from grelmicro.resilience import RateLimiter
     from grelmicro.security import TrustedProxies
 
     app.add_middleware(
-        RateLimitMiddleware,
+        RateLimitedRequestsMiddleware,
         limiters=[RateLimiter.sliding_window("api", limit=100, window=60)],
         trusted=TrustedProxies(["10.0.0.0/8"]),
     )
@@ -513,14 +513,14 @@ class RateLimitMiddleware:
         self._limiters = tuple(limiters)
         if not self._limiters:
             msg = (
-                "RateLimitMiddleware takes at least one limiter. A "
+                "RateLimitedRequestsMiddleware takes at least one limiter. A "
                 "middleware that meters nothing would let every request "
                 "through while reporting that it is limited."
             )
             raise TypeError(msg)
         if trusted is None and key is None:
             msg = (
-                "RateLimitMiddleware needs trusted= to resolve the caller "
+                "RateLimitedRequestsMiddleware needs trusted= to resolve the caller "
                 "it meters, or key= to build the bucket key itself. "
                 "Without either, the only key left is the socket peer, "
                 "which is the ingress rather than the caller behind it."
@@ -528,7 +528,7 @@ class RateLimitMiddleware:
             raise TypeError(msg)
         if trusted is None and is_caller_key(key):
             msg = (
-                f"RateLimitMiddleware(key={key!r}) needs trusted= too. A "
+                f"RateLimitedRequestsMiddleware(key={key!r}) needs trusted= too. A "
                 f"request without a verified caller is metered by its client "
                 f"address, and trusted= says which proxies to believe when "
                 f"resolving it."
@@ -568,7 +568,7 @@ class RateLimitMiddleware:
             name = _policy_name(flood)
             if name in {_policy_name(limiter) for limiter in self._limiters}:
                 msg = (
-                    f"RateLimitMiddleware takes flood= named {name!r}, the "
+                    f"RateLimitedRequestsMiddleware takes flood= named {name!r}, the "
                     "name of one of its limiters. Both would be stated as "
                     "one policy in the RateLimit fields, so give the flood "
                     "limit a name of its own."
@@ -703,7 +703,7 @@ class RateLimitMiddleware:
         ):
             self._said_outside = True
             logger.error(
-                "RateLimitMiddleware meters with key=%s outside "
+                "RateLimitedRequestsMiddleware meters with key=%s outside "
                 "AuthenticatedRequests, so it meters every request by its "
                 "address. Register RateLimitedRequests, or add it after "
                 "AuthenticatedRequestsMiddleware.",
@@ -1006,7 +1006,7 @@ def by_caller(
 ) -> str | None:
     """Return the bucket of the caller `AuthenticatedRequests` verified.
 
-    Pass it as `key=` to `RateLimitedRequests`, `RateLimitMiddleware` or
+    Pass it as `key=` to `RateLimitedRequests`, `RateLimitedRequestsMiddleware` or
     `RateLimited`. The bucket is a digest of the caller's issuer and subject
     together, so two issuers never share one and the subject never reaches
     the store in clear. The caller is read off the verified token, never
@@ -1076,9 +1076,9 @@ def key_name(key: object) -> str:
 
 
 def is_rate_limit(middleware: object) -> bool:
-    """Return whether `middleware` is `RateLimitMiddleware` or a subclass of it."""
+    """Return whether `middleware` is `RateLimitedRequestsMiddleware` or a subclass of it."""
     return isinstance(middleware, type) and issubclass(
-        middleware, RateLimitMiddleware
+        middleware, RateLimitedRequestsMiddleware
     )
 
 
@@ -1113,7 +1113,7 @@ def registered_keys(
     keys: list[tuple[str, object]] = []
     for component in components:
         middleware, options = cast("Any", component).asgi_middleware()
-        if middleware is RateLimitMiddleware:
+        if middleware is RateLimitedRequestsMiddleware:
             name = getattr(component, "name", "default")
             label = (
                 "RateLimitedRequests"
@@ -1300,7 +1300,7 @@ def _merged(
 class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
     """Turn a caller away at the edge, wired by `micro.install(app)`.
 
-    Register it and `install` adds `RateLimitMiddleware` to the app:
+    Register it and `install` adds `RateLimitedRequestsMiddleware` to the app:
 
     ```python
     from grelmicro import Grelmicro
@@ -1323,7 +1323,7 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
     A request spends one token of every limiter listed, so a burst limit
     stands beside a daily one and the response states both.
 
-    Every option of `RateLimitMiddleware` is taken here and forwarded, so
+    Every option of `RateLimitedRequestsMiddleware` is taken here and forwarded, so
     a registered component and a hand-added middleware answer the same.
 
     A framework that serves no HTTP, such as FastStream, ignores it.
@@ -1562,7 +1562,7 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
         self._live: Live[_State] = Live(_state_of(config))
         # Built once here so a mistake is refused where it is written,
         # rather than on the first request the app serves.
-        RateLimitMiddleware(
+        RateLimitedRequestsMiddleware(
             _nothing,
             limiters=limiters,
             flood=flood,
@@ -1604,7 +1604,7 @@ class RateLimitedRequests(Reconfigurable[RateLimitedRequestsConfig]):
 
     def asgi_middleware(self) -> tuple[type[Any], dict[str, Any]]:
         """Return the middleware class and the arguments to build it with."""
-        return RateLimitMiddleware, {
+        return RateLimitedRequestsMiddleware, {
             "limiters": self._limiters,
             "flood": self._flood,
             "trusted": self._trusted,

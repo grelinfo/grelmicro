@@ -401,6 +401,12 @@ class CronTask(Task):
 
         alt_name = validate_and_generate_reference(function)
         self._name = name or alt_name
+        if not name and chosen == "claim":
+            from grelmicro._deprecation import derived_task_name  # noqa: PLC0415
+
+            derived_task_name("cron task", alt_name, keeps_key=True).warn(
+                outside=True
+            )
         self._function = function
         self._fire = FireRecorder(
             self._name,

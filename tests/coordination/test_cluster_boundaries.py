@@ -27,6 +27,9 @@ from grelmicro.coordination.memory import (
     MemoryLockAdapter,
 )
 from grelmicro.coordination.tasklock import TaskLock, TaskLockConfig
+from tests._future import SET_WORKER
+
+pytestmark = [pytest.mark.filterwarnings(SET_WORKER)]
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -123,9 +126,9 @@ async def test_do_exit_reacquires_with_remaining_duration(
         captured["duration"] = duration
         return True
 
-    monkeypatch.setattr(task_lock, "do_reacquire", fake_reacquire)
+    monkeypatch.setattr(task_lock, "_do_reacquire", fake_reacquire)
 
-    await task_lock.do_exit("tok", min_hold_duration=_MIN_LOCK)
+    await task_lock._do_exit("tok", min_hold_duration=_MIN_LOCK)
 
     assert captured["duration"] == _MIN_LOCK - timedelta(seconds=_ELAPSED)
 
@@ -153,10 +156,10 @@ async def test_do_exit_releases_at_exact_min_lock(
         calls["reacquired"] = True
         return True
 
-    monkeypatch.setattr(task_lock, "do_release", fake_release)
-    monkeypatch.setattr(task_lock, "do_reacquire", fake_reacquire)
+    monkeypatch.setattr(task_lock, "_do_release", fake_release)
+    monkeypatch.setattr(task_lock, "_do_reacquire", fake_reacquire)
 
-    await task_lock.do_exit("tok", min_hold_duration=_MIN_LOCK)
+    await task_lock._do_exit("tok", min_hold_duration=_MIN_LOCK)
 
     assert calls["released"] is True
     assert calls["reacquired"] is False

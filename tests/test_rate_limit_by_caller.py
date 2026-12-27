@@ -34,7 +34,7 @@ from grelmicro.http import (
     AuthenticatedRequestsMiddleware,
     ErrorResponses,
     RateLimitedRequests,
-    RateLimitMiddleware,
+    RateLimitedRequestsMiddleware,
     by_caller,
     by_claim,
     caller_scoped,
@@ -550,7 +550,7 @@ def test_a_caller_key_without_trusted_is_refused(
             key=key,
         )
     with pytest.raises(TypeError, match=r"needs trusted="):
-        RateLimitMiddleware(_ok, limiters=[limiter()], key=key)
+        RateLimitedRequestsMiddleware(_ok, limiters=[limiter()], key=key)
 
 
 def test_a_route_keeps_trusted_optional() -> None:
@@ -570,7 +570,7 @@ async def test_a_request_with_no_address_either_is_said_once(
     """It is let through, and the reason logged once."""
     # Arrange
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    app = RateLimitMiddleware(
+    app = RateLimitedRequestsMiddleware(
         _ok,
         limiters=[limiter()],
         key=by_caller,
@@ -690,18 +690,20 @@ def test_a_key_of_your_own_without_authentication_is_installed() -> None:
     "build", [FastAPI, Starlette], ids=["fastapi", "starlette"]
 )
 def test_a_middleware_the_app_added_is_refused(build: type[Starlette]) -> None:
-    """Install already reads the `RateLimitMiddleware` the app added."""
+    """Install already reads the `RateLimitedRequestsMiddleware` the app added."""
     # Arrange
     app = build()
     app.add_middleware(
-        RateLimitMiddleware,
+        RateLimitedRequestsMiddleware,
         limiters=[limiter()],
         key=by_caller,
         trusted=TrustedProxies(PROXIES),
     )
 
     # Act and Assert
-    with pytest.raises(RuntimeError, match=r"app's own RateLimitMiddleware"):
+    with pytest.raises(
+        RuntimeError, match=r"app's own RateLimitedRequestsMiddleware"
+    ):
         Grelmicro(uses=[ErrorResponses()]).install(app)
 
 
@@ -712,7 +714,7 @@ def test_a_middleware_passed_to_litestar_is_refused() -> None:
         [],
         middleware=[
             DefineMiddleware(
-                RateLimitMiddleware,  # ty: ignore[invalid-argument-type]
+                RateLimitedRequestsMiddleware,  # ty: ignore[invalid-argument-type]
                 limiters=[limiter()],
                 key=by_caller,
                 trusted=TrustedProxies(PROXIES),
@@ -1187,7 +1189,7 @@ async def test_a_rewritten_user_is_ignored_on_starlette() -> None:
             Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
             Middleware(RewriteUser),
             Middleware(
-                RateLimitMiddleware,
+                RateLimitedRequestsMiddleware,
                 limiters=[limiter()],
                 key=by_caller,
                 trusted=TrustedProxies(PROXIES),
@@ -1239,7 +1241,9 @@ def _litestar_orders(**options: Any) -> Any:  # noqa: ANN401
     return orders
 
 
-def _declared_limiter(cls: type[Any] = RateLimitMiddleware) -> DefineMiddleware:
+def _declared_limiter(
+    cls: type[Any] = RateLimitedRequestsMiddleware,
+) -> DefineMiddleware:
     """Return a rate limit by caller declared for `Litestar(middleware=[...])`."""
     return DefineMiddleware(
         cls,
@@ -1257,7 +1261,7 @@ def _declared_authentication() -> DefineMiddleware:
     )
 
 
-class OwnRateLimit(RateLimitMiddleware):
+class OwnRateLimit(RateLimitedRequestsMiddleware):
     """A rate limit middleware of the app's own making."""
 
 
@@ -1268,10 +1272,12 @@ class OwnRateLimit(RateLimitMiddleware):
     "build", [FastAPI, Starlette], ids=["fastapi", "starlette"]
 )
 @pytest.mark.parametrize(
-    "cls", [RateLimitMiddleware, OwnRateLimit], ids=["ours", "subclass"]
+    "cls",
+    [RateLimitedRequestsMiddleware, OwnRateLimit],
+    ids=["ours", "subclass"],
 )
 def test_a_middleware_the_app_added_runs_before_authentication(
-    build: type[Starlette], cls: type[RateLimitMiddleware]
+    build: type[Starlette], cls: type[RateLimitedRequestsMiddleware]
 ) -> None:
     """The app's own middleware sits outside the registered authentication."""
     # Arrange
@@ -1287,7 +1293,9 @@ def test_a_middleware_the_app_added_runs_before_authentication(
     )
 
     # Act and Assert
-    with pytest.raises(RuntimeError, match=r"app's own RateLimitMiddleware"):
+    with pytest.raises(
+        RuntimeError, match=r"app's own RateLimitedRequestsMiddleware"
+    ):
         micro.install(app)
 
 
@@ -1299,7 +1307,7 @@ def test_a_middleware_added_after_install_is_refused_at_startup() -> None:
         uses=[ErrorResponses(), AuthenticatedRequests(verifier())]
     ).install(app)
     app.add_middleware(
-        RateLimitMiddleware,
+        RateLimitedRequestsMiddleware,
         limiters=[limiter()],
         key=by_caller,
         trusted=TrustedProxies(PROXIES),
@@ -1307,7 +1315,9 @@ def test_a_middleware_added_after_install_is_refused_at_startup() -> None:
 
     # Act and Assert
     with (
-        pytest.raises(RuntimeError, match=r"app's own RateLimitMiddleware"),
+        pytest.raises(
+            RuntimeError, match=r"app's own RateLimitedRequestsMiddleware"
+        ),
         TestClient(app),
     ):
         pass  # pragma: no cover
@@ -1334,7 +1344,7 @@ async def test_authentication_the_app_added_before_its_limiter_meters_each_calle
         middleware=[
             Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
             Middleware(
-                RateLimitMiddleware,
+                RateLimitedRequestsMiddleware,
                 limiters=[limiter()],
                 key=by_caller,
                 trusted=TrustedProxies(PROXIES),
@@ -1366,7 +1376,7 @@ def test_a_mounted_app_metering_by_caller_without_authentication_is_refused() ->
         routes=[Route("/orders", orders)],
         middleware=[
             Middleware(
-                RateLimitMiddleware,
+                RateLimitedRequestsMiddleware,
                 limiters=[limiter()],
                 key=by_caller,
                 trusted=TrustedProxies(PROXIES),
@@ -1744,7 +1754,7 @@ def _layout_own_starlette() -> Starlette:
         middleware=[
             Middleware(AuthenticatedRequestsMiddleware, verifier=verifier()),
             Middleware(
-                RateLimitMiddleware,
+                RateLimitedRequestsMiddleware,
                 limiters=[limiter()],
                 key=by_caller,
                 trusted=TrustedProxies(PROXIES),
@@ -1833,7 +1843,7 @@ def test_a_mount_middleware_metering_by_caller_without_authentication_is_refused
                 routes=[Route("/orders", orders)],
                 middleware=[
                     Middleware(
-                        RateLimitMiddleware,
+                        RateLimitedRequestsMiddleware,
                         limiters=[limiter()],
                         key=by_caller,
                         trusted=TrustedProxies(PROXIES),
@@ -1882,7 +1892,7 @@ async def test_a_mount_middleware_behind_authentication_meters_each_caller() -> 
                 routes=[Route("/orders", orders)],
                 middleware=[
                     Middleware(
-                        RateLimitMiddleware,
+                        RateLimitedRequestsMiddleware,
                         limiters=[limiter()],
                         key=by_caller,
                         trusted=TrustedProxies(PROXIES),
@@ -1917,7 +1927,7 @@ async def test_a_limiter_wrapped_around_the_app_says_it_runs_outside(
     """Wrapped by hand around an installed app, it meters by address, said once."""
     # Arrange
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    app = RateLimitMiddleware(
+    app = RateLimitedRequestsMiddleware(
         _starlette(_uses()),
         limiters=[limiter()],
         key=by_caller,
@@ -1935,7 +1945,7 @@ async def test_a_limiter_wrapped_around_the_app_says_it_runs_outside(
     assert SUBJECT not in said[0].getMessage()
 
 
-class FixedKey(RateLimitMiddleware):
+class FixedKey(RateLimitedRequestsMiddleware):
     """A rate limit that sets its own key, which no install can read."""
 
     def __init__(self, app: Any) -> None:  # noqa: ANN401
@@ -2054,7 +2064,7 @@ async def test_a_mount_authenticating_before_its_limiter_meters_each_caller() ->
                         AuthenticatedRequestsMiddleware, verifier=verifier()
                     ),
                     Middleware(
-                        RateLimitMiddleware,
+                        RateLimitedRequestsMiddleware,
                         limiters=[limiter()],
                         key=by_caller,
                         trusted=TrustedProxies(PROXIES),

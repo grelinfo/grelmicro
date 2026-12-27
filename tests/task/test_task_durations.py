@@ -17,10 +17,11 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.task import FireOutcome, TaskRouter
 from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
+from tests._future import DERIVED_NAME
 from tests.task import samples
 from tests.task.samples import count_execution, test1
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 UNDER_A_SECOND = timedelta(microseconds=333_333)
 """An interval no float of seconds writes exactly."""

@@ -41,7 +41,10 @@ from grelmicro.security import (
 )
 from grelmicro.security.jwks import fetch_with_httpx
 from tests._clock import run_passes, until_asleep
+from tests._future import NO_ISSUER
 from tests.security.jwt_signing import Signer
+
+pytestmark = [pytest.mark.filterwarnings(NO_ISSUER)]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable

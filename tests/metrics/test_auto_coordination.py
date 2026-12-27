@@ -33,13 +33,14 @@ from grelmicro.errors import (
     _shared_lease_error,
     _shared_lease_warning,
 )
+from tests._future import SET_WORKER
 
 if TYPE_CHECKING:
     from types import TracebackType
 
     from tests.metrics.conftest import MetricsHarness
 
-pytestmark = [pytest.mark.timeout(5)]
+pytestmark = [pytest.mark.timeout(5), pytest.mark.filterwarnings(SET_WORKER)]
 
 LEASE = 5
 

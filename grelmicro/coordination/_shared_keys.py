@@ -174,9 +174,12 @@ def warn_if_shared(
     if reached is None:
         return
     from grelmicro._deprecation import colliding_coordination_name  # noqa: PLC0415
+    from grelmicro._warn_once import warn_once  # noqa: PLC0415
 
     kind, given = _label(family, name)
-    colliding_coordination_name(given, kind=kind, reached=reached).warn(
-        outside=True
+    warn_once(
+        warned,
+        key,
+        colliding_coordination_name(given, kind=kind, reached=reached).warn,
+        outside=True,
     )
-    warned.add(key)

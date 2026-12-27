@@ -54,7 +54,7 @@ The snapshot has two shapes depending on whether the component caches derived st
 async def acquire(self) -> None:
     config = self._config
     token = generate_task_token(config.worker)
-    while not await self.do_acquire(token, duration=config.lease_duration):
+    while not await self._do_acquire(token, duration=config.lease_duration):
         await sleep(config.retry_interval)
 ```
 

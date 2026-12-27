@@ -20,7 +20,7 @@ class ConstantBackoff(BaseModel, frozen=True, extra="forbid"):
 
     policy = Retry(
         "wait_job",
-        ConstantBackoff(delay=1.0),
+        backoff=ConstantBackoff(delay=1.0),
         when=NotReady,
         attempts=20,
     )

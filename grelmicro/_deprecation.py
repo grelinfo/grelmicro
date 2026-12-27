@@ -10,6 +10,7 @@ the default or remove the old name.
 
 import importlib
 import os
+import sys
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -29,6 +30,31 @@ from grelmicro.errors import (
 
 _PACKAGE_DIR = f"{Path(__file__).parent}{os.sep}"
 """Frames under this directory are skipped by `warn(outside=True)`."""
+
+_IMPORT_MACHINERY = "<frozen importlib"
+"""Frames of the import system, which a `from ... import` runs through."""
+
+
+def _import_checks_the_name() -> bool:
+    """Return whether the import system, not code, is reading the name.
+
+    `from package import name` reads `name` twice: `_handle_fromlist`
+    checks it with `hasattr`, then the import reads it. A module
+    `__getattr__` that warns on each read would warn twice for one line,
+    under an "always" filter or in `pytest.warns`. Warning only on the read
+    that code makes gives exactly one warning for every import form. The
+    first frame outside grelmicro tells which read it is.
+    """
+    frame = sys._getframe(1)  # noqa: SLF001
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(
+        _PACKAGE_DIR
+    ):
+        frame = frame.f_back
+    code = frame.f_code
+    return code.co_name == "_handle_fromlist" and code.co_filename.startswith(
+        _IMPORT_MACHINERY
+    )
+
 
 RELEASE_WARNINGS: dict[str, type[GrelmicroFutureWarning]] = {
     category.switch_in: category
@@ -182,12 +208,23 @@ class Rename:
         """The warning category `warn` emits, the one of `removed_in`."""
         return RELEASE_WARNINGS[self.removed_in]
 
-    def warn(self, stacklevel: int = 2) -> None:
+    def warn(self, stacklevel: int = 2, *, outside: bool = False) -> None:
         """Emit a `category` warning with `message`.
 
         `stacklevel` counts from the function that calls `warn`, so the
-        default reports the line that called that function.
+        default reports the line that called that function. With `outside`,
+        the warning reports the first line outside grelmicro instead, for an
+        old name a module `__getattr__` serves. The import system's own check
+        of the name warns nothing, so a `from ... import` warns once.
         """
+        if outside:
+            if not _import_checks_the_name():
+                warnings.warn(
+                    self.message,
+                    self.category,
+                    skip_file_prefixes=(_PACKAGE_DIR,),
+                )
+            return
         warnings.warn(self.message, self.category, stacklevel=stacklevel + 1)
 
 
@@ -273,16 +310,21 @@ class Moved:
 
         Raise `AttributeError` for a name `module` never served.
         `stacklevel` counts from the function that calls `load`, so the
-        default reports the line that called that function.
+        default reports the line that called that function. The import
+        system's own check of the name warns nothing, so a
+        `from ... import` warns once.
         """
         home = self.homes.get(name)
         if home is None:
             msg = f"module {self.module!r} has no attribute {name!r}"
             raise AttributeError(msg)
         value = getattr(importlib.import_module(home), name)
-        warnings.warn(
-            self.message_for(name), self.category, stacklevel=stacklevel + 1
-        )
+        if not _import_checks_the_name():
+            warnings.warn(
+                self.message_for(name),
+                self.category,
+                stacklevel=stacklevel + 1,
+            )
         return value
 
 
@@ -555,6 +597,290 @@ def colliding_lease_name(
     )
 
 
+RENAMED_MIDDLEWARE: dict[str, Rename] = {
+    "IdempotencyMiddleware": Rename(
+        old="IdempotencyMiddleware",
+        new="IdempotentRequestsMiddleware",
+        removed_in="0.47.0",
+    ),
+    "RateLimitMiddleware": Rename(
+        old="RateLimitMiddleware",
+        new="RateLimitedRequestsMiddleware",
+        removed_in="0.47.0",
+    ),
+}
+"""The `grelmicro.http` middleware renamed to `<Component>Middleware`, by old name.
+
+`IdempotentRequests` and `RateLimitedRequests` add them, like
+`CachedResponses` adds `CachedResponsesMiddleware`. The old names stay in
+`grelmicro.http.__all__`, so a star import warns, and leave it in 0.47.0
+with the rest of each entry.
+"""
+
+
+POSITIONAL_CACHE_SIZE = FutureChange(
+    change="`TTLCache` takes only its name by position, and `maxsize` and "
+    "`ttl` by keyword",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="maxsize=",
+    remedy="Until then its first two arguments are `maxsize` and `ttl`. Pass "
+    "them by keyword.",
+)
+"""`TTLCache` takes its name first, like every other pattern.
+
+From 0.47.0 its signature is `TTLCache(name, *, maxsize, ttl, ...)`, and a
+name that is not a `str` raises `TypeError`, so `TTLCache(128)` fails
+rather than naming the cache `128`.
+"""
+
+
+def positional_cache_size(passed: Mapping[str, object]) -> FutureChange:
+    """Return `POSITIONAL_CACHE_SIZE` worded for the arguments `passed`.
+
+    `passed` maps `maxsize`, and `ttl` when given, to the value passed by
+    position, in order.
+    """
+    by_position = ", ".join(repr(value) for value in passed.values())
+    by_keyword = ", ".join(
+        f"{name}={value!r}" for name, value in passed.items()
+    )
+    meaning = " and ".join(
+        f"{value!r} is `{name}`" for name, value in passed.items()
+    )
+    return replace(
+        POSITIONAL_CACHE_SIZE,
+        change=f"`TTLCache({by_position})` raises `TypeError`",
+        remedy="From then only the cache name goes by position. Until then "
+        f"{meaning}. Pass `{by_keyword}` by keyword to keep this cache as it "
+        "is.",
+    )
+
+
+CACHE_CLEAR_SCOPED = FutureChange(
+    change="`TTLCache.clear()` removes only the entries of that cache",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="delete_many",
+    remedy="Until then it removes every entry on its backend.",
+)
+"""A cache's `clear()` removes its own entries, and no other store's.
+
+0.47.0 moves the keys of a named cache to `cache.ttl._key_in_0_47`, whose
+format 0.46 already fixes. Until then each 0.46 write also deletes that key.
+The reverse half must ship with the switch: for one minor, until 0.48.0,
+each 0.47.0 write also deletes the key 0.46 stores, `cache.ttl._stored_key`,
+so a replica left on 0.46 during a rolling deploy never reads a replaced
+value. `test_a_write_on_either_side_of_the_switch_leaves_one_current_copy`
+fails on a switch without it.
+"""
+
+
+def cache_clear_scoped(name: str, shared_with: str) -> FutureChange:
+    """Return `CACHE_CLEAR_SCOPED` worded for the cache `name`.
+
+    `shared_with` says what else the backend holds, as a phrase such as
+    "the entries of other processes".
+    """
+    return replace(
+        CACHE_CLEAR_SCOPED,
+        change=f"`TTLCache {name!r}.clear()` removes only the entries of "
+        "that cache",
+        remedy=f"Until then it removes every entry on its backend, "
+        f"{shared_with}. To remove only your own entries now, call "
+        "`delete_many` or `delete_tags`.",
+    )
+
+
+SHARED_WORKER = FutureChange(
+    change="`LeaderElection` holds its lease as its `worker` plus a suffix of "
+    "its own process",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="worker",
+    remedy="Leave `worker` unset to take an identity of its own now.",
+)
+"""A leader election holds its lease under an identity no other process has."""
+
+
+def shared_worker(name: str, worker: str) -> FutureChange:
+    """Return `SHARED_WORKER` worded for the election `name` and its `worker`."""
+    return replace(
+        SHARED_WORKER,
+        change=f"`LeaderElection {name!r}` holds its lease as "
+        f"`{worker}.<suffix>`, with a suffix of its own process, rather than "
+        f"as `{worker}`",
+        remedy=f"Until then every process given the worker {worker!r} holds "
+        "the lease as one holder, so two replicas that share it both lead. "
+        "Leave `worker` unset to take an identity of its own now, and read "
+        "the holder from `record.holder` rather than from your setting.",
+    )
+
+
+UNCHECKED_ISSUER = FutureChange(
+    change="A `JWTVerifier` on a published key set with no `issuer=` raises "
+    "`SettingsValidationError`",
+    switch_in="0.47.0",
+    keep="issuer=[]",
+    adopt="issuer=",
+)
+"""A verifier on a published key set names the issuer it accepts."""
+
+
+def unchecked_issuer(name: str) -> FutureChange:
+    """Return `UNCHECKED_ISSUER` worded for the verifier `name`."""
+    return replace(
+        UNCHECKED_ISSUER,
+        change=f"`JWTVerifier {name!r}` on a published key set with no "
+        "`issuer=` raises `SettingsValidationError`",
+        remedy="Until then it accepts a token from any issuer the key set "
+        "signs for, such as another tenant of a key set many tenants share. "
+        "Pass `issuer=` the issuer your tokens name, or `issuer=[]` to keep "
+        "accepting any issuer.",
+    )
+
+
+DERIVED_TASK_NAME = FutureChange(
+    change="A task gated by a claim, and a job on a shared store, raise "
+    "`SettingsValidationError` without `name=`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name=",
+)
+"""A task whose name is a stored key takes that name from code, not its function."""
+
+
+def derived_task_name(kind: str, name: str, *, keeps_key: bool) -> FutureChange:
+    """Return `DERIVED_TASK_NAME` worded for the `kind` task `name`.
+
+    `kind` is "cron task", "interval task" or "job". `keeps_key` says
+    whether passing `name=` with the derived name keeps the stored key.
+    """
+    adopt = (
+        f"Pass `name={name!r}` now to keep the key it has today."
+        if keeps_key
+        else "Pass `name=` now. Its claim moves to a key of that name once."
+    )
+    stored_jobs = (
+        ", and stored jobs wait for a name no code serves"
+        if kind == "job"
+        else ""
+    )
+    return replace(
+        DERIVED_TASK_NAME,
+        change=f"The {kind} {name!r}, named after its function, raises "
+        "`SettingsValidationError` without `name=`",
+        remedy="Until then its stored key comes from where the function "
+        "lives, so moving or renaming the function changes the key. During "
+        "a rolling deploy the old and the new code then claim under "
+        f"different keys and both run{stored_jobs}. {adopt}",
+    )
+
+
+AUTO_OTLP_PROTOCOL = FutureChange(
+    change='`exporter="auto"` exports over gRPC when '
+    "`OTEL_EXPORTER_OTLP_PROTOCOL` is `grpc`",
+    switch_in="0.47.0",
+    keep='exporter="otlp-http"',
+    adopt='exporter="otlp-grpc"',
+)
+"""`auto` follows the OTLP protocol the environment names."""
+
+
+def auto_otlp_protocol(component: str, variable: str) -> FutureChange | None:
+    """Return `AUTO_OTLP_PROTOCOL` for `component`, or None when it is not affected.
+
+    `component` is `Trace` or `Metrics`, and `variable` the protocol variable
+    of its signal, such as `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`. The variable
+    of the signal comes first, then `OTEL_EXPORTER_OTLP_PROTOCOL`, as the
+    OpenTelemetry specification reads them.
+    """
+    import os  # noqa: PLC0415
+
+    name, value = variable, os.environ.get(variable)
+    if not value:
+        name, value = (
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL"),
+        )
+    if (value or "").strip().lower() != "grpc":
+        return None
+    return replace(
+        AUTO_OTLP_PROTOCOL,
+        change=f'`{component}` with `exporter="auto"` exports over gRPC '
+        f"when `{name}` is `grpc`",
+        remedy=f"Until then it exports over HTTP, to an endpoint `{name}` says "
+        "speaks gRPC, so the collector may receive nothing. Pass "
+        '`exporter="otlp-http"` to keep HTTP, or `exporter="otlp-grpc"` to '
+        "adopt gRPC now.",
+    )
+
+
+ENV_OUTBOX_TABLE = FutureChange(
+    change="`Outbox` raises `SettingsValidationError` when the environment "
+    "names its table",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="table=",
+)
+"""The table an outbox stages its messages in is named in code."""
+
+
+def env_outbox_table(name: str, variable: str, table: str) -> FutureChange:
+    """Return `ENV_OUTBOX_TABLE` worded for the outbox `name`.
+
+    `variable` is the environment variable that names the table, and
+    `table` the table the outbox uses.
+    """
+    return replace(
+        ENV_OUTBOX_TABLE,
+        change=f"`Outbox {name!r}` raises `SettingsValidationError` when "
+        f"`{variable}` is set",
+        remedy="The table holds the messages it stages, so a replica given "
+        "another value writes to a table the other relays never read. Pass "
+        f"`table={table!r}` in code and remove `{variable}`.",
+    )
+
+
+POSITIONAL_BACKOFF = FutureChange(
+    change="`Retry` takes `backoff` by keyword only, so passing it by "
+    "position raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="backoff=",
+)
+"""`Retry` takes only its name by position, as every other pattern does."""
+
+
+LOCK_DO_METHODS = Removal(
+    old="Lock.do_acquire",
+    use="`acquire()`, `release()` and the other public methods",
+    removed_in="0.47.0",
+)
+"""The `do_*` steps of the locks are internal, so only their public methods stay."""
+
+
+LOCK_DO_OVERRIDE = FutureChange(
+    change="A lock subclass that overrides a `do_*` method is no longer "
+    "called there",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="acquire()",
+)
+"""An override of an internal lock step stops running with the step's name."""
+
+
+def lock_do_override(owner: str, name: str) -> FutureChange:
+    """Return `LOCK_DO_OVERRIDE` worded for the override `owner.name`."""
+    return replace(
+        LOCK_DO_OVERRIDE,
+        change=f"`{owner}.{name}` is no longer called",
+        remedy=f"It overrides an internal step that 0.47.0 removes as "
+        f"`{name}`. Until then it is still called. Wrap the public methods, "
+        "such as `acquire()` and `release()`, instead.",
+    )
+
+
 CIRCUIT_BREAKER_ROUND = FutureChange(
     change="A SQL circuit breaker store built with `auto_migrate=False` "
     "raises `SettingsValidationError` at start on a schema without the "
@@ -724,6 +1050,17 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     LOG_JSON_VALUE,
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
+    *RENAMED_MIDDLEWARE.values(),
+    POSITIONAL_CACHE_SIZE,
+    CACHE_CLEAR_SCOPED,
+    SHARED_WORKER,
+    UNCHECKED_ISSUER,
+    DERIVED_TASK_NAME,
+    AUTO_OTLP_PROTOCOL,
+    ENV_OUTBOX_TABLE,
+    POSITIONAL_BACKOFF,
+    LOCK_DO_METHODS,
+    LOCK_DO_OVERRIDE,
     CIRCUIT_BREAKER_ROUND,
     SHIELD_METHOD_KEY,
     JSON_WRITE,

@@ -19,11 +19,11 @@ Register `IdempotentRequests()` and `micro.install(app)` adds the middleware and
 The middleware itself is pure ASGI and runs in front of any ASGI app. Add it by hand beside `micro.install(app)`:
 
 ```python title="fragment"
-from grelmicro.http import IdempotencyMiddleware
+from grelmicro.http import IdempotentRequestsMiddleware
 from grelmicro.idempotency import Idempotency
 
 app.add_middleware(
-    IdempotencyMiddleware,
+    IdempotentRequestsMiddleware,
     idempotency=Idempotency("http", ttl=3600),
 )
 ```
@@ -319,16 +319,16 @@ outside this middleware, or configure an identity-aware `key=` function.
 
     That last one is the general rule: **a key that is partly missing does not fail, it merges.** Callers whose key lost the same component land in one entry and replay each other, while the request still answers normally.
 
-    `scope["user"]` is set by an authentication middleware. A registered `IdempotentRequests()` runs innermost, behind every middleware the app added, so the key reads it whichever order the two were wired in. A hand-added `IdempotencyMiddleware` needs that middleware to run **outside** it, which means adding it **after**. That ordering also ensures authentication runs before a replay is served. The same applies to anything else the key reads from the scope, including `ClientAddressMiddleware`:
+    `scope["user"]` is set by an authentication middleware. A registered `IdempotentRequests()` runs innermost, behind every middleware the app added, so the key reads it whichever order the two were wired in. A hand-added `IdempotentRequestsMiddleware` needs that middleware to run **outside** it, which means adding it **after**. That ordering also ensures authentication runs before a replay is served. The same applies to anything else the key reads from the scope, including `ClientAddressMiddleware`:
 
     ```python title="fragment"
     app.add_middleware(
-        IdempotencyMiddleware, idempotency=Idempotency("http"), key=tenant_key
+        IdempotentRequestsMiddleware, idempotency=Idempotency("http"), key=tenant_key
     )
     app.add_middleware(AuthenticationMiddleware, backend=...)
     ```
 
-    Get that backwards on the hand-added one and the value is not set yet. `IdempotencyMiddleware` refuses a key carrying an unresolved `None` rather than storing under it, so the mistake surfaces on the first request instead of quietly merging callers.
+    Get that backwards on the hand-added one and the value is not set yet. `IdempotentRequestsMiddleware` refuses a key carrying an unresolved `None` rather than storing under it, so the mistake surfaces on the first request instead of quietly merging callers.
 
 !!! warning "A client address is not a tenant identity"
     `ClientAddressMiddleware` resolves who connected, not who they are. Carrier-grade NAT puts many subscribers behind one address, so they would share an idempotency entry, and a caller moving between networks changes address mid-retry and loses the replay. Use it to rate limit, not to separate tenants.
@@ -600,7 +600,7 @@ there. Then:
   [`within`](../idempotency/index.md#in-your-transaction).
 - **Not supported:** a commit or a rollback inside the endpoint, more than one
   key per request (`within` refuses the request's connection), WebSockets,
-  SQLAlchemy sessions, and a hand-added `IdempotencyMiddleware`, which stays
+  SQLAlchemy sessions, and a hand-added `IdempotentRequestsMiddleware`, which stays
   on the cache.
 
 ### How it differs from the cache
@@ -674,7 +674,7 @@ source covers answers `500`, logged at error level naming the route.
 
 ## Parameters
 
-`IdempotentRequests` and `IdempotencyMiddleware` take the same options. Only the registered one reads the routes.
+`IdempotentRequests` and `IdempotentRequestsMiddleware` take the same options. Only the registered one reads the routes.
 
 | Parameter | Default | Behaviour |
 |---|---|---|

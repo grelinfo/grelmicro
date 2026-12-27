@@ -1403,7 +1403,7 @@ async def test_acquire_without_jitter_uses_fixed_interval(
     )
     mocker.patch.object(
         waiter,
-        "do_acquire",
+        "_do_acquire",
         mocker.AsyncMock(side_effect=[None, expected_fencing_token]),
     )
 
@@ -1431,7 +1431,7 @@ async def test_acquire_with_jitter_scales_retry_sleep(
     )
     mocker.patch.object(
         waiter,
-        "do_acquire",
+        "_do_acquire",
         mocker.AsyncMock(side_effect=[None, expected_fencing_token]),
     )
     mocker.patch.object(base_module, "_random", return_value=1.0)
@@ -1461,7 +1461,7 @@ async def test_acquire_jitter_formula_exact_sleep(
         retry_jitter=jitter,
     )
     mocker.patch.object(
-        waiter, "do_acquire", mocker.AsyncMock(side_effect=[None, 7])
+        waiter, "_do_acquire", mocker.AsyncMock(side_effect=[None, 7])
     )
     mocker.patch.object(base_module, "_random", return_value=random_value)
     recorded: list[float] = []
@@ -1495,7 +1495,7 @@ async def test_acquire_no_jitter_exact_sleep(
         retry_jitter=0,
     )
     mocker.patch.object(
-        waiter, "do_acquire", mocker.AsyncMock(side_effect=[None, 7])
+        waiter, "_do_acquire", mocker.AsyncMock(side_effect=[None, 7])
     )
     recorded: list[float] = []
     mocker.patch.object(
@@ -1529,7 +1529,7 @@ async def test_thread_acquire_jitter_formula_exact_sleep(
         retry_jitter=jitter,
     )
     mocker.patch.object(
-        waiter, "do_acquire", mocker.AsyncMock(side_effect=[None, 7])
+        waiter, "_do_acquire", mocker.AsyncMock(side_effect=[None, 7])
     )
     mocker.patch.object(base_module, "_random", return_value=random_value)
     recorded: list[float] = []
@@ -1540,7 +1540,7 @@ async def test_thread_acquire_jitter_formula_exact_sleep(
     )
 
     # Act
-    await waiter.do_thread_acquire(current_thread_identity())
+    await waiter._do_thread_acquire(current_thread_identity())
 
     # Assert
     expected = retry_interval * (1.0 + jitter * (2.0 * random_value - 1.0))

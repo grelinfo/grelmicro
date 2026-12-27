@@ -13,7 +13,7 @@ Register `AuthenticatedRequests(verifier)` and every request is authenticated
 with a bearer token, the verified caller in `request.user`. Read
 [Authentication](../http/authentication.md).
 
-Register `IdempotentRequests()` and `install` adds `IdempotencyMiddleware`,
+Register `IdempotentRequests()` and `install` adds `IdempotentRequestsMiddleware`,
 which replays a stored response when a request repeats its `Idempotency-Key`.
 
 Register `ConditionalRequests()` and `install` adds the entity tags, so
@@ -45,14 +45,14 @@ and the Prometheus endpoint answer on a port of their own.
         - AuthenticatedRequestsConfig
         - AuthenticatedRequestsMiddleware
         - IdempotentRequests
-        - IdempotencyMiddleware
+        - IdempotentRequestsMiddleware
         - StoredResponse
         - ConditionalRequests
         - ConditionalRequestsMiddleware
         - CachedResponses
         - CachedResponsesMiddleware
         - RateLimitedRequests
-        - RateLimitMiddleware
+        - RateLimitedRequestsMiddleware
         - check_precondition
         - etag_of
         - route_template

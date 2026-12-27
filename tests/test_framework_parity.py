@@ -724,7 +724,7 @@ def _tmf_litestar() -> Answers:
 def _refusal_answers(client: Any) -> Answers:  # noqa: ANN401
     """Run the two refusals a middleware writes without reaching a handler."""
     return {
-        # `IdempotencyMiddleware` refuses a missing key.
+        # `IdempotentRequestsMiddleware` refuses a missing key.
         "no_key": _answer(client.post("/charge")),
         # `ConditionalRequestsMiddleware` refuses an unconditional write.
         "no_precondition": _answer(client.put("/carts/1")),

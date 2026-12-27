@@ -54,7 +54,7 @@ micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0"), tasks])
 micro.install(app)
 
 
-@tasks.every(interval=60, gate="claim")
+@tasks.every(interval=60, gate="claim", name="send-report")
 async def send_report() -> None:
     print("report sent by this copy")
 ```
@@ -121,7 +121,7 @@ async def sync_inventory() -> dict[str, str]:
         return {"status": "synced"}  # your warehouse call
 
 
-@tasks.every(interval=60, gate="claim")
+@tasks.every(interval=60, gate="claim", name="send-report")
 async def send_report() -> None:
     print("report sent by this copy")
 ```

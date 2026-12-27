@@ -74,7 +74,7 @@ A JWT signature check in the compiled core is about four times faster than in a 
 `benchmarks/memory_benchmark.py` runs six reference apps, each in a fresh interpreter:
 
 - **scheduler**: `Tasks()` with an ungated `@tasks.every(interval=60)` task and an ungated `@tasks.cron("0 * * * *")` task, and no app. The tasks start and stop.
-- **tasks**: FastAPI with `Grelmicro(uses=[MemoryProvider(), Log(), HealthChecks(provider_checks="require"), tasks])`, one task on `@tasks.every(interval=60, gate="claim")` and `health_router()`. The app opens and closes.
+- **tasks**: FastAPI with `Grelmicro(uses=[MemoryProvider(), Log(), HealthChecks(provider_checks="require"), tasks])`, one task on `@tasks.every(interval=60, gate="claim", name="job")` and `health_router()`. The app opens and closes.
 - **starlette**: the same app on Starlette, without `health_router()`. The app opens and closes.
 - **litestar**: the same app on Litestar, without `health_router()`. The app opens and closes.
 - **redis**: FastAPI with `RedisProvider`, a `RateLimiter` and a `CircuitBreaker`.

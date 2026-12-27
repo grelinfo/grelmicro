@@ -13,6 +13,7 @@ from typing_extensions import Doc
 
 from grelmicro._config import resolve_config
 from grelmicro._environment import resolve_environment
+from grelmicro._unset import CallSite, call_site
 from grelmicro.errors import DependencyNotFoundError
 from grelmicro.trace.config import (
     TraceConfig,
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
     from opentelemetry.sdk.trace import TracerProvider
 
+    from grelmicro._deprecation import FutureChange
     from grelmicro.trace._autoinstrument import InstrumentDirective
     from grelmicro.types import Environment
 
@@ -198,6 +200,8 @@ class Trace:
         self._kwargs = kwargs
         self._env_load = env_load
         self._instrument = instrument
+        self._site: CallSite | None = call_site()
+        """The line that built this `Trace`, until a start warns there."""
         self._resolved: TraceConfig | None = None
         self._provider: Any = None
         self._prior_provider: Any = None
@@ -353,6 +357,10 @@ class Trace:
             raise TraceError(msg)
         self._prior_provider = trace._TRACER_PROVIDER  # noqa: SLF001
         self._provider = _build_provider(config, _declared_environment())
+        change = _auto_protocol_change(config)
+        if change is not None and self._site is not None:
+            change.warn_at(self._site)
+            self._site = None
         trace._TRACER_PROVIDER = self._provider  # noqa: SLF001
         return self
 
@@ -516,6 +524,22 @@ def _build_provider(
         provider.add_span_processor(processor_cls(exporter))
 
     return provider
+
+
+def _auto_protocol_change(config: TraceConfig) -> FutureChange | None:
+    """Return the 0.47 change for `auto` beside a `grpc` OTLP protocol, if any.
+
+    `auto` exports over HTTP whatever protocol the environment names, and
+    follows it from 0.47.0.
+    """
+    if (
+        config.exporter != "auto"
+        or _resolve_exporter_type(config) != "otlp-http"
+    ):
+        return None
+    from grelmicro._deprecation import auto_otlp_protocol  # noqa: PLC0415
+
+    return auto_otlp_protocol("Trace", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
 
 
 def _resolve_exporter_type(config: TraceConfig) -> TraceExporter:

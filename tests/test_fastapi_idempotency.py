@@ -65,7 +65,7 @@ from grelmicro.errors import (
     OutOfContextError,
     _AmbientMissError,
 )
-from grelmicro.http import IdempotencyMiddleware, IdempotentRequests
+from grelmicro.http import IdempotentRequests, IdempotentRequestsMiddleware
 from grelmicro.http._idempotency import _default_storage_key
 from grelmicro.idempotency import Idempotency
 from grelmicro.idempotency.errors import (
@@ -252,7 +252,7 @@ def build_app(**options: Any) -> FastAPI:  # noqa: ANN401
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         **options,
     )
@@ -520,7 +520,7 @@ def test_authenticated_asgi_scope_never_replays_across_callers(
 
     def add_idempotency() -> None:
         app.add_middleware(
-            IdempotencyMiddleware,
+            IdempotentRequestsMiddleware,
             idempotency=Idempotency(
                 "asgi-authentication",
                 ttl=60,
@@ -574,7 +574,7 @@ def test_a_loosely_marked_caller_never_replays_across_callers() -> None:
 
     app = Starlette(routes=[Route("/private", private, methods=["POST"])])
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency(
             "loose-authentication",
             ttl=60,
@@ -735,7 +735,7 @@ def test_get_authentication_does_not_disable_public_post_idempotency() -> None:
             Route("/same", write, methods=["POST"]),
         ]
     )
-    wrapped = IdempotencyMiddleware(
+    wrapped = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency(
             "method-aware-authentication",
@@ -850,7 +850,7 @@ def test_public_leaf_router_remains_replayable() -> None:
             Route("/other", public, methods=["POST"]),
         ]
     )
-    wrapped = IdempotencyMiddleware(
+    wrapped = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency(
             "public-leaf-router",
@@ -887,7 +887,7 @@ def test_self_mount_does_not_break_default_idempotency_discovery() -> None:
 
     app.mount("/v1", app)
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency(
             "cyclic-mount",
             ttl=60,
@@ -1078,7 +1078,7 @@ def test_parent_security_does_not_disable_public_mounted_idempotency() -> None:
     api_key = APIKeyHeader(name="X-API-Key")
     root = FastAPI(dependencies=[Depends(api_key)])
     root.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency(
             "mounted",
             ttl=60,
@@ -1265,7 +1265,7 @@ def test_middleware_same_key_on_another_route_executes_again(
 def test_default_storage_key_does_not_read_legacy_entries() -> None:
     """An upgraded process never replays an entry from the unsafe key format."""
     # Arrange
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         FastAPI(),
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
@@ -1316,7 +1316,7 @@ def test_default_key_isolates_host_routed_tenants() -> None:
             Host("bob.example", app=tenant("bob")),
         ]
     )
-    wrapped = IdempotencyMiddleware(
+    wrapped = IdempotentRequestsMiddleware(
         routed,
         idempotency=Idempotency(
             "host-tenants",
@@ -1357,7 +1357,7 @@ def test_default_key_isolates_schemes_on_one_authority() -> None:
         calls += 1
         return JSONResponse({"scheme": request.scope["scheme"], "call": calls})
 
-    wrapped = IdempotencyMiddleware(
+    wrapped = IdempotentRequestsMiddleware(
         Router(routes=[Route("/charge", charge, methods=["POST"])]),
         idempotency=Idempotency(
             "schemes",
@@ -1389,7 +1389,7 @@ def test_default_key_isolates_mount_root_paths() -> None:
         calls += 1
         return JSONResponse({"call": calls})
 
-    mounted = IdempotencyMiddleware(
+    mounted = IdempotentRequestsMiddleware(
         Router(routes=[Route("/charge", charge, methods=["POST"])]),
         idempotency=Idempotency(
             "mounts",
@@ -1556,7 +1556,7 @@ async def test_delimiter_injection_cannot_replay_another_request() -> None:
         )
         await send({"type": "http.response.body", "body": body})
 
-    wrapped = IdempotencyMiddleware(
+    wrapped = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency(
             "delimiter-injection",
@@ -1652,7 +1652,7 @@ def test_idempotency_middleware_key_function_output_is_stored_unchanged() -> (
 ):
     """Structured encoding applies only to the built-in key."""
     custom = "tenant\x1froute\x1fkey-1"
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         FastAPI(),
         idempotency=Idempotency("custom"),
         key=lambda _scope, _key: custom,
@@ -2092,7 +2092,7 @@ def test_middleware_added_after_install_still_resolves_the_cache() -> None:
     app = FastAPI()
     micro.install(app)
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
     )
@@ -2122,7 +2122,7 @@ def test_middleware_resolves_the_cache_under_a_forking_middleware() -> None:
     app = FastAPI()
     micro.install(app)
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
     )
@@ -2152,7 +2152,7 @@ def _app_with_key_function(key_function: Any) -> FastAPI:  # noqa: ANN401
     app = FastAPI()
     micro.install(app)
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         key=key_function,
         fingerprint_body=False,
@@ -2245,7 +2245,7 @@ def test_middleware_without_grelmicro_scope_names_the_fix() -> None:
     # Arrange
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
     )
@@ -2263,7 +2263,7 @@ def test_middleware_without_grelmicro_scope_names_the_fix() -> None:
 
 
 async def _drive(
-    middleware: IdempotencyMiddleware,
+    middleware: IdempotentRequestsMiddleware,
     messages: list[Message],
     *,
     method: str = "POST",
@@ -2344,7 +2344,7 @@ async def test_middleware_hashes_a_chunked_request_body() -> None:
         )
         await send({"type": "http.response.body", "body": b"{}"})
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2382,7 +2382,7 @@ async def test_middleware_disconnect_before_body_is_not_fingerprinted() -> None:
         )
         await send({"type": "http.response.body", "body": b"{}"})
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2405,7 +2405,7 @@ async def test_middleware_request_message_without_a_body_is_fingerprinted() -> (
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2425,7 +2425,7 @@ async def test_middleware_chunked_request_over_the_size_limit_is_refused() -> (
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2450,7 +2450,7 @@ async def test_middleware_unread_body_is_hashed_whole() -> None:
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2484,7 +2484,7 @@ async def test_middleware_partly_read_body_is_hashed_whole() -> None:
         await send(dict(_START))
         await send({"type": "http.response.body", "body": b"{}"})
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2519,7 +2519,7 @@ async def test_middleware_fingerprint_matches_a_whole_body_hash() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     idempotency: Idempotency[Any] = Idempotency("http", ttl=60)
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=idempotency, fingerprint_body=True
     )
     scope: Scope = {
@@ -2562,7 +2562,7 @@ async def _whole_body_fingerprint(chunks: list[bytes], reads: int) -> None:
         await send(dict(_START))
         await send({"type": "http.response.body", "body": b"{}"})
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=idempotency, fingerprint_body=True
     )
     scope: Scope = {
@@ -2603,7 +2603,7 @@ async def test_middleware_change_in_a_later_request_chunk_conflicts() -> None:
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
@@ -2632,7 +2632,7 @@ async def test_middleware_response_declaring_trailers_is_not_stored() -> None:
         {"type": "http.response.body", "body": b"{}"},
         {"type": "http.response.trailers", "headers": []},
     )
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     # Act
@@ -2648,7 +2648,7 @@ async def test_middleware_response_message_without_a_body_is_replayed() -> None:
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     # Act
@@ -2668,7 +2668,7 @@ async def test_middleware_response_torn_off_midway_is_not_stored() -> None:
     app, calls = _sending(
         _START, {"type": "http.response.body", "body": b"{", "more_body": True}
     )
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     # Act
@@ -2684,7 +2684,7 @@ async def test_middleware_head_replay_sends_no_body() -> None:
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         methods=("HEAD",),
@@ -2710,7 +2710,7 @@ async def test_middleware_head_replay_keeps_the_length_the_handler_stated() -> (
         {**_START, "headers": [(b"content-length", b"100")]},
         {"type": "http.response.body", "body": b""},
     )
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         methods=("HEAD",),
@@ -2738,7 +2738,7 @@ async def test_middleware_start_message_without_headers_is_replayed() -> None:
         {"type": "http.response.start", "status": 200},
         {"type": "http.response.body", "body": b"{}"},
     )
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     # Act
@@ -2759,7 +2759,7 @@ async def test_middleware_key_around_other_whitespace_is_refused(
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app, calls = _sending(_START, {"type": "http.response.body", "body": b"{}"})
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     sent: list[Message] = []
@@ -2822,7 +2822,7 @@ async def test_middleware_request_the_client_left_is_not_stored(
     """A request whose body never arrived whole leaves the retry to run."""
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         _echo_body,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=fingerprint_body,
@@ -2857,7 +2857,7 @@ async def test_middleware_disconnect_once_answered_is_stored() -> None:
         while (await receive())["type"] != "http.disconnect":
             pass
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     unread: list[Message] = [
@@ -2880,7 +2880,7 @@ async def test_middleware_request_left_after_its_whole_body_is_stored(
     """A client leaving once its body arrived still gets the replay it retries for."""
     # Arrange
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         _echo_body,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=fingerprint_body,
@@ -2925,7 +2925,7 @@ async def test_middleware_forwards_unknown_response_messages() -> None:
             }
         )
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
     # Act
@@ -2951,7 +2951,7 @@ async def test_middleware_duplicate_in_flight_waits_and_replays() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
     )
@@ -3011,7 +3011,7 @@ async def test_middleware_duplicate_in_flight_checks_its_body(
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=True,
     )
@@ -3064,7 +3064,7 @@ async def test_middleware_duplicate_in_flight_times_out_with_conflict() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http", ttl=60),
         max_wait=0.05,
         fingerprint_body=False,
@@ -3218,7 +3218,7 @@ async def test_middleware_exception_after_the_last_chunk_stores_nothing() -> (
             raise RuntimeError(msg)
 
     # A key left locked would answer the retry with `409` past `max_wait`.
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
@@ -3257,7 +3257,7 @@ async def test_middleware_exception_before_the_last_chunk_releases_the_key() -> 
         await send({"type": "http.response.body", "body": b"{}"})
 
     # A key left locked would answer the retry with `409` past `max_wait`.
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
@@ -3307,7 +3307,7 @@ async def test_middleware_cancelled_request_releases_the_key(
         await asyncio.Event().wait()
 
     # A key left locked would answer the retry with `409` past `max_wait`.
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app,
         idempotency=Idempotency("http", ttl=60),
         fingerprint_body=False,
@@ -3350,7 +3350,7 @@ async def test_middleware_last_chunk_sent_from_another_task_releases_the_lock() 
 
         await asyncio.create_task(last_chunk())
 
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
 
@@ -3617,7 +3617,7 @@ def test_idempotent_requests_openapi_ignores_a_subclass_holding_its_own_store() 
     """A middleware the app added describes nothing, the component does."""
 
     # Arrange
-    class TenantIdempotencyMiddleware(IdempotencyMiddleware):
+    class TenantIdempotencyMiddleware(IdempotentRequestsMiddleware):
         def __init__(self, app: Any, **options: Any) -> None:  # noqa: ANN401
             super().__init__(app, idempotency=Idempotency("http"), **options)
 
@@ -3649,7 +3649,7 @@ def test_a_root_path_shortens_only_a_whole_segment() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http"),
         include=("/charge",),
         fingerprint_body=False,
@@ -3676,12 +3676,12 @@ def test_a_replay_from_a_nested_middleware_reaches_the_client() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("inner"),
         fingerprint_body=False,
     )
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("outer"),
         # The one above stores nothing, so only the one below replays.
         skip=lambda response: True,  # noqa: ARG005
@@ -3710,7 +3710,7 @@ def test_a_mounted_app_selects_paths_by_its_own_routes() -> None:
     micro = Grelmicro(uses=[Cache(MemoryCacheAdapter())])
     sub = FastAPI()
     sub.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("http"),
         include=("/charge",),
         fingerprint_body=False,
@@ -3750,7 +3750,7 @@ def test_idempotent_requests_openapi_describes_a_middleware_added_by_hand() -> (
     )
     app = FastAPI()
     app.add_middleware(
-        IdempotencyMiddleware,
+        IdempotentRequestsMiddleware,
         idempotency=Idempotency("by-hand"),
         fingerprint_body=False,
     )
@@ -4054,7 +4054,7 @@ async def test_middleware_in_an_app_without_a_cache_names_registering_it() -> (
 ):
     """An open app with no Cache is told to register one, not to open it."""
     # Arrange
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         _ok_app, idempotency=Idempotency("http", ttl=60), fingerprint_body=False
     )
 
@@ -4074,7 +4074,7 @@ async def test_middleware_on_a_closed_cache_backend_keeps_its_error() -> None:
     # Arrange
     provider = SQLiteProvider(":memory:")
     cache = TTLCache(backend=SQLiteCacheAdapter(provider=provider))
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         _ok_app,
         idempotency=Idempotency("http", ttl=60, cache=cache),
         fingerprint_body=False,
@@ -4098,7 +4098,7 @@ async def test_middleware_passes_through_a_miss_on_another_component() -> None:
         bound=True,
     )
     idempotency = Idempotency("http", ttl=60)
-    middleware = IdempotencyMiddleware(
+    middleware = IdempotentRequestsMiddleware(
         _ok_app, idempotency=idempotency, fingerprint_body=False
     )
 

@@ -22,9 +22,10 @@ from grelmicro.coordination.memory import (
 from grelmicro.task import FireOutcome, Tasks
 from grelmicro.task._cron import CronTask
 from grelmicro.task._fire import FireRecorder
+from tests._future import DERIVED_NAME
 from tests.task import samples
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
 LEASE = 15.0
 """The default lease duration of a `LeaderElection`, in seconds."""

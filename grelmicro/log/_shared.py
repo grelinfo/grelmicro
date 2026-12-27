@@ -1171,6 +1171,9 @@ def _warn(kind: str, *, key: bool = False) -> None:
     """
     if kind in _LOG_JSON_WARNED:
         return
+    # Marked before the warning, unlike `warn_once`, on purpose: this runs
+    # inside a log call, which must neither raise nor recurse into itself
+    # when a `showwarning` logs. The error is dropped below.
     _LOG_JSON_WARNED.add(kind)
     becomes = _LOG_JSON_BECOMES.get(kind) or (
         "as `pydantic_core` writes it, not as its `str`"

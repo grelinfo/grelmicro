@@ -53,7 +53,12 @@ from grelmicro.coordination.errors import (
     LockReleaseError,
     LockUpgradeError,
 )
-from grelmicro.coordination.lock import LockConfig, validate_lock_name
+from grelmicro.coordination.lock import (
+    LockConfig,
+    removed_do_method,
+    route_do_overrides,
+    validate_lock_name,
+)
 from grelmicro.errors import (
     LockTimeoutError,
     WouldBlockError,
@@ -347,6 +352,11 @@ class ReadWriteLock(Reconfigurable[ReadWriteLockConfig]):
 class _Mode:
     """State and retry loop shared by the read and write views."""
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Keep calling a `do_*` override of a subclass until 0.47.0, and warn."""
+        super().__init_subclass__(**kwargs)
+        route_do_overrides(cls)
+
     __slots__ = ("_lock", "_thread_adapter")
 
     def __init__(self, lock: ReadWriteLock) -> None:
@@ -553,7 +563,7 @@ class ReadMode(_Mode):
         duration = self._lock._config.lease_duration  # noqa: SLF001
         sent = monotonic()
         try:
-            generation = await self.do_acquire(token, duration=duration)
+            generation = await self._do_acquire(token, duration=duration)
         except BaseException as exc:
             # Refused before any write, so nothing to release. A release
             # by the same token frees the Lease the other name holds.
@@ -574,7 +584,7 @@ class ReadMode(_Mode):
             LockNotOwnedError: This task holds no live read lease.
             LockExtendError: The backend call failed.
         """
-        await self.do_extend(self._guard_or_raise(self._running_task()))
+        await self._do_extend(self._guard_or_raise(self._running_task()))
 
     async def release(self) -> None:
         """Release this task's read lease.
@@ -650,7 +660,7 @@ class ReadMode(_Mode):
         """
         try:
             return await self._retry_until(
-                lambda: self.do_acquire(token, duration=duration),
+                lambda: self._do_acquire(token, duration=duration),
                 timeout=timeout,
             )
         except LockTimeoutError:
@@ -739,7 +749,14 @@ class ReadMode(_Mode):
         except Exception as exc:
             raise LockOwnedCheckError(name=self.name) from exc
 
-    async def do_acquire(
+    # The `do_*` steps were public by mistake. They warn until 0.47.0.
+    do_acquire = removed_do_method("do_acquire")
+    do_extend = removed_do_method("do_extend")
+    do_thread_acquire = removed_do_method("do_thread_acquire")
+    do_thread_release = removed_do_method("do_thread_release")
+    do_thread_extend = removed_do_method("do_thread_extend")
+
+    async def _do_acquire(
         self, token: str, *, duration: timedelta
     ) -> int | None:
         """Ask the backend for a read lease.
@@ -830,7 +847,7 @@ class ReadMode(_Mode):
             del self._thread_guards[owner]
             metrics.hold(-1)
 
-    async def do_extend(self, guard: ReadGuard) -> None:
+    async def _do_extend(self, guard: ReadGuard) -> None:
         """Extend the lease behind `guard`.
 
         Raises:
@@ -860,7 +877,7 @@ class ReadMode(_Mode):
         """Register a guard produced by a downgrade."""
         self._task_guards[holder] = guard
 
-    async def do_thread_acquire(
+    async def _do_thread_acquire(
         self,
         owner: HolderIdentity,
         *,
@@ -888,7 +905,7 @@ class ReadMode(_Mode):
         self._thread_guards[owner] = guard
         return guard
 
-    async def do_thread_release(self, owner: HolderIdentity) -> None:
+    async def _do_thread_release(self, owner: HolderIdentity) -> None:
         """Release the read lease held by a worker thread.
 
         Raises:
@@ -902,7 +919,7 @@ class ReadMode(_Mode):
         if not released:
             raise LockNotOwnedError(name=self.name)
 
-    async def do_thread_extend(self, owner: HolderIdentity) -> None:
+    async def _do_thread_extend(self, owner: HolderIdentity) -> None:
         """Extend the read lease held by a worker thread.
 
         Raises:
@@ -912,7 +929,7 @@ class ReadMode(_Mode):
         guard = self._thread_guards.get(owner)
         if guard is None:
             raise LockNotOwnedError(name=self.name)
-        await self.do_extend(guard)
+        await self._do_extend(guard)
 
 
 class WriteMode(_Mode):
@@ -1050,7 +1067,7 @@ class WriteMode(_Mode):
         duration = self._lock._config.lease_duration  # noqa: SLF001
         sent = monotonic()
         try:
-            grant = await self.do_acquire(
+            grant = await self._do_acquire(
                 token, duration=duration, intent=False
             )
         except BaseException as exc:
@@ -1075,7 +1092,7 @@ class WriteMode(_Mode):
             LockNotOwnedError: This task no longer holds the write lock.
             LockExtendError: The backend call failed.
         """
-        await self.do_extend(self._guard_or_raise(self._running_task()))
+        await self._do_extend(self._guard_or_raise(self._running_task()))
 
     async def release(self) -> None:
         """Release this task's write lease.
@@ -1163,7 +1180,7 @@ class WriteMode(_Mode):
         """
         try:
             return await self._retry_until(
-                lambda: self.do_acquire(token, duration=duration, intent=True),
+                lambda: self._do_acquire(token, duration=duration, intent=True),
                 timeout=timeout,
             )
         except BaseException as error:
@@ -1251,7 +1268,15 @@ class WriteMode(_Mode):
             del guards[holder]
             self._lock._write_metrics.hold(-1)  # noqa: SLF001
 
-    async def do_acquire(
+    # The `do_*` steps were public by mistake. They warn until 0.47.0.
+    do_acquire = removed_do_method("do_acquire")
+    do_extend = removed_do_method("do_extend")
+    do_downgrade = removed_do_method("do_downgrade")
+    do_thread_acquire = removed_do_method("do_thread_acquire")
+    do_thread_release = removed_do_method("do_thread_release")
+    do_thread_extend = removed_do_method("do_thread_extend")
+
+    async def _do_acquire(
         self, token: str, *, duration: timedelta, intent: bool
     ) -> WriteGrant | None:
         """Ask the backend for a write lease.
@@ -1351,7 +1376,7 @@ class WriteMode(_Mode):
             del self._thread_guards[owner]
             metrics.hold(-1)
 
-    async def do_extend(self, guard: WriteGuard) -> None:
+    async def _do_extend(self, guard: WriteGuard) -> None:
         """Extend the lease behind `guard`.
 
         A lease that was lost and retaken in the same call keeps the guard
@@ -1384,7 +1409,7 @@ class WriteMode(_Mode):
             guard._fencing_token = grant.fencing_token  # noqa: SLF001
             guard._poisoned = True  # noqa: SLF001
 
-    async def do_downgrade(self, guard: WriteGuard) -> ReadGuard:
+    async def _do_downgrade(self, guard: WriteGuard) -> ReadGuard:
         """Turn the write lease behind `guard` into a read lease.
 
         The downgrade runs to its end even when the task is cancelled, so
@@ -1434,7 +1459,7 @@ class WriteMode(_Mode):
         self._lock._read_metrics.hold(1)  # noqa: SLF001
         return read_guard
 
-    async def do_thread_acquire(
+    async def _do_thread_acquire(
         self,
         owner: HolderIdentity,
         *,
@@ -1462,7 +1487,7 @@ class WriteMode(_Mode):
         self._thread_guards[owner] = guard
         return guard
 
-    async def do_thread_release(self, owner: HolderIdentity) -> None:
+    async def _do_thread_release(self, owner: HolderIdentity) -> None:
         """Release the write lease held by a worker thread.
 
         Raises:
@@ -1476,7 +1501,7 @@ class WriteMode(_Mode):
         if not released:
             raise LockNotOwnedError(name=self.name)
 
-    async def do_thread_extend(self, owner: HolderIdentity) -> None:
+    async def _do_thread_extend(self, owner: HolderIdentity) -> None:
         """Extend the write lease held by a worker thread.
 
         Raises:
@@ -1486,7 +1511,7 @@ class WriteMode(_Mode):
         guard = self._thread_guards.get(owner)
         if guard is None:
             raise LockNotOwnedError(name=self.name)
-        await self.do_extend(guard)
+        await self._do_extend(guard)
 
 
 class _ThreadAdapter[ModeT: _Mode]:
@@ -1573,7 +1598,7 @@ class ThreadReadAdapter(_ThreadAdapter[ReadMode]):
         """Acquire the read lock, blocking this thread."""
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_acquire(
+            self._mode._do_thread_acquire(  # noqa: SLF001
                 current_thread_identity(), timeout=timeout
             ),
             loop,
@@ -1588,7 +1613,7 @@ class ThreadReadAdapter(_ThreadAdapter[ReadMode]):
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_extend(current_thread_identity()),
+            self._mode._do_thread_extend(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1601,7 +1626,7 @@ class ThreadReadAdapter(_ThreadAdapter[ReadMode]):
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_release(current_thread_identity()),
+            self._mode._do_thread_release(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1662,7 +1687,7 @@ class ThreadWriteAdapter(_ThreadAdapter[WriteMode]):
         """Acquire the write lock, blocking this thread."""
         loop = self._backend_loop
         return asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_acquire(
+            self._mode._do_thread_acquire(  # noqa: SLF001
                 current_thread_identity(), timeout=timeout
             ),
             loop,
@@ -1677,7 +1702,7 @@ class ThreadWriteAdapter(_ThreadAdapter[WriteMode]):
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_extend(current_thread_identity()),
+            self._mode._do_thread_extend(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 
@@ -1690,6 +1715,6 @@ class ThreadWriteAdapter(_ThreadAdapter[WriteMode]):
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._mode.do_thread_release(current_thread_identity()),
+            self._mode._do_thread_release(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()

@@ -87,7 +87,7 @@ async def test_release_clears_state_when_backend_reports_not_owned(
     assert current_task() not in lock._held_by_tasks
 
 
-# --- Thread release (do_thread_release) ---
+# --- Thread release (_do_thread_release) ---
 
 
 async def test_thread_release_keeps_state_on_backend_error(
@@ -97,7 +97,7 @@ async def test_thread_release_keeps_state_on_backend_error(
 ) -> None:
     """A backend error during thread release keeps the held-by-thread marker intact."""
     owner = current_thread_identity()
-    await lock.do_thread_acquire(owner)
+    await lock._do_thread_acquire(owner)
     assert owner in lock._held_by_threads
 
     mocker.patch.object(
@@ -105,7 +105,7 @@ async def test_thread_release_keeps_state_on_backend_error(
     )
 
     with pytest.raises(LockReleaseError):
-        await lock.do_thread_release(owner)
+        await lock._do_thread_release(owner)
 
     assert owner in lock._held_by_threads
 
@@ -117,10 +117,10 @@ async def test_thread_release_clears_state_when_not_owned(
 ) -> None:
     """A "not owned" answer from the backend clears the held-by-thread marker."""
     owner = current_thread_identity()
-    await lock.do_thread_acquire(owner)
+    await lock._do_thread_acquire(owner)
     mocker.patch.object(backend, "release", return_value=False)
 
     with pytest.raises(LockNotOwnedError):
-        await lock.do_thread_release(owner)
+        await lock._do_thread_release(owner)
 
     assert owner not in lock._held_by_threads

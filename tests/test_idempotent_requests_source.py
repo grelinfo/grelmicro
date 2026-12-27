@@ -42,9 +42,9 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.http import (
     AuthenticatedRequests,
     ConditionalRequests,
-    IdempotencyMiddleware,
     IdempotentRequests,
     IdempotentRequestsConfig,
+    IdempotentRequestsMiddleware,
     TransactionUnavailableError,
     caller_scoped,
     route_scoped,
@@ -336,7 +336,7 @@ class TestConstruction:
         )
         assert component.backend is component.idempotency._get_cache()
         assert not component.asgi_innermost
-        assert component.asgi_middleware()[0] is IdempotencyMiddleware
+        assert component.asgi_middleware()[0] is IdempotentRequestsMiddleware
 
     @pytest.mark.parametrize("key", [route_scoped, caller_scoped])
     def test_ready_keys_need_a_source(self, key: Any) -> None:  # noqa: ANN401
@@ -348,7 +348,7 @@ class TestConstruction:
                 IdempotentRequestsConfig(fingerprint_body=True), key=key
             )
         with pytest.raises(TypeError, match=r"with a source.*key="):
-            IdempotencyMiddleware(
+            IdempotentRequestsMiddleware(
                 MagicMock(),
                 idempotency=Idempotency("http"),
                 key=key,

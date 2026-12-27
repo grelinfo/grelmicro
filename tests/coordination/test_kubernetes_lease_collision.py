@@ -66,8 +66,9 @@ from grelmicro.errors import (
     _shared_lease_error,
     _shared_lease_warning,
 )
+from tests._future import SET_WORKER
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(SET_WORKER)]
 
 DURATION = timedelta(seconds=10)
 

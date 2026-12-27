@@ -102,6 +102,7 @@ class _FakeConnection:
 
 @_tasks.every(
     interval=timedelta(milliseconds=50),
+    name="locked-job",
     gate=TaskLock(
         lease_duration=2, min_hold_duration=timedelta(milliseconds=50)
     ),

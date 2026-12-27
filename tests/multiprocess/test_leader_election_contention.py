@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from grelmicro.coordination._tokens import generate_worker_id
+from tests._future import SET_WORKER
 
 from .harness import run_workers
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from .harness import Results
 
 pytestmark = [
+    pytest.mark.filterwarnings(SET_WORKER),
     pytest.mark.integration,
     pytest.mark.slow,
     pytest.mark.timeout(180),

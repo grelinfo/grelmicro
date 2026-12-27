@@ -27,7 +27,7 @@ class RandomBackoff(BaseModel, frozen=True, extra="forbid"):
     # Each retry waits a random 0.5-2.0 seconds
     policy = Retry(
         "stampede",
-        RandomBackoff(min_delay=0.5, max_delay=2.0),
+        backoff=RandomBackoff(min_delay=0.5, max_delay=2.0),
         when=CacheMissError,
         attempts=3,
     )

@@ -61,7 +61,11 @@ from grelmicro.coordination.errors import (
     LockReentrantError,
     LockReleaseError,
 )
-from grelmicro.coordination.lock import validate_lock_name
+from grelmicro.coordination.lock import (
+    removed_do_method,
+    route_do_overrides,
+    validate_lock_name,
+)
 from grelmicro.errors import (
     SettingsValidationError,
     WouldBlockError,
@@ -153,6 +157,11 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
     change. Changing it raises `ValueError`. See
     [Live reconfiguration](../architecture/reconfigure.md).
     """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Keep calling a `do_*` override of a subclass until 0.47.0, and warn."""
+        super().__init_subclass__(**kwargs)
+        route_do_overrides(cls)
 
     _LOCK_PREFIX = "tasklock"
 
@@ -509,7 +518,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         # The release or the shortened hold runs to its end even when
         # the task is cancelled.
         await run_to_completion(
-            self.do_exit(token, min_hold_duration=config.min_hold_duration)
+            self._do_exit(token, min_hold_duration=config.min_hold_duration)
         )
         return None
 
@@ -566,7 +575,15 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         except Exception as exc:
             raise LockLockedCheckError(name=self._named) from exc
 
-    async def do_acquire(self, token: str, *, duration: timedelta) -> bool:
+    # The `do_*` steps were public by mistake. They warn until 0.47.0.
+    do_acquire = removed_do_method("do_acquire")
+    do_release = removed_do_method("do_release")
+    do_reacquire = removed_do_method("do_reacquire")
+    do_thread_enter = removed_do_method("do_thread_enter")
+    do_thread_exit = removed_do_method("do_thread_exit")
+    do_exit = removed_do_method("do_exit")
+
+    async def _do_acquire(self, token: str, *, duration: timedelta) -> bool:
         """Acquire the lock.
 
         This method should not be called directly. Use the context manager instead.
@@ -612,7 +629,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             self._metrics.attempt(UNAVAILABLE)
         return acquired
 
-    async def do_release(self, token: str) -> bool:
+    async def _do_release(self, token: str) -> bool:
         """Release the lock.
 
         This method should not be called directly. Use the context manager instead.
@@ -634,7 +651,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         except Exception as exc:
             raise LockReleaseError(name=self._named) from exc
 
-    async def do_reacquire(
+    async def _do_reacquire(
         self,
         token: str,
         duration: timedelta,
@@ -728,11 +745,11 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         held = granted is not None and fencing_token in (None, granted)
         if granted is not None and not held:
             with suppress(LockReleaseError):
-                await run_to_completion(self.do_release(token))
+                await run_to_completion(self._do_release(token))
         self._metrics.extension(SUCCESS if held else LOST)
         return held
 
-    async def do_thread_enter(self, owner: HolderIdentity) -> None:
+    async def _do_thread_enter(self, owner: HolderIdentity) -> None:
         """Acquire the lock from a worker thread.
 
         Runs entirely on the event loop so the reentrant check, token
@@ -759,7 +776,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         self._held_token = token
         self._refusal = None
 
-    async def do_thread_exit(self, owner: HolderIdentity) -> None:
+    async def _do_thread_exit(self, owner: HolderIdentity) -> None:
         """Release or extend the lock from a worker thread.
 
         Runs entirely on the event loop so the token generation and backend
@@ -773,7 +790,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         token = generate_thread_token(
             config.worker, self._token_nonce, identity=owner
         )
-        await self.do_exit(token, min_hold_duration=config.min_hold_duration)
+        await self._do_exit(token, min_hold_duration=config.min_hold_duration)
 
     async def _apply_reconfigure(self, new_config: TaskLockConfig) -> None:
         """Validate `new_config` before publishing it.
@@ -799,7 +816,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             return
         self._hold_token = None
         with suppress(LockReleaseError):
-            await run_to_completion(self.do_release(token))
+            await run_to_completion(self._do_release(token))
 
     async def _enter(self, token: str, duration: timedelta) -> bool:
         """Ask the backend once to hold the lock for `token`.
@@ -812,16 +829,16 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             LockAcquireError: If the backend call fails.
         """
         try:
-            return await self.do_acquire(token, duration=duration)
+            return await self._do_acquire(token, duration=duration)
         except BaseException as exc:
             # Refused before any write, so nothing to release. A release
             # by the same token frees the Lease the other name holds.
             if not _is_shared_lease(exc):
                 with suppress(LockReleaseError):
-                    await run_to_completion(self.do_release(token))
+                    await run_to_completion(self._do_release(token))
             raise
 
-    async def do_exit(
+    async def _do_exit(
         self, token: str, *, min_hold_duration: timedelta
     ) -> None:
         """Handle exit logic: release or re-acquire based on elapsed time.
@@ -852,14 +869,14 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
 
         if elapsed >= min_hold_duration:
             # Task took longer than min_hold_duration, release immediately
-            released = await self.do_release(token)
+            released = await self._do_release(token)
             if not released:
                 raise LockNotOwnedError(name=self._named)
         else:
             # Re-acquire with remaining duration so the lock is held
             # until min_hold_duration.
             remaining = min_hold_duration - elapsed
-            re_acquired = await self.do_reacquire(
+            re_acquired = await self._do_reacquire(
                 token, remaining, fencing_token=fence
             )
             if not re_acquired:
@@ -923,7 +940,7 @@ class ThreadTaskLockAdapter:
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._task_lock.do_thread_enter(current_thread_identity()),
+            self._task_lock._do_thread_enter(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
         return self
@@ -942,7 +959,7 @@ class ThreadTaskLockAdapter:
         """
         loop = self._backend_loop
         asyncio.run_coroutine_threadsafe(
-            self._task_lock.do_thread_exit(current_thread_identity()),
+            self._task_lock._do_thread_exit(current_thread_identity()),  # noqa: SLF001
             loop,
         ).result()
 

@@ -83,9 +83,20 @@ class IntervalTask(Task):
         if gate is not None:
             from grelmicro.task._gated import interval_gate  # noqa: PLC0415
 
+            own_key = getattr(gate, "name", None)
             primitives, self._watch, self._claim = interval_gate(
                 self._name, gate, interval, derived=not name
             )
+            # A named `TaskLock` gate keeps its own key.
+            keyed = self._claim is not gate or not own_key
+            if not name and self._claim is not None and keyed:
+                from grelmicro._deprecation import (  # noqa: PLC0415
+                    derived_task_name,
+                )
+
+                derived_task_name(
+                    "interval task", alt_name, keeps_key=False
+                ).warn(outside=True)
         # After `interval_gate`, which names an unnamed `TaskLock`.
         self._gate_label = gate_label(gate, takes_lock=True)
         if sync is not None:

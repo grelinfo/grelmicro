@@ -74,7 +74,7 @@ async def test_async_delay_sequence_is_exact(
     """Three failing attempts sleep exactly the constant delay twice."""
     policy = Retry(
         "delay-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -96,7 +96,7 @@ def test_sync_delay_sequence_is_exact(
     """Three failing attempts sleep exactly the constant delay twice (sync)."""
     policy = Retry(
         "delay-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -118,7 +118,7 @@ async def test_block_form_delay_sequence_is_exact(
     """The async block form sleeps exactly the constant delay between tries."""
     policy = Retry(
         "delay-block",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -138,7 +138,7 @@ def test_sync_block_form_delay_sequence_is_exact(
     """The sync block form sleeps exactly the constant delay between tries."""
     policy = Retry(
         "delay-block-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -161,7 +161,7 @@ async def test_first_attempt_delay_before_is_zero(
     """The first yielded attempt reports a zero pre-delay and never sleeps."""
     policy = Retry(
         "first-delay",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -188,7 +188,7 @@ async def test_async_result_retry_returns_exact_last_result(
     """When every result still matches, the exact last result is returned."""
     policy = Retry(
         "result-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_ATTEMPTS,
     )
@@ -212,7 +212,7 @@ def test_sync_result_retry_returns_exact_last_result(
     """The sync path returns the exact last matching result on exhaustion."""
     policy = Retry(
         "result-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_ATTEMPTS,
     )
@@ -242,7 +242,7 @@ async def test_async_result_retry_stops_on_budget_before_attempts(
     )
     policy = Retry(
         "result-budget-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_FIVE,
         max_seconds=_BUDGET,
@@ -271,7 +271,7 @@ def test_sync_result_retry_stops_on_budget_before_attempts(
     )
     policy = Retry(
         "result-budget-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_FIVE,
         max_seconds=_BUDGET,
@@ -293,7 +293,9 @@ def test_sync_result_retry_stops_on_budget_before_attempts(
 
 async def test_async_forwards_args_and_kwargs() -> None:
     """Both positional and keyword arguments reach the wrapped coroutine."""
-    policy = Retry("args-async", ConstantBackoff(delay=_DELAY), when=ValueError)
+    policy = Retry(
+        "args-async", backoff=ConstantBackoff(delay=_DELAY), when=ValueError
+    )
     received: dict[str, object] = {}
 
     @policy
@@ -308,7 +310,9 @@ async def test_async_forwards_args_and_kwargs() -> None:
 
 def test_sync_forwards_args_and_kwargs() -> None:
     """Both positional and keyword arguments reach the wrapped function."""
-    policy = Retry("args-sync", ConstantBackoff(delay=_DELAY), when=ValueError)
+    policy = Retry(
+        "args-sync", backoff=ConstantBackoff(delay=_DELAY), when=ValueError
+    )
     received: dict[str, object] = {}
 
     @policy
@@ -352,7 +356,7 @@ async def test_async_budget_under_continues_to_exhaustion(
     _fixed_clock(mocker, _START, _UNDER)
     policy = Retry(
         "budget-under-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -383,7 +387,7 @@ def test_sync_budget_under_continues_to_exhaustion(
     _fixed_clock(mocker, _START, _UNDER)
     policy = Retry(
         "budget-under-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -414,7 +418,7 @@ async def test_block_form_budget_under_continues_to_exhaustion(
     _fixed_clock(mocker, _START, _UNDER)
     policy = Retry(
         "budget-under-block",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -442,7 +446,7 @@ async def test_async_budget_at_boundary_stops(
     _fixed_clock(mocker, _START, _AT_BUDGET)
     policy = Retry(
         "budget-at-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -472,7 +476,7 @@ def test_sync_budget_at_boundary_stops(
     _fixed_clock(mocker, _START, _AT_BUDGET)
     policy = Retry(
         "budget-at-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -502,7 +506,7 @@ async def test_block_form_budget_at_boundary_stops(
     _fixed_clock(mocker, _START, _AT_BUDGET)
     policy = Retry(
         "budget-at-block",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -528,7 +532,7 @@ async def test_async_exhaustion_note_names_backoff_and_attempts() -> None:
     """The exhaustion note carries the backoff name and the attempt total."""
     policy = Retry(
         "note-async",
-        ConstantBackoff(delay=0.0001),
+        backoff=ConstantBackoff(delay=0.0001),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -550,7 +554,7 @@ async def test_block_form_exhaustion_note_names_backoff() -> None:
     """The block-form exhaustion note carries the backoff name."""
     policy = Retry(
         "note-block",
-        ConstantBackoff(delay=0.0001),
+        backoff=ConstantBackoff(delay=0.0001),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -573,7 +577,7 @@ async def test_successful_attempt_stops_and_does_not_suppress() -> None:
     """A body that does not raise yields exactly one attempt."""
     policy = Retry(
         "success-stop",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -818,7 +822,7 @@ def test_sync_decorator_sleeps_sub_second_delay(
     """A sub-second delay still triggers a sleep (`> 0`, not `> 1`)."""
     policy = Retry(
         "subsec-sync",
-        ConstantBackoff(delay=_SUB_SECOND),
+        backoff=ConstantBackoff(delay=_SUB_SECOND),
         when=ValueError,
         attempts=_SECOND,
     )
@@ -840,7 +844,7 @@ def test_sync_block_form_sleeps_sub_second_delay(
     """The sync block form sleeps a sub-second delay (`> 0`, not `> 1`)."""
     policy = Retry(
         "subsec-block-sync",
-        ConstantBackoff(delay=_SUB_SECOND),
+        backoff=ConstantBackoff(delay=_SUB_SECOND),
         when=ValueError,
         attempts=_SECOND,
     )
@@ -860,7 +864,7 @@ def test_sync_decorator_uses_attempt_indexed_delay(
     """The sync exception path feeds the real attempt number to the backoff."""
     policy = Retry(
         "linear-sync",
-        LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
+        backoff=LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -884,7 +888,7 @@ def test_sync_block_form_uses_attempt_indexed_delay(
     """The sync block form feeds the real attempt number to the backoff."""
     policy = Retry(
         "linear-block-sync",
-        LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
+        backoff=LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -904,7 +908,7 @@ async def test_async_result_retry_uses_attempt_indexed_delay(
     """The async result path feeds the real attempt number to the backoff."""
     policy = Retry(
         "linear-result-async",
-        LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
+        backoff=LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_ATTEMPTS,
     )
@@ -923,7 +927,7 @@ def test_sync_result_retry_uses_attempt_indexed_delay(
     """The sync result path feeds the real attempt number to the backoff."""
     policy = Retry(
         "linear-result-sync",
-        LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
+        backoff=LinearBackoff(base_delay=_LINEAR_BASE, max_delay=100.0),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_ATTEMPTS,
     )
@@ -942,7 +946,7 @@ def test_sync_block_form_first_attempt_delay_before_is_zero(
     """The first sync attempt reports a zero pre-delay and never sleeps."""
     policy = Retry(
         "first-delay-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
     )
@@ -968,7 +972,7 @@ def test_sync_block_form_budget_at_boundary_stops(
     _fixed_clock(mocker, _START, _AT_BUDGET)
     policy = Retry(
         "budget-at-block-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=ValueError,
         attempts=_ATTEMPTS,
         max_seconds=_BUDGET,
@@ -1003,7 +1007,7 @@ async def test_async_result_budget_at_boundary_stops(
     )
     policy = Retry(
         "result-budget-eq-async",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_FIVE,
         max_seconds=_BUDGET,
@@ -1032,7 +1036,7 @@ def test_sync_result_budget_at_boundary_stops(
     )
     policy = Retry(
         "result-budget-eq-sync",
-        ConstantBackoff(delay=_DELAY),
+        backoff=ConstantBackoff(delay=_DELAY),
         when=Match.result(lambda value: value is not None and value < 0),
         attempts=_FIVE,
         max_seconds=_BUDGET,
