@@ -207,6 +207,21 @@ class TestUvicornAccessFormatter:
             path.partition("?")[0] + "?"
         )
 
+    def test_access_log_keeps_a_path_that_is_not_text(
+        self, access_formatter: UvicornAccessFormatter
+    ) -> None:
+        """A path argument that is not a string is written as it came."""
+        # Arrange
+        record = _make_record(
+            args=("10.0.0.1:12345", "GET", None, "1.1", HTTPStatus.OK),
+        )
+
+        # Act
+        output = _parse(access_formatter.format(record))
+
+        # Assert
+        assert output["full_path"] is None
+
     def test_access_log_various_status_codes(
         self, access_formatter: UvicornAccessFormatter
     ) -> None:
