@@ -626,7 +626,7 @@ them, as if they expired.
   `strategy: Recreate` or a blue-green cut-over, so two replicas with
   different stores never serve one key. A retry of a request finished before
   the switch runs again, so switch at a quiet time.
-- **For a route that must never run twice:** add the table form on a new
+- **For a route whose retries must replay across the switch:** add the table form on a new
   route, such as `/v2/orders`, and keep the cache form on the old one until
   clients moved and `ttl` passed. A request and its retries stay on one store.
 

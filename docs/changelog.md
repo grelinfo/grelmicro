@@ -37,6 +37,7 @@
 
 ### Docs
 * 📝 The quick start says that Python 3.13 or older installs 0.41, and the logging page installs `loguru` by name, as no extra pulls it in. Each page with Redis or PostgreSQL examples says once what to install and start. The cache, Wiring and Frameworks examples run as pasted, with their sample names defined and no `uses=[...]` placeholder. ([#PR](https://github.com/grelinfo/grelmicro/pull/PR))
+* 📝 The outbox pages no longer say that keying a handler on `message.id` with `@idempotent` makes it exactly-once. They say what an idempotency key passed to an external API, `@idempotent` and `Idempotency.run_within` each guarantee when a message is delivered again. ([#PR](https://github.com/grelinfo/grelmicro/pull/PR))
 
 ### Internal
 * ✅ The snippet tests run every inline example on the pages, after the one above it when it has no import, with the network refused. A block that needs the page around it is labelled `fragment`, and the few that cannot run are listed with the reason. ([#PR](https://github.com/grelinfo/grelmicro/pull/PR))
