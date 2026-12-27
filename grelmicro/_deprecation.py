@@ -592,13 +592,14 @@ POSTGRES_EARLIER_FUNCTIONS = FutureChange(
 
 
 POSTGRES_RESERVED_KEY = FutureChange(
-    change="A Postgres cache or rate limiter key that starts with the "
+    change="A key that a Postgres store keeps and that starts with the "
     "control characters U+001F U+001D is stored under a form of its own",
     switch_in="0.47.0",
     keep=None,
     adopt="key=",
-    remedy="Its cached value or rate limit count then starts over once. "
-    "Pick a key that starts with other characters to keep it.",
+    remedy="What the key names, such as a cached value, a rate limit count, "
+    "an idempotency record, a circuit, a lock or a job, then starts over "
+    "once. Pick a key that starts with other characters to keep it.",
 )
 """A Postgres key that starts with the reserved characters changes its stored form."""
 

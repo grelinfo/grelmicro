@@ -223,7 +223,7 @@ Do the upgrade in this order:
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
 - On Python 3.15, a `frozendict` value or error in a `logfmt` line is still written as its text, and now warns with `Grelmicro047Warning`. From 0.47.0 it is written in dot notation. [Log a dict](#0-46-logfmt-frozendict).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
-- A Postgres cache or rate limiter key that starts with the control characters U+001F U+001D is still stored as it is, and now warns with `Grelmicro047Warning`. From 0.47.0 it is stored under a form of its own. [Pick another key](#0-46-postgres-reserved-key).
+- A key that a Postgres store keeps and that starts with the control characters U+001F U+001D is still stored as it is, and now warns with `Grelmicro047Warning`. From 0.47.0 it is stored under a form of its own. [Pick another key](#0-46-postgres-reserved-key).
 - A Postgres rate limiter with `auto_migrate=False`, on a schema without the stored functions of this release, still calls the functions an earlier release installed, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises. [Install the new functions](#0-46-postgres-functions).
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
@@ -771,15 +771,16 @@ logger.info("start", extra={"settings": dict(settings)})
 ```
 ### A Postgres key that starts with U+001F U+001D warns {#0-46-postgres-reserved-key}
 
-Postgres text cannot hold the NUL character. The Postgres cache and rate
-limiter now store a key with a NUL as the two control characters U+001F
-U+001D and the key's SHA-256, as the other backends take such a key.
+Postgres text cannot hold the NUL character. A Postgres store now keeps
+a key with a NUL as the two control characters U+001F U+001D and the key's
+SHA-256, as the other backends take such a key.
 
 A key of your own that already starts with those two characters is still
 stored as it is, and warns with `Grelmicro047Warning`. From 0.47.0 it is
 stored under a form of its own too, so it never shares a row with a key
-that holds a NUL. Its cached value or rate limit count then starts over
-once. Pick a key that starts with other characters to keep it.
+that holds a NUL. What the key names, such as a cached value, a rate limit count, an idempotency record, a circuit, a lock or a job,
+then starts over once. Pick a key that starts with other characters to
+keep it.
 
 ### Postgres rate limiter and circuit breaker functions {#0-46-postgres-functions}
 
