@@ -15,6 +15,8 @@ This pairs with retries. Wrap a call in `Retry`, mark the operation idempotent, 
 
 A FastAPI handler reads the key from the `Idempotency-Key` header and wraps the work in a block. Responses ride the cache layer, so one provider line covers the storage.
 
+--8<-- "needs_redis.md"
+
 ```python
 from typing import Annotated
 
@@ -93,7 +95,7 @@ The first call for a key runs the factory and stores its return value. A later c
 
 `@idempotent` renders the key from the call's arguments and stores the return value:
 
-```python
+```python title="fragment"
 from grelmicro.idempotency import idempotent
 
 
@@ -108,7 +110,7 @@ The first call for a key runs the function and stores its return value. A later 
 
 For a key no template can express, pass a `key=` function instead. It receives the call's own arguments and returns the key. This differs from `@cached`, whose `key=` function receives `(func, args, kwargs)`. Pass one of `key=` and `key_template=`. Passing both, or neither, raises `TypeError`.
 
-```python
+```python title="fragment"
 @idempotent(idem, key=lambda **kw: kw["idempotency_key"].lower())
 async def charge(*, amount: int, idempotency_key: str) -> ChargeResponse:
     return await do_charge(amount)
@@ -129,7 +131,7 @@ idem = Idempotency("charge", ttl=3600, cache=TTLCache(ttl=3600))
 
 Responses serialize through the cache serializers. Name the response type and the store roundtrips it, so a replay returns the model itself:
 
-```python
+```python title="fragment"
 idem = Idempotency[ChargeResponse]("charge", ttl=3600)
 ```
 
@@ -208,6 +210,8 @@ async with idem(key) as op:
 ## In your transaction
 
 The forms above store the response after your work commits. A crash between the two stores nothing, so the retry runs the work again. On Postgres, the record can join your own transaction instead. Your work and its record then commit together or not at all.
+
+--8<-- "needs_postgres.md"
 
 ```python
 import asyncpg

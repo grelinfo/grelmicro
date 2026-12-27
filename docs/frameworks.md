@@ -102,12 +102,15 @@ piece that cannot be portable has to say so in the table above.
 
 ## FastAPI and Starlette
 
+--8<-- "needs_redis.md"
+
 ```python
 from fastapi import FastAPI
 
 from grelmicro import Grelmicro
+from grelmicro.providers.redis import RedisProvider
 
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 app = FastAPI()
 micro.install(app)
 ```
@@ -121,12 +124,20 @@ Litestar builds its middleware stack when you construct the app, so call
 `install` after it:
 
 ```python
-from litestar import Litestar
+from litestar import Litestar, get
 
 from grelmicro import Grelmicro
+from grelmicro.providers.redis import RedisProvider
 
-micro = Grelmicro(uses=[...])
-app = Litestar(route_handlers=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
+
+
+@get("/")
+async def index() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+app = Litestar(route_handlers=[index])
 micro.install(app)
 ```
 
@@ -146,8 +157,9 @@ from faststream import FastStream
 from faststream.redis import RedisBroker
 
 from grelmicro import Grelmicro
+from grelmicro.providers.redis import RedisProvider
 
-micro = Grelmicro(uses=[...])
+micro = Grelmicro(uses=[RedisProvider("redis://localhost:6379/0")])
 app = FastStream(RedisBroker("redis://localhost:6379/0"))
 micro.install(app)
 ```
@@ -160,7 +172,7 @@ The binding runs per consumed message, so patterns resolve inside subscribers.
 `micro` in whatever lifecycle the framework gives you, then wrap the app
 yourself:
 
-```python
+```python title="fragment"
 from grelmicro import GrelmicroMiddleware
 
 app = GrelmicroMiddleware(app, micro=micro)

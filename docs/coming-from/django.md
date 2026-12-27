@@ -44,6 +44,8 @@ You order Django's `MIDDLEWARE` list yourself. In grelmicro, a component such as
 
 ### A side effect after the commit
 
+--8<-- "needs_postgres.md"
+
 === "Django"
 
     ```python
@@ -63,6 +65,8 @@ You order Django's `MIDDLEWARE` list yourself. In grelmicro, a component such as
     ```
 
 ### A cached page
+
+--8<-- "needs_redis.md"
 
 === "Django"
 

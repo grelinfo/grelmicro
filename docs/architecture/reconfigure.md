@@ -76,7 +76,7 @@ Subclasses MUST bundle every cached derived value (config, strategy, fallback, l
 
 Components without cached derived state inherit the no-op default. The only requirement on the subclass is to capture `self._config` once at the top of every public operation, as described in [Reader safety](#reader-safety):
 
-```python
+```python title="fragment"
 class Lock(Reconfigurable[LockConfig]):
     def __init__(self, name: str, ...) -> None:
         ...

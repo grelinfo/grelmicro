@@ -864,3 +864,159 @@ def test_output_blocks_are_marked() -> None:
         f'blocks shown as output without `title="output"`: {unmarked}. '
         "Label it so the snippet's real output is compared against it."
     )
+
+
+# Inline blocks that cannot run here, keyed by page and a line of the
+# block. Each one still has to compile.
+_INLINE_CANNOT_RUN: dict[tuple[str, str], str] = {
+    (
+        "coming-from/django.md",
+        "from django.db import",
+    ): "Django code to map from",
+    ("coming-from/django.md", "from django.views"): "Django code to map from",
+    (
+        "coming-from/django.md",
+        "from django_ratelimit",
+    ): "Django code to map from",
+    ("coming-from/python-libraries.md", "from apscheduler"): (
+        "APScheduler code to map from"
+    ),
+    ("coming-from/python-libraries.md", "from slowapi"): (
+        "slowapi code to map from"
+    ),
+    ("coming-from/python-libraries.md", "from aioredlock"): (
+        "aioredlock code to map from"
+    ),
+    ("architecture/plugins.md", "from grelmicro_mongo"): (
+        "a third-party plugin the page imagines"
+    ),
+    ("outbox/consumer.md", "from faststream.kafka"): (
+        "FastStream's Kafka client is not a test dependency"
+    ),
+}
+
+# Pages that show code of other versions or other libraries on purpose.
+_INLINE_PAGES_NOT_RUN = {"changelog.md", "migration.md"}
+
+# What a reader exports before running a block that reads its settings
+# from the environment, as the pages say.
+_INLINE_ENV = {
+    "REDIS_URL": "redis://localhost:6379/0",
+    "POSTGRES_URL": "postgresql://user:password@localhost:5432/db",
+    **_OAUTH_CLIENT_ENV,
+}
+
+
+def _has_imports(body: str) -> bool:
+    """Whether a block imports anything, which makes it a whole file."""
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return False
+    return any(
+        isinstance(node, ast.Import | ast.ImportFrom) for node in tree.body
+    )
+
+
+def _inline_reason(rel: str, body: str) -> str | None:
+    """Why a block cannot run, or `None` when it has to."""
+    for (page, line), reason in _INLINE_CANNOT_RUN.items():
+        if page == rel and line in body:
+            return reason
+    return None
+
+
+def test_inline_cannot_run_entries_still_match() -> None:
+    """Every entry of the cannot-run list still names a block on its page.
+
+    A stale entry would keep an example out of the run after it changed.
+    """
+    stale = [
+        f"{page}: {line}"
+        for page, line in _INLINE_CANNOT_RUN
+        if not any(
+            line in body
+            for _, info, body in _blocks(_DOCS_DIR / page)
+            if info.startswith("python")
+        )
+    ]
+    assert not stale, f"cannot-run entries that match no block: {stale}"
+
+
+def _inline_pages() -> list[str]:
+    return [
+        page.relative_to(_DOCS_DIR).as_posix()
+        for page in _pages()
+        if page.relative_to(_DOCS_DIR).as_posix() not in _INLINE_PAGES_NOT_RUN
+        and any(
+            info.startswith("python") and not _INCLUDE_RE.search(body)
+            for _, info, body in _blocks(page)
+        )
+    ]
+
+
+def _run_block(where: str, body: str, namespace: dict[str, object]) -> str:
+    """Run one block in `namespace`, and return how it failed, or `""`."""
+    try:
+        exec(compile(body, where, "exec", dont_inherit=True), namespace)  # noqa: S102
+    except Exception as error:  # noqa: BLE001
+        first = "".join(str(error).strip().splitlines()[:1])
+        return f"{where}: {type(error).__name__}: {first}"
+    return ""
+
+
+@pytest.mark.parametrize("rel", _inline_pages())
+def test_inline_blocks_run(
+    rel: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Each inline block a reader can paste runs the way it is shown.
+
+    A block that imports anything reads as a whole file, so it runs on its
+    own. A block with no import continues the one above it and runs after
+    it, with its names. A `fragment` is left to the checks above. The
+    network is refused, so a block runs no further than building its
+    objects without a service, and `if __name__ == "__main__":` stays
+    closed.
+    """
+
+    def _no_connection(_socket: object, address: object) -> NoReturn:
+        raise ConnectionRefusedError(address)
+
+    monkeypatch.setattr(socket.socket, "connect", _no_connection)
+    monkeypatch.chdir(tmp_path)
+    for key, value in _INLINE_ENV.items():
+        monkeypatch.setenv(key, value)
+    failures: list[str] = []
+    namespace: dict[str, object] | None = None
+    for line, info, body in _blocks(_DOCS_DIR / rel):
+        if (
+            not info.startswith("python")
+            or 'title="fragment"' in info
+            or _INCLUDE_RE.search(body)
+        ):
+            continue
+        where = f"{rel}:{line}"
+        if _inline_reason(rel, body) is not None:
+            compile(body, where, "exec", dont_inherit=True)
+            namespace = None
+            continue
+        if _has_imports(body):
+            name = (
+                f"docs_block_{rel.replace('/', '_').removesuffix('.md')}_{line}"
+            )
+            module = type(sys)(name)
+            module.__file__ = str(tmp_path / f"{name}.py")
+            monkeypatch.setitem(sys.modules, name, module)
+            namespace = module.__dict__
+        if namespace is None:
+            compile(body, where, "exec", dont_inherit=True)
+            continue
+        failure = _run_block(where, body, namespace)
+        if failure:
+            failures.append(failure)
+            namespace = None
+    assert not failures, (
+        "inline blocks that fail as pasted: make them run, label them "
+        "`fragment`, or list them in _INLINE_CANNOT_RUN with the reason:\n"
+        + "\n".join(failures)
+    )

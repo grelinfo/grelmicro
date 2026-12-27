@@ -48,7 +48,7 @@ Three decisions matter here.
 
 Delivery is **at least once**. The relay runs the handler, then marks the message done. A crash in between reruns the handler.
 
-Exactly-once *delivery* is impossible: the relay must either mark-then-do (can lose the side effect) or do-then-mark (can repeat it), and no third option exists across a process boundary. The outbox chooses do-then-mark, so the honest guarantee is at-least-once and **handlers must be idempotent**. Every message carries a stable `id` to use as the idempotency key, which composes with the [idempotency](../idempotency/index.md) primitive.
+Exactly-once *delivery* is impossible: the relay must either mark-then-do (can lose the side effect) or do-then-mark (can repeat it), and no third option exists across a process boundary. The outbox chooses do-then-mark, so the honest guarantee is at-least-once and **handlers must be idempotent**. Every message carries a stable `id` to use as the idempotency key. Keying the handler on it with [`@idempotent`](../idempotency/index.md) does not make it exactly-once either: the record is stored after the work, so a crash in between runs the work again. Only an external API that keeps the key, or `Idempotency.run_within` in the transaction that does the database work, stops a repeat from having a second effect. See [Delivery semantics](../outbox/index.md#delivery-semantics).
 
 A stale relay that settles a message another relay has since reclaimed is fenced by `WHERE attempts = $claimed_attempts` on the settle statements, so a late write from a slow relay cannot clobber the reclaiming relay's state. This does not make delivery exactly-once. It only trims duplicate amplification.
 

@@ -83,6 +83,8 @@ start when you might write.
 
 Every coordination backend implements it.
 
+--8<-- "needs_redis.md"
+
 ```python
 --8<-- "coordination/readwritelock_redis.py"
 ```

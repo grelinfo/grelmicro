@@ -47,6 +47,8 @@ Every replica starts its own scheduler, so three replicas run each job three tim
 
 ### With grelmicro
 
+--8<-- "needs_redis.md"
+
 `gate="claim"` runs each interval and each cron fire on one replica, whichever claims it first:
 
 ```python

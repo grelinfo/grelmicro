@@ -87,6 +87,8 @@ Here is the common case: retry on an exception type, or a tuple, or a predicate.
     **Exception filtering**
 
     ```python
+    import httpx
+
     from grelmicro.resilience import Match, Retry
 
     Retry("api", when=Match.exception(httpx.HTTPError))

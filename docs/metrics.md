@@ -146,7 +146,7 @@ any ASGI framework:
 A process that serves no HTTP at all registers an
 [`OpsServer`](http/server.md) the same way:
 
-```python
+```python title="fragment"
 micro = Grelmicro(uses=[OpsServer(port=8080), Metrics(exporter="prometheus")])
 ```
 
@@ -314,7 +314,7 @@ sum by (__name__) (
 from another's. A cache built through the component inherits the
 component's name, so name each cache when an app builds more than one:
 
-```python
+```python title="fragment"
 sessions = micro.cache.ttl(name="sessions", ttl=60)
 reference = micro.cache.ttl(name="reference", ttl=3600)
 ```

@@ -50,7 +50,7 @@ the test is about the interaction with a specific backend.
 
 Swaps components inside an active `async with micro:` block.
 
-```python
+```python title="fragment"
 from unittest.mock import AsyncMock
 
 from grelmicro.coordination import Coordination

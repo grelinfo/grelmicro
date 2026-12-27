@@ -12,6 +12,8 @@ Five providers ship today: [`RedisProvider`](redis.md), [`ValkeyProvider`](redis
 
 ## Recommended shape
 
+--8<-- "needs_redis.md"
+
 List the Provider and nothing else:
 
 ```python title="fragment"
@@ -89,7 +91,7 @@ a Provider's own connection variables. Pass
 Two Redis instances (or two databases) live behind different prefixes.
 Each prefix gets its own Provider:
 
-```python
+```python title="fragment"
 cache_redis = RedisProvider(env_prefix="CACHE_REDIS_")
 session_redis = RedisProvider(env_prefix="SESSION_REDIS_")
 
@@ -125,7 +127,7 @@ micro = Grelmicro(uses=[Cache(redis_provider)])
 Pass `own=True` to hand ownership to the provider. It will close the
 client when the provider exits, useful in pytest fixtures:
 
-```python
+```python title="fragment"
 @pytest.fixture
 async def redis_provider(redis_container):
     async with RedisProvider.from_client(
@@ -159,7 +161,7 @@ about the wiring.
 
 Every Provider takes the same shapes. Redis as the example:
 
-```python
+```python title="fragment"
 RedisProvider("redis://localhost:6379")      # positional URL
 RedisProvider(url="redis://...")             # keyword URL
 RedisProvider(host="x", port=6379, db=0)     # decomposed kwargs
@@ -204,7 +206,7 @@ refused in one is refused in all of them.
 
 A URL the provider cannot use is refused before any client is built:
 
-```python
+```python title="fragment"
 RedisProvider("anything://localhost:6379")
 # SettingsValidationError: Could not validate settings:
 # - url: URL scheme should be 'redis', 'rediss', 'unix', 'redis+sentinel' or 'redis+cluster'
@@ -334,7 +336,7 @@ micro = Grelmicro(uses=[sqlite])
 
 Set `SQLITE_PATH` for env-driven construction. Construction forms:
 
-```python
+```python title="fragment"
 SQLiteProvider("app.db")                  # positional path
 SQLiteProvider(path="app.db")             # keyword path
 SQLiteProvider()                          # env-driven (SQLITE_PATH)

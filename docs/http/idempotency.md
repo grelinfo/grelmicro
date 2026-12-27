@@ -4,6 +4,8 @@ Check its [maturity level](../capabilities.md#features-with-no-backend).
 
 The [quick start](../idempotency/index.md#quick-start) reads the key and opens a block in every handler that needs one. `IdempotentRequests()` does it once, for the whole app.
 
+--8<-- "needs_redis.md"
+
 ```python title="middleware.py"
 --8<-- "idempotency/middleware.py"
 ```
@@ -16,7 +18,7 @@ Register `IdempotentRequests()` and `micro.install(app)` adds the middleware and
 
 The middleware itself is pure ASGI and runs in front of any ASGI app. Add it by hand beside `micro.install(app)`:
 
-```python
+```python title="fragment"
 from grelmicro.http import IdempotentRequestsMiddleware
 from grelmicro.idempotency import Idempotency
 
@@ -319,7 +321,7 @@ outside this middleware, or configure an identity-aware `key=` function.
 
     `scope["user"]` is set by an authentication middleware. A registered `IdempotentRequests()` runs innermost, behind every middleware the app added, so the key reads it whichever order the two were wired in. A hand-added `IdempotentRequestsMiddleware` needs that middleware to run **outside** it, which means adding it **after**. That ordering also ensures authentication runs before a replay is served. The same applies to anything else the key reads from the scope, including `ClientAddressMiddleware`:
 
-    ```python
+    ```python title="fragment"
     app.add_middleware(
         IdempotentRequestsMiddleware, idempotency=Idempotency("http"), key=tenant_key
     )
@@ -412,6 +414,8 @@ two can keep the work and lose the record. Pass a Postgres source instead, and
 every covered request runs in one transaction that holds the endpoint's writes
 and the stored response. It commits before the first byte of the response is
 sent.
+
+--8<-- "needs_postgres.md"
 
 The endpoint takes the connection and writes. It reads no key, opens no
 transaction and stores nothing:
@@ -622,7 +626,7 @@ them, as if they expired.
   `strategy: Recreate` or a blue-green cut-over, so two replicas with
   different stores never serve one key. A retry of a request finished before
   the switch runs again, so switch at a quiet time.
-- **For a route that must never run twice:** add the table form on a new
+- **For a route whose retries must replay across the switch:** add the table form on a new
   route, such as `/v2/orders`, and keep the cache form on the old one until
   clients moved and `ttl` passed. A request and its retries stay on one store.
 

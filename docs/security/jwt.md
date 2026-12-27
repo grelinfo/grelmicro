@@ -39,7 +39,7 @@ To authenticate every request rather than calling `verify` yourself, register
 Anything that fails raises `TokenRejectedError`. Its `reason` is a
 `TokenRejectedReason`, so you branch on it instead of matching message text.
 
-```python
+```python title="fragment"
 from grelmicro.security import TokenRejectedError, TokenRejectedReason
 
 try:
@@ -439,7 +439,7 @@ address refuses innocent callers. [Bans are
 opt-in](../architecture/jwt.md#bans-are-opt-in) explains when to turn it on.
 Check the table before verifying, and record a rejection after:
 
-```python
+```python title="fragment"
 from grelmicro.security import ClientBannedError, ClientBans, TokenRejectedError
 
 bans = ClientBans()
@@ -524,7 +524,7 @@ that earned it.
 it to route a token to the right verifier, never to decide whether a token is
 valid.
 
-```python
+```python title="fragment"
 from grelmicro.security import unverified_header
 
 kid = unverified_header(token)["kid"]

@@ -13,6 +13,8 @@ compaction.
 
 ## Quick start
 
+--8<-- "needs_redis.md"
+
 Register a provider, build a `LeaderElection`, and gate a task on it:
 
 ```python

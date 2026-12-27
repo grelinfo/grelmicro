@@ -30,6 +30,8 @@ volumes:
 
 ## The component
 
+--8<-- "needs_redis.md"
+
 Add `ExternalConfig` to the app and point it at the mount:
 
 ```python

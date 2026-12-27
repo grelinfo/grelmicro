@@ -104,7 +104,7 @@ A caller whose token carries no expiry, such as an opaque one, is not cached.
 which Keycloak and Okta support. Microsoft Entra ID uses the on-behalf-of grant
 instead:
 
-```python
+```python title="fragment"
 TokenExchange.on_behalf_of("payments-api", scopes=["api://payments/.default"])
 ```
 
@@ -123,7 +123,7 @@ Providers name the target differently. Pass what yours expects:
 Here the client is your service, as the authorization server knows it. Pick how
 it proves who it is:
 
-```python
+```python title="fragment"
 ClientAuth.secret()
 ClientAuth.private_key(private_pem, algorithm="RS256", kid="2026-09")
 ClientAuth.assertion_file()
@@ -154,7 +154,7 @@ the default.
 
 Okta and Microsoft Entra ID still require the token endpoint. Say so:
 
-```python
+```python title="fragment"
 ClientAuth.private_key(private_pem, algorithm="RS256", audience="token_endpoint")
 ```
 
@@ -196,7 +196,7 @@ Name the tenant by its ID. The shared `common` and `organizations` endpoints
 publish an issuer holding a `{tenantid}` placeholder, which never matches, so
 discovery refuses them.
 
-```python
+```python title="fragment"
 OAuthClient.discover(
     f"https://login.microsoftonline.com/{tenant_id}/v2.0",
     client_id=client_id,
@@ -305,7 +305,7 @@ leaked credential.
 Leave a setting out of the code for the deployment to supply it. A keyword
 always wins:
 
-```python
+```python title="fragment"
 OAuthClient.discover(client_auth=ClientAuth.secret())
 ClientCredentials("payments-api")
 ```

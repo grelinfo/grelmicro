@@ -138,6 +138,8 @@ Raise `HealthError(message, details=...)` to attach a diagnostic payload to a fa
 
 Every connection provider ships a built-in readiness probe. Redis and Valkey run `PING`, Postgres and SQLite run `SELECT 1`. These are cheaper and more honest than a borrowed lock round trip, and you no longer hand-write one check per backend.
 
+--8<-- "needs_redis.md"
+
 Register a provider's check with `add_provider`. It registers under `provider:{short_name}`, for example `provider:redis`:
 
 ```python
@@ -145,6 +147,8 @@ Register a provider's check with `add_provider`. It registers under `provider:{s
 ```
 
 The check is **critical** by default, so an unreachable backend fails `/readyz`. Pass `critical=False` for a degradable dependency such as a cache. Pass `name=` to disambiguate two providers of the same vendor, which registers `provider:{name}` instead.
+
+--8<-- "needs_postgres.md"
 
 A `HealthChecks` registers a check for every provider on the app at once. Pass `provider_checks=` to pick the check:
 

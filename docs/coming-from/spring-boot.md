@@ -125,6 +125,8 @@ MDC is a map for each thread that you can write to anywhere. grelmicro context f
 
 ### A side effect after the commit
 
+--8<-- "needs_postgres.md"
+
 === "Spring Boot"
 
     ```java

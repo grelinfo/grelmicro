@@ -42,7 +42,7 @@ Delivered rows are deleted on success by default (`keep_delivered=0`), so the ta
 
 Set `keep_delivered` to whole seconds or a `timedelta` to keep delivered rows for a window and let the relay purge them once they age out. A row is never purged before its window ends:
 
-```python
+```python title="fragment"
 from datetime import timedelta
 
 from grelmicro import Grelmicro
