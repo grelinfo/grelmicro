@@ -8,8 +8,13 @@ and the statements land on the connection rather than the pool.
 
 from __future__ import annotations
 
+import importlib
+import inspect
+import pkgutil
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
+
+import grelmicro
 
 
 class _Transaction:
@@ -57,3 +62,20 @@ def mock_pool(conn: MagicMock | None = None) -> Any:  # noqa: ANN401
 def executed_statements(pool: Any) -> list[str]:  # noqa: ANN401
     """Return the SQL run on the pool's connection, in order."""
     return [call.args[0] for call in pool.connection.execute.await_args_list]
+
+
+def postgres_stores() -> set[type]:
+    """Return every Postgres store class grelmicro defines."""
+    stores: set[type] = set()
+    for module_info in pkgutil.walk_packages(grelmicro.__path__, "grelmicro."):
+        if not module_info.name.endswith(".postgres"):
+            continue
+        module = importlib.import_module(module_info.name)
+        stores.update(
+            cls
+            for name, cls in inspect.getmembers(module, inspect.isclass)
+            if cls.__module__ == module.__name__
+            and name.startswith("Postgres")
+            and name.endswith("Adapter")
+        )
+    return stores

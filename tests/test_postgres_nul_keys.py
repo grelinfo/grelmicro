@@ -8,16 +8,12 @@ must come with a scenario here, or be listed with its reason.
 
 from __future__ import annotations
 
-import importlib
-import inspect
-import pkgutil
 from collections.abc import Awaitable, Callable, Generator
 from datetime import timedelta
 
 import pytest
 from pydantic import BaseModel
 
-import grelmicro
 from grelmicro.cache.postgres import PostgresCacheAdapter
 from grelmicro.coordination.postgres import (
     PostgresLeaderElectionAdapter,
@@ -35,6 +31,7 @@ from grelmicro.resilience.circuitbreaker.postgres import (
 )
 from grelmicro.resilience.ratelimiter.postgres import PostgresRateLimiterAdapter
 from grelmicro.task.postgres import PostgresJobAdapter
+from tests._postgres import postgres_stores
 
 type Scenario = Callable[[PostgresProvider], Awaitable[None]]
 
@@ -131,28 +128,11 @@ EXEMPT: dict[type, str] = {
 """Stores that keep a caller's text as it is, and why."""
 
 
-def _postgres_stores() -> set[type]:
-    """Return every Postgres store class grelmicro defines."""
-    stores: set[type] = set()
-    for module_info in pkgutil.walk_packages(grelmicro.__path__, "grelmicro."):
-        if not module_info.name.endswith(".postgres"):
-            continue
-        module = importlib.import_module(module_info.name)
-        stores.update(
-            cls
-            for name, cls in inspect.getmembers(module, inspect.isclass)
-            if cls.__module__ == module.__name__
-            and name.startswith("Postgres")
-            and name.endswith("Adapter")
-        )
-    return stores
-
-
 def test_every_postgres_store_is_checked_for_nul_keys() -> None:
     """Each Postgres store has a NUL key scenario, or is listed with its reason."""
     listed = set(NUL_KEY_SCENARIOS) | NOT_YET | set(EXEMPT)
 
-    assert _postgres_stores() == listed
+    assert postgres_stores() == listed
 
 
 @pytest.fixture(scope="module")

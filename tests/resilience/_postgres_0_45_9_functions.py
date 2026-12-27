@@ -478,3 +478,246 @@ CIRCUIT_BREAKER = (
     """,
 )
 """The circuit breaker functions of 0.45.9, for `grelmicro_circuit_breaker`."""
+
+READ_WRITE_LOCK = (
+    """
+        CREATE OR REPLACE FUNCTION grelmicro_rwlocks_acquire_read_v2(
+            p_name TEXT, p_token TEXT, p_duration_us BIGINT
+        ) RETURNS BIGINT AS $$
+        DECLARE
+            v_now TIMESTAMPTZ := NOW();
+            v_expire_at TIMESTAMPTZ;
+            v_generation BIGINT;
+            v_writer TEXT;
+            v_writer_expire_at TIMESTAMPTZ;
+            v_intents INT;
+            v_held BOOLEAN;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, 7454139572137255787)
+            );
+            v_expire_at := v_now + p_duration_us * INTERVAL '1 microsecond';
+            DELETE FROM grelmicro_rwlocks_holders
+                WHERE name = p_name AND expire_at < v_now;
+            INSERT INTO grelmicro_rwlocks (name) VALUES (p_name)
+                ON CONFLICT (name) DO NOTHING;
+            SELECT t.writer, t.writer_expire_at, t.generation
+                INTO v_writer, v_writer_expire_at, v_generation
+                FROM grelmicro_rwlocks t WHERE t.name = p_name;
+            SELECT EXISTS(
+                SELECT 1 FROM grelmicro_rwlocks_holders h
+                    WHERE h.name = p_name AND h.token = p_token
+                      AND h.kind = 'r'
+            ) INTO v_held;
+            IF v_held THEN
+                UPDATE grelmicro_rwlocks_holders SET expire_at = v_expire_at
+                    WHERE name = p_name AND token = p_token AND kind = 'r';
+                RETURN v_generation;
+            END IF;
+            IF v_writer IS NOT NULL AND v_writer_expire_at > v_now THEN
+                RETURN NULL;
+            END IF;
+            SELECT count(*) INTO v_intents FROM grelmicro_rwlocks_holders h
+                WHERE h.name = p_name AND h.kind = 'i';
+            IF v_intents > 0 THEN
+                RETURN NULL;
+            END IF;
+            INSERT INTO grelmicro_rwlocks_holders (name, token, kind, expire_at)
+                VALUES (p_name, p_token, 'r', v_expire_at);
+            RETURN v_generation;
+        END;
+        $$ LANGUAGE plpgsql;
+    """,
+    """
+        CREATE OR REPLACE FUNCTION grelmicro_rwlocks_acquire_write_v2(
+            p_name TEXT, p_token TEXT, p_duration_us BIGINT,
+            p_intent BOOLEAN
+        ) RETURNS TABLE(r_fence BIGINT, r_poisoned BOOLEAN) AS $$
+        DECLARE
+            v_now TIMESTAMPTZ := NOW();
+            v_expire_at TIMESTAMPTZ;
+            v_generation BIGINT;
+            v_writer TEXT;
+            v_writer_expire_at TIMESTAMPTZ;
+            v_readers INT;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, 7454139572137255787)
+            );
+            v_expire_at := v_now + p_duration_us * INTERVAL '1 microsecond';
+            DELETE FROM grelmicro_rwlocks_holders
+                WHERE name = p_name AND expire_at < v_now;
+            INSERT INTO grelmicro_rwlocks (name) VALUES (p_name)
+                ON CONFLICT (name) DO NOTHING;
+            SELECT t.writer, t.writer_expire_at, t.generation
+                INTO v_writer, v_writer_expire_at, v_generation
+                FROM grelmicro_rwlocks t WHERE t.name = p_name;
+
+            IF v_writer = p_token AND v_writer_expire_at > v_now THEN
+                UPDATE grelmicro_rwlocks SET writer_expire_at = v_expire_at
+                    WHERE name = p_name;
+                RETURN QUERY SELECT v_generation, FALSE;
+                RETURN;
+            END IF;
+
+            IF v_writer IS NOT NULL AND v_writer_expire_at > v_now THEN
+                IF p_intent THEN
+                    INSERT INTO grelmicro_rwlocks_holders
+                        (name, token, kind, expire_at)
+                        VALUES (p_name, p_token, 'i', v_expire_at)
+                        ON CONFLICT (name, token, kind)
+                        DO UPDATE SET expire_at = EXCLUDED.expire_at;
+                END IF;
+                RETURN;
+            END IF;
+
+            SELECT count(*) INTO v_readers FROM grelmicro_rwlocks_holders h
+                WHERE h.name = p_name AND h.kind = 'r';
+            IF v_readers > 0 THEN
+                IF p_intent THEN
+                    INSERT INTO grelmicro_rwlocks_holders
+                        (name, token, kind, expire_at)
+                        VALUES (p_name, p_token, 'i', v_expire_at)
+                        ON CONFLICT (name, token, kind)
+                        DO UPDATE SET expire_at = EXCLUDED.expire_at;
+                END IF;
+                RETURN;
+            END IF;
+
+            DELETE FROM grelmicro_rwlocks_holders
+                WHERE name = p_name AND token = p_token AND kind = 'i';
+            UPDATE grelmicro_rwlocks
+                SET generation = generation + 1,
+                    writer = p_token,
+                    writer_expire_at = v_expire_at
+                WHERE name = p_name
+                RETURNING generation INTO v_generation;
+            RETURN QUERY SELECT v_generation, (v_writer IS NOT NULL);
+        END;
+        $$ LANGUAGE plpgsql;
+    """,
+    """
+        CREATE OR REPLACE FUNCTION grelmicro_rwlocks_downgrade_v2(
+            p_name TEXT, p_token TEXT, p_duration_us BIGINT
+        ) RETURNS BIGINT AS $$
+        DECLARE
+            v_now TIMESTAMPTZ := NOW();
+            v_generation BIGINT;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, 7454139572137255787)
+            );
+            SELECT t.generation INTO v_generation FROM grelmicro_rwlocks t
+                WHERE t.name = p_name AND t.writer = p_token
+                  AND t.writer_expire_at > v_now;
+            IF v_generation IS NULL THEN
+                RETURN NULL;
+            END IF;
+            UPDATE grelmicro_rwlocks
+                SET writer = NULL, writer_expire_at = NULL
+                WHERE name = p_name;
+            INSERT INTO grelmicro_rwlocks_holders (name, token, kind, expire_at)
+                VALUES (
+                    p_name, p_token, 'r',
+                    v_now + p_duration_us * INTERVAL '1 microsecond'
+                )
+                ON CONFLICT (name, token, kind)
+                DO UPDATE SET expire_at = EXCLUDED.expire_at;
+            RETURN v_generation;
+        END;
+        $$ LANGUAGE plpgsql;
+    """,
+)
+"""The read-write lock functions of 0.45.9, for `grelmicro_rwlocks`."""
+
+LEADER_ELECTION = (
+    """
+        CREATE OR REPLACE FUNCTION grelmicro_leader_election_le_acquire_or_renew_v2(
+            p_name TEXT,
+            p_token TEXT,
+            p_duration_us BIGINT,
+            p_metadata JSONB
+        ) RETURNS TABLE(
+            r_holder TEXT,
+            r_lease_duration INTERVAL,
+            r_acquired_at TIMESTAMPTZ,
+            r_renewed_at TIMESTAMPTZ,
+            r_transitions INT,
+            r_metadata JSONB
+        ) AS $$
+        DECLARE
+            v_now TIMESTAMPTZ := NOW();
+            v_holder TEXT;
+            v_lease_duration DOUBLE PRECISION;
+            v_acquired_at TIMESTAMPTZ;
+            v_renewed_at TIMESTAMPTZ;
+            v_transitions INT;
+            v_expired BOOLEAN;
+            v_new_transitions INT;
+            v_duration INTERVAL := p_duration_us * INTERVAL '1 microsecond';
+            v_seconds DOUBLE PRECISION := p_duration_us / 1000000.0;
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, 7454139515060710501)
+            );
+            SELECT t.holder, t.lease_duration, t.acquired_at,
+                   t.renewed_at, t.transitions
+                INTO v_holder, v_lease_duration, v_acquired_at,
+                     v_renewed_at, v_transitions
+                FROM grelmicro_leader_election t WHERE t.name = p_name;
+
+            v_expired := v_holder IS NULL OR v_now >= (
+                v_renewed_at + make_interval(secs => v_lease_duration)
+            );
+
+            IF NOT v_expired AND v_holder <> p_token THEN
+                RETURN QUERY SELECT
+                    v_holder, make_interval(secs => v_lease_duration),
+                    v_acquired_at,
+                    v_renewed_at, v_transitions,
+                    (SELECT t.metadata FROM grelmicro_leader_election t
+                        WHERE t.name = p_name);
+                RETURN;
+            END IF;
+
+            IF NOT v_expired THEN
+                UPDATE grelmicro_leader_election
+                    SET renewed_at = v_now,
+                        lease_duration = v_seconds,
+                        metadata = p_metadata
+                    WHERE name = p_name;
+                RETURN QUERY SELECT
+                    p_token, v_duration, v_acquired_at, v_now,
+                    v_transitions, p_metadata;
+                RETURN;
+            END IF;
+
+            IF v_holder IS NULL OR v_holder = p_token THEN
+                v_new_transitions := COALESCE(v_transitions, 0);
+            ELSE
+                v_new_transitions := v_transitions + 1;
+            END IF;
+
+            INSERT INTO grelmicro_leader_election (
+                name, holder, lease_duration, acquired_at,
+                renewed_at, transitions, metadata
+            )
+            VALUES (
+                p_name, p_token, v_seconds, v_now,
+                v_now, v_new_transitions, p_metadata
+            )
+            ON CONFLICT (name) DO UPDATE
+                SET holder = EXCLUDED.holder,
+                    lease_duration = EXCLUDED.lease_duration,
+                    acquired_at = EXCLUDED.acquired_at,
+                    renewed_at = EXCLUDED.renewed_at,
+                    transitions = EXCLUDED.transitions,
+                    metadata = EXCLUDED.metadata;
+            RETURN QUERY SELECT
+                p_token, v_duration, v_now, v_now,
+                v_new_transitions, p_metadata;
+        END;
+        $$ LANGUAGE plpgsql;
+    """,
+)
+"""The leader election function of 0.45.9, for `grelmicro_leader_election`."""
