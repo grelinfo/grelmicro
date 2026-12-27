@@ -756,6 +756,36 @@ class TestMiddleware:
         """Return the app on a fake store."""
         return Harness(monkeypatch)
 
+    @pytest.mark.parametrize("kind", ["websocket", "lifespan"])
+    async def test_passes_a_scope_that_is_not_http_through(
+        self, harness: Harness, kind: str
+    ) -> None:
+        """A websocket or lifespan scope reaches the app untouched, and nothing is stored."""
+        # Arrange
+        component = cast("IdempotentRequests", harness.micro.components[0])
+        middleware_class, options = component.asgi_middleware()
+        seen: list[tuple[dict[str, Any], Any, Any]] = []
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+            seen.append((scope, receive, send))
+
+        receive = AsyncMock()
+        send = AsyncMock()
+        middleware = middleware_class(app, **options)
+        scope = {"type": kind, "path": "/orders", "headers": []}
+
+        # Act
+        result = await middleware(scope, receive, send)
+
+        # Assert
+        assert middleware_class is TransactionIdempotencyMiddleware
+        assert result is None
+        assert seen == [(scope, receive, send)]
+        receive.assert_not_awaited()
+        send.assert_not_awaited()
+        assert harness.fake.calls == []
+        assert harness.pool.timeouts == []
+
     async def test_runs_and_stores_a_first_request(
         self, harness: Harness
     ) -> None:
