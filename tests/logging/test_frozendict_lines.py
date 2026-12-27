@@ -8,7 +8,6 @@ from typing import Any, Final
 from unittest.mock import Mock
 
 import pytest
-import wrapt
 
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.log._shared import (
@@ -154,6 +153,38 @@ def test_a_mock_of_a_dict_is_written_as_its_text(renderer: str) -> None:
     assert rendered.count("<Mock spec='dict'") == len(("ctx", "error"))
 
 
+class _Proxy:
+    """Forward to a wrapped object and claim its class, as `wrapt` does."""
+
+    def __init__(self, wrapped: object) -> None:
+        object.__setattr__(self, "_wrapped", wrapped)
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        return type(self._wrapped)
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self._wrapped, name)
+
+    def __getitem__(self, key: object) -> Any:  # noqa: ANN401
+        return self._wrapped[key]
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._wrapped)
+
+    def __len__(self) -> int:
+        return len(self._wrapped)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._wrapped
+
+    def __repr__(self) -> str:
+        return repr(self._wrapped)
+
+    def __str__(self) -> str:
+        return str(self._wrapped)
+
+
 @pytest.mark.parametrize("renderer", list(_RENDERERS))
 def test_a_proxy_of_a_dict_renders_as_the_dict(renderer: str) -> None:
     """A proxy that forwards to a dict is opened as that dict is."""
@@ -162,8 +193,8 @@ def test_a_proxy_of_a_dict_renders_as_the_dict(renderer: str) -> None:
     plain = {**_record(dict), "ctx": {"a": 1}}
     proxied = {
         **plain,
-        "ctx": wrapt.ObjectProxy(plain["ctx"]),
-        "error": wrapt.ObjectProxy(plain["error"]),
+        "ctx": _Proxy(plain["ctx"]),
+        "error": _Proxy(plain["error"]),
     }
 
     # Act
