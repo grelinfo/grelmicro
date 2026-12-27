@@ -537,11 +537,16 @@ class TestEnvironment:
 
         assert ClientBans(name="edge").config.failures == 2  # noqa: PLR2004
 
-    # A source key still replaces a keyword argument until 0.47.0, and warns.
-    @pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
-    async def test_a_mounted_file_retunes_a_running_table(self) -> None:
-        """Every threshold is live, and the next failure is judged by it."""
-        table = ClientBans(failures=FAILURES, name="live")
+    async def test_a_mounted_file_retunes_a_running_table(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every threshold is live, and the next failure is judged by it.
+
+        `failures` is left to the environment at construction, so no key
+        sets a field the call writes: a key that did is ignored from 0.47.0.
+        """
+        monkeypatch.setenv("GREL_CLIENTBANS_LIVE_FAILURES", str(FAILURES))
+        table = ClientBans(name="live")
 
         await reconfigure_all(
             {
@@ -553,6 +558,22 @@ class TestEnvironment:
         assert table.config.failures == 1
         assert table.record(CLIENT, "signature") is True
         assert 0.0 < table.banned_for(CLIENT) <= 30  # noqa: PLR2004
+
+    async def test_a_mounted_file_keeps_a_threshold_passed_in_code(
+        self,
+    ) -> None:
+        """A key that sets a field passed in code is ignored, so the code wins."""
+        table = ClientBans(failures=FAILURES, name="pinned")
+
+        await reconfigure_all(
+            {
+                "GREL_CLIENTBANS_PINNED_FAILURES": "1",
+                "GREL_CLIENTBANS_PINNED_DURATION": "30",
+            }
+        )
+
+        assert table.config.failures == FAILURES
+        assert table.config.duration == timedelta(seconds=30)
 
     def test_a_table_from_a_config_is_never_reloaded(self) -> None:
         """The declarative door is the whole truth, so no file reaches it."""

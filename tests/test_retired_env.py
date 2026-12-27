@@ -156,8 +156,6 @@ RELOADED = [
 ]
 
 
-# A source key still replaces a keyword argument until 0.47.0, and warns.
-@pytest.mark.filterwarnings("ignore::grelmicro.errors.Grelmicro047Warning")
 @pytest.mark.parametrize(
     ("build", "prefix", "retired", "tuning", "replacement"), RELOADED
 )
@@ -170,12 +168,18 @@ async def test_a_retired_key_refuses_the_reload_of_its_instance_only(
     tuning: tuple[str, str],
     replacement: str,
 ) -> None:
-    """A mounted old key keeps its instance's config and logs the fix."""
+    """A mounted old key keeps its instance's config and logs the fix.
+
+    `error_threshold` is left to the environment at construction, so the
+    `other` breaker takes its key: a key that sets a field the call writes
+    is ignored from 0.47.0.
+    """
     # Arrange
     monkeypatch.setenv("GREL_ENV_LOAD", "1")
     built = build()
     before = built.config
-    other = CircuitBreaker.consecutive_count("other", error_threshold=3)
+    monkeypatch.setenv("GREL_CIRCUITBREAKER_OTHER_ERROR_THRESHOLD", "3")
+    other = CircuitBreaker.consecutive_count("other")
     field, value = tuning
 
     # Act
