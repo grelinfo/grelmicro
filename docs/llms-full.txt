@@ -118,6 +118,7 @@
 - [JWT verification](https://grelmicro.grel.info/architecture/jwt/): what is compiled, what is cached, and why.
 - [Outbound tokens](https://grelmicro.grel.info/architecture/oauth/): why the outbound token API has the shape it has.
 - [Rust](https://grelmicro.grel.info/architecture/rust/): what is compiled and where the line was drawn.
+- [JSON](https://grelmicro.grel.info/architecture/json/): one engine for reading and writing, the three-step switch of the written form, and private fields.
 - [Import strategy](https://grelmicro.grel.info/architecture/imports/): what a package re-exports and what stays in a submodule.
 - [Plugins](https://grelmicro.grel.info/architecture/plugins/): the entry-point groups a third-party backend registers under.
 - [Multiple apps](https://grelmicro.grel.info/architecture/multiple-apps/): when two apps can be active in one process, and app factories for two clients at once.

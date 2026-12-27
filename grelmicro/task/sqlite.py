@@ -29,7 +29,7 @@ from typing_extensions import Doc
 
 from grelmicro._async import run_to_completion
 from grelmicro._duration import MILLISECOND, round_up
-from grelmicro._json import json_loads
+from grelmicro._json import json_dumps_str, json_loads
 from grelmicro._unset import call_site
 from grelmicro.coordination.sqlite import _immediate, _rollback
 from grelmicro.errors import SettingsValidationError
@@ -795,7 +795,7 @@ class SQLiteJobAdapter(JobBackend):
                     JobStatus.QUEUED if runner is None else JobStatus.RUNNING
                 ).value,
                 payload=payload,
-                context=json.dumps(dict(context)),
+                context=json_dumps_str(dict(context)),
                 keep=None if keep is None else _ms(keep),
                 max_run=max_run_ms,
                 max_kept_succeeded=max_kept_succeeded,

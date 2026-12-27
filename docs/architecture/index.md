@@ -10,6 +10,7 @@ This section documents the internal design decisions and guarantees of grelmicro
 - **[JWT verification](jwt.md)**: The compiled core, the crypto provider, the cache, and every measurement behind them.
 - **[Outbound tokens](oauth.md)**: Two grants as two patterns, which audience an assertion names, and why the caller's token is passed rather than read from the request.
 - **[Rust](rust.md)**: Which hot paths are compiled, and the measured line that decides it.
+- **[JSON](json.md)**: One engine for reading and writing, the three-step switch of the written form, and private fields.
 - **[Import Strategy](imports.md)**: Why backends are imported from submodules, not re-exported.
 - **[Plugins](plugins.md)**: Entry-point groups that let third-party packages register Providers and Adapters.
 - **[Multiple apps](multiple-apps.md)**: When two `Grelmicro` apps can run concurrently, and why `Log`, `Trace`, and `Metrics` are the exception.

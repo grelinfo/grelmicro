@@ -11,6 +11,7 @@ import pytest
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from grelmicro import Grelmicro047Warning
 from grelmicro.cache.serializers import (
     CacheSerializer,
     JsonSerializer,
@@ -134,14 +135,18 @@ class TestJsonSerializer:
         assert result == obj
 
     def test_dataclass_holding_a_weak_proxy_is_written(self) -> None:
-        """A weak proxy to a list in a dataclass is written as the list it points to."""
+        """A weak proxy to a list in a dataclass is written as the list it points to.
+
+        Its 0.47.0 form cannot be built through the proxy, so it warns.
+        """
         # Arrange
         items = _Items([1, {"a": float("nan")}])
         holder = _Holder(weakref.proxy(items))
         value: Any = {"h": holder}
 
         # Act
-        result = JsonSerializer().dumps(value)
+        with pytest.warns(Grelmicro047Warning):
+            result = JsonSerializer().dumps(value)
 
         # Assert
         assert result == b'{"h":{"items":[1,{"a":null}]}}'

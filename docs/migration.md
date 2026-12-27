@@ -152,6 +152,7 @@ with more than a master name and a database index after its hosts, and
 | A request retried across replicas on 0.45.3 and 0.46 ran twice | 0.46 | [Upgrade from 0.45.4 or later](#0-46-idempotency-records) |
 | `Grelmicro047Warning` from `Retry`, `@retry`, `Fallback` or `@fallback` on a generator function, or from `CircuitBreaker` on a sync one | 0.46 | [Wrap the consumer](#0-46-generator-functions) |
 | A `Grelmicro047Warning` on startup says a circuit breaker store raises `SettingsValidationError` without the `ho_round` column | 0.46 | [Add the column](#0-46-circuit-breaker-round) |
+| `Grelmicro047Warning` that names a `datetime`, a `time`, a `None` key or a pydantic dataclass written as JSON | 0.46 | [Write plain JSON data](#0-46-json-writes) |
 
 ## 0.46
 
@@ -176,6 +177,8 @@ with more than a master name and a database index after its hosts, and
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - A Postgres or SQLite circuit breaker adds a `ho_round` column to its table on start. With `auto_migrate=False`, a table without it warns with `Grelmicro047Warning`, and from 0.47.0 the store raises `SettingsValidationError` at start. [Add the column](#0-46-circuit-breaker-round).
 - A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, still keys its copy as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass a key template](#0-46-shield-method-key).
+- grelmicro writes JSON with `pydantic_core`: cached values, outbox payloads, job data, config values, health and error bodies. Cached values, health and error bodies hold text outside ASCII as UTF-8, not escaped. What a database or a config value stores stays in ASCII, as before. Every value an earlier release wrote reads back as before. The written text can differ where it reads back the same. A small float such as `1e-05` is written as `0.00001`, a DEL character is written as is, not escaped, and job arguments and results are written without spaces. An int with more than 4300 digits, which raised before, is now written.
+- A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
 
 ### Changes that raise {#0-46-raising}
 
@@ -873,6 +876,32 @@ class Accounts:
 ```
 
 Leave `{self.tenant}` out when the result is the same for every instance.
+
+### A value written as JSON reads back differently in 0.47.0 {#0-46-json-writes}
+
+grelmicro writes the JSON it stores and sends with `pydantic_core`, the
+serializer pydantic uses. Four kinds of value would read back differently,
+so 0.46 still writes them as before and warns with `Grelmicro047Warning` at
+the line that wrote them. From 0.47.0 they are written as the table says.
+
+| Value | Reads back in 0.46 | Reads back from 0.47.0 | What to do |
+| --- | --- | --- | --- |
+| A `datetime` or `time` at UTC | `"2026-01-02T00:00:00+00:00"` | `"2026-01-02T00:00:00Z"` | Compare it as a parsed `datetime`, or write `value.isoformat()` yourself to keep `+00:00` |
+| A `datetime` or `time` whose UTC offset has seconds | the full offset, such as `+00:00:30` | the offset cut to whole minutes | Convert it to UTC before writing it |
+| A `None` dict key | `"null"` | `"None"` | Use a str key |
+| A pydantic dataclass | its fields by name, excluded fields included, computed fields left out | what its `model_dump_json()` writes | Write a dict of the fields you want |
+
+A dataclass field named with a leading `_` is never written, in 0.46 and
+after. The one exception is what a computed field or a serializer of a
+pydantic object returns: from 0.47.0 it is written as pydantic writes it,
+every field included. A value that warns nothing reads back the same in 0.47.0.
+Until then, a value that warns also takes several times longer to write, so a
+large list of rows with UTC times is worth changing first. To find every
+place before upgrading, turn the warning into an error in your tests:
+
+```toml
+filterwarnings = ["error::grelmicro.Grelmicro047Warning"]
+```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
