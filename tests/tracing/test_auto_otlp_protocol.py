@@ -3,25 +3,37 @@
 `auto` exports over HTTP when an endpoint is set, even when
 `OTEL_EXPORTER_OTLP_PROTOCOL` says the collector speaks gRPC, so nothing
 arrives. From 0.47.0 `auto` follows the protocol variable. Until then `Trace`
-and `Metrics` warn once, when they start, at the line that built them. An explicit exporter
-is not affected.
+and `Metrics` warn once, when they start, at the line that built them. An
+explicit exporter is not affected.
+
+Both exporters are stubbed, so no test touches the network, and each app is
+opened with `async with`, so a failing assertion still closes it.
 """
 
 import warnings
 from typing import Any
 
 import pytest
+from opentelemetry.sdk.metrics.export import (
+    MetricExporter,
+    MetricExportResult,
+    MetricsData,
+)
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from grelmicro import Grelmicro
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.metrics import Metrics
 from grelmicro.metrics import _component as metrics_component
 from grelmicro.trace import Trace
+from grelmicro.trace import _component as trace_component
 
 pytestmark = [pytest.mark.timeout(10)]
 
 ENDPOINT = "http://127.0.0.1:9"
-"""A local endpoint nothing listens on, so a final export fails at once."""
+"""An endpoint to resolve `auto` against. The stubbed exporters never call it."""
 
 VARIABLES = [
     "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -33,14 +45,52 @@ VARIABLES = [
 ]
 
 
+class _NullMetricExporter(MetricExporter):
+    """A metric exporter that drops every batch, with no network."""
+
+    def export(
+        self,
+        metrics_data: MetricsData,  # noqa: ARG002
+        timeout_millis: float = 10_000,  # noqa: ARG002
+        **kwargs: Any,  # noqa: ANN401, ARG002
+    ) -> MetricExportResult:
+        """Drop the batch."""
+        return MetricExportResult.SUCCESS
+
+    def force_flush(self, timeout_millis: float = 10_000) -> bool:  # noqa: ARG002
+        """Flush nothing."""
+        return True
+
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:  # noqa: ANN401
+        """Hold nothing to close."""
+
+
+BUILT: list[str] = []
+"""The exporter types the components asked for, in order."""
+
+
 @pytest.fixture(autouse=True)
-def _clean_otlp_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test without an OTLP variable or a metrics warning given."""
+def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with no OTLP variable, no warning given and no network."""
     for variable in VARIABLES:
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(
         metrics_component, "_process", metrics_component._Process()
     )
+    BUILT.clear()
+
+    def span_exporter(
+        _config: object, exporter_type: str
+    ) -> InMemorySpanExporter:
+        BUILT.append(f"trace:{exporter_type}")
+        return InMemorySpanExporter()
+
+    def metric_exporter(_config: object, exporter_type: str) -> MetricExporter:
+        BUILT.append(f"metrics:{exporter_type}")
+        return _NullMetricExporter()
+
+    monkeypatch.setattr(trace_component, "_build_exporter", span_exporter)
+    monkeypatch.setattr(metrics_component, "_build_exporter", metric_exporter)
 
 
 async def _trace(**fields: Any) -> None:  # noqa: ANN401
@@ -100,6 +150,8 @@ async def test_auto_with_a_grpc_protocol_warns_at_the_build_line(
     assert "from 0.47.0" in message
     assert '`exporter="otlp-http"`' in message
     assert '`exporter="otlp-grpc"`' in message
+    # The behavior is unchanged in 0.46: `auto` still builds the HTTP exporter.
+    assert [f"{component.lower()}:otlp-http"] == BUILT
 
 
 async def test_the_variable_of_the_signal_wins(
