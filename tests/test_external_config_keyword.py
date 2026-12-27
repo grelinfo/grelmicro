@@ -1,4 +1,4 @@
-"""A source key that replaces a keyword argument warns, until 0.47.0 keeps the keyword."""
+"""A source key that sets a field passed in code is ignored, so the keyword wins."""
 
 from __future__ import annotations
 
@@ -160,20 +160,17 @@ def test_message_names_the_field_the_key_and_the_keyword() -> None:
     assert KEYWORD_OVERRIDDEN.switch_in == "0.47.0"
 
 
-async def test_key_over_keyword_warns_once_and_applies_the_key() -> None:
-    """The source value applies as before, with one warning at the build line."""
+async def test_key_over_keyword_keeps_the_keyword_and_never_warns() -> None:
+    """A key that sets a field passed in code is ignored, as the order says."""
     lock = Lock("basket", backend=MemoryLockAdapter(), lease_duration=60)
-    built_at = sys._getframe().f_lineno - 1
     source = _Source({"GREL_LOCK_BASKET_LEASE_DURATION": "30"})
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
-            assert lock.config.lease_duration == timedelta(seconds=30)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert _ours(caught) == [_MESSAGE]
-    (warning,) = [w for w in caught if w.category is Grelmicro047Warning]
-    assert (warning.filename, warning.lineno) == (__file__, built_at)
+    assert _ours(caught) == []
 
 
 async def test_field_not_passed_as_keyword_never_warns() -> None:
@@ -202,8 +199,8 @@ async def test_key_equal_to_the_keyword_never_warns() -> None:
     assert _ours(caught) == []
 
 
-async def test_reload_does_not_warn_again() -> None:
-    """A reload that applies the key again, or a new value, does not re-warn."""
+async def test_reload_keeps_the_keyword_and_never_warns() -> None:
+    """A reload applies no key for a field passed in code, at any value."""
     lock = _lock("again", lease_duration=60)
     source = _Source(
         {"GREL_LOCK_AGAIN_LEASE_DURATION": "30"},
@@ -218,9 +215,9 @@ async def test_reload_does_not_warn_again() -> None:
         ) as external:
             await external.reload()
             await external.reload()
-            assert lock.config.lease_duration == timedelta(seconds=40)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert len(_ours(caught)) == 1
+    assert _ours(caught) == []
 
 
 async def test_secrets_source_warns_too() -> None:
@@ -231,15 +228,9 @@ async def test_secrets_source_warns_too() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(secrets=secrets, reload_interval=999.0):
-            assert lock.config.lease_duration == timedelta(seconds=30)
+            assert lock.config.lease_duration == timedelta(seconds=60)
 
-    assert _ours(caught) == [
-        keyword_overridden(
-            component="Lock",
-            field="lease_duration",
-            key="GREL_LOCK_SECRET_LEASE_DURATION",
-        ).message
-    ]
+    assert _ours(caught) == []
 
 
 async def test_several_components_each_warn_once_per_field() -> None:
@@ -261,17 +252,10 @@ async def test_several_components_each_warn_once_per_field() -> None:
         ) as external:
             await external.reload()
 
-    assert sorted(_ours(caught)) == sorted(
-        keyword_overridden(component="Lock", field=field, key=key).message
-        for field, key in (
-            ("lease_duration", "GREL_LOCK_FIRST_LEASE_DURATION"),
-            ("retry_interval", "GREL_LOCK_FIRST_RETRY_INTERVAL"),
-            ("lease_duration", "GREL_LOCK_SECOND_LEASE_DURATION"),
-        )
-    )
-    assert first.config.lease_duration == timedelta(seconds=30)
-    assert first.config.retry_interval == 2.0  # noqa: PLR2004
-    assert second.config.lease_duration == timedelta(seconds=20)
+    assert _ours(caught) == []
+    assert first.config.lease_duration == timedelta(seconds=60)
+    assert first.config.retry_interval == 1.0
+    assert second.config.lease_duration == timedelta(seconds=60)
 
 
 async def test_error_filter_raises_at_open_after_every_component_applied() -> (

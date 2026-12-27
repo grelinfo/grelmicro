@@ -36,7 +36,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from functools import lru_cache
-from pathlib import Path
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
@@ -44,7 +43,6 @@ from typing import (
     Any,
     ClassVar,
     Final,
-    NamedTuple,
     Self,
     TypeVar,
     Union,
@@ -1030,18 +1028,10 @@ class Reconfigurable[ConfigT: BaseModel]:
     _keywords: dict[str, object] | None = None
     """The value of each field passed as a keyword argument, by field.
 
-    A field leaves once a source key replaced it and it warned, so the value
-    is not kept alive.
+    A source key naming one of these fields is ignored, so the value the
+    code passed keeps applying. A field leaves once the running value stops
+    coming from the code, so the value is not kept alive.
     """
-    _built_at: tuple[str, int, str] | None = None
-    """The file, line and module name of the line that built it.
-
-    A replaced keyword argument warns there. Kept as plain values, so a
-    component built with keyword arguments loads no warning module and
-    still pickles.
-    """
-    _warned_keywords: set[str]
-    """The keyword fields a source key replaced that have warned already."""
 
     _IMMUTABLE_RECONFIGURE_FIELDS: ClassVar[frozenset[str]] = frozenset()
     """Field names a live reconfigure must never patch from external config.
@@ -1081,9 +1071,9 @@ class Reconfigurable[ConfigT: BaseModel]:
         it here would let one broadcast key overwrite a value the code
         pinned, which is the one thing the resolution order never allows.
 
-        Also records the value of each field passed as a keyword argument
-        and the line that built the component. A source key that replaces
-        one warns there with `Grelmicro047Warning`, once per field.
+        Also records the value of each field passed as a keyword argument.
+        A source key that sets one of them is ignored, so the value passed
+        in code keeps applying.
         """
         self._env_prefix = env_prefix
         _reconfigurables.add(self)
@@ -1097,8 +1087,6 @@ class Reconfigurable[ConfigT: BaseModel]:
             for field in entry[1]
             if field in fields
         }
-        self._built_at = _outside_line()
-        self._warned_keywords = set()
 
     async def reconfigure(self, new_config: ConfigT) -> None:
         """Atomically swap to `new_config`.
@@ -1488,15 +1476,15 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
     Validation failures log only field locations and error types, never the
     offending value, so a secret patched from a mounted source cannot leak.
 
-    A key that replaces a field passed as a keyword argument still applies,
-    and warns with `Grelmicro047Warning` once per component and field, at
-    the line that built the component. A mounted key that 0.47.0 reads as
-    JSON to another value warns with it once. Every warning is emitted after every
-    instance is reconfigured, so a filter that turns one into an error
-    leaves no instance half applied.
+    A key that sets a field passed as a keyword argument is ignored, so the
+    value passed in code keeps applying, as the resolution order says. A
+    key holding the same value as the keyword argument is ignored too, and
+    so is a field that only applies at startup. A mounted key that 0.47.0
+    reads as JSON to another value warns with `Grelmicro047Warning` once.
+    Every warning is emitted after every instance is reconfigured, so a
+    filter that turns one into an error leaves no instance half applied.
     """
     keys = {key.upper() for key in mapping}
-    replaced: list[_Replaced] = []
     switched: list[str] = []
     for instance in list(_reconfigurables):
         env_prefix = instance._env_prefix  # noqa: SLF001
@@ -1541,17 +1529,15 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
                 type(exc).__name__,
             )
             continue
-        # Found before `reconfigure`, which drops the kept value of each
-        # keyword field the new config changes. Each one found is kept until
-        # its own warning is emitted, so a warning a filter turns into an
-        # error leaves the others to the next pass.
-        found = _replaced_keywords(instance, env_prefix, new_config, keys)
-        keywords = instance._keywords or {}  # noqa: SLF001
-        kept = {entry.field: keywords[entry.field] for entry in found}
+        # A key that sets a field passed as a keyword argument never reaches
+        # the new config: the value passed in code keeps applying, as the
+        # resolution order says. The key is dropped for this instance alone,
+        # so another instance it addresses still takes it.
+        new_config = _without_pinned_keywords(
+            instance, env_prefix, new_config, keys
+        )
         try:
             await instance.reconfigure(new_config)
-            keywords.update(kept)
-            replaced.extend(found)
             switched.extend(_json_switched(instance, env_prefix, mapping))
         except Warning:
             raise
@@ -1565,85 +1551,43 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
                 env_prefix,
                 type(exc).__name__,
             )
-    _warn_all(replaced, switched)
+    _warn_all(switched)
 
 
-def _warn_all(replaced: list[_Replaced], switched: list[str]) -> None:
-    """Warn for each replaced keyword argument, then each key read as JSON."""
-    for entry in replaced:
-        _warn_replaced_keyword(entry)
+def _warn_all(switched: list[str]) -> None:
+    """Warn for each key read as JSON."""
     for key in dict.fromkeys(switched):
         _warn_json_switched(key)
 
 
-class _Replaced(NamedTuple):
-    """A keyword argument that a source key replaced."""
-
-    instance: Reconfigurable[Any]
-    field: str
-    key: str
-    built_at: tuple[str, int, str]
-
-
-def _replaced_keywords(
+def _without_pinned_keywords(
     instance: Reconfigurable[Any],
     env_prefix: str,
     config: BaseModel,
     keys: set[str],
-) -> list[_Replaced]:
-    """Return each keyword argument of `instance` a key in `keys` replaced.
+) -> BaseModel:
+    """Return `config` with each field passed in code set back to its value.
 
-    A key whose value equals the keyword argument replaces nothing, and a
-    field that warned already is left out.
+    A field the instance took as a keyword argument, or by position, keeps
+    the value from code whatever a source key says, so a key naming it is
+    ignored for that field. A field the mapping leaves alone already holds
+    the value the code passed, and a field that only applies at startup
+    never reached the new config in the first place.
     """
     keywords = instance._keywords  # noqa: SLF001
-    built_at = instance._built_at  # noqa: SLF001
-    if not keywords or built_at is None:
-        return []
+    if not keywords:
+        return config
     immutable = instance._IMMUTABLE_RECONFIGURE_FIELDS  # noqa: SLF001
-    warned = instance._warned_keywords  # noqa: SLF001
-    replaced = []
-    for field, value in keywords.items():
-        key = f"{env_prefix}{field}".upper()
-        if (
-            key in keys
-            and field not in immutable
-            and field not in warned
-            and differs(getattr(config, field), value)
-        ):
-            replaced.append(_Replaced(instance, field, key, built_at))
-    return replaced
-
-
-def _warn_replaced_keyword(replaced: _Replaced) -> None:
-    """Warn that a source key replaced a keyword argument.
-
-    Marks the field first and drops its kept value, so a filter that turns
-    the warning into an error still reports it once and the value passed in
-    code is freed. The warning reports the line that built the component.
-    """
-    from grelmicro._deprecation import keyword_overridden  # noqa: PLC0415
-    from grelmicro._unset import CallSite  # noqa: PLC0415
-
-    instance = replaced.instance
-    instance._warned_keywords.add(replaced.field)  # noqa: SLF001
-    (instance._keywords or {}).pop(replaced.field, None)  # noqa: SLF001
-    filename, lineno, module_name = replaced.built_at
-    module = sys.modules.get(module_name)
-    registry = (
-        vars(module).setdefault("__warningregistry__", {})
-        if module is not None
-        else _orphan_registry
-    )
-    keyword_overridden(
-        component=type(instance).__name__,
-        field=replaced.field,
-        key=replaced.key,
-    ).warn_at(CallSite(filename, lineno, module_name, registry))
-
-
-_orphan_registry: dict[Any, Any] = {}
-"""The warning registry of a build line whose module is no longer loaded."""
+    pinned = {
+        field: value
+        for field, value in keywords.items()
+        if field not in immutable
+        and f"{env_prefix}{field}".upper() in keys
+        and differs(getattr(config, field), value)
+    }
+    if not pinned:
+        return config
+    return config.model_copy(update=pinned)
 
 
 def differs(left: object, right: object) -> bool:
@@ -1742,25 +1686,3 @@ def _equal(left: object, right: object) -> bool:
     """
     result = left == right
     return isinstance(result, bool) and result
-
-
-_PACKAGE_DIR: Final = f"{Path(__file__).parent}{os.sep}"
-"""Frames under this directory are passed over by `_outside_line`."""
-
-
-def _outside_line() -> tuple[str, int, str]:
-    """Return the file, line and module name of the first line outside grelmicro.
-
-    Kept here rather than in `grelmicro._unset`, so building a component
-    loads no module of its own for it.
-    """
-    frame = sys._getframe(1)  # noqa: SLF001
-    while frame.f_back is not None and frame.f_code.co_filename.startswith(
-        _PACKAGE_DIR
-    ):
-        frame = frame.f_back
-    return (
-        frame.f_code.co_filename,
-        frame.f_lineno,
-        frame.f_globals.get("__name__", "<unknown>"),
-    )
