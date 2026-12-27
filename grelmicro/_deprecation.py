@@ -761,6 +761,11 @@ def derived_task_name(kind: str, name: str, *, keeps_key: bool) -> FutureChange:
         if keeps_key
         else "Pass `name=` now. Its claim moves to a key of that name once."
     )
+    stored_jobs = (
+        ", and stored jobs wait for a name no code serves"
+        if kind == "job"
+        else ""
+    )
     return replace(
         DERIVED_TASK_NAME,
         change=f"The {kind} {name!r}, named after its function, raises "
@@ -768,8 +773,7 @@ def derived_task_name(kind: str, name: str, *, keeps_key: bool) -> FutureChange:
         remedy="Until then its stored key comes from where the function "
         "lives, so moving or renaming the function changes the key. During "
         "a rolling deploy the old and the new code then claim under "
-        "different keys and both run, and stored jobs wait for a name no "
-        f"code serves. {adopt}",
+        f"different keys and both run{stored_jobs}. {adopt}",
     )
 
 

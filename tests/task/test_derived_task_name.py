@@ -120,3 +120,25 @@ async def test_a_named_job_or_a_job_in_this_process_is_silent() -> None:
         warnings.simplefilter("error", Grelmicro047Warning)
         async with tasks:
             pass
+
+
+@pytest.mark.parametrize(
+    ("kind", "keeps_key", "jobs"),
+    [
+        ("cron task", True, False),
+        ("interval task", False, False),
+        ("job", True, True),
+    ],
+)
+def test_only_a_job_is_told_its_stored_jobs_wait(
+    kind: str,
+    keeps_key: bool,  # noqa: FBT001
+    jobs: bool,  # noqa: FBT001
+) -> None:
+    """A task stores no job, so only the warning of a job speaks of them."""
+    from grelmicro._deprecation import derived_task_name  # noqa: PLC0415
+
+    message = derived_task_name(kind, NAME, keeps_key=keeps_key).message
+
+    assert ("stored jobs wait for a name no code serves" in message) is jobs
+    assert message.startswith(f"The {kind} {NAME!r}, named after its function")
