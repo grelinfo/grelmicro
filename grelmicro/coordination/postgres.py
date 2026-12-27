@@ -360,7 +360,7 @@ space, isolated from any other advisory lock in the same database.
 
 
 _RWLOCK_TABLE_NAME_MAX = _longest_table_name(
-    "_holders", "_acquire_read_v2", "_acquire_write_v2", "_downgrade_v2"
+    "_holders", "_acquire_read_v3", "_acquire_write_v3", "_downgrade_v3"
 )
 """The longest table name that keeps every name built from it whole."""
 
@@ -402,11 +402,11 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     """
 
     _SQL_CREATE_FN_ACQUIRE_READ = """
-        CREATE OR REPLACE FUNCTION {table_name}_acquire_read_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_acquire_read_v3(
             p_name TEXT, p_token TEXT, p_duration_us BIGINT
         ) RETURNS BIGINT AS $$
         DECLARE
-            v_now TIMESTAMPTZ := NOW();
+            v_now TIMESTAMPTZ;
             v_expire_at TIMESTAMPTZ;
             v_generation BIGINT;
             v_writer TEXT;
@@ -417,6 +417,8 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_name, {lock_namespace})
             );
+            -- Read after the lock: a call that waited for it arrives now.
+            v_now := clock_timestamp();
             v_expire_at := v_now + p_duration_us * INTERVAL '1 microsecond';
             DELETE FROM {table_name}_holders
                 WHERE name = p_name AND expire_at < v_now;
@@ -451,12 +453,12 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     """
 
     _SQL_CREATE_FN_ACQUIRE_WRITE = """
-        CREATE OR REPLACE FUNCTION {table_name}_acquire_write_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_acquire_write_v3(
             p_name TEXT, p_token TEXT, p_duration_us BIGINT,
             p_intent BOOLEAN
         ) RETURNS TABLE(r_fence BIGINT, r_poisoned BOOLEAN) AS $$
         DECLARE
-            v_now TIMESTAMPTZ := NOW();
+            v_now TIMESTAMPTZ;
             v_expire_at TIMESTAMPTZ;
             v_generation BIGINT;
             v_writer TEXT;
@@ -466,6 +468,8 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_name, {lock_namespace})
             );
+            -- Read after the lock: a call that waited for it arrives now.
+            v_now := clock_timestamp();
             v_expire_at := v_now + p_duration_us * INTERVAL '1 microsecond';
             DELETE FROM {table_name}_holders
                 WHERE name = p_name AND expire_at < v_now;
@@ -520,16 +524,18 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     """
 
     _SQL_CREATE_FN_DOWNGRADE = """
-        CREATE OR REPLACE FUNCTION {table_name}_downgrade_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_downgrade_v3(
             p_name TEXT, p_token TEXT, p_duration_us BIGINT
         ) RETURNS BIGINT AS $$
         DECLARE
-            v_now TIMESTAMPTZ := NOW();
+            v_now TIMESTAMPTZ;
             v_generation BIGINT;
         BEGIN
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_name, {lock_namespace})
             );
+            -- Read after the lock: a call that waited for it arrives now.
+            v_now := clock_timestamp();
             SELECT t.generation INTO v_generation FROM {table_name} t
                 WHERE t.name = p_name AND t.writer = p_token
                   AND t.writer_expire_at > v_now;
@@ -552,12 +558,12 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     """
 
     _SQL_ACQUIRE_READ = (
-        "SELECT {table_name}_acquire_read_v2($1, $2, $3::bigint);"
+        "SELECT {table_name}_acquire_read_v3($1, $2, $3::bigint);"
     )
     _SQL_ACQUIRE_WRITE = (
-        "SELECT * FROM {table_name}_acquire_write_v2($1, $2, $3::bigint, $4);"
+        "SELECT * FROM {table_name}_acquire_write_v3($1, $2, $3::bigint, $4);"
     )
-    _SQL_DOWNGRADE = "SELECT {table_name}_downgrade_v2($1, $2, $3::bigint);"
+    _SQL_DOWNGRADE = "SELECT {table_name}_downgrade_v3($1, $2, $3::bigint);"
 
     _SQL_RELEASE_READ = """
         DELETE FROM {table_name}_holders
@@ -1027,7 +1033,7 @@ isolated from any other advisory lock in the same database.
 """
 
 
-_LEADER_TABLE_NAME_MAX = _longest_table_name("_le_acquire_or_renew_v2")
+_LEADER_TABLE_NAME_MAX = _longest_table_name("_le_acquire_or_renew_v3")
 """The longest table name that keeps every name built from it whole."""
 
 
@@ -1077,7 +1083,7 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     """
 
     _SQL_CREATE_FN_ACQUIRE_OR_RENEW = """
-        CREATE OR REPLACE FUNCTION {table_name}_le_acquire_or_renew_v2(
+        CREATE OR REPLACE FUNCTION {table_name}_le_acquire_or_renew_v3(
             p_name TEXT,
             p_token TEXT,
             p_duration_us BIGINT,
@@ -1091,7 +1097,7 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
             r_metadata JSONB
         ) AS $$
         DECLARE
-            v_now TIMESTAMPTZ := NOW();
+            v_now TIMESTAMPTZ;
             v_holder TEXT;
             v_lease_duration DOUBLE PRECISION;
             v_acquired_at TIMESTAMPTZ;
@@ -1105,6 +1111,8 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_name, {lock_namespace})
             );
+            -- Read after the lock: a call that waited for it arrives now.
+            v_now := clock_timestamp();
             SELECT t.holder, t.lease_duration, t.acquired_at,
                    t.renewed_at, t.transitions
                 INTO v_holder, v_lease_duration, v_acquired_at,
@@ -1182,7 +1190,7 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     """
 
     _SQL_ACQUIRE_OR_RENEW = (
-        "SELECT * FROM {table_name}_le_acquire_or_renew_v2"
+        "SELECT * FROM {table_name}_le_acquire_or_renew_v3"
         "($1, $2, $3::bigint, $4::jsonb);"
     )
 
