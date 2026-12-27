@@ -20,6 +20,7 @@ from grelmicro.providers.postgres import (
     PostgresProvider,
     _check_long_table_name,
     _longest_table_name,
+    _storable_key,
 )
 from grelmicro.resilience._protocol import (
     CircuitBreakerBackend,
@@ -930,7 +931,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         if config.kind == "consecutive_count":
             return _PostgresConsecutiveCountStrategy(
                 pool=self._provider.client,
-                name=f"{self._key_prefix}{name}",
+                name=f"{self._key_prefix}{_storable_key(name)}",
                 table_name=self._table_name,
                 config=config,
                 schema=self._schema,
