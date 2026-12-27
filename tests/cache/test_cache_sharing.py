@@ -195,3 +195,15 @@ async def test_a_backend_that_cannot_be_recorded_is_left_unchecked() -> None:
         await records.set("1", 1)
 
     assert await orders.get("42") == "order"
+
+
+async def test_the_clear_of_a_store_cache_never_warns() -> None:
+    """A cache an `Idempotency` or `CachedResponses` owns clears its own store."""
+    backend = MemoryCacheAdapter()
+    store = TTLCache(name="records", ttl=60, backend=backend)
+    TTLCache(name="users", ttl=60, backend=backend)
+    store._as_store("`Idempotency 'default'`")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        await store.clear()
