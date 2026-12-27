@@ -780,6 +780,42 @@ stored under a form of its own too, so it never shares a row with a key
 that holds a NUL. Its cached value or rate limit count then starts over
 once. Pick a key that starts with other characters to keep it.
 
+### Postgres rate limiter and circuit breaker functions {#0-46-postgres-functions}
+
+The Postgres rate limiter and circuit breaker time a call that waited for
+the key or breaker lock from when it gets the lock. The circuit breaker
+also numbers each half-open round. Both ship as stored functions under
+names no earlier release uses, next to the functions of earlier releases:
+
+| Function | What it does |
+| --- | --- |
+| `<table>_tb_acquire_v2` | Token bucket acquire, timed after the key lock. Replaces `<table>_tb_acquire`. |
+| `<table>_gcra_acquire_v2` | Sliding window acquire, timed after the key lock. Replaces `<table>_gcra_us_acquire`. |
+| `<table>_cb_try_acquire_v3` | Takes the breaker lock, admits as `_cb_try_acquire_v2` does, and numbers a new half-open round. |
+| `<table>_cb_transition_v3` | Takes the breaker lock, transitions as `_cb_transition_v2` does, and numbers a half-open round. |
+| `<table>_cb_record_error_v3` | Takes the breaker lock, then records as `_cb_record_error_v2` does. |
+| `<table>_cb_record_success_v3` | Takes the breaker lock, then records as `_cb_record_success_v2` does. |
+
+A circuit breaker `_v2` function reads the clock when it is called, so
+called by its `_v3` function once the lock is held, it times the call
+from then. The `_v2` functions keep the bodies earlier releases install.
+
+With `auto_migrate` on, the first start installs the new functions. A
+replica on an earlier release that starts during a rolling deploy or a
+rollback installs its own functions under their own names, which changes
+nothing for replicas on this release. Both read and write the same rows
+and take the same lock, so they never count a key or a circuit twice.
+
+The rate limiter functions of earlier releases stay in the database for
+those replicas. Drop them once no replica runs an earlier release, here
+with the default table name:
+
+```sql
+DROP FUNCTION IF EXISTS grelmicro_rate_limiter_tb_acquire, grelmicro_rate_limiter_gcra_us_acquire;
+```
+
+Keep the circuit breaker `_v2` functions: the `_v3` functions call them.
+
 ### Two names that share a Kubernetes Lease warn {#0-46-shared-lease}
 
 On Kubernetes, a lock lives in a Lease named after the lock. The Lease name

@@ -12,6 +12,7 @@ from grelmicro.resilience.ratelimiter import (
     TokenBucketConfig,
 )
 from grelmicro.resilience.ratelimiter.postgres import PostgresRateLimiterAdapter
+from tests.resilience._postgres_0_45_9_functions import RATE_LIMITER
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -250,14 +251,21 @@ async def test_reset_waits_for_an_acquire_in_flight_on_the_key() -> None:
 
 @pytest.mark.integration
 @pytest.mark.timeout(60)
-async def test_acquire_that_waits_for_the_key_lock_counts_from_when_it_gets_it() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "old_replica_started",
+    [pytest.param(False, id="alone"), pytest.param(True, id="old-replica")],
+)
+async def test_acquire_that_waits_for_the_key_lock_counts_from_when_it_gets_it(
+    old_replica_started: bool,  # noqa: FBT001
+) -> None:
     """An acquire queued behind the key's lock is timed when it runs.
 
     One request per second is allowed. The first acquire waits 1.5 seconds
     for the lock, so a second acquire right after it falls in the same
     second and is refused.
+
+    A replica on an older release that starts next to this one installs
+    its own functions again, and this store still keeps its own timing.
     """
     from testcontainers.community.postgres import (  # noqa: PLC0415
         PostgresContainer,
@@ -283,6 +291,9 @@ async def test_acquire_that_waits_for_the_key_lock_counts_from_when_it_gets_it()
                 provider=provider, table_name="grelmicro_rate_limiter"
             ) as adapter,
         ):
+            if old_replica_started:
+                for sql in RATE_LIMITER:
+                    await provider.client.execute(sql)
             for prefix, config in configs.items():
                 strategy = adapter.bind(config)
 

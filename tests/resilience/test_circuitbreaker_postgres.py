@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import warnings
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Generator
 from datetime import timedelta
 
 import pytest
@@ -27,6 +27,7 @@ from grelmicro.resilience.circuitbreaker.postgres import (
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
+from tests.resilience._postgres_0_45_9_functions import CIRCUIT_BREAKER
 from tests.resilience._rounds import (
     ROUND_SCENARIOS,
     ReadRound,
@@ -1304,13 +1305,22 @@ async def test_transitions_keep_the_round(
 @pytest.mark.integration
 @_INTEGRATION_TIMEOUT
 @pytest.mark.parametrize("opening", ["record_outcome", "transition"])
+@pytest.mark.parametrize(
+    "old_replica_started",
+    [pytest.param(False, id="alone"), pytest.param(True, id="old-replica")],
+)
 async def test_opening_that_waits_for_the_lock_counts_from_when_it_gets_it(
-    backend: PostgresCircuitBreakerAdapter, opening: str
+    backend: PostgresCircuitBreakerAdapter,
+    opening: str,
+    old_replica_started: bool,  # noqa: FBT001
 ) -> None:
     """A circuit opened by a call queued behind the breaker lock opens when it runs.
 
     The cool-down is two seconds. The opening call waits 1.5 seconds for
     the lock, so the circuit is still open 0.6 seconds after it.
+
+    A replica on an older release that starts next to this one installs
+    its own functions again, and this store still keeps its own timing.
     """
     from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415
         postgres as pg_mod,
@@ -1318,6 +1328,9 @@ async def test_opening_that_waits_for_the_lock_counts_from_when_it_gets_it(
 
     strategy = _bind(backend, error_threshold=1, reset_timeout=2)
     provider = backend.provider
+    if old_replica_started:
+        for sql in CIRCUIT_BREAKER:
+            await provider.client.execute(sql)
 
     # Arrange: another session holds the breaker lock.
     async with provider.client.acquire() as conn:
@@ -1346,3 +1359,122 @@ async def test_opening_that_waits_for_the_lock_counts_from_when_it_gets_it(
 
     # Assert
     assert await strategy.try_acquire() is False
+
+
+async def _hold_breaker_lock_while(
+    backend: PostgresCircuitBreakerAdapter, name: str, call: Awaitable[object]
+) -> None:
+    """Run `call` while another session holds the breaker lock for 1.5 s."""
+    from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415
+        postgres as pg_mod,
+    )
+
+    async with backend.provider.client.acquire() as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            f"{backend._key_prefix}{name}",
+            pg_mod._CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+        )
+        task = asyncio.ensure_future(call)
+        await asyncio.sleep(1.5)
+        await transaction.rollback()
+    await task
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_round_and_lock_timing_hold_together(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A circuit opened behind the lock cools down in full, then numbers its round.
+
+    Fails when either fix is lost: a probe 0.6 seconds after the opening
+    means the timing after the lock is gone, and a probe with no round
+    number means the half-open round is gone.
+    """
+    strategy = _bind(backend, error_threshold=1, reset_timeout=2)
+    await _hold_breaker_lock_while(
+        backend, "api", strategy.record_outcome(success=False)
+    )
+
+    await asyncio.sleep(0.6)
+    refused_early = not await strategy.try_acquire()
+    await asyncio.sleep(1.6)
+    probe = await strategy.try_acquire()
+    round_number = await backend.provider.client.fetchval(
+        "SELECT ho_round FROM grelmicro_circuit_breaker WHERE name = $1;",
+        f"{backend._key_prefix}api",
+    )
+
+    assert refused_early
+    assert probe is True
+    assert round_number > 0
+
+
+@pytest.mark.integration
+@_INTEGRATION_TIMEOUT
+async def test_old_and_new_replicas_run_together(
+    backend: PostgresCircuitBreakerAdapter,
+) -> None:
+    """A 0.45.9 replica next to this one shares rows and the lock, and changes nothing.
+
+    The 0.45.9 replica installs its functions again and calls its `_v2`
+    functions, as it does at start and on every call.
+    """
+    from grelmicro.resilience.circuitbreaker import (  # noqa: PLC0415
+        postgres as pg_mod,
+    )
+
+    client = backend.provider.client
+    for sql in CIRCUIT_BREAKER:
+        await client.execute(sql)
+    name = f"{backend._key_prefix}shared"
+    new = _bind(backend, name="shared", error_threshold=1, reset_timeout=2)
+
+    # The old replica opens the circuit: the new one sees it open.
+    await client.fetchrow(
+        "SELECT * FROM grelmicro_circuit_breaker_cb_record_error_v2($1, 1, $2);",
+        name,
+        2_000_000,
+    )
+    assert await new.try_acquire() is False
+
+    # The old replica waits on the lock the new one takes.
+    async with client.acquire() as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            name,
+            pg_mod._CIRCUIT_BREAKER_ADVISORY_NAMESPACE,
+        )
+        old_call = asyncio.ensure_future(
+            client.fetchval(
+                "SELECT grelmicro_circuit_breaker_cb_try_acquire_v2($1, 1);",
+                name,
+            )
+        )
+        await asyncio.sleep(0.3)
+        waited = not old_call.done()
+        await transaction.rollback()
+    await old_call
+    assert waited
+
+    # The new replica keeps its timing and its round.
+    fresh = _bind(backend, name="fresh", error_threshold=1, reset_timeout=2)
+    await _hold_breaker_lock_while(
+        backend, "fresh", fresh.record_outcome(success=False)
+    )
+    await asyncio.sleep(0.6)
+    assert await fresh.try_acquire() is False
+    await asyncio.sleep(1.6)
+    assert await fresh.try_acquire() is True
+    assert (
+        await client.fetchval(
+            "SELECT ho_round FROM grelmicro_circuit_breaker WHERE name = $1;",
+            f"{backend._key_prefix}fresh",
+        )
+        > 0
+    )

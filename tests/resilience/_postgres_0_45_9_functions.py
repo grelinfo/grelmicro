@@ -5,6 +5,8 @@ also during a rolling deploy or a rollback. A release may keep one of
 these names only with the same body.
 """
 
+# ruff: noqa: E501 - each statement is kept as 0.45.9 renders it.
+
 RATE_LIMITER = (
     """
         CREATE OR REPLACE FUNCTION grelmicro_rate_limiter_tb_acquire(

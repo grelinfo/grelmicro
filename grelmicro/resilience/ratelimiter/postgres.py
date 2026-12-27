@@ -43,9 +43,9 @@ space, isolated from any other advisory lock in the same database.
 
 _TABLE_NAME_MAX = _longest_table_name(
     "_updated_at_idx",
-    "_tb_acquire",
+    "_tb_acquire_v2",
     "_tb_peek",
-    "_gcra_us_acquire",
+    "_gcra_acquire_v2",
     "_gcra_us_peek",
 )
 """The longest table name that keeps every name built from it whole."""
@@ -94,7 +94,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_TB_ACQUIRE = """
-        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire(
+        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire_v2(
             p_key TEXT,
             p_capacity DOUBLE PRECISION,
             p_refill_rate DOUBLE PRECISION,
@@ -196,7 +196,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_GCRA_ACQUIRE = """
-        CREATE OR REPLACE FUNCTION {table_name}_gcra_us_acquire(
+        CREATE OR REPLACE FUNCTION {table_name}_gcra_acquire_v2(
             p_key TEXT,
             p_limit BIGINT,
             p_emission BIGINT,
@@ -470,7 +470,7 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     _ALGO_PREFIX = "gcra_us:"
 
-    _SQL_ACQUIRE = "SELECT * FROM {table_name}_gcra_us_acquire($1, $2, $3, $4);"
+    _SQL_ACQUIRE = "SELECT * FROM {table_name}_gcra_acquire_v2($1, $2, $3, $4);"
     _SQL_PEEK = "SELECT * FROM {table_name}_gcra_us_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
@@ -546,7 +546,7 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     _ALGO_PREFIX = "tb:"
 
-    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire($1, $2, $3, $4);"
+    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire_v2($1, $2, $3, $4);"
     _SQL_PEEK = "SELECT * FROM {table_name}_tb_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
