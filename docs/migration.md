@@ -823,9 +823,19 @@ with no warning before:
   through one name and reads through another must give both the same name.
 
 During a rolling deploy, replicas on 0.46 and on 0.47.0 read different keys
-for a named cache, so a `delete` on one does not reach the entry the other
-reads. Plan the upgrade as a cold start of every named cache. A cache left at
-the name `default` is not affected.
+for a named cache. Each `set`, `set_many`, `get_or_set`, `delete` and
+`delete_many` on 0.46 also deletes the key 0.47.0 reads, in the same backend
+call, so no 0.47.0 replica keeps reading a value a 0.46 replica replaced or
+deleted. 0.47.0 does the same for the key of 0.46, so a write on either
+version reaches both. Tags keep their keys, so `delete_tags` on either
+version reaches both copies. Two cases still read an old value until it
+expires:
+
+- A replica that loads a value while another replica on the other version
+  writes it can store what it loaded after that write.
+- `clear()` on 0.47.0 removes only the entries 0.47.0 wrote.
+
+A cache left at the name `default` is not affected.
 
 `Idempotency` and `CachedResponses` keep the keys they store today. Their keys
 already carry their own name, so they never warn, and across the upgrade every
