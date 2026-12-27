@@ -434,10 +434,16 @@ def record(pattern: object, binding: Binding) -> None:
             type(pattern),
             *((entry.backends, entry.rides, entry.slot) for entry in unmet),
         )
-        with _recorded_lock:
-            if shape in _reported_constructions:
-                return
-            _reported_constructions.add(shape)
+        from grelmicro._warn_once import warn_once  # noqa: PLC0415
+
+        warn_once(
+            _reported_constructions,
+            shape,
+            report_unmet_requirements,
+            unmet,
+            micro.environment,
+        )
+        return
     report_unmet_requirements(unmet, micro.environment)
 
 

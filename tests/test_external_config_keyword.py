@@ -1292,10 +1292,14 @@ async def test_the_documented_text_spelling_reaches_the_decoder_as_a_string(
     assert json_loads(value) == "[]"
 
 
-async def test_every_replaced_keyword_is_reported_under_an_error_filter(
+async def test_a_replaced_keyword_raises_on_every_reload_under_an_error_filter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One error per pass, and the next pass reports the next replaced keyword."""
+    """Each pass raises while a source key still replaces a keyword.
+
+    The source value is applied every time, so a later pass that passed
+    silently would hide that the keyword no longer holds.
+    """
     monkeypatch.setenv("GREL_ENV_LOAD", "0")
     first = _lock("kwerrone", lease_duration=60)
     second = _lock("kwerrtwo", lease_duration=60)
@@ -1308,17 +1312,17 @@ async def test_every_replaced_keyword_is_reported_under_an_error_filter(
     with warnings.catch_warnings():
         warnings.simplefilter("error", Grelmicro047Warning)
         for _ in range(3):
-            try:
+            with pytest.raises(Grelmicro047Warning) as raised:
                 await reconfigure_all(mapping)
-            except Grelmicro047Warning as error:
-                reported.append(str(error))
+            reported.append(str(raised.value))
 
-    assert sorted(reported) == sorted(
+    assert len(set(reported)) == 1
+    assert reported[0] in {
         keyword_overridden(
             component="Lock", field="lease_duration", key=key
         ).message
         for key in mapping
-    )
+    }
     assert first.config.lease_duration == timedelta(seconds=30)
     assert second.config.lease_duration == timedelta(seconds=20)
 
