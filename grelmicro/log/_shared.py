@@ -460,6 +460,9 @@ def _warn_logfmt_frozendict() -> None:
     """
     if _LOGFMT_FROZENDICT_WARNED:
         return
+    # Marked before the warning, unlike `warn_once`, on purpose: this runs
+    # inside a log call, which must neither raise nor recurse into itself
+    # when a `showwarning` logs. The error is dropped below.
     _LOGFMT_FROZENDICT_WARNED.append(True)
     with contextlib.suppress(Exception):
         from grelmicro._deprecation import LOGFMT_FROZENDICT  # noqa: PLC0415
