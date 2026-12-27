@@ -22,11 +22,24 @@ class _PrivilegeError(Exception):
     sqlstate = "42501"
 
 
+class _Savepoint:
+    """Stand in for `conn.transaction()`, counting the savepoints taken."""
+
+    taken = 0
+
+    async def __aenter__(self) -> None:
+        type(self).taken += 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
 def _conn(*, in_place: bool = False) -> MagicMock:
     """Return a connection whose catalog reads answer `in_place`."""
     conn = MagicMock()
     conn.fetchval = AsyncMock(return_value=in_place)
     conn.execute = AsyncMock()
+    conn.transaction = _Savepoint
     return conn
 
 
@@ -121,22 +134,39 @@ async def test_other_statements_always_run(statement: str) -> None:
     assert await _in_place(conn, statement) is False
 
 
-async def test_apply_runs_only_what_is_missing() -> None:
-    """Statements in place are skipped, the others run in order."""
-    conn = _conn()
-    conn.fetchval.side_effect = [True, False]
-
-    await _apply_schema(
-        conn,
+async def test_apply_runs_every_statement_in_a_savepoint() -> None:
+    """An owner runs each statement, and reads no catalog."""
+    conn = _conn(in_place=True)
+    _Savepoint.taken = 0
+    sql = (
         "CREATE TABLE IF NOT EXISTS t (a INT);"
         "CREATE INDEX IF NOT EXISTS t_idx ON t (a);"
-        "SET LOCAL x = 1;",
+        "SET LOCAL x = 1;"
     )
 
+    await _apply_schema(conn, sql)
+
     assert [call.args[0] for call in conn.execute.await_args_list] == [
+        "CREATE TABLE IF NOT EXISTS t (a INT);",
         "CREATE INDEX IF NOT EXISTS t_idx ON t (a);",
         "SET LOCAL x = 1;",
     ]
+    assert _Savepoint.taken == len(conn.execute.await_args_list)
+    conn.fetchval.assert_not_awaited()
+
+
+async def test_refused_statement_in_place_is_skipped() -> None:
+    """A statement refused for a missing right is skipped when in place."""
+    conn = _conn(in_place=True)
+    conn.execute.side_effect = [_PrivilegeError("must be owner"), None]
+
+    await _apply_schema(
+        conn,
+        "CREATE TABLE IF NOT EXISTS t (a INT);SET LOCAL x = 1;",
+    )
+
+    assert conn.execute.await_count == len(("table", "set"))
+    conn.fetchval.assert_awaited_once()
 
 
 async def test_missing_right_names_the_sql_to_run() -> None:
@@ -161,6 +191,7 @@ async def test_other_errors_pass_unchanged() -> None:
     conn.execute.side_effect = RuntimeError("connection lost")
 
     with pytest.raises(RuntimeError, match="connection lost") as caught:
-        await _apply_schema(conn, "SET LOCAL x = 1;")
+        await _apply_schema(conn, "CREATE TABLE IF NOT EXISTS t (a INT);")
 
     assert getattr(caught.value, "__notes__", None) is None
+    conn.fetchval.assert_not_awaited()

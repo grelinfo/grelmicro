@@ -1090,8 +1090,9 @@ def _function_body(statement: str) -> str | None:
 async def _in_place(conn: Any, statement: str) -> bool:  # noqa: ANN401
     """Tell whether the database already holds what `statement` would make.
 
-    Only a table, an index or a column that exists, or a function whose
-    body matches to the byte, counts. Any other statement runs.
+    Only a table, an index or a column that exists, or a function with the
+    same name and the same body text, counts. It is read only after
+    Postgres refused the statement for a missing right.
     """
     if match := _CREATE_TABLE.match(statement) or _CREATE_INDEX.match(
         statement
@@ -1117,27 +1118,31 @@ async def _in_place(conn: Any, statement: str) -> bool:  # noqa: ANN401
 
 
 async def _apply_schema(conn: Any, sql: str) -> None:  # noqa: ANN401
-    """Run schema SQL one statement at a time, skipping what is in place.
+    """Run schema SQL one statement at a time, each in a savepoint.
 
-    A role that does not own the schema reads and writes the objects its
-    owner created, but may not run `CREATE` or `CREATE OR REPLACE` on them,
-    even when they exist. A statement whose object is already in place is
-    skipped, so such a role starts once the owner created the schema.
+    Every statement runs, so a role that owns the schema installs exactly
+    what it did before. A role that does not own the schema may not run
+    `CREATE` or `CREATE OR REPLACE` on objects its owner created, even when
+    they exist. When Postgres refuses a statement for a missing right, the
+    savepoint rolls back, and the statement is skipped if its object is
+    already in place, so such a role starts once the owner created the
+    schema.
 
-    A statement that still has to run raises the error Postgres gives.
-    When that is a missing right, a note on the error names the SQL the
-    schema owner has to run.
+    Otherwise the error Postgres gives is raised. When that is a missing
+    right, a note on the error names the SQL the schema owner has to run.
     """
     for statement in _split_statements(sql):
-        if await _in_place(conn, statement):
-            continue
         try:
-            await conn.execute(statement)
+            async with conn.transaction():
+                await conn.execute(statement)
         except Exception as error:
-            if getattr(error, "sqlstate", None) == _INSUFFICIENT_PRIVILEGE:
-                error.add_note(
-                    "The schema is missing or outdated, and this role may "
-                    "not change it. Run this SQL as the schema owner, or "
-                    "start once with the owner role:\n" + sql.strip()
-                )
+            if getattr(error, "sqlstate", None) != _INSUFFICIENT_PRIVILEGE:
+                raise
+            if await _in_place(conn, statement):
+                continue
+            error.add_note(
+                "The schema is missing or outdated, and this role may "
+                "not change it. Run this SQL as the schema owner, or "
+                "start once with the owner role:\n" + sql.strip()
+            )
             raise

@@ -86,12 +86,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app;
 GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO app;
 ```
 
-A store skips each table, index, column and function it finds in place, so it
-needs no `CREATE` right and owns nothing. A function counts as in place only
-when its body matches this release to the byte. When an object is missing or
-outdated and the role may not change it, the store raises the Postgres error,
-such as `InsufficientPrivilegeError`. A note on the error holds the SQL the
-schema owner has to run.
+Each store still runs every statement, so the owner installs each release as
+before. When Postgres refuses a statement for a missing right, the store skips
+it if its object is already in place: a table, index or column that exists, or
+a function with the same name and body text. The role then needs no `CREATE`
+right and owns nothing. When an object is missing or outdated and the role may
+not change it, the store raises the Postgres error, such as
+`InsufficientPrivilegeError`. A note on the error holds the SQL the schema
+owner has to run.
 
 `auto_migrate=False` skips the schema step on the stores that take it. The
 lock and schedule stores do not take it.
