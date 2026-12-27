@@ -77,19 +77,32 @@ def _warn_invalid_metadata_keys(metadata: Mapping[str, str] | None) -> None:
     invalid_metadata_keys(invalid).warn(outside=True)
 
 
+_GENERATED_POD_NAME = r".-(?:[bcdfghjklmnpqrstvwxz2456789]{5}|[0-9]+)"
+"""The end of a pod name Kubernetes generates.
+
+A Deployment, a Job or a DaemonSet ends its pod names in five characters
+from an alphabet with no vowels, and a StatefulSet in the ordinal of the pod.
+"""
+
+
 def _is_own_pod_name(worker: str) -> bool:
-    """Return whether `worker` is the name of the Kubernetes pod this runs in.
+    """Return whether `worker` is the name Kubernetes gave the pod this runs in.
 
     A pod's hostname is its name, unique in its namespace, so a worker set to
     it, as `GREL_LEADERELECTION_WORKER` from the downward API does, is held by
-    one pod. Outside Kubernetes two processes on one host share a hostname, so
-    the hostname alone proves nothing there.
+    one pod. A Deployment that sets `spec.hostname` gives every pod that one
+    hostname, so only a hostname that ends like a generated pod name counts.
+    Outside Kubernetes two processes on one host share a hostname, so the
+    hostname alone proves nothing there.
     """
     import os  # noqa: PLC0415
+    import re  # noqa: PLC0415
     import socket  # noqa: PLC0415
 
-    return bool(os.environ.get("KUBERNETES_SERVICE_HOST")) and (
-        worker == socket.gethostname()
+    return (
+        bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+        and worker == socket.gethostname()
+        and re.fullmatch(f".*{_GENERATED_POD_NAME}", worker) is not None
     )
 
 

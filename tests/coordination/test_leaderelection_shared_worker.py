@@ -132,6 +132,41 @@ def test_the_name_of_its_own_pod_does_not_warn(
 
 
 @pytest.mark.parametrize(
+    "pod",
+    [
+        pytest.param("orders-7d9f8c6b5-x2k4q", id="Deployment"),
+        pytest.param("orders-0", id="StatefulSet"),
+        pytest.param("migrate-x2k4q", id="Job"),
+    ],
+)
+def test_a_generated_pod_name_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, pod: str
+) -> None:
+    """A name Kubernetes generates for each pod is unique, so it is spared."""
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setattr("socket.gethostname", lambda: pod)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        LeaderElection("election", worker=pod, env_load=False)
+
+
+@pytest.mark.parametrize("hostname", ["orders", "web-api", "orders-cache"])
+def test_a_hostname_set_for_every_pod_still_warns(
+    monkeypatch: pytest.MonkeyPatch, hostname: str
+) -> None:
+    """A Deployment that sets `spec.hostname` gives each pod that one name.
+
+    Such a hostname ends in no suffix Kubernetes generates, so it warns.
+    """
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    monkeypatch.setattr("socket.gethostname", lambda: hostname)
+
+    with pytest.warns(Grelmicro047Warning, match="worker"):
+        LeaderElection("election", worker=hostname, env_load=False)
+
+
+@pytest.mark.parametrize(
     ("kubernetes", "hostname"),
     [
         pytest.param(None, "web", id="hostname outside Kubernetes"),

@@ -876,8 +876,10 @@ as the pod name, still works, and its holder gains the suffix. A restarted
 process then waits for the lease to expire before it leads again, rather than
 taking it back at once.
 
-In Kubernetes, a worker equal to the pod's own hostname is the pod name. It is
-unique to the pod, so it does not warn.
+In Kubernetes, a worker equal to the pod's own hostname is the pod name, when
+Kubernetes generated it. It is unique to the pod, so it does not warn. A
+Deployment that sets `spec.hostname` gives every pod that one hostname, which
+ends in no suffix Kubernetes generates, so a worker set to it still warns.
 
 `Lock`, `ReadWriteLock` and `TaskLock` add an identity of their own task to the
 worker already, so two replicas with one worker never share a lock. They do
