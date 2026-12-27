@@ -80,6 +80,23 @@ def test_describe_reports_declined_provider_kinds() -> None:
     This is the answer to "why is my outbox unwired", which today is
     swallowed as a `NotImplementedError` inside the default wiring.
     """
+    from grelmicro.providers.redis import RedisProvider  # noqa: PLC0415
+
+    micro = Grelmicro(
+        uses=[RedisProvider("redis://localhost:6379/0")],
+        environment="development",
+    )
+
+    report = micro.describe()
+
+    redis = next(p for p in report.providers if p.short_name == "redis")
+    assert "outbox" in redis.declines
+    assert "leaderelection" in redis.serves
+    assert "cache" in redis.serves
+
+
+def test_describe_reports_the_sqlite_outbox_as_served() -> None:
+    """A SQLite provider serves the outbox, with its other kinds."""
     micro = Grelmicro(
         uses=[SQLiteProvider("sqlite:///:memory:")],
         environment="development",
@@ -88,8 +105,8 @@ def test_describe_reports_declined_provider_kinds() -> None:
     report = micro.describe()
 
     sqlite = next(p for p in report.providers if p.short_name == "sqlite")
-    assert "outbox" in sqlite.declines
-    assert "leaderelection" in sqlite.serves
+    assert "outbox" in sqlite.serves
+    assert "outbox" not in sqlite.declines
     assert "cache" in sqlite.serves
 
 
