@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+from annotationlib import Format
 from typing import TYPE_CHECKING, Annotated, Any
 
 from typing_extensions import Doc
@@ -135,7 +136,9 @@ def _connection_argument(endpoint: Callable[..., Any]) -> tuple[str, int]:
         TypeError: If the endpoint takes neither a `request` nor a
             `websocket` argument.
     """
-    parameters = inspect.signature(endpoint).parameters.values()
+    parameters = inspect.signature(
+        endpoint, annotation_format=Format.FORWARDREF
+    ).parameters.values()
     for position, parameter in enumerate(parameters):
         if parameter.name in {"request", "websocket"}:
             return parameter.name, position

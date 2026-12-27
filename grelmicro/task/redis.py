@@ -67,6 +67,20 @@ _LUA_JOB = (
         return string.format('%.0f', value)
     end
 
+    local function submitted_before(a, b)
+        for position = 1, #a do
+            if a[position] ~= b[position] then
+                return a[position] < b[position]
+            end
+        end
+        return false
+    end
+
+    local function submission(key)
+        local job = redis.call('HMGET', key, 'ca', 'sq')
+        return tonumber(job[1]) or 0, tonumber(job[2]) or 0
+    end
+
     local function record(key)
         return redis.call(
             'HMGET', key,
@@ -311,6 +325,7 @@ class RedisJobAdapter(JobBackend):
             'c', '0', 'ca', us(now), 'p', ARGV[5], 'x', ARGV[6]
         )
         local seq = redis.call('INCR', order)
+        redis.call('HSET', key, 'sq', seq)
         if has_owner == '1' then
             redis.call('HSET', key, 'o', owner, 'ok', own)
             redis.call('ZADD', own, seq, id)
@@ -411,27 +426,27 @@ class RedisJobAdapter(JobBackend):
         for index = 1, (#KEYS - 1) / 3 do
             local at = 2 + 5 * (index - 1)
             local job = redis.call(
-                'HMGET', KEYS[3 * index - 1], 'n', 'ca', 's', 'rn', 'e'
+                'HMGET', KEYS[3 * index - 1], 'n', 'ca', 's', 'rn', 'e', 'sq'
             )
             if job[1] == ARGV[at + 1] then
-                beats[#beats + 1] = {tonumber(job[2]), index}
+                beats[#beats + 1] = {
+                    tonumber(job[2]), tonumber(job[6]) or 0, index
+                }
                 if job[3] == 'failed' and not job[4] then
                     ended[index] = job[5]
                 end
             end
         end
-        table.sort(beats, function(a, b)
-            if a[1] ~= b[1] then
-                return a[1] < b[1]
-            end
-            return a[2] < b[2]
-        end)
+        table.sort(beats, submitted_before)
+        local ended_by_key = {}
         for _, beat in ipairs(beats) do
-            local index = beat[2]
+            local index = beat[3]
+            local key = KEYS[3 * index - 1]
             local id = ARGV[2 + 5 * (index - 1) + 2]
             ended[index] = catch_up(
-                KEYS[3 * index - 1], id, KEYS[3 * index], KEYS[3 * index + 1]
-            ) or ended[index]
+                key, id, KEYS[3 * index], KEYS[3 * index + 1]
+            ) or ended_by_key[key] or ended[index]
+            ended_by_key[key] = ended[index]
         end
         for index = 1, (#KEYS - 1) / 3 do
             local key = KEYS[3 * index - 1]
@@ -463,9 +478,9 @@ class RedisJobAdapter(JobBackend):
 
     KEYS: deadlines, then job, queue and waiting of each beat. ARGV: runner,
     lease in us, then name, id, has progress, done and total ('': unknown) of
-    each beat. The overdue jobs end first, in the order of their creation
-    time. Each reply is held, flag, and the error the store ended the job with
-    ('': none), also when a cap forgot the job.
+    each beat. The overdue jobs end first, in submission order. Each reply is
+    held, flag, and the error the store ended the job with ('': none), also
+    when a cap forgot the job or the beat names the job twice.
     """
 
     _LUA_SETTLE = (
@@ -661,7 +676,14 @@ class RedisJobAdapter(JobBackend):
             if #due == 0 then
                 break
             end
-            for _, id in ipairs(due) do
+            local order = {}
+            for position, id in ipairs(due) do
+                local created, seq = submission(base .. 'id:' .. id)
+                order[position] = {created, seq, position, id}
+            end
+            table.sort(order, submitted_before)
+            for _, entry in ipairs(order) do
+                local id = entry[4]
                 local key = base .. 'id:' .. id
                 local name = redis.call('HGET', key, 'n')
                 if name and catch_up(
@@ -678,7 +700,8 @@ class RedisJobAdapter(JobBackend):
     )
     """End jobs past a lease, `max_wait` or `max_run`, of any name.
 
-    KEYS: deadlines. ARGV: key prefix of the store, limit.
+    Each batch of due jobs ends in submission order. KEYS: deadlines. ARGV:
+    key prefix of the store, limit.
     """
 
     def __init__(

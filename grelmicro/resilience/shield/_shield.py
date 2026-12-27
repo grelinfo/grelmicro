@@ -7,6 +7,7 @@ import functools
 import inspect
 import os
 import random
+from annotationlib import Format
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from logging import getLogger
@@ -336,7 +337,11 @@ def _warn_method_key(fn: Callable[..., Any]) -> None:
 
     readable = (
         f"{{{parameter.name}}}"
-        for parameter in list(inspect.signature(fn).parameters.values())[1:]
+        for parameter in list(
+            inspect.signature(
+                fn, annotation_format=Format.FORWARDREF
+            ).parameters.values()
+        )[1:]
         if parameter.kind
         not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
     )

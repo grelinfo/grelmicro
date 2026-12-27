@@ -193,8 +193,9 @@ Do the upgrade in this order:
     ```
 
     Each failure is a place that 0.47.0 changes. The filter does not catch
-    [a log value pydantic_core writes differently](#0-46-log-json-values),
-    which never raises, or what cannot warn at all: [a meter provider of your
+    [a log value pydantic_core writes differently](#0-46-log-json-values)
+    or [a frozendict in a logfmt line](#0-46-logfmt-frozendict), which never
+    raise, or what cannot warn at all: [a meter provider of your
     own](#0-46-meter-provider), [the outbox counters](#0-46-outbox-metrics)
     and [the keys of a named cache](#0-46-cache-names).
 
@@ -220,6 +221,7 @@ Do the upgrade in this order:
 - A `GREL_FALLBACK_{NAME}_DEFAULT` key in an `ExternalConfig` source still applies as text, and now warns with `Grelmicro047Warning` when JSON reads it as another value. From 0.47.0 it is read as JSON. [Check the value](#0-46-mounted-json).
 - A Postgres or SQLite job store adds an `end_order` column to its table on the first job call. Past a `max_kept_succeeded` or `max_kept_failed` cap, it keeps the jobs that ended last, as the memory and Redis stores do. With `auto_migrate=False`, a table without the column warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Add the column](#0-46-job-end-order).
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
+- On Python 3.15, a `frozendict` value or error in a `logfmt` line is still written as its text, and now warns with `Grelmicro047Warning`. From 0.47.0 it is written in dot notation. [Log a dict](#0-46-logfmt-frozendict).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
@@ -740,6 +742,29 @@ logger.info("signup", extra={"tags": tags})
 
 # After: a JSON array now, the same in 0.47.0
 logger.info("signup", extra={"tags": sorted(tags)})
+```
+
+### A `frozendict` in a `logfmt` line takes dot notation in 0.47.0 {#0-46-logfmt-frozendict}
+
+On Python 3.15, `logfmt` writes a `frozendict` value, or a `frozendict`
+`error`, as its text, such as `ctx="frozendict({'a': 1})"`. It warns with
+`Grelmicro047Warning` once per process. From 0.47.0 it writes it in dot
+notation, as it writes a dict: `ctx.a=1`.
+
+A parser or an alert that matches the old text of such a field needs the
+new keys. To take the new form now, log `dict(value)`.
+
+```python
+import logging
+
+logger = logging.getLogger(__name__)
+settings = frozendict(region="eu")
+
+# Before: warns, and writes settings.region=eu in place of the text in 0.47.0
+logger.info("start", extra={"settings": settings})
+
+# After: dot notation now, the same in 0.47.0
+logger.info("start", extra={"settings": dict(settings)})
 ```
 
 ### Two names that share a Kubernetes Lease warn {#0-46-shared-lease}

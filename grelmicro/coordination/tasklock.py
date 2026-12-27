@@ -603,7 +603,11 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             LockAcquireError: If the lock cannot be acquired due to an error on the backend.
         """
         key = self._key
-        backend = self.backend
+        try:
+            backend = self.backend
+        except Exception:
+            self._metrics.attempt(ERROR)
+            raise
         try:
             # TaskLock does not surface the fencing token. A non-None result
             # means the lock was acquired.

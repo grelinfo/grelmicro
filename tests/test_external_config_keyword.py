@@ -177,6 +177,23 @@ async def test_key_over_keyword_warns_once_and_applies_the_key() -> None:
     assert (warning.filename, warning.lineno) == (__file__, built_at)
 
 
+async def test_key_that_applies_in_another_case_warns_too() -> None:
+    """A key spelled with a letter whose case maps apart still warns.
+
+    The KELVIN SIGN reads as `k` once lowercased, as a key applies, though
+    its uppercase spelling is not `K`.
+    """
+    retry = Retry.constant("x", when=ValueError)
+    source = _Source({"GREL_RETRY_X_BAC\u212aOFF": '{"kind": "exponential"}'})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with ExternalConfig(config=source, reload_interval=999.0):
+            assert retry.config.backoff.kind == "exponential"
+
+    assert len(_ours(caught)) == 1
+
+
 async def test_field_not_passed_as_keyword_never_warns() -> None:
     """A key for a field left at its default applies with no warning."""
     lock = _lock("plain")

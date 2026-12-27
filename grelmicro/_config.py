@@ -1503,7 +1503,6 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
     instance is reconfigured, so a filter that turns one into an error
     leaves no instance half applied.
     """
-    keys = {key.upper() for key in mapping}
     replaced: list[_Replaced] = []
     switched: list[str] = []
     for instance in list(_reconfigurables):
@@ -1553,7 +1552,7 @@ async def reconfigure_all(mapping: Mapping[str, str]) -> None:
         # keyword field the new config changes. Each one found is kept until
         # its own warning is emitted, so a warning a filter turns into an
         # error leaves the others to the next pass.
-        found = _replaced_keywords(instance, env_prefix, new_config, keys)
+        found = _replaced_keywords(instance, env_prefix, new_config, mapping)
         keywords = instance._keywords or {}  # noqa: SLF001
         kept = {entry.field: keywords[entry.field] for entry in found}
         try:
@@ -1597,12 +1596,13 @@ def _replaced_keywords(
     instance: Reconfigurable[Any],
     env_prefix: str,
     config: BaseModel,
-    keys: set[str],
+    mapping: Mapping[str, str],
 ) -> list[_Replaced]:
-    """Return each keyword argument of `instance` a key in `keys` replaced.
+    """Return each keyword argument of `instance` a key of `mapping` replaced.
 
-    A key whose value equals the keyword argument replaces nothing, and a
-    field that warned already is left out.
+    A key names a field as it does when it applies. A key whose value equals
+    the keyword argument replaces nothing, and a field that warned already
+    is left out.
     """
     keywords = instance._keywords  # noqa: SLF001
     built_at = instance._built_at  # noqa: SLF001
@@ -1610,11 +1610,17 @@ def _replaced_keywords(
         return []
     immutable = instance._IMMUTABLE_RECONFIGURE_FIELDS  # noqa: SLF001
     warned = instance._warned_keywords  # noqa: SLF001
+    prefix_upper = env_prefix.upper()
+    applied = {
+        key[len(env_prefix) :].lower()
+        for key in mapping
+        if key.upper().startswith(prefix_upper)
+    }
     replaced = []
     for field, value in keywords.items():
         key = f"{env_prefix}{field}".upper()
         if (
-            key in keys
+            field in applied
             and field not in immutable
             and field not in warned
             and differs(getattr(config, field), value)

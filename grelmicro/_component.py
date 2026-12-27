@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from annotationlib import Format
 from contextlib import AbstractAsyncContextManager
 from typing import (
     TYPE_CHECKING,
@@ -31,7 +32,9 @@ def _needs_constructor_arguments(source: type) -> bool:
     decide.
     """
     try:
-        parameters = inspect.signature(source).parameters
+        parameters = inspect.signature(
+            source, annotation_format=Format.FORWARDREF
+        ).parameters
     except TypeError, ValueError:
         return False
     return any(

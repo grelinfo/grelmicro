@@ -1,6 +1,7 @@
 """Checks on the key function and key template a component takes."""
 
 import inspect
+from annotationlib import Format
 from collections.abc import Callable, Collection
 from string import Formatter
 from typing import Any
@@ -70,7 +71,11 @@ def takes_self(func: Callable[..., Any]) -> bool:
     whose `repr()` is stable. Only an instance drags an unstable `repr()`
     into the key.
     """
-    parameters = iter(inspect.signature(func).parameters.values())
+    parameters = iter(
+        inspect.signature(
+            func, annotation_format=Format.FORWARDREF
+        ).parameters.values()
+    )
     first = next(parameters, None)
     return first is not None and first.name == "self"
 
@@ -219,7 +224,9 @@ class KeyTemplate:
         if not self._fields:
             constant = template.format_map({}) if "{" in template else template
             return lambda _args, _kwargs: constant
-        signature = inspect.signature(function)
+        signature = inspect.signature(
+            function, annotation_format=Format.FORWARDREF
+        )
         check_template_fields(
             template, self._fields, signature.parameters, function, self._what
         )

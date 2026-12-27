@@ -410,6 +410,66 @@ _CORE_KEYS_ORDER = (
 _CORE_KEYS = frozenset(_CORE_KEYS_ORDER)
 
 
+def _opened(value: object) -> TypeIs[Mapping[Any, Any]]:
+    """Return whether a text format opens `value` as a dict.
+
+    A `dict` is found by `isinstance`, so a proxy that forwards to one opens
+    as it does. A `frozendict` is found by its real type, never its
+    `__class__`. A value that fails to open is written as its text.
+    """
+    return isinstance(value, dict) or issubclass(type(value), DICTS)
+
+
+def _logfmt_opened(value: object) -> TypeIs[dict[Any, Any]]:
+    """Return whether `logfmt` writes `value` in dot notation.
+
+    A `dict` is found by `isinstance`. A `frozendict` is written as its
+    text and warns once, until 0.47.0 opens it too. Switched in 0.47.0.
+    """
+    if isinstance(value, dict):
+        return True
+    if _opened(value):
+        _warn_logfmt_frozendict()
+    return False
+
+
+def _logfmt_pairs(key: str, value: object) -> list[tuple[str, str]]:
+    """Return the logfmt pairs of `value` under `key`.
+
+    A dict is written in dot notation. One that fails to open, such as a
+    mock of a dict, is written as its text, so the line is kept.
+    """
+    if _logfmt_opened(value):
+        with contextlib.suppress(Exception):
+            return _logfmt_flatten(value, key)
+    return [(key, _logfmt_format_value(value))]
+
+
+_LOGFMT_FROZENDICT_WARNED: list[bool] = []
+"""Holds `True` once a `frozendict` in a `logfmt` line warned.
+
+Switched in 0.47.0.
+"""
+
+
+def _warn_logfmt_frozendict() -> None:
+    """Warn once per process that `logfmt` opens a `frozendict` in 0.47.0.
+
+    A warning cannot fail a log call, so an error from it is dropped.
+    Switched in 0.47.0.
+    """
+    if _LOGFMT_FROZENDICT_WARNED:
+        return
+    # Marked before the warning, unlike `warn_once`, on purpose: this runs
+    # inside a log call, which must neither raise nor recurse into itself
+    # when a `showwarning` logs. The error is dropped below.
+    _LOGFMT_FROZENDICT_WARNED.append(True)
+    with contextlib.suppress(Exception):
+        from grelmicro._deprecation import LOGFMT_FROZENDICT  # noqa: PLC0415
+
+        LOGFMT_FROZENDICT.warn(outside=True)
+
+
 def _logfmt_flatten(
     record: Mapping[str, Any],
     prefix: str = "",
@@ -424,10 +484,7 @@ def _logfmt_flatten(
         full_key = f"{prefix}.{key}" if prefix else key
         if value is None:
             continue
-        if isinstance(value, dict):
-            pairs.extend(_logfmt_flatten(value, full_key))
-        else:
-            pairs.append((full_key, _logfmt_format_value(value)))
+        pairs.extend(_logfmt_pairs(full_key, value))
     return pairs
 
 
@@ -444,18 +501,12 @@ def logfmt_dumps(record: Mapping[str, Any]) -> str:
         value = record[key]
         if value is None:
             continue
-        if isinstance(value, dict):
-            pairs.extend(_logfmt_flatten(value, key))
-        else:
-            pairs.append((key, _logfmt_format_value(value)))
+        pairs.extend(_logfmt_pairs(key, value))
 
     for key, value in record.items():
         if key in _CORE_KEYS or value is None:
             continue
-        if isinstance(value, dict):
-            pairs.extend(_logfmt_flatten(value, key))
-        else:
-            pairs.append((key, _logfmt_format_value(value)))
+        pairs.extend(_logfmt_pairs(key, value))
 
     return " ".join(f"{k}={v}" for k, v in pairs)
 
@@ -547,16 +598,20 @@ def render_text_line(
         fields.append(extras)
     error = record.get("error")
     stack = ""
-    if isinstance(error, dict):
-        fields.append(
-            f"error.type={error.get('type', '')} "
-            f"error.message={error.get('message', '')}"
-        )
-        if error.get("stack"):
-            stack = "".join(
-                f"\n    {_one_line(line)}"
-                for line in error["stack"].rstrip().split("\n")
+    if _opened(error):
+        try:
+            shown = (
+                f"error.type={error.get('type', '')} "
+                f"error.message={error.get('message', '')}"
             )
+            if error.get("stack"):
+                stack = "".join(
+                    f"\n    {_one_line(line)}"
+                    for line in error["stack"].rstrip().split("\n")
+                )
+        except Exception:  # noqa: BLE001
+            shown, stack = f"error={error}", ""
+        fields.append(shown)
     extras_suffix = f" {_one_line(' '.join(fields))}" if fields else ""
 
     if colors:
@@ -637,8 +692,11 @@ def render_pretty_lines(
         lines.append(_render_pretty_field(key, value, colors=colors))
 
     error = record.get("error")
-    if error and isinstance(error, dict):
-        lines.extend(_render_pretty_error(error, colors=colors))
+    if error and _opened(error):
+        try:
+            lines.extend(_render_pretty_error(error, colors=colors))
+        except Exception:  # noqa: BLE001
+            lines.append(_render_pretty_field("error", error, colors=colors))
 
     return "\n".join(lines)
 

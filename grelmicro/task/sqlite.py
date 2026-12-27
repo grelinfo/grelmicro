@@ -179,6 +179,15 @@ older table. A cap reads the few ended jobs of one name and kind from the
 kept index, and sorts them by end order.
 """
 
+_SQL_END_ORDER_INDEX_TAKEN = """
+    SELECT count(*) FROM sqlite_master
+    WHERE name = :index COLLATE NOCASE
+      AND NOT (type = 'index' AND tbl_name = :table COLLATE NOCASE);
+"""
+"""Whether another object than an index of the job table has the name of
+the `end_order` index. SQLite matches names in any case, so this does too.
+"""
+
 _SQL_HAS_END_ORDER = """
     SELECT
         (SELECT count(*) FROM pragma_table_info(:table)),
@@ -428,6 +437,7 @@ class SQLiteJobAdapter(JobBackend):
             );
         """,
         "has_end_order": _SQL_HAS_END_ORDER,
+        "end_order_index_taken": _SQL_END_ORDER_INDEX_TAKEN,
         "forget": """
             DELETE FROM {table_name} WHERE id = :id AND expires_at <= :now;
         """,
@@ -1141,7 +1151,9 @@ class SQLiteJobAdapter(JobBackend):
         """Create the table and its indexes, or widen an older table.
 
         SQLite has no `ADD COLUMN IF NOT EXISTS`, so a table is widened only
-        when it misses `end_order`.
+        when it misses `end_order`. Where another object has the name of the
+        `end_order` index, the table runs without that index, and the log
+        says so.
         """
         for sql in self._SQL_CREATE:
             await conn.execute(
@@ -1150,9 +1162,29 @@ class SQLiteJobAdapter(JobBackend):
         _, has_end_order = await self._fetch(
             conn, "has_end_order", table=self._table_name, column=_END_ORDER
         )
-        upgrade = () if has_end_order else (_SQL_ADD_COLUMN,)
-        for sql in (*upgrade, _SQL_END_ORDER_INDEX):
-            await conn.execute(sql.format(table_name=self._table_name))
+        if not has_end_order:
+            await conn.execute(
+                _SQL_ADD_COLUMN.format(table_name=self._table_name)
+            )
+        index = f"{self._table_name}_end_order_idx"
+        (taken,) = await self._fetch(
+            conn, "end_order_index_taken", index=index, table=self._table_name
+        )
+        if taken:
+            logger.warning(
+                "SQLite job table %r runs without its index %r, since "
+                "another object has that name. Rename that object, then run "
+                "this SQL:\n%s",
+                self._table_name,
+                index,
+                " ".join(_SQL_END_ORDER_INDEX.split()).format(
+                    table_name=self._table_name
+                ),
+            )
+            return
+        await conn.execute(
+            _SQL_END_ORDER_INDEX.format(table_name=self._table_name)
+        )
 
     async def _run(
         self,

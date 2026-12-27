@@ -551,6 +551,18 @@ def log_json_value(*, kind: str, becomes: str) -> FutureChange:
     )
 
 
+LOGFMT_FROZENDICT = FutureChange(
+    change="A `frozendict` value in a `logfmt` log line is written in dot "
+    "notation, as a dict is",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="dict(value)",
+    remedy="Until then it is written as its text. This warns once per "
+    "process. To write it in dot notation now, log `dict(value)`.",
+)
+"""A `logfmt` line opens a `frozendict` as it opens a dict."""
+
+
 ORJSON_SERIALIZER_REFUSED = FutureChange(
     change='`GREL_LOG_JSON_SERIALIZER=orjson` and `json_serializer="orjson"` '
     "raise `SettingsValidationError`",
@@ -1048,6 +1060,7 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     MOUNTED_JSON,
     JOB_END_ORDER,
     LOG_JSON_VALUE,
+    LOGFMT_FROZENDICT,
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
     *RENAMED_MIDDLEWARE.values(),

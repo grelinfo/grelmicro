@@ -531,6 +531,42 @@ async def test_job_sqlite_end_order_reads_its_index(
     assert not any(line.startswith("SCAN grelmicro_jobs") for line in details)
 
 
+@pytest.mark.parametrize(
+    "taken",
+    [
+        "CREATE TABLE grelmicro_jobs_end_order_idx (x);",
+        (
+            "CREATE TABLE other (x);"
+            " CREATE INDEX grelmicro_jobs_end_order_idx ON other (x);"
+        ),
+    ],
+    ids=["table", "index-of-another-table"],
+)
+async def test_job_sqlite_runs_where_the_end_order_index_name_is_taken(
+    provider: SQLiteProvider, caplog: pytest.LogCaptureFixture, taken: str
+) -> None:
+    """Another object named as the `end_order` index leaves the store running.
+
+    The store keeps `end_order` without that index, and logs the name to
+    free.
+    """
+    # Arrange
+    await provider.client.executescript(taken)
+
+    async with provider.job_backend() as backend:
+        # Act
+        await _end(backend, "first", max_kept_succeeded=5)
+        found = await backend.get(name=NAME, job_id="first", owner=None)
+
+        # Assert
+        rows = await provider.client.execute_fetchall(
+            "SELECT end_order FROM grelmicro_jobs;"
+        )
+    assert found is not None
+    assert [tuple(row) for row in rows] == [(1,)]
+    assert "grelmicro_jobs_end_order_idx" in _logged(caplog)
+
+
 async def test_job_sqlite_first_job_call_adds_end_order_to_an_older_table(
     provider: SQLiteProvider,
 ) -> None:

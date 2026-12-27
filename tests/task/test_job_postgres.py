@@ -359,6 +359,46 @@ async def test_job_postgres_auto_migrate_off_creates_no_table(
     assert table_name not in await _tables(provider)
 
 
+_SQL_SEQUENCE_COLUMN = """
+    SELECT d.refobjid::regclass::text, a.attname
+    FROM pg_depend AS d
+    JOIN pg_attribute AS a
+      ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+    WHERE d.objid = $1::text::regclass AND d.deptype = 'a';
+"""
+"""The table and column that own a sequence."""
+
+
+@pytest.mark.integration
+async def test_job_postgres_leaves_a_sequence_another_column_owns(
+    provider: PostgresProvider, table_name: str
+) -> None:
+    """A sequence of its name that another table owns stays that table's.
+
+    The store keeps the old order and warns, as when another relation
+    takes the name.
+    """
+    # Arrange
+    other = f"{table_name}_other"
+    sequence = f"{table_name}__end_order_seq"
+    client = provider.client
+    await client.execute(f"CREATE TABLE {other} (id bigint)")
+    await client.execute(f"CREATE SEQUENCE {sequence} OWNED BY {other}.id")
+    try:
+        # Act
+        async with provider.job_backend(table_name=table_name) as backend:
+            with pytest.warns(Grelmicro047Warning, match="another relation"):
+                await backend.submit(**_submit_args("j"))
+            ordered = backend._ordered
+
+        # Assert
+        owner = await client.fetch(_SQL_SEQUENCE_COLUMN, sequence)
+        assert [tuple(row) for row in owner] == [(other, "id")]
+        assert ordered is False
+    finally:
+        await client.execute(f"DROP TABLE IF EXISTS {table_name}, {other}")
+
+
 @pytest.mark.integration
 async def test_job_postgres_purge_deletes_up_to_its_limit(
     provider: PostgresProvider, table_name: str
@@ -1448,6 +1488,40 @@ async def test_job_postgres_migration_backs_off_after_each_busy_round(
     # Assert
     assert waits == [5, 10, 20, 40, 80, 160, 320, 600, 600, 600]
     assert pauses == [0.05, 0.1] * 10
+
+
+@pytest.mark.usefixtures("pauses")
+async def test_job_postgres_missing_table_lets_the_next_call_migrate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job call that finds no table runs the migration on the next call.
+
+    A round whose schema reads all timed out gave up without knowing that
+    the table is missing, so its wait would fail every job call until the
+    next round.
+    """
+    # Arrange
+    monkeypatch.setattr("grelmicro.task.postgres.monotonic", lambda: 100.0)
+    backend = PostgresJobAdapter(
+        provider=PostgresProvider(URL), table_name="my_jobs"
+    )
+    conn = _schema_conn(())
+    conn.fetchrow = AsyncMock(side_effect=TimeoutError)
+
+    async def execute(sql: str, *_: object) -> None:
+        if "FOR UPDATE" in sql:
+            raise asyncpg.UndefinedTableError
+
+    conn.execute = AsyncMock(side_effect=execute)
+    backend._provider = _pool_of_one(conn)
+
+    # Act
+    with pytest.raises(asyncpg.UndefinedTableError):
+        async with backend._transaction(ids=["j"]):
+            pass
+
+    # Assert
+    assert backend._due(100.0)
 
 
 async def test_job_postgres_migration_backoff_never_overflows(

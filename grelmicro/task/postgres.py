@@ -29,6 +29,7 @@ from asyncpg.exceptions import (
     LockNotAvailableError,
     PostgresError,
     QueryCanceledError,
+    UndefinedTableError,
 )
 from typing_extensions import Doc
 
@@ -252,6 +253,22 @@ _SQL_SCHEMA = """
                       SELECT relnamespace FROM pg_class WHERE oid = job.oid
                   )
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_depend AS d
+                  WHERE d.classid = 'pg_class'::regclass
+                    AND d.objid = c.oid
+                    AND d.refclassid = 'pg_class'::regclass
+                    AND d.deptype IN ('a', 'i')
+                    AND (d.refobjid, d.refobjsubid) IS DISTINCT FROM (
+                        job.oid,
+                        (
+                            SELECT attnum FROM pg_attribute
+                            WHERE attrelid = job.oid
+                              AND attname = 'end_order'
+                              AND NOT attisdropped
+                        )
+                    )
+              )
         ) AS sequence ON true;
 """
 """Whether the job table exists, has `end_order`, has its sequence, and
@@ -260,7 +277,9 @@ write `end_order`, then that
 role's name, quoted for SQL, whether a relation that is not that
 sequence takes its name, and the schema of the table, quoted for SQL.
 
-The sequence is a sequence in the schema of the table.
+The sequence is a sequence in the schema of the table that no other column
+owns. One that another column owns, such as the column of another table,
+takes the name as any other relation does.
 """
 
 _INDEXES = (
@@ -1378,7 +1397,9 @@ class PostgresJobAdapter(JobBackend):
         indexes, unless `auto_migrate` is off. With it off, a transaction
         reads whether the table has `end_order` until the table exists.
         The migration runs on a connection of its own, so a connection the
-        server closes during it runs no job.
+        server closes during it runs no job. A call that finds no table
+        before the migration ran makes it due at once, so the next call
+        creates the table.
         """
         if not (
             self._migrated
@@ -1388,15 +1409,20 @@ class PostgresJobAdapter(JobBackend):
             now = monotonic()
             if self._due(now):
                 await self._prepare_apart(now)
-        async with (
-            self._provider.client.acquire() as conn,
-            conn.transaction(isolation="read_committed"),
-        ):
-            if ids:
-                await conn.execute(self._sql["lock"], list(ids))
-            if name is not None:
-                await conn.execute(self._sql["lock_name"], name)
-            yield conn, await conn.fetchval(self._sql["now"])
+        try:
+            async with (
+                self._provider.client.acquire() as conn,
+                conn.transaction(isolation="read_committed"),
+            ):
+                if ids:
+                    await conn.execute(self._sql["lock"], list(ids))
+                if name is not None:
+                    await conn.execute(self._sql["lock_name"], name)
+                yield conn, await conn.fetchval(self._sql["now"])
+        except UndefinedTableError:
+            if not self._migrated:
+                self._migrate_after = 0.0
+            raise
 
     async def _prepare_apart(self, now: float) -> None:
         """Run `_prepare` on a connection of its own, then release it.
