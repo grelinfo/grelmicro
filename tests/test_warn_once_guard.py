@@ -56,6 +56,10 @@ _EMPTY_FACTORIES = frozenset({"set", "dict", "list", "frozenset", "tuple"})
 """The calls that build an empty container when given no argument."""
 
 
+_MEMBERSHIP = (ast.In, ast.NotIn)  # codespell:ignore
+"""The operators of `key in mapping` and `key not in mapping`."""
+
+
 def _creates_an_empty_container(call: ast.Call) -> bool:
     """Return whether `call` is a `setdefault(key, <empty container>)`.
 
@@ -134,7 +138,7 @@ class _Marks(ast.NodeVisitor):
         if self.functions:
             for op, right in zip(node.ops, node.comparators, strict=True):
                 name = _target(right)
-                if name and isinstance(op, ast.In | ast.NotIn):
+                if name and isinstance(op, _MEMBERSHIP):
                     self.tested[-1].add((name, ast.dump(node.left)))
         self.generic_visit(node)
 
