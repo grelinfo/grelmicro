@@ -37,6 +37,10 @@ _ALLOWED: dict[tuple[str, str], str] = {
         "It runs inside a log call, which must neither raise nor recurse "
         "when a `showwarning` logs, so it marks first and drops the error."
     ),
+    ("log/_shared.py", "_warn_logfmt_frozendict"): (
+        "It runs inside a log call, which must neither raise nor recurse "
+        "when a `showwarning` logs, so it marks first and drops the error."
+    ),
 }
 """Sites that mark by hand, by file and function, with the reason."""
 
