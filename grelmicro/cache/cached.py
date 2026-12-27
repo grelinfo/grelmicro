@@ -48,6 +48,7 @@ from grelmicro._key_checks import (
     KeyTemplate,
     check_key_choice,
     check_template_fields,
+    takes_self,
     template_fields,
 )
 from grelmicro._wrapping import refuse_registered
@@ -371,19 +372,6 @@ def _check_tags(func: Callable[..., Any], tags: Sequence[str]) -> None:
             check_template_fields(template, fields, parameters, func, what)
 
 
-def _takes_self(func: Callable[..., Any]) -> bool:
-    """Return whether `func` receives an instance as its first argument.
-
-    Matches the parameter name rather than the enclosing class, because a
-    `staticmethod` carries no instance and a `classmethod` receives a class,
-    whose `repr()` is stable. Only an instance drags an unstable `repr()`
-    into the key.
-    """
-    parameters = iter(inspect.signature(func).parameters.values())
-    first = next(parameters, None)
-    return first is not None and first.name == "self"
-
-
 def _report_a_bound_method(
     func: Callable[..., Any], *, keyed: bool, private: bool
 ) -> None:
@@ -662,7 +650,7 @@ def cached(  # noqa: PLR0913, C901
             keyed=key is not None or key_template is not None,
             private=is_private_cache,
         )
-        if key is None and key_template is None and _takes_self(func):
+        if key is None and key_template is None and takes_self(func):
             name = getattr(func, "__qualname__", repr(func))
             msg = (
                 f"@cached on {name} needs an explicit key= or key_template=, "

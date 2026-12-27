@@ -175,6 +175,7 @@ with more than a master name and a database index after its hosts, and
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - A Postgres or SQLite circuit breaker adds a `ho_round` column to its table on start. With `auto_migrate=False`, a table without it warns with `Grelmicro047Warning`, and from 0.47.0 the store raises `SettingsValidationError` at start. [Add the column](#0-46-circuit-breaker-round).
+- A `Shield` with a cache on a method that takes `self`, with no `cache_key=` or `key_template=`, still keys its copy as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass a key template](#0-46-shield-method-key).
 
 ### Changes that raise {#0-46-raising}
 
@@ -826,6 +827,52 @@ Postgres store takes up the change on its next start.
 
 A 0.45 replica beside 0.46 ones keeps working. It leaves the number as it
 is. Move every replica to 0.46 before any moves to 0.47.0.
+
+### A Shield on a method without a key is refused in 0.47.0 {#0-46-shield-method-key}
+
+A Shield with a cache builds a default key from the `repr()` of every
+argument. On a method, that includes `self`, so the key depends on the
+object's identity rather than on what identifies the result.
+
+Such a method warns with `Grelmicro047Warning` once, at the line that
+decorates it. When `reconfigure` adds the cache later, it warns at that call
+instead. The warning names the method and offers a key template built from its
+parameters. From 0.47.0 the same line raises `TypeError`. A method with
+`key_template=` or `cache_key=` warns nothing, and a Shield with no cache
+warns nothing.
+
+```python
+import httpx
+
+from grelmicro.cache import TTLCache
+from grelmicro.resilience import shield
+
+
+# Before: warns, and raises TypeError in 0.47.0
+class Accounts:
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+
+    @shield.api(when=httpx.TimeoutException, cache=TTLCache(ttl=300))
+    async def load(self, account_id: int) -> dict:
+        return {}
+
+
+# After: keyed on the tenant and the account, the same in 0.47.0
+class Accounts:
+    def __init__(self, tenant: str) -> None:
+        self.tenant = tenant
+
+    @shield.api(
+        when=httpx.TimeoutException,
+        cache=TTLCache(ttl=300),
+        key_template="account:{self.tenant}:{account_id}",
+    )
+    async def load(self, account_id: int) -> dict:
+        return {}
+```
+
+Leave `{self.tenant}` out when the result is the same for every instance.
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
 
