@@ -11,6 +11,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 import grelmicro
 
 _PACKAGE = Path(grelmicro.__file__).parent
@@ -50,6 +52,37 @@ def _target(node: ast.expr) -> str | None:
     return None
 
 
+_EMPTY_FACTORIES = frozenset({"set", "dict", "list", "frozenset", "tuple"})
+"""The calls that build an empty container when given no argument."""
+
+
+def _creates_an_empty_container(call: ast.Call) -> bool:
+    """Return whether `call` is a `setdefault(key, <empty container>)`.
+
+    Such a call only makes room for the keys of one owner, such as one set
+    per provider, and marks nothing.
+    """
+    func = call.func
+    if (
+        not isinstance(func, ast.Attribute)
+        or func.attr != "setdefault"
+        or len(call.args) != 2  # noqa: PLR2004
+    ):
+        return False
+    default = call.args[1]
+    if isinstance(default, ast.Dict):
+        return not default.keys
+    if isinstance(default, ast.List | ast.Set | ast.Tuple):
+        return not default.elts
+    return (
+        isinstance(default, ast.Call)
+        and isinstance(default.func, ast.Name)
+        and default.func.id in _EMPTY_FACTORIES
+        and not default.args
+        and not default.keywords
+    )
+
+
 class _Marks(ast.NodeVisitor):
     """Collect the innermost function that adds to a warned-set."""
 
@@ -71,11 +104,11 @@ class _Marks(ast.NodeVisitor):
             self.found.add((self.relative, self.functions[-1]))
 
     def visit_Call(self, node: ast.Call) -> None:
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {
-            "add",
-            "append",
-            "setdefault",
-        }:
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"add", "append", "setdefault"}
+            and not _creates_an_empty_container(node)
+        ):
             self._note(_target(node.func.value))
         self.generic_visit(node)
 
@@ -93,10 +126,17 @@ def _marks_by_hand() -> set[tuple[str, str]]:
         relative = path.relative_to(_PACKAGE).as_posix()
         if relative == "_warn_once.py":
             continue
-        marks = _Marks(relative)
-        marks.visit(ast.parse(path.read_text(encoding="utf-8")))
-        found |= marks.found
+        found |= _marks_in(path.read_text(encoding="utf-8"), relative)
     return found
+
+
+def _marks_in(
+    source: str, relative: str = "example.py"
+) -> set[tuple[str, str]]:
+    """Return each function of `source` that adds to a warned-set by hand."""
+    marks = _Marks(relative)
+    marks.visit(ast.parse(source))
+    return marks.found
 
 
 def test_no_code_marks_a_warned_set_outside_warn_once() -> None:
@@ -107,3 +147,34 @@ def test_no_code_marks_a_warned_set_outside_warn_once() -> None:
 def test_every_allowed_site_still_marks_by_hand() -> None:
     """An allowed site that moved to `warn_once` leaves the list."""
     assert set(_ALLOWED) <= _marks_by_hand()
+
+
+@pytest.mark.parametrize(
+    "default", ["set()", "{}", "dict()", "list()", "[]", "frozenset()", "()"]
+)
+def test_a_setdefault_that_only_makes_room_is_no_mark(default: str) -> None:
+    """One empty set per owner, as `_WARNED.setdefault(provider, set())`."""
+    source = (
+        f"def check(provider):\n    _WARNED.setdefault(provider, {default})\n"
+    )
+
+    assert _marks_in(source) == set()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "_warned.setdefault(key, True)",
+        "_warned.setdefault(key)",
+        "_warned.setdefault(key, {1})",
+        "_warned.setdefault(key, [key])",
+        "_warned.setdefault(key, set(seen))",
+        "_warned.add(key)",
+        "self._reported[key] = now",
+    ],
+)
+def test_a_call_that_marks_a_key_is_caught(call: str) -> None:
+    """A `setdefault` that stores a value for the key marks it."""
+    source = f"def check(self, key, seen, now):\n    {call}\n"
+
+    assert _marks_in(source) == {("example.py", "check")}
