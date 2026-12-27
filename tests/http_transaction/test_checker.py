@@ -1,7 +1,7 @@
 """A randomized concurrency checker for the request transaction over real servers.
 
 Two uvicorn servers of one framework share one Postgres. Concurrent clients
-send keys from a small set that moves on over time, with a body that mostly
+send keys from a small set that moves on every few requests, with a body that mostly
 matches the key, and a mode that makes the endpoint commit, sleep, raise,
 answer a `4xx` or a `5xx`, or kill its process right after the commit. Some
 clients leave mid-request, and a chaos task kills a server with `SIGKILL`
@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -52,8 +53,13 @@ SEED_ENV = "GREL_CHECKER_SEED"
 KEYS = 3
 """Keys a client picks from at a time."""
 
-EPOCH = 0.1
-"""Seconds before the set of keys moves on."""
+EPOCH = 12
+"""Requests sent, by all clients together, before the set of keys moves on.
+
+A count, not a time, so each key gets about as many requests on a busy
+machine as on a quiet one. With a time, a server slowed by load answered
+each key once before its keys moved on, and a run saw no replay at all.
+"""
 
 MODES = (
     ("", 30),
@@ -181,7 +187,7 @@ async def _client(
     seed: int,
     cluster: Cluster,
     run: str,
-    start: float,
+    sent: itertools.count[int],
     end: float,
 ) -> list[Event]:
     rng = random.Random(f"{seed}:{index}")  # noqa: S311
@@ -193,7 +199,7 @@ async def _client(
                 await asyncio.sleep(0.05)
                 continue
             server = rng.choice(alive)
-            epoch = int((time.monotonic() - start) / EPOCH)
+            epoch = next(sent) // EPOCH
             key = f"{run}-{epoch}-{rng.randrange(KEYS)}"
             amount = 0 if rng.random() < 0.85 else 1  # noqa: PLR2004
             mode = _weighted(rng, MODES)
@@ -406,16 +412,13 @@ async def run_checker(
     run = uuid.uuid4().hex[:12]
     cluster = await asyncio.to_thread(Cluster, framework, dsn, log)
     try:
-        start = time.monotonic()
-        end = start + duration
+        sent = itertools.count()
+        end = time.monotonic() + duration
         chaos = asyncio.create_task(
             cluster.chaos(random.Random(f"{seed}:chaos"), end)  # noqa: S311
         )
         parts = await asyncio.gather(
-            *(
-                _client(i, seed, cluster, run, start, end)
-                for i in range(clients)
-            )
+            *(_client(i, seed, cluster, run, sent, end) for i in range(clients))
         )
         await chaos
         await cluster.heal()

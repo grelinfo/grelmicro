@@ -23,6 +23,7 @@ from grelmicro.coordination.kubernetes import (
     _sanitize_lease_name,
 )
 from grelmicro.errors import OutOfContextError, SettingsValidationError
+from tests.coordination.utils import LONG_LEASE, sleep_until
 
 TOKEN = "test-token"
 OTHER = "other-token"
@@ -950,15 +951,21 @@ async def test_a_lease_is_rounded_up_never_down(
     """A lease of 1001 ms is held as two whole seconds, and gone after them."""
     name = "rounding" + uuid4().hex
     token = uuid4().hex
+    # Warm the connection and the scripts this key's calls use, so the
+    # timed window below holds warm round trips, not a cold start.
+    warm = uuid4().hex
+    await backend.acquire_or_renew(name=name, token=warm, duration=LONG_LEASE)
+    await backend.release(name=name, token=warm)
+    await backend.get(name=name)
     before = time.monotonic()
 
     record = await backend.acquire_or_renew(
         name=name, token=token, duration=timedelta(milliseconds=1001)
     )
     after = time.monotonic()
-    await sleep(1.3 - (time.monotonic() - before))
+    await sleep_until(before + 1.3)
     held = await backend.get(name=name)
-    await sleep(2.7 - (time.monotonic() - after))
+    await sleep_until(after + 2.7)
     gone = await backend.get(name=name)
 
     assert record.lease_duration == timedelta(seconds=2)

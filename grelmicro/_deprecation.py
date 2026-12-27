@@ -586,6 +586,133 @@ def circuit_breaker_round(
     )
 
 
+SHIELD_METHOD_KEY = FutureChange(
+    change="`Shield` on a method with a cache and no `cache_key=` or "
+    "`key_template=` raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="key_template=",
+    remedy="Until then its default key holds `self`, so it depends on the "
+    "object's identity. Pass `key_template=` naming what identifies the "
+    "result.",
+)
+"""A Shield with a cache on a method that takes `self` needs a key."""
+
+
+def shield_method_key(*, method: str, template: str) -> FutureChange:
+    """Return `SHIELD_METHOD_KEY` worded for `method`.
+
+    `method` is the qualified name of the decorated method, and `template`
+    the key template the message offers in place of the default key.
+    """
+    return replace(
+        SHIELD_METHOD_KEY,
+        change=f"`Shield` on the method `{method}` with a cache and no "
+        "`cache_key=` or `key_template=` raises `TypeError`",
+        remedy="Until then its default key holds `self`, so it depends on "
+        f'the object\'s identity. Pass `key_template="{template}"` instead. '
+        "Add an attribute such as `{self.tenant}` when the result depends "
+        "on the object.",
+    )
+
+
+JSON_WRITE = FutureChange(
+    change="A value grelmicro writes as JSON reads back as `pydantic_core` "
+    "writes it",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="plain JSON data",
+    verb="Compare",
+    remedy="Until then grelmicro writes it as the standard library does. "
+    "Turn it into plain JSON data before writing it to keep what reads back.",
+)
+"""A value whose JSON reads back differently once `pydantic_core` writes it."""
+
+_JSON_WRITE_CHANGES: Mapping[str, tuple[str, str]] = {
+    "utc": (
+        (
+            "A `datetime` or `time` at UTC written as JSON reads back ending in "
+            "`Z`, not `+00:00`,"
+        ),
+        (
+            "Compare it as a parsed `datetime`, or write it as text yourself "
+            "with `isoformat()` to keep `+00:00`."
+        ),
+    ),
+    "offset-seconds": (
+        (
+            "A `datetime` or `time` whose UTC offset has seconds is written as "
+            "JSON with the offset cut to whole minutes"
+        ),
+        (
+            "Convert it to UTC before writing it, so it reads back as the same "
+            "instant."
+        ),
+    ),
+    "none-key": (
+        (
+            'A `None` dict key written as JSON reads back as `"None"`, not '
+            '`"null"`,'
+        ),
+        "Use a str key to keep what reads back.",
+    ),
+    "pydantic-dataclass": (
+        (
+            "A pydantic dataclass is written as JSON as its own serializer "
+            "writes it, as `model_dump_json()` does, computed fields and "
+            "serializers included,"
+        ),
+        (
+            "Until then it is written as its fields by name, excluded "
+            "fields included and computed fields left out. Write a dict of "
+            "the fields you want to keep what reads back."
+        ),
+    ),
+}
+"""The change and the remedy of each kind of value `json_write` names."""
+
+
+def json_write(kind: str) -> FutureChange:
+    """Return `JSON_WRITE` worded for `kind`, a key of `_JSON_WRITE_CHANGES`.
+
+    An unknown `kind` keeps the general wording.
+    """
+    if kind not in _JSON_WRITE_CHANGES:
+        return JSON_WRITE
+    change, remedy = _JSON_WRITE_CHANGES[kind]
+    return replace(JSON_WRITE, change=change, remedy=remedy)
+
+
+COLLIDING_COORDINATION_NAME = FutureChange(
+    change="A coordination name that reaches the Redis key of another lock "
+    "is refused",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Rename the lock or task.",
+)
+"""A coordination name that reaches another lock's Redis key is refused."""
+
+
+def colliding_coordination_name(
+    name: str, *, kind: str, reached: str
+) -> FutureChange:
+    """Return `COLLIDING_COORDINATION_NAME` worded for `name`.
+
+    `kind` names what took `name`, such as a `ReadWriteLock` or a `cron task`, and
+    `reached` is the key of the other lock it reaches, as the message names
+    it.
+    """
+    renamed = "task" if kind == "cron task" else "lock"
+    return replace(
+        COLLIDING_COORDINATION_NAME,
+        change=f"The {kind} name {name!r} reaches {reached} on Redis, and "
+        "is refused",
+        remedy="Until then both can take the same Redis key and break each "
+        f"other. Rename the {renamed}.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -598,5 +725,8 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     ORJSON_SERIALIZER_REFUSED,
     COLLIDING_LEASE_NAME,
     CIRCUIT_BREAKER_ROUND,
+    SHIELD_METHOD_KEY,
+    JSON_WRITE,
+    COLLIDING_COORDINATION_NAME,
 )
 """Every behavior change, rename and removal that currently warns."""

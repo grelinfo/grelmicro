@@ -837,6 +837,113 @@ def test_watchdog_ends_quietly_when_the_loop_closes_mid_tick(
     assert not exits.exited.is_set()
 
 
+class _ResponsiveLoop:
+    """A loop that runs each posted callback a moment after it was posted."""
+
+    def __init__(self) -> None:
+        self.posted: list[Callable[[], object]] = []
+
+    def is_running(self) -> bool:
+        return True
+
+    def call_soon_threadsafe(self, callback: Callable[[], object]) -> None:
+        self.posted.append(callback)
+
+    def run_posted(self) -> None:
+        posted, self.posted = self.posted, []
+        for callback in posted:
+            callback()
+
+
+class _Ticks:
+    """The watchdog thread's waits, on a fake clock.
+
+    Before each wait the loop runs what was posted, unless `answers` is
+    false. Wait number `late` lasts `late_by` seconds, as for a thread the
+    machine did not schedule in time. The wait after `ticks` stops the
+    watchdog.
+    """
+
+    def __init__(
+        self,
+        loop: _ResponsiveLoop,
+        *,
+        ticks: int,
+        answers: bool = True,
+        late: int = 0,
+        late_by: float = 0.0,
+    ) -> None:
+        self.now = 0.0
+        self._loop = loop
+        self._ticks = ticks
+        self._answers = answers
+        self._late = late
+        self._late_by = late_by
+        self._waits = 0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def wait(self, timeout: float) -> bool:
+        if self._answers:
+            self._loop.run_posted()
+        self._waits += 1
+        self.now += self._late_by if self._waits == self._late else timeout
+        return self._waits > self._ticks
+
+
+def _watch_on(
+    ticks: _Ticks, loop: _ResponsiveLoop, mp: pytest.MonkeyPatch
+) -> None:
+    """Run one watchdog on `ticks` and `loop`, in this thread, until it ends."""
+    mp.setattr(_liveness, "time", ticks)
+    mp.setattr(_liveness, "_exit_after", lambda _seconds: None)
+    watchdog = Watchdog(
+        cast("asyncio.AbstractEventLoop", loop), stall_timeout=0.25
+    )
+    mp.setattr(watchdog, "_stopped", ticks)
+    watchdog._watch()
+
+
+def test_a_watchdog_thread_that_wakes_late_does_not_exit(
+    exits: _Exits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A loop that answers every beat is never taken for stalled.
+
+    On a loaded machine the watchdog thread itself can wake late. That gap
+    is not the loop stalling, since the loop ran every beat it was sent.
+    """
+    # Arrange
+    loop = _ResponsiveLoop()
+    ticks = _Ticks(loop, ticks=10, late=4, late_by=0.5)
+
+    # Act
+    _watch_on(ticks, loop, monkeypatch)
+
+    # Assert
+    assert not exits.exited.is_set()
+
+
+def test_a_loop_that_leaves_a_beat_unanswered_exits(
+    exits: _Exits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A beat still waiting to run past stall_timeout exits the worker.
+
+    The stall counts from the beat the loop did not run, posted on the
+    first tick, so the exit comes on the tick after it waited 0.25 s.
+    """
+    # Arrange
+    loop = _ResponsiveLoop()
+    ticks = _Ticks(loop, ticks=10, answers=False)
+
+    # Act
+    _watch_on(ticks, loop, monkeypatch)
+
+    # Assert
+    assert exits.exited.is_set()
+    assert ticks.now == 0.375  # noqa: PLR2004
+
+
 def test_liveness_check_without_liveness_is_refused() -> None:
     """add(liveness=True) on a HealthChecks with no Liveness raises."""
     # Arrange

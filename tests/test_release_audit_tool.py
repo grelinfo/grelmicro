@@ -1881,3 +1881,106 @@ def test_every_requirement_of_this_project_has_a_minimum() -> None:
 
     assert minimums
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("last", "body", "expected"),
+    [
+        ("0.45.9", BODY, "0.46.0"),
+        ("0.45.9", "### Fixed\n* 🐛 A fix.\n", "0.45.10"),
+        ("0.45.9", "", "0.45.10"),
+        ("1.2.3", BODY, "2.0.0"),
+    ],
+)
+def test_next_release_takes_a_minor_for_a_break_before_1_0(
+    last: str, body: str, expected: str
+) -> None:
+    """A Breaking entry takes the next minor before 1.0, else the next patch."""
+    assert release_audit.next_release(last, body) == expected
+
+
+def _tags_merged(
+    monkeypatch: pytest.MonkeyPatch, tags: str, snapshot: str | None = None
+) -> None:
+    """Answer git with `tags` as the tags `HEAD` contains.
+
+    `snapshot` is the public API snapshot at the tag, the committed one when
+    None. The deprecation file at the tag is the current one.
+    """
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        out = ""
+        if args[:2] == ("tag", "--list"):
+            out = tags
+        elif args[0] == "ls-tree":
+            out = args[-1]
+        elif args[0] == "show":
+            path = args[1].split(":", 1)[1]
+            if path == release_audit.SNAPSHOT and snapshot is not None:
+                out = snapshot
+            else:
+                out = (release_audit.ROOT / path).read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(release_audit, "_git", git)
+
+
+def test_api_gate_cannot_run_in_a_clone_without_release_tags(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No release tag means no baseline, so the gate stops, never passes."""
+    # Arrange
+    _tags_merged(monkeypatch, "core-0.1.0\n")
+
+    # Act
+    code = release_audit.api_gate()
+
+    # Assert
+    assert code == 2  # noqa: PLR2004
+    assert "git fetch --tags origin" in capsys.readouterr().err
+
+
+def test_api_gate_passes_a_surface_equal_to_the_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The committed surface at the tag removes nothing, so the gate passes."""
+    # Arrange
+    _patch_changelog(
+        tmp_path, monkeypatch, f"# Changelog\n\n## Unreleased\n\n{BODY}"
+    )
+    _tags_merged(monkeypatch, "0.45.1\n0.45.2\ncore-0.1.0\n")
+
+    # Act
+    code = release_audit.api_gate()
+
+    # Assert
+    assert code == 0
+    assert "as 0.46.0, against 0.45.2" in capsys.readouterr().out
+
+
+def test_api_gate_fails_a_name_removed_with_no_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A name in the tag's snapshot and gone now, unwarned, fails the gate."""
+    # Arrange
+    surface = json.loads(
+        (release_audit.ROOT / release_audit.SNAPSHOT).read_text(
+            encoding="utf-8"
+        )
+    )
+    surface["grelmicro"]["NeverWarned"] = None
+    _patch_changelog(
+        tmp_path, monkeypatch, f"# Changelog\n\n## Unreleased\n\n{BODY}"
+    )
+    _tags_merged(monkeypatch, "0.45.2\n", json.dumps(surface))
+
+    # Act
+    code = release_audit.api_gate()
+
+    # Assert
+    assert code == 1
+    assert "`grelmicro.NeverWarned`" in capsys.readouterr().out

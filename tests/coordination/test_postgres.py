@@ -16,6 +16,7 @@ from grelmicro.coordination.postgres import (
 )
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers.postgres import PostgresProvider
+from tests.coordination.utils import LONG_LEASE, sleep_until
 
 URL = "postgresql://test_user:test_password@test_host:1234/test_db"
 
@@ -403,19 +404,23 @@ async def test_a_lease_is_rounded_up_never_down(
     backend: PostgresLeaderElectionAdapter,
 ) -> None:
     """A lease of 1001 ms reads back exact, is held, and is gone well before 2 s."""
-    from asyncio import sleep  # noqa: PLC0415
-
     name = "rounding" + uuid4().hex
     token = uuid4().hex
+    # Warm the connection and the scripts this key's calls use, so the
+    # timed window below holds warm round trips, not a cold start.
+    warm = uuid4().hex
+    await backend.acquire_or_renew(name=name, token=warm, duration=LONG_LEASE)
+    await backend.release(name=name, token=warm)
+    await backend.get(name=name)
     before = time.monotonic()
 
     record = await backend.acquire_or_renew(
         name=name, token=token, duration=timedelta(milliseconds=1001)
     )
     after = time.monotonic()
-    await sleep(0.5 - (time.monotonic() - before))
+    await sleep_until(before + 0.5)
     held = await backend.get(name=name)
-    await sleep(1.6 - (time.monotonic() - after))
+    await sleep_until(after + 1.6)
     gone = await backend.get(name=name)
 
     assert record.lease_duration == timedelta(milliseconds=1001)
