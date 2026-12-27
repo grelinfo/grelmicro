@@ -435,14 +435,14 @@ async def test_sqlite_failed_table_is_retried() -> None:
     adapter = SQLiteSemaphoreAdapter(provider=provider)
     async with provider, adapter:
         real = provider.client.execute
-        provider.client.execute = AsyncMock(  # ty: ignore[invalid-assignment]
+        provider.client.execute = AsyncMock(
             side_effect=RuntimeError("read-only file")
         )
 
         # Act
         with pytest.raises(RuntimeError, match="read-only file"):
             await adapter.permits_held(name="exports")
-        provider.client.execute = real  # ty: ignore[invalid-assignment]
+        provider.client.execute = real
         held = await adapter.permits_held(name="exports")
 
     # Assert
@@ -457,7 +457,7 @@ async def test_sqlite_concurrent_first_calls_build_the_table_once() -> None:
     owns = partial(adapter.owns_permit, name="exports", token="t")
     async with provider, adapter:
         execute = MagicMock(wraps=provider.client.execute)
-        provider.client.execute = execute  # ty: ignore[invalid-assignment]
+        provider.client.execute = execute
 
         # Act
         async with anyio.create_task_group() as group:

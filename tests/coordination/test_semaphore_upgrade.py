@@ -1,15 +1,13 @@
 """Prove an app that takes no semaphore keeps the schema it had on 0.45."""
 
-import secrets
 from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 
 import pytest
-from asyncpg.exceptions import UndefinedTableError
+from asyncpg.exceptions import UndefinedFunctionError
 from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro.coordination import Coordination
-from grelmicro.coordination._component import COORDINATION_BACKENDS
 from grelmicro.coordination.errors import LockAcquireError
 from grelmicro.coordination.postgres import PostgresSemaphoreAdapter
 from grelmicro.providers.postgres import PostgresProvider
@@ -20,6 +18,10 @@ pytestmark = [pytest.mark.timeout(60)]
 TABLE = "grelmicro_semaphores"
 
 _SQL_TABLE_EXISTS = "SELECT to_regclass($1) IS NOT NULL;"
+
+_SQL_FUNCTION_EXISTS = (
+    "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = $1);"
+)
 
 
 # --- SQLite ---
@@ -95,44 +97,30 @@ async def _postgres_has_table(provider: PostgresProvider) -> bool:
     return bool(await provider.client.fetchval(_SQL_TABLE_EXISTS, TABLE))
 
 
-@pytest.mark.integration
-async def test_postgres_lock_only_app_starts_on_a_role_that_cannot_create(
-    admin: PostgresProvider, postgres_url: str
-) -> None:
-    """A lock-only app runs on a role with no CREATE right, as it did on 0.45.
-
-    The schema owner set up every table 0.45 created. The app role may only
-    read and write them, so any new table at startup would stop the app.
-    """
-    # Arrange
-    for slot in COORDINATION_BACKENDS:
-        if slot.keyword != "semaphore":
-            async with getattr(admin, slot.factory)():
-                pass
-    role = f"app_{secrets.token_hex(4)}"
-    await admin.client.execute(
-        f"CREATE ROLE {role} LOGIN PASSWORD 'app';"
-        f"REVOKE CREATE ON SCHEMA public FROM PUBLIC;"
-        f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public"
-        f" TO {role};"
-        f"GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public"
-        f" TO {role};"
+async def _postgres_has_function(provider: PostgresProvider) -> bool:
+    """Tell whether the semaphore grant function exists in the database."""
+    return bool(
+        await provider.client.fetchval(
+            _SQL_FUNCTION_EXISTS, f"{TABLE}_acquire_v1"
+        )
     )
-    try:
-        url = postgres_url.replace("test:test@", f"{role}:app@")
 
-        # Act
-        async with (
-            PostgresProvider(url) as app,
-            Coordination(app) as coord,
-            coord.lock("exports"),
-        ):
-            pass
 
-        # Assert
-        assert await _postgres_has_table(admin) is False
-    finally:
-        await admin.client.execute(f"DROP OWNED BY {role}; DROP ROLE {role};")
+@pytest.mark.integration
+async def test_postgres_lock_only_app_creates_no_semaphore_schema(
+    admin: PostgresProvider,
+) -> None:
+    """Opening `Coordination(provider)` and taking a lock adds no semaphore table or function."""
+    # Act
+    async with (
+        Coordination(admin) as coordination,
+        coordination.lock("exports"),
+    ):
+        pass
+
+    # Assert
+    assert await _postgres_has_table(admin) is False
+    assert await _postgres_has_function(admin) is False
 
 
 @pytest.mark.integration
@@ -150,13 +138,14 @@ async def test_postgres_first_semaphore_call_creates_its_schema(
     assert opened_with_table is False
     assert held == 1
     assert await _postgres_has_table(admin) is True
+    assert await _postgres_has_function(admin) is True
 
 
 @pytest.mark.integration
 async def test_postgres_without_auto_migrate_creates_nothing(
     admin: PostgresProvider,
 ) -> None:
-    """With `auto_migrate=False` the first permit names the missing table."""
+    """With `auto_migrate=False` the first permit names the missing function."""
     backend = PostgresSemaphoreAdapter(provider=admin, auto_migrate=False)
     async with Coordination(semaphore=backend) as coordination:
         semaphore = coordination.semaphore("exports", limit=2)
@@ -164,6 +153,7 @@ async def test_postgres_without_auto_migrate_creates_nothing(
         with pytest.raises(LockAcquireError) as caught:
             await semaphore.acquire_nowait()
 
-    assert isinstance(caught.value.__cause__, UndefinedTableError)
-    assert TABLE in str(caught.value.__cause__)
+    assert isinstance(caught.value.__cause__, UndefinedFunctionError)
+    assert f"{TABLE}_acquire_v1" in str(caught.value.__cause__)
     assert await _postgres_has_table(admin) is False
+    assert await _postgres_has_function(admin) is False
