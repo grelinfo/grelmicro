@@ -11,9 +11,9 @@ binding in `Grelmicro.check_ambient_binding`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 from pydantic import BaseModel, Secret, SecretBytes, SecretStr
 from typing_extensions import Doc
@@ -32,7 +32,7 @@ from grelmicro._redact import redact_url
 from grelmicro.providers._base import PATTERNS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable
     from datetime import timedelta
     from re import Pattern
 
@@ -292,52 +292,165 @@ class AppReport:
         return _render(self)
 
 
-def _mask(name: str, value: Any, source: object = None) -> Any:  # noqa: ANN401, PLR0911
-    """Return `value` with credentials masked, by field name, type and shape.
+_UNKNOWN: Final = object()
+"""Marks a value whose source is not known, masked by name and shape only."""
 
-    `source` is the object `value` was written from, when known. It gives
-    the name of a field written under an alias, and the secret type of a
-    value a serializer wrote in clear.
+_UNTIED: Final = object()
+"""Marks a written value that no declared field of the config holds."""
+
+_PLAIN: Final = (str, int, float, bool)
+"""Types a serializer may write and still show, when equal to the source."""
+
+
+def _mask(name: str, value: Any, source: object = _UNKNOWN) -> Any:  # noqa: ANN401, PLR0911
+    """Return `value` with credentials masked, by field name, type and source.
+
+    `source` is the object `value` was written from, when known. Pydantic
+    writes a source by its type alone, so a value it wrote is masked by
+    name, secret type and URL shape. A value that no declared source holds
+    is masked whole.
     """
     lowered = name.lower()
     if any(hint in lowered for hint in _SECRET_HINTS):
         return "***"
+    if source is _UNTIED:
+        return _masked_whole(value)
     if isinstance(source, _SECRET_TYPES):
         return value if value == _PYDANTIC_MASK else "***"
-    if isinstance(source, BaseModel):
+    if isinstance(source, BaseModel) or _is_dataclass(source):
         return _mask_fields(source, value) if isinstance(value, dict) else "***"
+    if isinstance(value, dict):
+        return _mask_mapping(value, source)
+    if isinstance(value, list):
+        return _mask_items(name, value, source)
     if isinstance(value, str) and "://" in value:
         return redact_url(value, rewritten=True)
-    if isinstance(value, list):
-        held = list(source) if isinstance(source, Collection) else []
-        held = held if len(held) == len(value) else [None] * len(value)
-        return [
-            _mask(name, item, of) for item, of in zip(value, held, strict=True)
-        ]
-    if isinstance(value, dict):
-        held = list(source.values()) if isinstance(source, dict) else []
-        held = held if len(held) == len(value) else [None] * len(value)
-        return {
-            _mask("", key): _mask(str(key), item, of)
-            for (key, item), of in zip(value.items(), held, strict=True)
-        }
     return value
 
 
-def _mask_fields(model: BaseModel, written: dict[str, Any]) -> dict[str, Any]:
-    """Return the masked fields of `model`, as its dump `written` keys them."""
-    fields = type(model).model_fields
-    by_alias = type(model).model_config.get("serialize_by_alias")
-    names = {
-        (info.serialization_alias if by_alias else None) or name: name
-        for name, info in fields.items()
-    }
+def _is_dataclass(source: object) -> bool:
+    """Return whether `source` is a dataclass instance."""
+    return is_dataclass(source) and not isinstance(source, type)
+
+
+def _mask_key(key: Any) -> Any:  # noqa: ANN401
+    """Return a mapping key as written, with a URL in it redacted."""
+    if isinstance(key, str) and "://" in key:
+        return redact_url(key, rewritten=True)
+    return key
+
+
+def _masked_whole(value: Any) -> Any:  # noqa: ANN401
+    """Return `value` fully masked: only a missing value still shows."""
+    return None if value is None else "***"
+
+
+def _mask_mapping(value: dict[Any, Any], source: object) -> dict[Any, Any]:
+    """Return the written mapping `value`, each item tied to its source by key."""
+    if not isinstance(source, Mapping):
+        return {
+            _mask_key(key): _mask(str(key), item) for key, item in value.items()
+        }
+    held = {str(key): item for key, item in source.items()}
     return {
-        key: _mask(f"{names[key]} {key}", item, getattr(model, names[key]))
-        if key in names
-        else _mask(key, item)
-        for key, item in written.items()
+        _mask_key(key): _mask(str(key), item, held.get(str(key), _UNTIED))
+        for key, item in value.items()
     }
+
+
+def _mask_items(name: str, value: list[Any], source: object) -> list[Any]:
+    """Return the written list `value`, each item tied to its source.
+
+    A sequence ties by position, a set by membership. An item that ties to
+    nothing is masked.
+    """
+    if isinstance(source, (set, frozenset)):
+        return [
+            _mask(name, item, item) if _holds(source, item) else "***"
+            for item in value
+        ]
+    if isinstance(source, Sequence) and not isinstance(source, str):
+        if len(source) != len(value):
+            return [_masked_whole(item) for item in value]
+        return [
+            _mask(name, item, of)
+            for item, of in zip(value, source, strict=True)
+        ]
+    return [_mask(name, item) for item in value]
+
+
+def _holds(source: Collection[Any], item: Any) -> bool:  # noqa: ANN401
+    """Return whether the set `source` holds the plain written `item`."""
+    return isinstance(item, _PLAIN) and any(
+        type(held) is type(item) and held == item for held in source
+    )
+
+
+def _custom_written(model: object) -> tuple[bool, frozenset[str]]:
+    """Return whether a serializer of `model` writes it whole, and which fields.
+
+    A `model_serializer` or a `field_serializer` sees the whole model, so it
+    can write any field's value under another key.
+    """
+    decorators = getattr(type(model), "__pydantic_decorators__", None)
+    if decorators is None:
+        return False, frozenset()
+    names = frozenset(
+        name
+        for each in decorators.field_serializers.values()
+        for name in each.info.fields
+    )
+    return bool(decorators.model_serializers) or "*" in names, names
+
+
+def _mask_written(name: str, value: Any, source: object) -> Any:  # noqa: ANN401
+    """Return a value a model's own serializer wrote, unless it is its source.
+
+    It shows only as a plain value of the source's own type, equal to it.
+    """
+    lowered = name.lower()
+    if any(hint in lowered for hint in _SECRET_HINTS):
+        return "***"
+    if (
+        type(source) in _PLAIN
+        and type(value) is type(source)
+        and value == source
+    ):
+        return _mask(name, value, source)
+    return _masked_whole(value)
+
+
+def _mask_fields(model: object, written: dict[str, Any]) -> dict[str, Any]:
+    """Return the masked fields of `model`, as its dump `written` keys them.
+
+    A key ties to the declared field it is written for, under its name or
+    alias. A key no declared field writes, such as a computed field or one a
+    serializer adds, is masked. A value a model's own serializer wrote is
+    masked unless it equals its plain source.
+    """
+    whole, custom = _custom_written(model)
+    names: dict[str, str] = {}
+    if isinstance(model, BaseModel):
+        for field_name, info in type(model).model_fields.items():
+            for key in (info.serialization_alias, info.alias, field_name):
+                if key is not None:
+                    names.setdefault(key, field_name)
+    else:
+        names = {each.name: each.name for each in fields(cast("Any", model))}
+    masked: dict[str, Any] = {}
+    for key, item in written.items():
+        if key not in names:
+            masked[_mask_key(key) if not whole else "***"] = _masked_whole(item)
+            continue
+        field_name = names[key]
+        source = getattr(model, field_name)
+        label = f"{field_name} {key}"
+        masked[key] = (
+            _mask_written(label, item, source)
+            if whole or field_name in custom
+            else _mask(label, item, source)
+        )
+    return masked
 
 
 def _config_of(component: object) -> Mapping[str, Any]:

@@ -8,6 +8,10 @@ secret type out in clear.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import Enum
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,14 +20,19 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetCoreSchemaHandler,
     Secret,
     SecretBytes,
     SecretStr,
+    computed_field,
+    create_model,
     field_serializer,
     model_serializer,
 )
+from pydantic_core import CoreSchema, core_schema
 
-from grelmicro._describe import _config_of
+from grelmicro._describe import _config_of, _mask
+from grelmicro._duration import Duration
 
 _SECRET = "Zq9-not-for-reports"
 """A credential value that must never reach the report."""
@@ -85,6 +94,84 @@ class _HoldsFreeForm(BaseModel):
     inner: _FreeForm = _FreeForm()
 
 
+def _revealed(value: Any) -> Any:  # noqa: ANN401
+    """Return `value` with each secret type written in clear."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
+class _Reordered(BaseModel):
+    held: dict[str, str | SecretStr] = {"a": "plain", "b": SecretStr(_SECRET)}
+
+    @field_serializer("held", when_used="json")
+    def _reverse(self, value: dict[str, Any]) -> dict[str, Any]:
+        return {key: _revealed(item) for key, item in reversed(value.items())}
+
+
+class _Renamed(BaseModel):
+    held: dict[str, SecretStr] = {"a": SecretStr(_SECRET)}
+
+    @field_serializer("held", when_used="json")
+    def _rename(self, value: dict[str, Any]) -> dict[str, Any]:
+        return {f"x-{key}": _revealed(item) for key, item in value.items()}
+
+
+class _ReorderedList(BaseModel):
+    held: tuple[str | SecretStr, ...] = ("plain", SecretStr(_SECRET))
+
+    @field_serializer("held", when_used="json")
+    def _reverse(self, value: tuple[Any, ...]) -> list[Any]:
+        return [_revealed(item) for item in reversed(value)]
+
+
+class _Grown(BaseModel):
+    held: frozenset[str] = frozenset({"plain"})
+
+    @field_serializer("held", when_used="json")
+    def _grow(self, value: frozenset[str]) -> list[str]:
+        return [*sorted(value), _SECRET]
+
+
+class _Undeclared(BaseModel):
+    host: str = "db"
+
+    @model_serializer(mode="wrap")
+    def _write(self, handler: Any) -> dict[str, Any]:  # noqa: ANN401
+        written = handler(self)
+        written["extra"] = _SECRET
+        return written
+
+
+class _Computed(BaseModel):
+    host: str = "db"
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def dsn(self) -> str:
+        return f"db://app:{_SECRET}@{self.host}"
+
+
+class _Derived(BaseModel):
+    host: str = "db"
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def note(self) -> str:
+        return _SECRET
+
+
+class _Rewritten(BaseModel):
+    host: str = "db"
+
+    @field_serializer("host", when_used="json")
+    def _swap(self, value: str) -> str:  # noqa: ARG002
+        return _SECRET
+
+
+class _NestedReordered(BaseModel):
+    inner: _Reordered = _Reordered()
+    listed: list[_ReorderedList] = [_ReorderedList()]
+
+
 @pytest.mark.parametrize(
     "config",
     [
@@ -94,6 +181,15 @@ class _HoldsFreeForm(BaseModel):
         _NestedAliased(),
         _Revealed(),
         _HoldsFreeForm(),
+        _Reordered(),
+        _Renamed(),
+        _ReorderedList(),
+        _Grown(),
+        _Undeclared(),
+        _Computed(),
+        _Derived(),
+        _Rewritten(),
+        _NestedReordered(),
     ],
     ids=lambda config: type(config).__name__,
 )
@@ -143,3 +239,208 @@ def test_describe_reports_no_config_for_a_config_not_written_as_a_mapping() -> (
 
     # Assert
     assert described == {}
+
+
+def test_describe_masks_a_value_no_declared_field_holds() -> None:
+    """A key a model serializer adds is masked, its name included."""
+    # Act
+    described = _config_of(SimpleNamespace(_config=_Undeclared()))
+
+    # Assert
+    assert described == {"host": "db", "***": "***"}
+
+
+@dataclass
+class _Point:
+    """A dataclass a config field may hold."""
+
+    x: int
+
+
+_URL = "https://app:pw@h1/tenant"
+"""A URL with a credential in it."""
+
+_URL_SHOWN = "https://app:***@h1/tenant"
+"""The same URL with the credential redacted."""
+
+
+@pytest.mark.parametrize(
+    ("value", "source", "expected"),
+    [
+        (_URL, _URL, _URL_SHOWN),
+        ({_URL: 1}, {_URL: 1}, {_URL_SHOWN: 1}),
+        ({"a": {"b": 1}}, {}, {"a": "***"}),
+        ({"a": [1], "b": None}, {}, {"a": "***", "b": None}),
+        ({"x": 1, "y": 2}, _Point(1), {"x": 1, "y": "***"}),
+        ({"x": 1}, _Point(1), {"x": 1}),
+        ([1, 2], (1,), ["***", "***"]),
+        ([1, 2], (1, 2), [1, 2]),
+        (["a", "b"], frozenset({"a"}), ["a", "***"]),
+        (["a"], frozenset({SecretStr("a")}), ["***"]),
+        ([_URL], _LIMIT, [_URL_SHOWN]),
+        (None, None, None),
+    ],
+)
+def test_mask_ties_a_written_value_to_its_source(
+    value: object, source: object, expected: object
+) -> None:
+    """A written value shows only where its declared source holds it."""
+    # Act
+    masked = _mask("field", value, source)
+
+    # Assert
+    assert masked == expected
+
+
+class _Color(Enum):
+    """An enum a config field may hold."""
+
+    RED = "red"
+
+
+class _Opaque:
+    """A custom class that writes itself through its own serializer."""
+
+    def __init__(self, text: str = "opaque") -> None:
+        self.text = text
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: type[Any], handler: GetCoreSchemaHandler
+    ) -> CoreSchema:
+        return core_schema.is_instance_schema(
+            cls,
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                lambda value: value.text
+            ),
+        )
+
+
+class _Inner(BaseModel):
+    """A nested config."""
+
+    size: int = _LIMIT
+
+
+_TYPES: list[tuple[str, Any, Any]] = [
+    ("str", str, "a"),
+    ("int", int, _LIMIT),
+    ("float", float, 1.5),
+    ("bool", bool, True),
+    ("bytes", bytes, b"ab"),
+    ("duration", Duration, timedelta(seconds=5)),
+    ("datetime", datetime, datetime(2026, 1, 1, tzinfo=UTC)),
+    ("path", Path, Path("/srv")),
+    ("enum", _Color, _Color.RED),
+    ("custom", _Opaque, _Opaque()),
+    ("set", set[str], {"a"}),
+    ("frozenset", frozenset[int], frozenset({1})),
+    ("tuple", tuple[int, str], (1, "a")),
+    ("list", list[str], ["a"]),
+    ("mapping", dict[str, int], {"a": 1}),
+    ("nested", _Inner, _Inner()),
+    ("dataclass", _Point, _Point(1)),
+    ("none", type(None), None),
+    ("union", int | str, "a"),
+]
+"""Each supported field type, with an ordinary value of it."""
+
+_LEAKS: list[Any] = [_SECRET, [_SECRET], {"k": _SECRET}, {_SECRET: 1}]
+"""The shapes a serializer may write a credential in."""
+
+
+def _leaking(how: str, annotation: Any, default: Any, leak: Any) -> BaseModel:  # noqa: ANN401
+    """Return a config whose own serializer writes `leak` for its field."""
+    if how == "field":
+
+        class Base(BaseModel):
+            model_config = ConfigDict(arbitrary_types_allowed=True)
+
+            token: SecretStr = SecretStr(_SECRET)
+
+            @field_serializer("field", check_fields=False)
+            def _leak(self, value: Any) -> Any:  # noqa: ANN401, ARG002
+                return leak
+
+    else:
+
+        class Base(BaseModel):  # type: ignore[no-redef]
+            model_config = ConfigDict(arbitrary_types_allowed=True)
+
+            token: SecretStr = SecretStr(_SECRET)
+
+            @model_serializer(mode="wrap")
+            def _leak(self, handler: Any) -> dict[str, Any]:  # noqa: ANN401
+                written = handler(self)
+                written["field"] = leak
+                written[f"x-{_SECRET}"] = leak
+                return written
+
+    return create_model("Leaky", __base__=Base, field=(annotation, default))()
+
+
+@pytest.mark.parametrize("how", ["field", "model"])
+@pytest.mark.parametrize("leak", _LEAKS, ids=["text", "list", "value", "key"])
+@pytest.mark.parametrize(
+    ("annotation", "default"),
+    [(annotation, default) for _, annotation, default in _TYPES],
+    ids=[name for name, _, _ in _TYPES],
+)
+def test_describe_never_shows_what_a_config_serializer_writes(
+    how: str,
+    leak: object,
+    annotation: Any,  # noqa: ANN401
+    default: object,
+) -> None:
+    """A credential a config's own serializer writes never reaches the report."""
+    # Arrange
+    config = _leaking(how, annotation, default, leak)
+
+    # Act
+    described = _config_of(SimpleNamespace(_config=config))
+
+    # Assert
+    assert _SECRET not in repr(described)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "default"),
+    [(annotation, default) for _, annotation, default in _TYPES],
+    ids=[name for name, _, _ in _TYPES],
+)
+def test_describe_shows_an_ordinary_value_of_each_type(
+    annotation: Any,  # noqa: ANN401
+    default: object,
+) -> None:
+    """A value pydantic writes by its type shows as pydantic writes it."""
+    # Arrange
+    config = create_model(
+        "Plain",
+        __config__=ConfigDict(arbitrary_types_allowed=True),
+        field=(annotation, default),
+    )()
+
+    # Act
+    described = _config_of(SimpleNamespace(_config=config))
+
+    # Assert
+    assert described == config.model_dump(mode="json")
+
+
+def test_describe_shows_a_plain_value_a_serializer_writes_unchanged() -> None:
+    """A plain value a field serializer writes as it is still shows."""
+
+    # Arrange
+    class Kept(BaseModel):
+        host: str = "db"
+        size: int = _LIMIT
+
+        @field_serializer("host", "size")
+        def _keep(self, value: Any) -> Any:  # noqa: ANN401
+            return value
+
+    # Act
+    described = _config_of(SimpleNamespace(_config=Kept()))
+
+    # Assert
+    assert described == {"host": "db", "size": _LIMIT}
