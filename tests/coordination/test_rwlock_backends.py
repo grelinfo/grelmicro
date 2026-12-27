@@ -570,3 +570,22 @@ async def test_a_lease_is_rounded_up_never_down(
     assert count(held) == 1
     assert count(gone) == 0
     assert gone.readers == reader_left
+
+
+async def test_a_token_with_a_nul_holds_the_lock(
+    backend: ReadWriteLockBackend,
+) -> None:
+    """A token that holds a NUL reads, writes and releases, as any other."""
+    name = "test_nul_token"
+    reader, writer = f"r\x00{uuid4().hex}", f"w\x00{uuid4().hex}"
+
+    assert (
+        await backend.acquire_read(name=name, token=reader, duration=LEASE)
+        is not None
+    )
+    assert await backend.owned_read(name=name, token=reader)
+    assert await backend.release_read(name=name, token=reader)
+    assert await backend.acquire_write(name=name, token=writer, duration=LEASE)
+    assert await backend.owned_write(name=name, token=writer)
+    assert await backend.release_write(name=name, token=writer)
+    assert (await backend.state(name=name)).readers == 0

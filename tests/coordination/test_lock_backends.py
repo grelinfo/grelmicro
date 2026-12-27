@@ -688,3 +688,16 @@ def test_wait_for_k3s_reports_container_state_on_timeout(
 
     # Assert
     assert "did not become ready" in str(error.value)
+
+
+async def test_a_token_with_a_nul_holds_the_lock(backend: LockBackend) -> None:
+    """A token that holds a NUL acquires, owns and releases, as any other."""
+    name = "test_nul_token" + uuid4().hex
+    token = f"worker\x00{uuid4().hex}"
+    duration = timedelta(seconds=10)
+
+    assert await backend.acquire(name=name, token=token, duration=duration)
+    assert await backend.owned(name=name, token=token)
+    assert not await backend.owned(name=name, token="worker")
+    assert await backend.release(name=name, token=token)
+    assert not await backend.locked(name=name)

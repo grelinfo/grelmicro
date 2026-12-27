@@ -33,6 +33,7 @@ from grelmicro.providers.postgres import (
     _check_default_table,
     _check_long_table_name,
     _longest_table_name,
+    _storable_key,
 )
 
 if TYPE_CHECKING:
@@ -317,26 +318,35 @@ class PostgresLockAdapter(LockBackend):
     ) -> int | None:
         """Acquire a lock, returning the fencing token or `None`."""
         fence = await self._provider.client.fetchval(
-            self._acquire_sql, name, token, microseconds(duration)
+            self._acquire_sql,
+            _storable_key(name),
+            _storable_key(token),
+            microseconds(duration),
         )
         return int(fence) if fence is not None else None
 
     async def release(self, *, name: str, token: str) -> bool:
         """Release the lock."""
         return bool(
-            await self._provider.client.fetchval(self._release_sql, name, token)
+            await self._provider.client.fetchval(
+                self._release_sql, _storable_key(name), _storable_key(token)
+            )
         )
 
     async def locked(self, *, name: str) -> bool:
         """Check if the lock is acquired."""
         return bool(
-            await self._provider.client.fetchval(self._locked_sql, name),
+            await self._provider.client.fetchval(
+                self._locked_sql, _storable_key(name)
+            ),
         )
 
     async def owned(self, *, name: str, token: str) -> bool:
         """Check if the lock is owned."""
         return bool(
-            await self._provider.client.fetchval(self._owned_sql, name, token),
+            await self._provider.client.fetchval(
+                self._owned_sql, _storable_key(name), _storable_key(token)
+            ),
         )
 
 
@@ -735,7 +745,10 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     ) -> int | None:
         """Acquire a read lease, returning the generation or `None`."""
         generation = await self._provider.client.fetchval(
-            self._sql["acquire_read"], name, token, microseconds(duration)
+            self._sql["acquire_read"],
+            _storable_key(name),
+            _storable_key(token),
+            microseconds(duration),
         )
         return int(generation) if generation is not None else None
 
@@ -745,8 +758,8 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Acquire the write lease, returning the grant or `None`."""
         row = await self._provider.client.fetchrow(
             self._sql["acquire_write"],
-            name,
-            token,
+            _storable_key(name),
+            _storable_key(token),
             microseconds(duration),
             intent,
         )
@@ -761,7 +774,9 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Drop a read lease."""
         return bool(
             await self._provider.client.fetchval(
-                self._sql["release_read"], name, token
+                self._sql["release_read"],
+                _storable_key(name),
+                _storable_key(token),
             )
         )
 
@@ -769,7 +784,9 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Drop the write lease, leaving the lock clean."""
         return bool(
             await self._provider.client.fetchval(
-                self._sql["release_write"], name, token
+                self._sql["release_write"],
+                _storable_key(name),
+                _storable_key(token),
             )
         )
 
@@ -777,7 +794,9 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Withdraw a writer intent."""
         return bool(
             await self._provider.client.fetchval(
-                self._sql["cancel_intent"], name, token
+                self._sql["cancel_intent"],
+                _storable_key(name),
+                _storable_key(token),
             )
         )
 
@@ -786,13 +805,18 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
     ) -> int | None:
         """Turn a held write lease into a read lease."""
         generation = await self._provider.client.fetchval(
-            self._sql["downgrade"], name, token, microseconds(duration)
+            self._sql["downgrade"],
+            _storable_key(name),
+            _storable_key(token),
+            microseconds(duration),
         )
         return int(generation) if generation is not None else None
 
     async def state(self, *, name: str) -> ReadWriteLockState:
         """Return a point-in-time view of the lock."""
-        row = await self._provider.client.fetchrow(self._sql["state"], name)
+        row = await self._provider.client.fetchrow(
+            self._sql["state"], _storable_key(name)
+        )
         if row is None:
             return ReadWriteLockState(
                 generation=0, writing=False, readers=0, waiting_writers=0
@@ -808,7 +832,9 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Check whether `token` holds a live read lease."""
         return bool(
             await self._provider.client.fetchval(
-                self._sql["owned_read"], name, token
+                self._sql["owned_read"],
+                _storable_key(name),
+                _storable_key(token),
             )
         )
 
@@ -816,7 +842,9 @@ class PostgresReadWriteLockAdapter(ReadWriteLockBackend):
         """Check whether `token` holds the live write lease."""
         return bool(
             await self._provider.client.fetchval(
-                self._sql["owned_write"], name, token
+                self._sql["owned_write"],
+                _storable_key(name),
+                _storable_key(token),
             )
         )
 
@@ -977,13 +1005,15 @@ class PostgresScheduleAdapter(ScheduleBackend):
     async def claim(self, name: str, due: float) -> bool:
         """Atomically claim the fire at `due`."""
         return bool(
-            await self._provider.client.fetchval(self._claim_sql, name, due)
+            await self._provider.client.fetchval(
+                self._claim_sql, _storable_key(name), due
+            )
         )
 
     async def last_fired(self, name: str) -> float | None:
         """Return the stored `last_fired` epoch, or `None`."""
         stored = await self._provider.client.fetchval(
-            self._last_fired_sql, name
+            self._last_fired_sql, _storable_key(name)
         )
         return float(stored) if stored is not None else None
 
@@ -1297,8 +1327,8 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
         payload = json.dumps(dict(metadata or {}))
         row = await self._provider.client.fetchrow(
             self._acquire_or_renew_sql,
-            name,
-            token,
+            _storable_key(name),
+            _stored_holder(token),
             microseconds(duration),
             payload,
         )
@@ -1307,16 +1337,20 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     async def release(self, *, name: str, token: str) -> bool:
         """Release the lease when held by `token`."""
         return bool(
-            await self._provider.client.fetchval(self._release_sql, name, token)
+            await self._provider.client.fetchval(
+                self._release_sql, _storable_key(name), _stored_holder(token)
+            )
         )
 
     async def get(self, *, name: str) -> LeaderRecord | None:
         """Return the current live record, or `None`."""
-        row = await self._provider.client.fetchrow(self._get_sql, name)
+        row = await self._provider.client.fetchrow(
+            self._get_sql, _storable_key(name)
+        )
         if row is None:
             return None
         return LeaderRecord(
-            holder=row["holder"],
+            holder=_read_holder(row["holder"]),
             lease_duration=row["lease_duration"],
             acquired_at=row["acquired_at"],
             renewed_at=row["renewed_at"],
@@ -1328,13 +1362,42 @@ class PostgresLeaderElectionAdapter(LeaderElectionBackend):
     def _unpack(row: Any) -> LeaderRecord:  # noqa: ANN401
         """Build a `LeaderRecord` from a function result row."""
         return LeaderRecord(
-            holder=row["r_holder"],
+            holder=_read_holder(row["r_holder"]),
             lease_duration=row["r_lease_duration"],
             acquired_at=row["r_acquired_at"],
             renewed_at=row["r_renewed_at"],
             transitions=int(row["r_transitions"]),
             metadata=_decode_metadata(row["r_metadata"]),
         )
+
+
+_HOLDER_MARK = "\x1f\x1e"
+"""Leads the stored form of a leader token that Postgres text cannot hold."""
+
+
+def _stored_holder(token: str) -> str:
+    """Return the form of a leader `token` the table stores.
+
+    The holder is read back, so unlike a key it keeps a form that turns
+    back into the token: the mark and the token's UTF-8 in hex. A token
+    without a NUL is stored as it is, as before, so rows written before
+    read the same.
+    """
+    if "\x00" not in token:
+        return token
+    return _HOLDER_MARK + token.encode("utf-8", "surrogatepass").hex()
+
+
+def _read_holder(stored: str) -> str:
+    """Return the token `stored` holds, turning a stored form back."""
+    if not stored.startswith(_HOLDER_MARK):
+        return stored
+    try:
+        return bytes.fromhex(stored[len(_HOLDER_MARK) :]).decode(
+            "utf-8", "surrogatepass"
+        )
+    except ValueError:
+        return stored
 
 
 def _decode_metadata(value: Any) -> dict[str, str]:  # noqa: ANN401
