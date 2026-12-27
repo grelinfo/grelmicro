@@ -68,6 +68,34 @@ migration notes](../migration.md#0-46-table-prefix).
 postgres = PostgresProvider("postgresql://localhost/app", table_names="legacy")
 ```
 
+## Run on an app role that does not own the schema
+
+Each Postgres store creates its tables and functions when it opens, the
+semaphore at its first permit call. A role that owns the schema, or may create
+in it, does this the first time. An app can then run on a role with fewer
+rights:
+
+1. Start the app once with the owner role, so every store it uses creates its
+   schema. Do this again after each upgrade.
+2. Grant the app role `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the tables,
+   and `USAGE`, `SELECT` and `UPDATE` on the sequences. Functions keep the
+   `EXECUTE` right Postgres gives every role.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app;
+GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO app;
+```
+
+A store skips each table, index, column and function it finds in place, so it
+needs no `CREATE` right and owns nothing. A function counts as in place only
+when its body matches this release to the byte. When an object is missing or
+outdated and the role may not change it, the store raises the Postgres error,
+such as `InsufficientPrivilegeError`. A note on the error holds the SQL the
+schema owner has to run.
+
+`auto_migrate=False` skips the schema step on the stores that take it. The
+lock and schedule stores do not take it.
+
 ## Share a SQLAlchemy engine
 
 An app that already has a SQLAlchemy engine hands it over instead of
