@@ -99,15 +99,17 @@ With the [metrics](../metrics.md) component configured, the relay emits:
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `grelmicro.outbox.published` | counter | messages staged by `publish` |
-| `grelmicro.outbox.delivered` | counter | successful deliveries |
-| `grelmicro.outbox.retried` | counter | deliveries rescheduled after a failure |
-| `grelmicro.outbox.dead_lettered` | counter | messages moved to the dead state |
+| `grelmicro.outbox.publishes` | counter | each `publish`, with `grelmicro.outcome` `success` or `error` |
+| `grelmicro.outbox.deliveries` | counter | each delivery attempt, with `grelmicro.outcome` `success`, `error`, `deferred` or `discarded`, and `grelmicro.outbox.next` `retry` or `dead` when not delivered |
 | `grelmicro.outbox.handler_duration` | histogram | handler run time in seconds |
+| `grelmicro.outbox.published` | counter | messages staged by `publish`. Removed in 0.47.0, read `publishes` |
+| `grelmicro.outbox.delivered` | counter | successful deliveries. Removed in 0.47.0, read `deliveries` |
+| `grelmicro.outbox.retried` | counter | deliveries rescheduled after a failure. Removed in 0.47.0, read `deliveries` |
+| `grelmicro.outbox.dead_lettered` | counter | messages moved to the dead state. Removed in 0.47.0, read `deliveries` |
 
-Each carries a `grelmicro.outbox.topic` attribute. Both integrations are no-ops when the components are absent, so there is no cost when you do not use them.
+Each carries a `grelmicro.outbox.topic` attribute, and the two counters that stay in 0.47.0 also carry `grelmicro.outbox.name`. See [Metrics](../metrics.md#cache-idempotency-and-outbox). Both integrations are no-ops when the components are absent, so there is no cost when you do not use them.
 
-The relay also logs each retry at warning level and each dead-letter at error level, with the message id, topic, attempt count, and last error. Alert on the dead-lettered count and on any message entering the dead state.
+The relay also logs each retry at warning level and each dead-letter at error level, with the message id, topic, attempt count, and last error. Alert on `grelmicro.outbox.deliveries` with `grelmicro.outbox.next="dead"`, which counts every message entering the dead state.
 
 You can also set your own `headers` on `publish` and read them in the handler for correlation ids or routing metadata.
 

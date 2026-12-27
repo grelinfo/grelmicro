@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid7
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 
-from grelmicro.outbox import Message, Outbox, _otel
+from grelmicro.outbox import Cancel, Message, Outbox, Retry, _otel
 from grelmicro.outbox.memory import MemoryOutboxAdapter
 from tests._logs import records_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from grelmicro.outbox._message import OutboxRecord
     from tests.metrics.conftest import MetricsHarness
 
 pytestmark = [pytest.mark.timeout(5)]
@@ -231,10 +232,15 @@ class TestBackgroundCrashIsObservable:
         assert crashed[0].levelno == logging.ERROR
 
 
-def _outcomes(metrics_reader: MetricsHarness) -> dict[str, dict[str, object]]:
-    """Return the attributes of each `grelmicro.outbox.deliveries` outcome."""
+def _deliveries(
+    metrics_reader: MetricsHarness,
+) -> dict[tuple[str, str | None], dict[str, object]]:
+    """Return the attributes of each delivery, by outcome and next step."""
     return {
-        str(attributes["grelmicro.outcome"]): dict(attributes)
+        (
+            str(attributes["grelmicro.outcome"]),
+            attributes.get("grelmicro.outbox.next"),
+        ): dict(attributes)
         for _, attributes in metrics_reader.points(
             "grelmicro.outbox.deliveries"
         )
@@ -254,7 +260,7 @@ async def test_publishes_and_deliveries_carry_name_and_outcome(
 
     async with outbox:
         await outbox.publish(None, "job", {"n": 1})
-        await _wait(lambda: "success" in _outcomes(metrics_reader))
+        await _wait(lambda: ("success", None) in _deliveries(metrics_reader))
 
     (published,) = metrics_reader.points("grelmicro.outbox.publishes")
     assert published[0] == 1.0
@@ -263,7 +269,7 @@ async def test_publishes_and_deliveries_carry_name_and_outcome(
         "grelmicro.outbox.topic": "job",
         "grelmicro.outcome": "success",
     }
-    assert _outcomes(metrics_reader)["success"] == {
+    assert _deliveries(metrics_reader)["success", None] == {
         "grelmicro.outbox.name": "orders",
         "grelmicro.outbox.topic": "job",
         "grelmicro.outcome": "success",
@@ -272,10 +278,14 @@ async def test_publishes_and_deliveries_carry_name_and_outcome(
     assert metrics_reader.points("grelmicro.outbox.delivered")
 
 
-async def test_a_failing_handler_counts_retried_then_dead_lettered(
+async def test_a_raising_handler_counts_an_error_then_its_next_step(
     metrics_reader: MetricsHarness,
 ) -> None:
-    """A raising handler is `retried`, then `dead_lettered`, with its error."""
+    """A raising handler counts as `error`, the next step on its own attribute.
+
+    So the query on `grelmicro.outcome="error"` that finds a failure
+    anywhere in grelmicro finds an outbox handler that raised.
+    """
     outbox = _fast_outbox(max_attempts=2)
 
     @outbox.handler("job")
@@ -285,11 +295,72 @@ async def test_a_failing_handler_counts_retried_then_dead_lettered(
 
     async with outbox:
         await outbox.publish(None, "job", {})
-        await _wait(lambda: "dead_lettered" in _outcomes(metrics_reader))
+        await _wait(lambda: ("error", "dead") in _deliveries(metrics_reader))
 
-    outcomes = _outcomes(metrics_reader)
-    assert outcomes["retried"]["error.type"] == "RuntimeError"
-    assert outcomes["dead_lettered"]["error.type"] == "RuntimeError"
-    assert outcomes["dead_lettered"]["grelmicro.outbox.name"] == "default"
+    deliveries = _deliveries(metrics_reader)
+    assert set(deliveries) == {("error", "retry"), ("error", "dead")}
+    for attributes in deliveries.values():
+        assert attributes["error.type"] == "RuntimeError"
+        assert attributes["grelmicro.outbox.name"] == "default"
     assert metrics_reader.points("grelmicro.outbox.retried")
     assert metrics_reader.points("grelmicro.outbox.dead_lettered")
+
+
+async def test_a_retry_or_cancel_the_handler_asks_for_is_no_error(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """`Retry` counts as `deferred` and `Cancel` as `discarded`, never `error`.
+
+    The handler chose them, so they carry no `error.type`.
+    """
+    outbox = _fast_outbox()
+    asked: list[str] = []
+
+    @outbox.handler("job")
+    async def handle(message: Message[object]) -> None:  # noqa: ARG001
+        if not asked:
+            asked.append("retry")
+            raise Retry(delay=0)
+        asked.append("cancel")
+        reason = "no longer wanted"
+        raise Cancel(reason)
+
+    async with outbox:
+        await outbox.publish(None, "job", {})
+        await _wait(
+            lambda: ("discarded", "dead") in _deliveries(metrics_reader)
+        )
+
+    deliveries = _deliveries(metrics_reader)
+    assert set(deliveries) == {("deferred", "retry"), ("discarded", "dead")}
+    for attributes in deliveries.values():
+        assert "error.type" not in attributes
+
+
+class _RefusingAdapter(MemoryOutboxAdapter):
+    """A memory outbox whose staging fails, as a database outage would."""
+
+    async def enqueue(self, handle: Any, record: OutboxRecord) -> bool:  # noqa: ANN401, ARG002
+        """Refuse to stage the message."""
+        msg = "database unreachable"
+        raise ConnectionError(msg)
+
+
+async def test_a_publish_that_fails_counts_an_error(
+    metrics_reader: MetricsHarness,
+) -> None:
+    """A staging failure raises to the caller and counts as `error`."""
+    outbox = Outbox(_RefusingAdapter(), relay=False)
+
+    async with outbox:
+        with pytest.raises(ConnectionError):
+            await outbox.publish(None, "job", {})
+
+    (published,) = metrics_reader.points("grelmicro.outbox.publishes")
+    assert published[1] == {
+        "grelmicro.outbox.name": "default",
+        "grelmicro.outbox.topic": "job",
+        "grelmicro.outcome": "error",
+        "error.type": "ConnectionError",
+    }
+    assert not metrics_reader.points("grelmicro.outbox.published")

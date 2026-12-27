@@ -237,14 +237,14 @@ that carried an exception, and never carries it on a success.
 | `grelmicro.cache.early_refreshes` | counter | `grelmicro.cache.name`, `grelmicro.outcome` |
 | `grelmicro.idempotency.operations` | counter | `grelmicro.idempotency.name`, `grelmicro.outcome` |
 | `grelmicro.outbox.publishes` | counter | `grelmicro.outbox.name`, `grelmicro.outbox.topic`, `grelmicro.outcome` |
-| `grelmicro.outbox.deliveries` | counter | `grelmicro.outbox.name`, `grelmicro.outbox.topic`, `grelmicro.outcome` |
+| `grelmicro.outbox.deliveries` | counter | `grelmicro.outbox.name`, `grelmicro.outbox.topic`, `grelmicro.outcome`, `grelmicro.outbox.next` when not delivered |
 | `grelmicro.outbox.published` | counter | `grelmicro.outbox.topic` |
 | `grelmicro.outbox.delivered` | counter | `grelmicro.outbox.topic` |
 | `grelmicro.outbox.retried` | counter | `grelmicro.outbox.topic` |
 | `grelmicro.outbox.dead_lettered` | counter | `grelmicro.outbox.topic` |
 | `grelmicro.outbox.handler_duration` | histogram | `grelmicro.outbox.topic` |
 
-`grelmicro.outbox.publishes` counts each message staged, with `grelmicro.outcome="success"`. `grelmicro.outbox.deliveries` counts each delivery attempt: `success` when the handler returned, `retried` when the message is tried again, and `dead_lettered` when it moved to the dead state, with `error.type` when an exception caused it. The four counters `published`, `delivered`, `retried` and `dead_lettered` say the same per topic only, and 0.47.0 removes them.
+`grelmicro.outbox.publishes` counts each `publish`: `success` when the message is staged, `error` when staging raised. `grelmicro.outbox.deliveries` counts each delivery attempt: `success` when the handler returned, `error` when it raised or its payload did not validate, `deferred` when it raised `Retry`, and `discarded` when it raised `Cancel`. An attempt that delivered nothing carries `grelmicro.outbox.next`: `retry` when the message is tried again, `dead` when it moved to the dead state. The four counters `published`, `delivered`, `retried` and `dead_lettered` count per topic only, and 0.47.0 removes them.
 
 ### Security
 
@@ -297,7 +297,7 @@ wherever it appears.
 | `lost` | lock extensions | the lease was gone before the work finished |
 | `skipped` / `missed` / `coordination_error` | tasks | see the fire table below |
 | `refused` | authentication | the request was refused, and `error.type` says why |
-| `retried` / `dead_lettered` | outbox deliveries | the message is tried again, or moved to the dead state |
+| `deferred` / `discarded` | outbox deliveries | the handler asked to try the message later, or to drop it |
 
 Every admission primitive answers the same query, so the refusal rate of a
 rate limiter, a bulkhead and a circuit breaker are all read the same way:

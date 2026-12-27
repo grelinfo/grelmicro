@@ -1057,8 +1057,13 @@ up on one series, and a query on `grelmicro.outcome` misses the outbox.
 |---|---|
 | `grelmicro.outbox.published` | `grelmicro.outbox.publishes`, `success` |
 | `grelmicro.outbox.delivered` | `grelmicro.outbox.deliveries`, `success` |
-| `grelmicro.outbox.retried` | `grelmicro.outbox.deliveries`, `retried` |
-| `grelmicro.outbox.dead_lettered` | `grelmicro.outbox.deliveries`, `dead_lettered` |
+| `grelmicro.outbox.retried` | `grelmicro.outbox.deliveries`, `grelmicro.outbox.next="retry"` |
+| `grelmicro.outbox.dead_lettered` | `grelmicro.outbox.deliveries`, `grelmicro.outbox.next="dead"` |
+
+A handler that raised counts as `error`, with `error.type`, so the query on
+`grelmicro.outcome="error"` that finds a failure anywhere in grelmicro finds an
+outbox failure. A handler that raised `Retry` counts as `deferred`, and one that
+raised `Cancel` as `discarded`.
 
 0.47.0 removes the old four. A metric cannot warn, so move your dashboards and
 alerts to the new counters before you upgrade.
@@ -1068,7 +1073,7 @@ alerts to the new counters before you upgrade.
 rate(grelmicro_outbox_dead_lettered_total[5m])
 
 # After
-rate(grelmicro_outbox_deliveries_total{grelmicro_outcome="dead_lettered"}[5m])
+rate(grelmicro_outbox_deliveries_total{grelmicro_outbox_next="dead"}[5m])
 ```
 
 ## 0.45

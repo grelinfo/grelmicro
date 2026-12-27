@@ -393,7 +393,23 @@ class Outbox(OutboxRouter):
             dedup_key=dedup_key,
             available_at=_resolve_available_at(delay),
         )
-        staged = await self._backend.enqueue(handle, record)
+        attributes: dict[str, str] = {
+            "grelmicro.outbox.name": self._name,
+            "grelmicro.outbox.topic": topic,
+        }
+        try:
+            staged = await self._backend.enqueue(handle, record)
+        except Exception as error:
+            _emit.incr(
+                "grelmicro.outbox.publishes",
+                {
+                    **attributes,
+                    "grelmicro.outcome": "error",
+                    "error.type": type(error).__name__,
+                },
+                unit="{message}",
+            )
+            raise
         if staged:
             _emit.incr(
                 "grelmicro.outbox.published",
@@ -402,11 +418,7 @@ class Outbox(OutboxRouter):
             )
             _emit.incr(
                 "grelmicro.outbox.publishes",
-                {
-                    "grelmicro.outbox.name": self._name,
-                    "grelmicro.outbox.topic": topic,
-                    "grelmicro.outcome": "success",
-                },
+                {**attributes, "grelmicro.outcome": "success"},
                 unit="{message}",
             )
         return staged
