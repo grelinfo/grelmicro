@@ -289,30 +289,34 @@ def _query(query_string: bytes) -> str:
     """Return the query with every sensitive value redacted.
 
     The parameters the OpenTelemetry conventions name are redacted, and so
-    is every name the access log reads as a credential, such as `code`, and
-    every value that carries a credential of its own, such as a redirect
-    holding `?code=`.
+    is every parameter the access log masks any part of: a name it reads as
+    a credential, such as `code`, and a value that carries a credential of
+    its own, such as a redirect holding `?code=`, raw or percent-encoded.
     """
-    return urlencode(
-        [
-            (key, "REDACTED" if _is_sensitive(key, value) else value)
-            for key, value in parse_qsl(
-                query_string.decode("latin-1"), keep_blank_values=True
-            )
-        ]
-    )
+    pairs: list[tuple[str, str]] = []
+    for raw in query_string.decode("latin-1").split("&"):
+        pairs.extend(
+            (key, "REDACTED" if _is_sensitive(key, raw) else value)
+            for key, value in parse_qsl(raw, keep_blank_values=True)
+        )
+    return urlencode(pairs)
 
 
-def _is_sensitive(key: str, value: str) -> bool:
-    """Return whether the span records `REDACTED` for a query parameter.
+def _is_sensitive(key: str, raw: str) -> bool:
+    """Return whether the span records `REDACTED` for one raw parameter.
 
-    A value is redacted when `redact_url` would mask part of it, raw or
-    percent-encoded, so a URL nested in another parameter keeps its secret.
+    `redact_url` reads the parameter as part of a query, the way it reads
+    the URL of an access log line, so both mask the same parameters, `;`
+    separators included. The span redacts one parameter at a time, as the
+    OpenTelemetry conventions do, where the access log masks a query from
+    its first credential to its end: the server reads `password=a&b=c` as
+    two parameters, so `b=c` is no part of the password it received.
     """
+    probe = f"/?{raw}"
     return (
         key in _SENSITIVE_QUERY_PARAMETERS
         or _is_credential_query_key(key)
-        or redact_url(value) != value
+        or redact_url(probe) != probe
     )
 
 

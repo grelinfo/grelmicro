@@ -3,8 +3,9 @@
 ## Unreleased
 
 ### Fixed
-* 🐛 A request span records `url.query` with `REDACTED` for `token`, `code`, `password`, `api_key` and every other parameter the access log reads as a credential, and for a value that carries a credential itself, such as `redirect=/fr/bienvenue?code=...`, raw or percent-encoded. Before, it did so only for the parameters the OpenTelemetry conventions name, such as `X-Amz-Signature`.
-* 🐛 `UvicornAccessFormatter` masks a credential in the query of `full_path` and `msg`, such as `token`, `code` or a `redirect` value that carries one, as the access log does. Before, it wrote the query as uvicorn passed it.
+* 🐛 A request span records `url.query` with `REDACTED` for `token`, `code`, `password`, `api_key` and every other parameter the access log reads as a credential, and for a value that carries a credential itself, such as `redirect=/fr/bienvenue?code=...`, raw or percent-encoded, or after a `;`. Other values stay readable, such as `filter=status:open`. Before, it did so only for the parameters the OpenTelemetry conventions name, such as `X-Amz-Signature`.
+* 🐛 `UvicornAccessFormatter` masks a credential in the query of `full_path` and `msg`, such as `token`, `code` or a `redirect` value that carries one, with the same rules as `redact_url`. Before, it wrote the query as uvicorn passed it.
+* 🐛 `UvicornFormatter` and `UvicornAccessFormatter` mask a credential in the query of uvicorn's WebSocket handshake lines, accepted or refused, such as `/ws?token=...`. Before, they wrote the path as uvicorn passed it.
 
 ## 0.45.9 - 2026-12-24
 
