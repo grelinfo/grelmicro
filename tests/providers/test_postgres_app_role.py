@@ -21,7 +21,7 @@ from grelmicro.coordination.postgres import (
     PostgresReadWriteLockAdapter,
     PostgresSemaphoreAdapter,
 )
-from grelmicro.providers.postgres import PostgresProvider
+from grelmicro.providers.postgres import PostgresProvider, _apply_schema
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(120)]
 
@@ -277,3 +277,36 @@ async def test_missing_table_rights_are_not_hidden(postgres_url: str) -> None:
             await owner.client.execute(
                 f"DROP OWNED BY {role}; DROP ROLE {role};"
             )
+
+
+async def test_owner_installs_a_function_whose_attributes_changed(
+    postgres_url: str,
+) -> None:
+    """A release that changes a function's signature or volatility installs it.
+
+    The body stays the same, so only running the DDL tells the versions apart.
+    """
+    name = f"f_{secrets.token_hex(4)}"
+    body = " SELECT 1 "
+
+    def create(arguments: str, volatility: str) -> str:
+        return (
+            f"CREATE OR REPLACE FUNCTION {name}({arguments}) RETURNS INT"
+            f" AS $${body}$$ LANGUAGE sql {volatility};"
+        )
+
+    async with (
+        PostgresProvider(postgres_url) as owner,
+        owner.client.acquire() as conn,
+        conn.transaction(),
+    ):
+        await _apply_schema(conn, create("", "VOLATILE"))
+        await _apply_schema(conn, create("", "IMMUTABLE"))
+        await _apply_schema(conn, create("p INT", "VOLATILE"))
+        rows = await conn.fetch(
+            "SELECT pg_get_function_identity_arguments(oid), provolatile"
+            " FROM pg_proc WHERE proname = $1 ORDER BY 1;",
+            name,
+        )
+
+    assert [tuple(row) for row in rows] == [("", "i"), ("p integer", "v")]
