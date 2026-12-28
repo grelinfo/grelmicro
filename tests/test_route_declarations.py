@@ -56,6 +56,7 @@ from grelmicro.providers.memory import MemoryProvider
 from grelmicro.resilience import RateLimiter
 from grelmicro.resilience.ratelimiter.memory import MemoryRateLimiterAdapter
 from grelmicro.security import TrustedProxies
+from tests._warnings import without_resource_warnings
 from tests.test_authentication import bearer, token, verifier
 
 if TYPE_CHECKING:
@@ -348,7 +349,9 @@ def test_fastapi_route_rate_limit_with_no_caller_to_resolve_warns(
     with pytest.warns(Grelmicro047Warning, match=match) as caught:
         on_fastapi.RateLimited(_limiter(), key=key)
 
-    assert [warning.filename for warning in caught] == [__file__]
+    assert [
+        warning.filename for warning in without_resource_warnings(caught)
+    ] == [__file__]
 
 
 # --- Response cache ------------------------------------------------------
