@@ -5,6 +5,7 @@ reads and writes with then starts every Postgres store, as long as the
 schema is in place, and gets a note naming the SQL to run when it is not.
 """
 
+import re
 import secrets
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
@@ -42,6 +43,20 @@ FACTORIES = (
 
 ROLES = ("lock-only", "create-not-owner")
 """App roles: table and function rights only, or those plus CREATE."""
+
+
+def _downgrade(table: str) -> tuple[str, str]:
+    """Return the read-write lock's downgrade function: its SQL and name.
+
+    Both come from the statement the store runs, so a new version of the
+    function moves these tests with it.
+    """
+    sql = PostgresReadWriteLockAdapter._SQL_CREATE_FN_DOWNGRADE.format(
+        table_name=table, lock_namespace=_READ_WRITE_ADVISORY_NAMESPACE
+    )
+    match = re.search(r"FUNCTION\s+(\w+)\(", sql)
+    assert match is not None
+    return sql, match.group(1)
 
 
 @pytest.fixture(scope="module")
@@ -190,7 +205,7 @@ async def test_missing_function_names_the_sql_to_run(postgres_url: str) -> None:
             provider=owner, table_name=table
         ):
             pass
-        await owner.client.execute(f"DROP FUNCTION {table}_downgrade_v2;")
+        await owner.client.execute(f"DROP FUNCTION {_downgrade(table)[1]};")
     async with (
         _app_role(postgres_url, "lock-only") as url,
         PostgresProvider(url) as app,
@@ -203,7 +218,7 @@ async def test_missing_function_names_the_sql_to_run(postgres_url: str) -> None:
 
     notes = "\n".join(getattr(caught.value, "__notes__", []))
     assert "Run this SQL as the schema owner" in notes
-    assert f"CREATE OR REPLACE FUNCTION {table}_downgrade_v2(" in notes
+    assert f"CREATE OR REPLACE FUNCTION {_downgrade(table)[1]}(" in notes
 
 
 async def test_outdated_function_names_the_sql_to_run(
@@ -211,9 +226,7 @@ async def test_outdated_function_names_the_sql_to_run(
 ) -> None:
     """A function body that differs from this release fails with the SQL to run."""
     table = f"rw_{secrets.token_hex(4)}"
-    current = PostgresReadWriteLockAdapter._SQL_CREATE_FN_DOWNGRADE.format(
-        table_name=table, lock_namespace=_READ_WRITE_ADVISORY_NAMESPACE
-    )
+    current, _ = _downgrade(table)
     async with PostgresProvider(postgres_url) as owner:
         async with PostgresReadWriteLockAdapter(
             provider=owner, table_name=table
@@ -235,7 +248,7 @@ async def test_outdated_function_names_the_sql_to_run(
                 pass
 
     notes = "\n".join(getattr(caught.value, "__notes__", []))
-    assert f"CREATE OR REPLACE FUNCTION {table}_downgrade_v2(" in notes
+    assert f"CREATE OR REPLACE FUNCTION {_downgrade(table)[1]}(" in notes
 
 
 async def test_missing_table_names_the_sql_to_run(postgres_url: str) -> None:
