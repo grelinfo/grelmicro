@@ -20,6 +20,7 @@ from typing import Any
 
 __all__ = [
     "UNNAMEABLE",
+    "OwnTextError",
     "is_class",
     "is_instance",
     "is_subclass",
@@ -120,3 +121,21 @@ def _exact(text: str) -> str:
     interpolated into the message it was read for.
     """
     return str.__str__(text)
+
+
+class OwnTextError(ValueError):
+    """A validator's refusal whose message is text grelmicro wrote.
+
+    `SettingsValidationError` reads such a message as fixed text, so words
+    it shares with the input do not count as a repeat of the input. Raise
+    it only from grelmicro's own validators, with a message built from
+    constants and field names. Pass each piece of the message taken from
+    the input in `from_input`: those pieces are read as the input's.
+    """
+
+    def __init__(
+        self, message: str, *, from_input: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.from_input = from_input

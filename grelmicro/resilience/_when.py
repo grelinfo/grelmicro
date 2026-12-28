@@ -10,6 +10,7 @@ from pydantic import PlainSerializer, PlainValidator
 
 from grelmicro._config import parse_csv_or_json
 from grelmicro._guards import (
+    OwnTextError,
     is_class,
     is_instance,
     is_subclass,
@@ -61,7 +62,7 @@ def _resolve_fqn(fqn: str) -> type[Exception]:
             "when= env entry must be a fully-qualified name, "
             "such as 'httpx.HTTPError'"
         )
-        raise ValueError(msg)
+        raise OwnTextError(msg)
     try:
         module = import_module(module_path)
     except ModuleNotFoundError as exc:
