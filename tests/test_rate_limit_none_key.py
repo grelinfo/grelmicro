@@ -66,11 +66,11 @@ def _said(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def _starlette_codes(
-    key: Callable[[Any], str | None], **options: object
+    key: Callable[[Any], str | None], trusted: TrustedProxies | None = None
 ) -> list[int]:
     """Return the status of five calls to a Starlette route metered by `key`."""
 
-    @StarletteRateLimited(_limiter(), key=key, **options)
+    @StarletteRateLimited(_limiter(), key=key, trusted=trusted)
     async def login(request: Request) -> Response:  # noqa: ARG001
         return Response(b"ok")
 
@@ -81,7 +81,7 @@ def _starlette_codes(
 
 
 def _fastapi_codes(
-    key: Callable[[Any], str | None], **options: object
+    key: Callable[[Any], str | None], trusted: TrustedProxies | None = None
 ) -> list[int]:
     """Return the status of five calls to a FastAPI route metered by `key`."""
     app = FastAPI()
@@ -89,7 +89,7 @@ def _fastapi_codes(
 
     @app.post(
         "/login",
-        dependencies=[FastAPIRateLimited(_limiter(), key=key, **options)],
+        dependencies=[FastAPIRateLimited(_limiter(), key=key, trusted=trusted)],
     )
     async def login() -> dict[str, bool]:
         return {"ok": True}
@@ -99,7 +99,7 @@ def _fastapi_codes(
 
 
 def _middleware_codes(
-    key: Callable[[Any], str | None], **options: object
+    key: Callable[[Any], str | None], trusted: TrustedProxies | None = None
 ) -> list[int]:
     """Return the status of five calls through the app-wide middleware."""
 
@@ -113,7 +113,7 @@ def _middleware_codes(
                 RateLimitedRequestsMiddleware,
                 limiters=[_limiter()],
                 key=key,
-                **options,
+                trusted=trusted,
             )
         ],
     )
@@ -127,12 +127,15 @@ RUN_IDS = ["starlette route", "fastapi route", "middleware"]
 
 @pytest.mark.parametrize("run", RUNS, ids=RUN_IDS)
 @pytest.mark.parametrize(
-    "key", [_wrapped, _no_key], ids=["wraps by_caller", "None"]
+    ("key", "name"),
+    [(_wrapped, "_wrapped"), (_no_key, "_no_key")],
+    ids=["wraps by_caller", "None"],
 )
 def test_a_key_that_returns_none_lets_requests_through_and_says_so_once(
     caplog: pytest.LogCaptureFixture,
     run: Callable[..., list[int]],
     key: Callable[[Any], str | None],
+    name: str,
 ) -> None:
     """Five calls pass unmetered, and the limiter says why once."""
     with caplog.at_level(logging.WARNING, logger="grelmicro"):
@@ -140,7 +143,7 @@ def test_a_key_that_returns_none_lets_requests_through_and_says_so_once(
 
     assert codes == [HTTP_200_OK] * 5
     [said] = _said(caplog)
-    assert f"key={key.__qualname__} returned None" in said
+    assert f"key={name} returned None" in said
     assert "pass either as key= with trusted=" in said
 
 

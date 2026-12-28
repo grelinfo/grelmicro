@@ -712,21 +712,20 @@ class RateLimitedRequestsMiddleware:
                 "AuthenticatedRequestsMiddleware.",
                 key_name(self._key),
             )
-        bucket = bucket_of(scope, key=self._key, trusted=self._trusted)
-        if bucket.key is None and (
-            self._key is None or is_caller_key(self._key)
-        ):
+        key = self._key
+        bucket = bucket_of(scope, key=key, trusted=self._trusted)
+        if bucket.key is not None:
+            return bucket.key
+        if key is None or is_caller_key(key):
             self._report_no_caller(degraded=bucket.degraded)
-        elif (
-            bucket.key is None and self._trusted is None and not self._reported
-        ):
+        elif self._trusted is None and not self._reported:
             self._reported = True
             logger.warning(
                 "RateLimitedRequestsMiddleware lets a request through "
                 "unmetered: %s",
-                unmetered_by_key(self._key),
+                unmetered_by_key(key),
             )
-        return bucket.key
+        return None
 
     def _report_no_caller(self, *, degraded: bool) -> None:
         """Say once that there is nobody to meter, and which nobody.
