@@ -21,6 +21,7 @@ from grelmicro.coordination.sqlite import SQLiteLeaderElectionAdapter
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.sqlite import SQLiteProvider
 from tests._future import assert_future_warning
+from tests._warnings import without_resource_warnings
 from tests.task._helpers import cancel_group, start_task
 
 pytestmark = [pytest.mark.timeout(15)]
@@ -62,7 +63,7 @@ def _no_future_warning(build: object) -> None:
         build()
     leaked = [
         str(warning.message)
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
     assert not leaked, leaked
@@ -78,7 +79,9 @@ def test_an_invalid_key_warns_at_the_line_that_built_the_election(
     with pytest.warns(Grelmicro047Warning, match=re.escape(expected)) as caught:
         LeaderElection(ELECTION, metadata={key: "value"})
 
-    assert [warning.filename for warning in caught] == [__file__]
+    assert [
+        warning.filename for warning in without_resource_warnings(caught)
+    ] == [__file__]
 
 
 @pytest.mark.parametrize("key", INVALID_KEYS)
@@ -91,7 +94,9 @@ def test_an_invalid_key_warns_through_from_config(key: str) -> None:
             ELECTION, LeaderElectionConfig(), metadata={key: "value"}
         )
 
-    assert [warning.filename for warning in caught] == [__file__]
+    assert [
+        warning.filename for warning in without_resource_warnings(caught)
+    ] == [__file__]
 
 
 @pytest.mark.parametrize("key", VALID_KEYS)
@@ -127,9 +132,9 @@ def test_several_invalid_keys_warn_once_naming_each() -> None:
     with pytest.warns(Grelmicro047Warning) as caught:
         LeaderElection(ELECTION, metadata=metadata)
 
-    assert [str(warning.message) for warning in caught] == [
-        invalid_metadata_keys(["pod name", "deployment/region"]).message
-    ]
+    assert [
+        str(warning.message) for warning in without_resource_warnings(caught)
+    ] == [invalid_metadata_keys(["pod name", "deployment/region"]).message]
 
 
 def test_the_message_words_the_rule_and_the_switch() -> None:

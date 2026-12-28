@@ -14,6 +14,7 @@ from pydantic import BeforeValidator
 from typing_extensions import Doc
 
 from grelmicro._discovery import import_integration_of
+from grelmicro._guards import OwnTextError
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -204,8 +205,8 @@ def _refuse(value: Any, message: str) -> Any:  # noqa: ANN401
     """
     if isinstance(value, str):
         if value.strip().startswith(("[", "{")):
-            raise ValueError(MALFORMED_JSON_MESSAGE)
-        raise ValueError(message)  # noqa: TRY004
+            raise OwnTextError(MALFORMED_JSON_MESSAGE)
+        raise OwnTextError(message)
     return value
 
 

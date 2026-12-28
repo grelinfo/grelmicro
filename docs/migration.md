@@ -243,6 +243,8 @@ Do the upgrade in this order:
 - A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
 - On Redis, a `ReadWriteLock` or gated cron task name that takes the key of another lock still works as before, and now warns with `Grelmicro047Warning` the first time it is used. From 0.47.0 the lock's acquire raises `LockAcquireError`, and the cron task records each fire as `coordination_error` and runs nothing. [Rename the lock or task](#0-46-colliding-names).
 - A `RateLimiter` name that holds `:` still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename it](#0-46-rate-limiter-names).
+- Request spans, `UvicornAccessFormatter` and uvicorn's WebSocket handshake lines record every query value as masked, on FastAPI too. [Read the name, not the value](#0-46-request-queries).
+- `describe()` and `grelmicro check` show `***` for a value a custom type or serializer writes differently, and for a key no field declares. [Check what describe shows](#0-46-describe-values).
 
 ### Changes that raise {#0-46-raising}
 
@@ -251,6 +253,7 @@ Do the upgrade in this order:
 - A lock, schedule or read-write lock store left at its default table name refuses to open with `SettingsValidationError` when its database holds only the old table, such as `locks`. [Pick the table names](#0-46-table-prefix).
 - `@idempotent` or `@idem` on a `classmethod`, `staticmethod` or `property` object raises `TypeError` when decorating. Every call already failed. Put `@classmethod` above `@idempotent`.
 - A `@cached` or `RateLimiter` template that converts a field with anything but `!r`, `!s` or `!a`, such as `{user_id!z}`, raises `ValueError` when decorating. Every call already failed.
+- Importing the FastAPI integration on FastAPI older than 0.142.3 raises `DependencyVersionError`. Upgrade FastAPI.
 
 ### A `requires=` that names no scope raises {#0-46-unknown-requires}
 
@@ -1493,6 +1496,35 @@ login = RateLimiter.sliding_window("api-login", limit=5, window=60)
 
 A renamed limiter starts with empty buckets, so each caller gets a full budget
 once, when the deploy lands.
+
+### A query value no longer shows on a span or a uvicorn line {#0-46-request-queries}
+
+A request span on FastAPI, Starlette or Litestar records `url.query` with each
+name kept and every value `REDACTED`. `UvicornAccessFormatter` and uvicorn's
+WebSocket handshake lines write `***` for each value, as `AccessLog` does. A
+query part with no value, such as `?debug=`, or whose name holds anything but
+letters, digits, `_`, `.`, `-` and brackets, is masked whole.
+
+```text
+Before: url.query = "page=2&sort=name"
+After:  url.query = "page=REDACTED&sort=REDACTED"
+```
+
+A dashboard, alert or log search that reads a query value finds only the
+name. Read the value where the app handles the request, and log it there if
+you need it.
+
+### describe() shows `***` for a value it cannot tie to its field {#0-46-describe-values}
+
+`describe()` and `grelmicro check` show a config value only when it is what
+the declared field it is written under holds. A custom type whose dump
+differs, a serializer that writes another value, and a key no field declares
+show as `***`. A field whose name holds a credential word, such as
+`token_endpoint` or `cookie_name`, shows `***` unless it is a `bool` or a
+`Literal`, or an `int` or `float` whose name starts with a flag word such as
+`max_` or ends in a word such as `_count`, `_ttl`, `_id`, `_url` or `_name`. Read the
+value from the config object when you need it. Declare a field that holds a credential as a secret type, such as
+`SecretStr`.
 
 ## 0.45
 

@@ -2,12 +2,27 @@
 
 import re
 from collections.abc import Callable, Sequence
-from typing import Any, ClassVar, Final, TypeGuard, cast, get_args
+from typing import Any, ClassVar, Final, TypeGuard, cast, get_args, get_origin
+from urllib.parse import quote, unquote, urlsplit
 
-from pydantic import ValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    ValidationError,
+)
 from pydantic_core import ErrorType
 
-from grelmicro._guards import is_instance
+from grelmicro._guards import OwnTextError, is_instance
+from grelmicro._redact import (
+    MASK,
+    PUBLIC,
+    is_credential_name,
+    redact_text,
+    redact_url,
+)
 
 
 class GrelmicroError(Exception):
@@ -652,19 +667,143 @@ class SettingsValidationError(GrelmicroError, ValueError):
 
     def __init__(self, error: ValidationError | str) -> None:
         """Initialize the error."""
-        if isinstance(error, ValidationError):
-            # `loc` is empty for a model-level validator, which checks the
-            # config as a whole rather than one field. Indexing it directly
-            # raised `IndexError` and hid the real error.
-            details = "\n".join(
-                f"- {'.'.join(str(part) for part in data['loc']) or '(config)'}"
-                f": {_scrub(data['msg'], data.get('input'), data['type'])}"
-                for data in error.errors(include_url=False)
-            )
-        else:
-            details = error
-
+        details = (
+            _details(error) if isinstance(error, ValidationError) else error
+        )
         super().__init__(f"Could not validate settings:\n{details}")
+
+
+def settings_error(
+    error: ValidationError, model: type[Any]
+) -> SettingsValidationError:
+    """Return the `SettingsValidationError` of `error`, raised validating `model`.
+
+    Knowing the model, a field that is secret by its type withholds the
+    validator's message as one that is secret by its name does.
+    """
+    return SettingsValidationError(_details(error, model))
+
+
+def _details(error: ValidationError, model: type[Any] | None = None) -> str:
+    """Return one line per failure of `error`: the field and why it failed.
+
+    A field that holds a credential, by its type, its name or its value,
+    shows a fixed reason instead of the validator's message, which may
+    quote the value in any form. Every other message is scrubbed.
+    """
+    lines = []
+    for data in error.errors(include_url=False):
+        # `loc` is empty for a model-level validator, which checks the
+        # config as a whole rather than one field. Indexing it directly
+        # raised `IndexError` and hid the real error.
+        loc = data["loc"]
+        value = data.get("input")
+        if (
+            data["type"] != "import_error"
+            and _is_echoing(data["type"])
+            and (_holds_credential(loc, value, model))
+        ):
+            reason = _WITHHELD
+        else:
+            reason = _scrub(
+                data["msg"], value, data["type"], own=_own_text(data)
+            )
+        lines.append(
+            f"- {'.'.join(str(part) for part in loc) or '(config)'}: {reason}"
+        )
+    return "\n".join(lines)
+
+
+_WITHHELD = "Value is not valid. The field holds a credential, so its message is not shown."
+"""Stands in for a validator's message on a field that holds a credential."""
+
+
+def _holds_credential(
+    loc: tuple[int | str, ...], value: object, model: type[Any] | None
+) -> bool:
+    """Return whether the failed field holds a credential.
+
+    It does when its type is or nests a secret type, when a part of its
+    location or its field name reads as a credential name, or when its value
+    is one or reads as one: a URL with a password, a `password=` pair or a
+    PEM block. The location is read as the field's name, alias, validation
+    alias, alias path or alias choice wrote it. A field marked `PUBLIC` is
+    not read by its name.
+    """
+    from grelmicro.types import _RedactedInput  # noqa: PLC0415
+
+    names = [part for part in loc if isinstance(part, str)]
+    found = None if model is None else _field_at(model, loc)
+    if found is not None:
+        field_name, info, used = found
+        if _has_secret_type(info.annotation):
+            return True
+        if any(each is PUBLIC for each in info.metadata):
+            names = [part for part in loc[used:] if isinstance(part, str)]
+        else:
+            names.append(field_name)
+    if any(is_credential_name(name) for name in names):
+        return True
+    if is_instance(value, (Secret, SecretStr, SecretBytes, _RedactedInput)):
+        return True
+    if not is_instance(value, str):
+        return False
+    text = _text_of(value)
+    return "-----BEGIN" in text or redact_text(text) != text
+
+
+def _field_at(
+    model: type[Any], loc: tuple[int | str, ...]
+) -> tuple[str, Any, int] | None:
+    """Return the field of `model` a location starts at, and how many parts name it.
+
+    Its name, its alias, its validation alias, an alias path and each alias
+    choice can name it.
+    """
+    fields = cast("dict[str, Any]", getattr(model, "model_fields", {}))
+    for field_name, info in fields.items():
+        for path in _paths_of(field_name, info):
+            if tuple(loc[: len(path)]) == path:
+                return field_name, info, len(path)
+    return None
+
+
+def _paths_of(field_name: str, info: Any) -> list[tuple[int | str, ...]]:  # noqa: ANN401
+    """Return every location path a field can be written under."""
+    paths: list[tuple[int | str, ...]] = [(field_name,)]
+    if isinstance(info.alias, str):
+        paths.append((info.alias,))
+    validation = info.validation_alias
+    choices = (
+        validation.choices
+        if isinstance(validation, AliasChoices)
+        else [validation]
+    )
+    for choice in choices:
+        if isinstance(choice, str):
+            paths.append((choice,))
+        elif isinstance(choice, AliasPath):
+            paths.append(tuple(choice.path))
+    return paths
+
+
+def _has_secret_type(
+    annotation: object, seen: frozenset[type] = frozenset()
+) -> bool:
+    """Return whether `annotation` is, holds or nests a model with a secret type."""
+    from grelmicro.types import SecretUrl  # noqa: PLC0415
+
+    origin = get_origin(annotation) or annotation
+    if isinstance(origin, type):
+        if issubclass(origin, (Secret, SecretStr, SecretBytes, SecretUrl)):
+            return True
+        fields = getattr(origin, "model_fields", None)
+        if isinstance(fields, dict) and origin not in seen:
+            return any(
+                _has_secret_type(field.annotation, seen | {origin})
+                for field in cast("dict[str, Any]", fields).values()
+            )
+    return any(_has_secret_type(arg, seen) for arg in get_args(annotation))
 
 
 _REDACTED = "[redacted]"
@@ -803,7 +942,31 @@ def _candidates_in(items: Callable[[], Any]) -> set[str]:
     return found
 
 
-def _scrub(msg: str, value: object, error_type: str) -> str:
+def _own_text(data: Any) -> tuple[str, ...] | None:  # noqa: ANN401
+    """Return the input's pieces of a message grelmicro wrote, or `None`.
+
+    A message counts as grelmicro's own only when its validator raised an
+    `OwnTextError` and the message is that error's, unchanged. Text that
+    merely reads like grelmicro's is read as any other.
+    """
+    context = data.get("ctx") or {}
+    error = context.get("error") if is_instance(context, dict) else None
+    if (
+        type(error) is OwnTextError
+        and data.get("type") == "value_error"
+        and data.get("msg") == f"Value error, {error.message}"
+    ):
+        return tuple(error.from_input)
+    return None
+
+
+def _scrub(
+    msg: str,
+    value: object,
+    error_type: str,
+    *,
+    own: tuple[str, ...] | None = None,
+) -> str:
     """Remove the rejected input from a message built elsewhere.
 
     grelmicro's own validators are written not to name the value. This is
@@ -812,17 +975,111 @@ def _scrub(msg: str, value: object, error_type: str) -> str:
 
     Only whole-token occurrences are removed. A typo is usually a prefix of
     the value that was meant, so a substring replace would take the correct
-    spelling out of the very message offering it.
+    spelling out of the very message offering it. Each one is matched in
+    any case and with any spacing, and the credential parts of a value are
+    removed on their own too: a message that names only the password of a
+    URL, or a lowercased or stripped copy of it, carries it all the same.
     """
     if error_type == "import_error":
         return _IMPORT_ERROR_MESSAGE
     if not _is_echoing(error_type):
         return msg
-    for candidate in sorted(_candidates(value), key=len, reverse=True):
+    candidates = _candidates(value)
+    for text in tuple(candidates):
+        candidates |= _credential_parts(text)
+    msg = _remove(msg, candidates)
+    # grelmicro's own fixed text repeats nothing of the input, so only the
+    # pieces it took from the input are read for a repeat.
+    read = (
+        msg
+        if own is None
+        else "\0".join(_remove(each, candidates) for each in own)
+    )
+    if _repeats_a_run(read, candidates):
+        return _REPEATS_VALUE
+    return msg
+
+
+def _remove(msg: str, candidates: set[str]) -> str:
+    """Return `msg` with each whole-token candidate replaced, longest first."""
+    for candidate in sorted(candidates, key=len, reverse=True):
         msg = re.sub(
-            rf"(?<![\w]){re.escape(candidate)}(?![\w])", _REDACTED, msg
+            _spaced_pattern(candidate), _REDACTED, msg, flags=re.IGNORECASE
         )
     return msg
+
+
+_REPEATS_VALUE = "Value is not valid. Its message repeats part of the value, so it is not shown."
+
+_SHARED_RUN = 8
+"""How many characters of a rejected value a message may not repeat."""
+
+
+def _repeats_a_run(msg: str, candidates: set[str]) -> bool:
+    """Return whether `msg` repeats `_SHARED_RUN` characters of a candidate.
+
+    A validator may reshape the value it rejects: slice it, quote it, or
+    encode it. Each candidate is read as written, escaped as `repr` writes
+    it, percent-encoded and unicode-escaped, all in any case.
+    """
+    text = msg.casefold()
+    for candidate in candidates:
+        for form in _written_forms(candidate):
+            folded = form.casefold()
+            if any(
+                folded[start : start + _SHARED_RUN] in text
+                for start in range(len(folded) - _SHARED_RUN + 1)
+            ):
+                return True
+    return False
+
+
+def _written_forms(text: str) -> set[str]:
+    """Return `text` as written, `repr`-escaped, percent-encoded and unicode-escaped."""
+    return {
+        text,
+        repr(text)[1:-1],
+        quote(text, safe=""),
+        text.encode("unicode_escape").decode("ascii"),
+    }
+
+
+def _spaced_pattern(candidate: str) -> str:
+    """Return a whole-token pattern for `candidate`, with any spacing inside it."""
+    words = candidate.split()
+    body = r"\s+".join(re.escape(word) for word in words) or re.escape(
+        candidate
+    )
+    return rf"(?<![\w]){body}(?![\w])"
+
+
+def _credential_parts(text: str) -> set[str]:
+    """Return the credential parts of `text`, each long enough to remove.
+
+    These are the password of a URL, as written and decoded, the value of a
+    credential parameter, and `text` with its outer spaces taken off.
+    """
+    parts = {text.strip()}
+    for masked in (
+        redact_url(text),
+        redact_url(text, rewritten=True),
+        redact_text(text),
+    ):
+        parts |= _hidden_by(text, masked)
+    try:
+        password = urlsplit(text.strip()).password
+    except ValueError:
+        password = None
+    if password:
+        parts |= {password, unquote(password)}
+    return {part for part in parts if len(part) >= _MIN_REDACTED_LENGTH}
+
+
+def _hidden_by(text: str, masked: str) -> set[str]:
+    """Return each piece of `text` that `masked` shows as the mask."""
+    shown = "(.*?)".join(re.escape(piece) for piece in masked.split(MASK))
+    found = re.fullmatch(shown, text, re.DOTALL)
+    return set() if found is None else set(found.groups())
 
 
 _MIN_REDACTED_LENGTH = 3

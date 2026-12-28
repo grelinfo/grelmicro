@@ -11,6 +11,7 @@ import pytest
 
 from grelmicro.coordination import Lock, ReadWriteLock, TaskLock
 from grelmicro.errors import Grelmicro047Warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -79,11 +80,11 @@ async def test_a_do_method_warns_and_calls_its_step(
 
     assert result == "result"
     step.assert_awaited_once_with(instance, "token", duration=5)
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"`{owner}.{name}` is removed in 0.47.0" in message
     assert "`acquire()`, `release()`" in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 def test_every_public_do_name_is_listed() -> None:
@@ -111,11 +112,11 @@ def test_a_do_override_is_still_called_and_warns_at_its_class() -> None:
     calls: list[str] = []
     lock = AuditedLock("report")
 
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "`AuditedLock.do_owned` is no longer called" in message
     assert "from 0.47.0" in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
     assert AuditedLock._do_owned is vars(AuditedLock)["do_owned"]
     assert lock._do_owned.__func__ is vars(AuditedLock)["do_owned"]
 

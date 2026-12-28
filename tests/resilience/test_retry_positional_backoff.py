@@ -13,6 +13,7 @@ import pytest
 
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.resilience import ConstantBackoff, Retry
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -26,12 +27,12 @@ def test_a_positional_backoff_warns_at_the_caller() -> None:
         retry = Retry("payments", BACKOFF, when=ValueError, env_load=False)
 
     assert retry.config.backoff == BACKOFF
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "`Retry` takes `backoff` by keyword only" in message
     assert "from 0.47.0" in message
     assert "Pass `backoff=` now." in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 def test_keywords_and_factories_are_silent() -> None:

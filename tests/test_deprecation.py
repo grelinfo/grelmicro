@@ -27,6 +27,7 @@ from grelmicro.errors import (
     GrelmicroFutureWarning,
 )
 from tests._future import assert_future_warning, latest_release, stale
+from tests._warnings import first_warning, without_resource_warnings
 from tools import changelog
 
 GATE = FutureChange(
@@ -181,7 +182,7 @@ def test_future_change_warns_under_its_category() -> None:
 
     with pytest.warns(NarrowWarning) as caught:
         example()
-    assert caught[0].filename == __file__
+    assert first_warning(caught, NarrowWarning).filename == __file__
 
 
 def test_rename_message() -> None:
@@ -209,14 +210,14 @@ def test_removal_warns_with_its_message() -> None:
         GrelmicroFutureWarning, match="removed in 0.45.0"
     ) as caught:
         old_enum()
-    assert caught[0].filename == __file__
+    assert first_warning(caught, GrelmicroFutureWarning).filename == __file__
 
 
 def test_warning_points_at_the_caller_of_the_library() -> None:
     """The reported line is the user's call, not grelmicro's."""
     with pytest.warns(GrelmicroFutureWarning) as caught:
         _example()
-    assert caught[0].filename == __file__
+    assert first_warning(caught, GrelmicroFutureWarning).filename == __file__
 
 
 def test_rename_warns_with_its_message() -> None:
@@ -229,7 +230,7 @@ def test_rename_warns_with_its_message() -> None:
         GrelmicroFutureWarning, match="removed in 0.45.0"
     ) as caught:
         old_name()
-    assert caught[0].filename == __file__
+    assert first_warning(caught, GrelmicroFutureWarning).filename == __file__
 
 
 def test_assert_future_warning_accepts_a_correct_pair() -> None:
@@ -344,7 +345,7 @@ def test_moved_load_returns_the_home_object_and_warns_at_the_caller() -> None:
         value = facade_getattr("Grelmicro045Warning")
 
     assert value is Grelmicro045Warning
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro045Warning).filename == __file__
 
 
 def test_moved_load_refuses_a_name_the_module_never_served() -> None:
@@ -398,6 +399,7 @@ def test_moved_load_behind_a_package_getattr_warns_once_on_from_import(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         exec(code, {})  # noqa: S102
-    assert [(w.category, w.filename, w.lineno) for w in caught] == [
-        (Grelmicro047Warning, "app.py", 1)
-    ]
+    assert [
+        (w.category, w.filename, w.lineno)
+        for w in without_resource_warnings(caught)
+    ] == [(Grelmicro047Warning, "app.py", 1)]

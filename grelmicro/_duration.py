@@ -17,6 +17,8 @@ from pydantic import (
     ValidationInfo,
 )
 
+from grelmicro._guards import OwnTextError
+
 MICROSECOND = timedelta(microseconds=1)
 """One microsecond, the finest step a `timedelta` takes."""
 
@@ -148,12 +150,12 @@ def _from_text(text: str, name: str) -> timedelta:
     match = _ISO_8601.fullmatch(text)
     if match is None:
         msg = f"{name} must be whole seconds or an ISO 8601 duration"
-        raise ValueError(msg)
+        raise OwnTextError(msg)
     weeks, days, hours, minutes, seconds, fraction = match.groups()
     fraction = (fraction or "").rstrip("0")
     if len(fraction) > _MICROSECOND_DIGITS:
         msg = f"{name} must be whole microseconds"
-        raise ValueError(msg)
+        raise OwnTextError(msg)
     try:
         return timedelta(
             weeks=_number(weeks),

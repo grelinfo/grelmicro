@@ -9,6 +9,8 @@ from types import FunctionType, ModuleType
 
 import pytest
 
+from tests._warnings import without_resource_warnings
+
 _LAZY_PACKAGES = [
     "grelmicro",
     "grelmicro.cache",
@@ -152,9 +154,9 @@ def test_star_import_binds_every_public_name(name: str) -> None:
         exec(f"from {name} import *", namespace)  # noqa: S102
 
     # Assert
-    assert sorted(str(w.message).split("`")[1] for w in caught) == sorted(
-        renamed
-    )
+    assert sorted(
+        str(w.message).split("`")[1] for w in without_resource_warnings(caught)
+    ) == sorted(renamed)
     for attr in _current(package):
         assert namespace[attr] is getattr(package, attr)
     assert renamed <= set(namespace)

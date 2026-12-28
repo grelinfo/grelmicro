@@ -13,6 +13,7 @@ from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.resilience import RateLimiter
 from grelmicro.resilience.ratelimiter.memory import MemoryRateLimiterAdapter
 from tests._future import assert_future_warning
+from tests._warnings import without_resource_warnings
 
 
 def _no_future_warning(build: object) -> None:
@@ -23,7 +24,7 @@ def _no_future_warning(build: object) -> None:
         build()
     assert not [
         warning
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
 
@@ -67,7 +68,9 @@ def test_a_name_with_a_colon_warns_at_the_line_that_built_it(build) -> None:  # 
     with pytest.warns(Grelmicro047Warning, match=re.escape(expected)) as caught:
         build("api:login")
 
-    assert [warning.filename for warning in caught] == [__file__]
+    assert [
+        warning.filename for warning in without_resource_warnings(caught)
+    ] == [__file__]
 
 
 @pytest.mark.parametrize("name", ["api", "api-login", "api.login", "api/login"])

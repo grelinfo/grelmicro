@@ -43,6 +43,7 @@ from grelmicro.coordination.redis import (
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.task._cron import CronTask
+from tests._warnings import first_warning, without_resource_warnings
 
 URL = "redis://localhost:1/0"
 
@@ -185,7 +186,7 @@ class _Keys:
             adapter._warn_if_shared(given, key)
         return any(
             issubclass(warning.category, Grelmicro047Warning)
-            for warning in caught
+            for warning in without_resource_warnings(caught)
         )
 
 
@@ -285,8 +286,8 @@ async def test_a_read_write_lock_warns_once_at_the_line_that_took_it() -> None:
         )
 
     # Assert
-    assert len(caught) == 1
-    assert caught[0].filename == __file__
+    assert len(without_resource_warnings(caught)) == 1
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 @pytest.mark.usefixtures("client")
@@ -300,7 +301,7 @@ async def test_a_cron_task_warns_and_names_the_task() -> None:
         await adapter.claim("lock:orders", 0.0)
 
     assert "The cron task name 'lock:orders' reaches the key of " in str(
-        caught[0].message
+        first_warning(caught, Grelmicro047Warning).message
     )
 
 
@@ -401,7 +402,9 @@ def test_building_an_object_warns_nothing(build: Callable[[], object]) -> None:
         build()
 
     assert [
-        w for w in caught if issubclass(w.category, GrelmicroFutureWarning)
+        w
+        for w in without_resource_warnings(caught)
+        if issubclass(w.category, GrelmicroFutureWarning)
     ] == []
 
 
@@ -415,14 +418,16 @@ async def test_message() -> None:
             name="rwlock:a:r", token="t", duration=timedelta(seconds=5)
         )
 
-    assert str(caught[0].message) == (
+    assert str(first_warning(caught, Grelmicro047Warning).message) == (
         "The ReadWriteLock name 'a:r' reaches the readers key of "
         "`ReadWriteLock('a')` on Redis, and is refused from 0.47.0. Until "
         "then both can take the same Redis key and break each other. Rename "
         "the lock."
     )
     assert COLLIDING_COORDINATION_NAME.category is Grelmicro047Warning
-    assert re.search(r"0\.47\.0", str(caught[0].message))
+    assert re.search(
+        r"0\.47\.0", str(first_warning(caught, Grelmicro047Warning).message)
+    )
 
 
 @pytest.mark.parametrize(

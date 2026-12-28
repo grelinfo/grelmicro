@@ -166,6 +166,31 @@ async def test_a_credential_in_the_query_is_redacted(
     )
 
 
+async def test_a_query_part_with_no_name_is_masked_whole(
+    client: httpx.AsyncClient,
+    capture: Callable[[], list[logging.LogRecord]],
+) -> None:
+    """A bare value, such as a capability link's token, is masked whole."""
+    await client.get("/orders/7?secretvalue&page=2")
+
+    (record,) = capture()
+
+    assert record.__dict__["url.query"] == "***&page=***"
+
+
+async def test_a_credential_url_in_the_path_is_redacted(
+    client: httpx.AsyncClient,
+    capture: Callable[[], list[logging.LogRecord]],
+) -> None:
+    """A URL with a password inside the path never reaches the sink."""
+    await client.get("/proxy/https://app:secretvalue@db.example/x")
+
+    (record,) = capture()
+
+    assert "secretvalue" not in record.__dict__["url.path"]
+    assert record.__dict__["url.path"].startswith("/proxy/https")
+
+
 async def test_the_query_can_be_left_out(
     capture: Callable[[], list[logging.LogRecord]],
 ) -> None:

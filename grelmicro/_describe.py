@@ -11,12 +11,13 @@ binding in `Grelmicro.check_ambient_binding`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 from typing_extensions import Doc
 
+from grelmicro._config_report import mask_by_name, mask_config, mask_written
 from grelmicro._diagnostics import (
     GATE_BACKEND,
     LEADER_NOT_RUNNING,
@@ -27,11 +28,10 @@ from grelmicro._discovery import framework_of, load_integration, serves_http
 from grelmicro._duration import SECOND, microseconds
 from grelmicro._environment import recorded_bindings, unmet_requirements
 from grelmicro._paths import matches, names_route, segment_pattern
-from grelmicro._redact import redact_url
 from grelmicro.providers._base import PATTERNS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable
     from datetime import timedelta
     from re import Pattern
 
@@ -61,9 +61,6 @@ TaskGate = Literal["claim", "leader", "lock"]
 `claim` for `gate="claim"`, `leader` for a `LeaderElection`, and `lock`
 for a `TaskLock`.
 """
-
-_SECRET_HINTS = frozenset({"password", "secret", "token", "key", "auth"})
-"""Field-name fragments whose value is masked whatever its type."""
 
 
 @dataclass(frozen=True)
@@ -285,20 +282,20 @@ class AppReport:
         return _render(self)
 
 
-def _mask(name: str, value: Any) -> Any:  # noqa: ANN401
-    """Return `value` with credentials masked, by field name and by shape."""
-    lowered = name.lower()
-    if any(hint in lowered for hint in _SECRET_HINTS):
-        return "***"
-    if isinstance(value, str) and "://" in value:
-        return redact_url(value, rewritten=True)
-    if isinstance(value, list):
-        return [_mask(name, item) for item in value]
-    if isinstance(value, dict):
-        return {
-            _mask("", key): _mask(str(key), item) for key, item in value.items()
-        }
-    return value
+_UNKNOWN: Final = object()
+"""Marks a value whose source is not known, masked by name and text only."""
+
+
+def _mask(name: str, value: Any, source: object = _UNKNOWN) -> Any:  # noqa: ANN401
+    """Return `value` with credentials masked.
+
+    With its `source`, the object it was written from, a value shows only
+    where it is that source's plain dump. Without one, it is masked by its
+    name and by the credentials its text holds.
+    """
+    if source is _UNKNOWN:
+        return mask_by_name(name, value)
+    return mask_written(name, value, source)
 
 
 def _config_of(component: object) -> Mapping[str, Any]:
@@ -312,10 +309,10 @@ def _config_of(component: object) -> Mapping[str, Any]:
     if dump is None:
         return {}
     try:
-        fields = dump(mode="json")
+        masked = mask_config(config, dump(mode="json"))
     except TypeError, ValueError:  # pragma: no cover
         return {}
-    return {name: _mask(name, value) for name, value in fields.items()}
+    return masked
 
 
 def _backends_of(component: object) -> tuple[object, ...]:

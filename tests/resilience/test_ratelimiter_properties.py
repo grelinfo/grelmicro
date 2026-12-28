@@ -124,7 +124,7 @@ def test_token_bucket_peek_never_exceeds_capacity(
 
 
 def _run(coro: Coroutine[None, None, None]) -> None:
-    asyncio.new_event_loop().run_until_complete(coro)
+    asyncio.run(coro)
 
 
 @given(

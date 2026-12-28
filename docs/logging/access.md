@@ -48,8 +48,8 @@ the log and the trace instead of a mapping between two, and `trace_id` and
 | Field | What it carries |
 |---|---|
 | `http.request.method` | The method. |
-| `url.path` | The path the caller asked for, mount prefix and all. |
-| `url.query` | Query parameter names with every value redacted. Turn it off with `query=False`. |
+| `url.path` | The path the caller asked for, mount prefix and all. A URL with a password inside it is redacted, in the message line too. [What masking covers](../wiring.md#see-what-got-wired). |
+| `url.query` | Query parameter names with every value redacted. A part with no value, or whose name holds anything but letters, digits, `_`, `.`, `-` and brackets, is redacted whole. Turn it off with `query=False`. |
 | `url.scheme` | `http` or `https`. |
 | `http.route` | The route template, on an app `install` wired. |
 | `http.response.status_code` | The status the caller got. |

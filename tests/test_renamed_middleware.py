@@ -19,6 +19,7 @@ from grelmicro.http import (
     IdempotentRequestsMiddleware,
     RateLimitedRequestsMiddleware,
 )
+from tests._warnings import first_warning, without_resource_warnings
 
 _RENAMED = [
     ("IdempotencyMiddleware", IdempotentRequestsMiddleware),
@@ -36,8 +37,10 @@ def test_old_name_imports_the_new_class_and_warns_at_the_import_line(
     with pytest.warns(Grelmicro047Warning) as caught:
         exec(code, namespace)  # noqa: S102
     assert namespace[old] is new
-    assert {(w.filename, w.lineno) for w in caught} == {("app.py", 3)}
-    assert str(caught[0].message) == (
+    assert {
+        (w.filename, w.lineno) for w in without_resource_warnings(caught)
+    } == {("app.py", 3)}
+    assert str(first_warning(caught, Grelmicro047Warning).message) == (
         f"`{old}` is renamed to `{new.__name__}`. `{old}` is removed in 0.47.0."
     )
 
@@ -52,7 +55,9 @@ def test_old_name_read_as_an_attribute_warns_at_that_line(
     with pytest.warns(Grelmicro047Warning) as caught:
         exec(code, namespace)  # noqa: S102
     assert namespace["value"] is new
-    assert [(w.filename, w.lineno) for w in caught] == [("app.py", 2)]
+    assert [
+        (w.filename, w.lineno) for w in without_resource_warnings(caught)
+    ] == [("app.py", 2)]
 
 
 _IMPORT_FORMS = {
@@ -77,9 +82,9 @@ def test_each_import_form_warns_exactly_once(old: str, form: str) -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         exec(code, {"importlib": importlib})  # noqa: S102
-    assert [(w.category, w.filename) for w in caught] == [
-        (Grelmicro047Warning, "app.py")
-    ]
+    assert [
+        (w.category, w.filename) for w in without_resource_warnings(caught)
+    ] == [(Grelmicro047Warning, "app.py")]
 
 
 @pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
@@ -101,7 +106,9 @@ def test_old_name_is_never_cached_on_the_package(old: str) -> None:
         warnings.simplefilter("always")
         getattr(grelmicro.http, old)
         getattr(grelmicro.http, old)
-    assert [w.category for w in caught] == [Grelmicro047Warning] * 2
+    assert [w.category for w in without_resource_warnings(caught)] == [
+        Grelmicro047Warning
+    ] * 2
     assert old not in vars(grelmicro.http)
 
 
@@ -139,7 +146,7 @@ def test_star_import_binds_the_old_names_and_warns_once_per_name() -> None:
         assert namespace[old] is new
     assert sorted(
         (str(w.message).split("`")[1], w.category, w.filename, w.lineno)
-        for w in caught
+        for w in without_resource_warnings(caught)
     ) == [
         (old, Grelmicro047Warning, "app.py", 2) for old, _ in sorted(_RENAMED)
     ]

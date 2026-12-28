@@ -45,7 +45,7 @@ grelmicro is modular. Install only the extras you need.
 | `postgres` | `asyncpg` for the PostgreSQL backends. | All platforms. |
 | `sqlite` | `aiosqlite` for the SQLite backends. | All platforms. |
 | `kubernetes` | `lightkube` for the Kubernetes Lease backend. | All platforms. |
-| `fastapi` | `fastapi>=0.142.1` and `starlette>=1.7.0` for the FastAPI integration. | All platforms. |
+| `fastapi` | `fastapi>=0.142.3` and `starlette>=1.7.0` for the FastAPI integration. | All platforms. |
 | `starlette` | `starlette>=1.7.0` for the Starlette integration. | All platforms. |
 | `litestar` | `litestar` for the Litestar integration. | All platforms. |
 | `faststream` | `faststream` for the FastStream integration. | All platforms. |

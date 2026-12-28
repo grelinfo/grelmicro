@@ -19,6 +19,7 @@ from grelmicro.errors import Grelmicro047Warning
 from grelmicro.task import Progress, Tasks
 from grelmicro.task.memory import MemoryJobAdapter
 from grelmicro.types import BackendScope
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -47,12 +48,12 @@ def test_an_unnamed_claim_cron_warns_once_at_the_caller() -> None:
     with pytest.warns(Grelmicro047Warning) as caught:
         tasks.cron("0 3 * * *", gate="claim")(cleanup)
 
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"The cron task {NAME!r}, named after its function" in message
     assert "from 0.47.0" in message
     assert f"Pass `name={NAME!r}` now to keep the key it has today." in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 @pytest.mark.parametrize(
@@ -73,11 +74,11 @@ def test_an_unnamed_claimed_interval_task_warns(
     with pytest.warns(Grelmicro047Warning) as caught:
         tasks.every(interval=1, gate=chosen)(cleanup)
 
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"The interval task {NAME!r}" in message
     assert "Its claim moves to a key of that name once." in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 def test_tasks_with_a_name_or_their_own_key_are_silent() -> None:
@@ -103,11 +104,11 @@ async def test_an_unnamed_job_on_a_shared_store_warns_at_start() -> None:
         async with tasks:
             pass
 
-    assert len(caught) == 1
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"The job {job.name!r}" in message
     assert f"Pass `name={job.name!r}` now" in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 async def test_a_named_job_or_a_job_in_this_process_is_silent() -> None:
