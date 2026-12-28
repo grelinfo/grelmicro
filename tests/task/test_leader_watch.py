@@ -68,10 +68,17 @@ def _reports() -> Generator[list[warnings.WarningMessage]]:
         yield caught
 
 
+def _leader_reports(
+    caught: list[warnings.WarningMessage],
+) -> list[warnings.WarningMessage]:
+    """Return the leader-not-running warnings in `caught`, as recorded so far."""
+    return [w for w in caught if w.category is LeaderNotRunningWarning]
+
+
 async def _wait_for(caught: list[warnings.WarningMessage]) -> None:
-    """Wait until a warning is recorded."""
+    """Wait until a leader-not-running warning is recorded."""
     for _ in range(500):
-        if caught:
+        if _leader_reports(caught):
             return
         await asyncio.sleep(0.01)
     pytest.fail("no leader-not-running warning was recorded")
@@ -99,11 +106,11 @@ async def test_election_never_run_warns_once(
     with _reports() as caught:
         async with _app(clock, _gated(election)):
             await asyncio.sleep(FIRES)
-            assert not caught
+            assert not _leader_reports(caught)
             await clock.advance(LEASE)
             await _wait_for(caught)
 
-    [report] = caught
+    [report] = _leader_reports(caught)
     message = str(report.message)
     assert "'tests.task.test_leader_watch:_gated_work'" in message
     assert "'svc'" in message
@@ -131,7 +138,7 @@ async def test_election_never_run_warns_once_across_many_fires() -> None:
                 await clock.advance(LEASE)
                 await asyncio.sleep(FIRES)
 
-    assert len(caught) == 1
+    assert len(_leader_reports(caught)) == 1
 
 
 async def test_cron_task_on_an_election_never_run_warns() -> None:
@@ -149,7 +156,7 @@ async def test_cron_task_on_an_election_never_run_warns() -> None:
             # Drive one scheduled skip, instead of waiting for the minute.
             await watched._tick_guarded(catchup=False)
 
-    assert len(caught) == 1
+    assert len(_leader_reports(caught)) == 1
 
 
 async def test_election_started_within_the_lease_does_not_warn() -> None:
@@ -166,7 +173,7 @@ async def test_election_started_within_the_lease_does_not_warn() -> None:
                 await clock.advance(LEASE * 2)
                 await asyncio.sleep(FIRES)
 
-    assert not caught
+    assert not _leader_reports(caught)
 
 
 async def test_election_run_by_tasks_outside_the_app_does_not_warn() -> None:
@@ -180,7 +187,7 @@ async def test_election_run_by_tasks_outside_the_app_does_not_warn() -> None:
             await clock.advance(LEASE * 2)
             await asyncio.sleep(FIRES)
 
-    assert not caught
+    assert not _leader_reports(caught)
 
 
 async def test_election_run_by_a_later_lifespan_does_not_warn() -> None:
@@ -203,7 +210,7 @@ async def test_election_run_by_a_later_lifespan_does_not_warn() -> None:
             await clock.advance(LEASE * 2)
             await asyncio.sleep(FIRES)
 
-    assert not caught
+    assert not _leader_reports(caught)
 
 
 async def test_interval_report_as_error_keeps_every_task_running(

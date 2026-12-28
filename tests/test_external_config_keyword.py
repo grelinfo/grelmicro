@@ -68,6 +68,7 @@ from grelmicro.security.oauth import ClientAuth, OAuthClient
 from grelmicro.task._tasks import Tasks
 from tests._clock import run_passes
 from tests._future import NO_ISSUER, POSITIONAL_BACKOFF
+from tests._warnings import without_resource_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -173,7 +174,11 @@ async def test_key_over_keyword_warns_once_and_applies_the_key() -> None:
             assert lock.config.lease_duration == timedelta(seconds=30)
 
     assert _ours(caught) == [_MESSAGE]
-    (warning,) = [w for w in caught if w.category is Grelmicro047Warning]
+    (warning,) = [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is Grelmicro047Warning
+    ]
     assert (warning.filename, warning.lineno) == (__file__, built_at)
 
 
@@ -1133,7 +1138,11 @@ async def test_a_pickled_component_keeps_its_record_and_warns() -> None:
         warnings.simplefilter("always")
         await reconfigure_all({"GREL_TIMEOUT_KWPICKLE_SECONDS": "9"})
 
-    ours = [w for w in caught if w.category is Grelmicro047Warning]
+    ours = [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is Grelmicro047Warning
+    ]
     assert [(w.filename, w.lineno) for w in ours] == [(__file__, built_at)]
     assert restored.config.seconds == 9  # noqa: PLR2004
 

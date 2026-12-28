@@ -14,20 +14,24 @@ import re
 from contextlib import nullcontext
 from importlib.metadata import version
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from typing import TYPE_CHECKING, Any, Final, cast
+from urllib.parse import urlsplit
 
 from opentelemetry import context as otel_context
 from opentelemetry import metrics, propagate, trace
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from grelmicro._redact import _is_credential_query_key, redact_url
 from grelmicro.integrations._fastapi_internals import TELEMETRY_KEY
+from grelmicro.integrations._span_masking import redact_span_attributes
 from grelmicro.trace._otel import exceptions_on_spans
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, MutableMapping
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        MutableMapping,
+    )
 
     from opentelemetry.metrics import Histogram, UpDownCounter
     from opentelemetry.trace import Span, Tracer
@@ -96,19 +100,6 @@ _HTTP_METHODS: Final = frozenset(
     }
 )
 """The methods recorded as they are. Any other one is recorded as `_OTHER`."""
-
-_SENSITIVE_QUERY_PARAMETERS: Final = frozenset(
-    {
-        "AWSAccessKeyId",
-        "Signature",
-        "X-Amz-Signature",
-        "X-Amz-Credential",
-        "X-Amz-Security-Token",
-        "sig",
-        "X-Goog-Signature",
-    }
-)
-"""Query parameters whose value `url.query` records as `REDACTED`."""
 
 _DEFAULT_PORTS: Final = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 """The port a URL of each scheme leaves out."""
@@ -265,10 +256,10 @@ def _span_attributes(
         return started
     started["url.path"] = scope["path"]
     if scope.get("query_string"):
-        started["url.query"] = _query(scope["query_string"])
+        started["url.query"] = scope["query_string"].decode("latin-1")
     if attributes["http.request.method"] != original_method:
         started["http.request.method_original"] = original_method
-    return started
+    return cast("dict[str, Any]", redact_span_attributes(started))
 
 
 def _error_type(failure: BaseException | None, status_code: int | None) -> str:
@@ -283,41 +274,6 @@ def _error_type(failure: BaseException | None, status_code: int | None) -> str:
 
 _SERVER_ERROR: Final = 500
 """The first status that fails a request."""
-
-
-def _query(query_string: bytes) -> str:
-    """Return the query with every sensitive value redacted.
-
-    The parameters the OpenTelemetry conventions name are redacted, and so
-    is every parameter the access log masks any part of: a name it reads as
-    a credential, such as `code`, and a value that carries a credential of
-    its own, such as a redirect holding `?code=`, raw or percent-encoded.
-    """
-    pairs: list[tuple[str, str]] = []
-    for raw in query_string.decode("latin-1").split("&"):
-        pairs.extend(
-            (key, "REDACTED" if _is_sensitive(key, raw) else value)
-            for key, value in parse_qsl(raw, keep_blank_values=True)
-        )
-    return urlencode(pairs)
-
-
-def _is_sensitive(key: str, raw: str) -> bool:
-    """Return whether the span records `REDACTED` for one raw parameter.
-
-    `redact_url` reads the parameter as part of a query, the way it reads
-    the URL of an access log line, so both mask the same parameters, `;`
-    separators included. The span redacts one parameter at a time, as the
-    OpenTelemetry conventions do, where the access log masks a query from
-    its first credential to its end: the server reads `password=a&b=c` as
-    two parameters, so `b=c` is no part of the password it received.
-    """
-    probe = f"/?{raw}"
-    return (
-        key in _SENSITIVE_QUERY_PARAMETERS
-        or _is_credential_query_key(key)
-        or redact_url(probe) != probe
-    )
 
 
 class _HeadersGetter(Getter["Scope"]):

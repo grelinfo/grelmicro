@@ -479,11 +479,20 @@ def test_scrub_removes_the_value_only_where_a_message_can_carry_it() -> None:
         _scrub("Input should be 'DEBUG', 'INFO'", "INF", "literal_error")
         == "Input should be 'DEBUG', 'INFO'"
     )
-    # A near miss must keep the correct spelling it is offering.
-    assert "Europe/Zurich" in _scrub(
+    # A near miss repeats most of the value, so an echoing type withholds
+    # it. grelmicro's own timezone code keeps its hint, tested below.
+    assert _scrub(
         "unknown timezone name, did you mean 'Europe/Zurich'",
         "Europe/Zurichh",
         "value_error",
+    ) == (
+        "Value is not valid. Its message repeats part of the value, so it is"
+        " not shown."
+    )
+    assert "Europe/Zurich" in _scrub(
+        "unknown timezone name, did you mean 'Europe/Zurich'",
+        "Europe/Zurichh",
+        "time_zone_name",
     )
     # `import_error` quotes the module, so the message is replaced outright.
     assert SECRET not in _scrub(

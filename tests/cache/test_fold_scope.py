@@ -31,6 +31,7 @@ from grelmicro.errors import (
 )
 from grelmicro.metrics._naming import callable_name
 from tests._logs import records_of
+from tests._warnings import first_warning, without_resource_warnings
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -381,9 +382,11 @@ async def test_cached_fold_with_no_lock_backend_warns_at_open(
         warnings.simplefilter("always")
         await micro.__aenter__()
     try:
-        categories = [warning.category for warning in caught]
+        categories = [
+            warning.category for warning in without_resource_warnings(caught)
+        ]
         assert categories == [BackendScopeWarning]
-        message = str(caught[0].message)
+        message = str(first_warning(caught, BackendScopeWarning).message)
         assert f"{finding} in environment {environment!r}." in message
         assert "A call that misses the cache raises." in message
         assert _scope_checks(micro) == [("warn", finding)]

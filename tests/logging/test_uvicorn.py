@@ -157,7 +157,7 @@ class TestUvicornAccessFormatter:
     def test_access_log_with_query_string(
         self, access_formatter: UvicornAccessFormatter
     ) -> None:
-        """Test access log handles paths with query strings."""
+        """The access line keeps each query name and masks every value."""
         # Arrange
         record = _make_record(
             args=(
@@ -173,13 +173,8 @@ class TestUvicornAccessFormatter:
         output = _parse(access_formatter.format(record))
 
         # Assert
-        assert (
-            output["full_path"] == "/api/v1/meals?from=2026-03-30&to=2026-04-05"
-        )
-        assert (
-            output["msg"]
-            == "GET /api/v1/meals?from=2026-03-30&to=2026-04-05 200"
-        )
+        assert output["full_path"] == "/api/v1/meals?from=***&to=***"
+        assert output["msg"] == "GET /api/v1/meals?from=***&to=*** 200"
 
     @pytest.mark.parametrize(
         "path",

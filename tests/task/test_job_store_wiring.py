@@ -23,6 +23,7 @@ from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import JobStatus, Progress, Tasks
 from grelmicro.task.memory import MemoryJobAdapter
 from grelmicro.types import BackendScope, Environment
+from tests._warnings import without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -122,7 +123,11 @@ async def test_job_without_a_shared_store_warns_once_when_no_tier_is_set() -> (
             pass
 
     # Assert
-    reports = [w for w in caught if issubclass(w.category, BackendScopeWarning)]
+    reports = [
+        w
+        for w in without_resource_warnings(caught)
+        if issubclass(w.category, BackendScopeWarning)
+    ]
     assert len(reports) == 1
     assert "Job('report')" in str(reports[0].message)
     assert "requires='process'" in str(reports[0].message)

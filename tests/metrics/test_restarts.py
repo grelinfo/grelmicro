@@ -30,6 +30,7 @@ from grelmicro._deprecation import (
 )
 from grelmicro.metrics import Metrics
 from grelmicro.metrics import _hub as hub
+from tests._warnings import first_warning, without_resource_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -130,7 +131,7 @@ async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
             assert _sample(micro, "own_calls_total") == 2  # noqa: PLR2004
 
     assert caplog.records == []
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in without_resource_warnings(caught)] == []
 
 
 async def test_provider_installed_before_start(
@@ -161,7 +162,8 @@ async def test_provider_installed_before_start(
             assert _sample(micro, "own_calls_total") == 1
 
     assert [
-        (w.category, str(w.message), w.filename, w.lineno) for w in record
+        (w.category, str(w.message), w.filename, w.lineno)
+        for w in without_resource_warnings(record)
     ] == [
         (
             Grelmicro047Warning,
@@ -177,7 +179,7 @@ async def test_provider_installed_before_start(
         async with app as micro:
             own.add(1)
             assert _sample(micro, "own_calls_total") == 1
-    assert caught == []
+    assert without_resource_warnings(caught) == []
 
 
 async def test_provider_installed_during_a_run(
@@ -192,7 +194,10 @@ async def test_provider_installed_during_a_run(
         async with _app():
             _install(proxy, monkeypatch)
 
-    assert (record[0].filename, record[0].lineno) == (__file__, _APP_LINE)
+    assert (
+        first_warning(record, Grelmicro047Warning).filename,
+        first_warning(record, Grelmicro047Warning).lineno,
+    ) == (__file__, _APP_LINE)
     assert otel_internal._METER_PROVIDER is None
 
     monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)
@@ -200,7 +205,7 @@ async def test_provider_installed_during_a_run(
         warnings.simplefilter("always")
         async with _app():
             _install(proxy, monkeypatch)
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in without_resource_warnings(caught)] == []
 
 
 async def test_provider_installed_between_runs(
@@ -233,7 +238,7 @@ async def test_auto_disabled_metrics_never_warns(
         warnings.simplefilter("always")
         async with Grelmicro(uses=[Metrics()]):
             _install(proxy, monkeypatch)
-    assert caught == []
+    assert without_resource_warnings(caught) == []
 
 
 @pytest.mark.usefixtures("proxy")
@@ -252,7 +257,7 @@ async def test_two_apps_stopping_out_of_order_never_warn(
         assert permanent_provider.inner is second.metrics.provider
         await second.__aexit__(None, None, None)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert not permanent_provider.runs(None)
 
 
@@ -499,7 +504,9 @@ async def test_the_start_warning_names_the_line_that_built_metrics(
     with pytest.warns(Grelmicro047Warning) as record, TestClient(app):
         pass
 
-    assert [(w.filename, w.lineno) for w in record] == [(__file__, line)]
+    assert [
+        (w.filename, w.lineno) for w in without_resource_warnings(record)
+    ] == [(__file__, line)]
 
 
 def test_restarts_in_a_fresh_process_keep_no_stale_observable(

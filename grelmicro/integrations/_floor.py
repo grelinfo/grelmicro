@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = ["FASTAPI_FLOOR", "STARLETTE_FLOOR", "require"]
 
-FASTAPI_FLOOR: Final = "0.142.1"
+FASTAPI_FLOOR: Final = "0.142.3"
 """The oldest FastAPI the `fastapi` extra allows."""
 
 STARLETTE_FLOOR: Final = "1.7.0"

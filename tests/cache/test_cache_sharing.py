@@ -18,6 +18,7 @@ from grelmicro.cache.ttl import TTLCache
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.idempotency import Idempotency
 from grelmicro.types import BackendScope
+from tests._warnings import first_warning
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -122,8 +123,10 @@ async def test_clear_beside_another_cache_warns_once() -> None:
         warnings.simplefilter("error")
         await users.clear()
 
-    assert "`delete_many` or `delete_tags`" in str(caught[0].message)
-    assert caught[0].filename == __file__
+    assert "`delete_many` or `delete_tags`" in str(
+        first_warning(caught, Grelmicro047Warning).message
+    )
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
     assert await orders.get("o") is None
 
 

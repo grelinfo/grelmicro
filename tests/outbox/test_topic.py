@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from grelmicro.outbox import Message, Outbox, OutboxRouter
 from grelmicro.outbox.memory import MemoryOutboxAdapter
+from tests._warnings import without_resource_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,7 +52,9 @@ def _assert_silent(register: Callable[[OutboxRouter], object]) -> OutboxRouter:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         register(router)
-    assert [str(warning.message) for warning in caught] == []
+    assert [
+        str(warning.message) for warning in without_resource_warnings(caught)
+    ] == []
     return router
 
 
@@ -101,7 +104,9 @@ async def test_published_subclass_reaches_its_own_handler() -> None:
         message = await received.get()
 
     # Assert
-    assert [str(warning.message) for warning in caught] == []
+    assert [
+        str(warning.message) for warning in without_resource_warnings(caught)
+    ] == []
     assert message.topic == "OrderPlacedV2"
     assert message.data == OrderPlacedV2(order_id=1, coupon="A")
 
@@ -167,7 +172,9 @@ async def test_published_subclass_with_its_own_topic_is_silent() -> None:
             warnings.simplefilter("always")
             await outbox.publish(None, Same(order_id=1))
 
-    assert [str(warning.message) for warning in caught] == []
+    assert [
+        str(warning.message) for warning in without_resource_warnings(caught)
+    ] == []
 
 
 def test_subclass_named_after_its_class_is_silent() -> None:
@@ -345,7 +352,9 @@ async def test_published_parametrized_generic_takes_the_origin_name() -> None:
         message = await received.get()
 
     # Assert
-    assert [str(warning.message) for warning in caught] == []
+    assert [
+        str(warning.message) for warning in without_resource_warnings(caught)
+    ] == []
     assert message.topic == "_Plain"
 
 

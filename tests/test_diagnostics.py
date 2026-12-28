@@ -22,6 +22,7 @@ from grelmicro.errors import (
     UngatedCronWarning,
     UnknownEnvironmentWarning,
 )
+from tests._warnings import without_resource_warnings
 
 _CATEGORIES: list[type[GrelmicroConfigWarning]] = [
     EnvLoadOffWarning,
@@ -98,7 +99,9 @@ def test_one_diagnostic_silences_without_silencing_the_rest() -> None:
         warnings.warn("a", EnvLoadOffWarning, stacklevel=1)
         warnings.warn("b", BackendScopeWarning, stacklevel=1)
 
-    assert [w.category for w in caught] == [BackendScopeWarning]
+    assert [w.category for w in without_resource_warnings(caught)] == [
+        BackendScopeWarning
+    ]
 
 
 def test_base_category_silences_every_diagnostic() -> None:
@@ -109,7 +112,7 @@ def test_base_category_silences_every_diagnostic() -> None:
         warnings.warn("a", EnvLoadOffWarning, stacklevel=1)
         warnings.warn("b", BackendScopeWarning, stacklevel=1)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
 
 
 def test_warning_and_error_share_one_code() -> None:

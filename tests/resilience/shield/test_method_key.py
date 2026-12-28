@@ -16,6 +16,7 @@ from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.resilience import Shield, shield
 from grelmicro.resilience.shield._key import default_cache_key
 from tests._future import assert_future_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 _MESSAGE = (
     "`Shield` on the method `_Accounts.load` with a cache and no "
@@ -66,7 +67,7 @@ def _future_warnings(build: Callable[[], object]) -> list[str]:
         build()
     return [
         str(warning.message)
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
 
@@ -122,7 +123,9 @@ def test_one_decoration_warns_once() -> None:
         warnings.simplefilter("always")
         load = guard(_Accounts.load)
         asyncio.run(load(_Accounts(), 1))
-    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
+    assert [type(w.message) for w in without_resource_warnings(caught)] == [
+        Grelmicro047Warning
+    ]
 
 
 def test_the_warning_reports_the_decorated_line() -> None:
@@ -139,10 +142,14 @@ def test_the_warning_reports_the_decorated_line() -> None:
             async def load(self, account_id: int) -> str:
                 return str(account_id)
 
-    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
-    assert caught[0].filename == __file__
-    assert caught[0].lineno == decorated_at
-    assert "._Client.load` with a cache" in str(caught[0].message)
+    assert [type(w.message) for w in without_resource_warnings(caught)] == [
+        Grelmicro047Warning
+    ]
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).lineno == decorated_at
+    assert "._Client.load` with a cache" in str(
+        first_warning(caught, Grelmicro047Warning).message
+    )
 
 
 def test_the_profile_decorator_reports_the_decorated_line() -> None:
@@ -158,10 +165,14 @@ def test_the_profile_decorator_reports_the_decorated_line() -> None:
             async def get(self, key: str) -> str:
                 return key
 
-    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
-    assert '`key_template="get:{key}"`' in str(caught[0].message)
-    assert caught[0].filename == __file__
-    assert caught[0].lineno == decorated_at
+    assert [type(w.message) for w in without_resource_warnings(caught)] == [
+        Grelmicro047Warning
+    ]
+    assert '`key_template="get:{key}"`' in str(
+        first_warning(caught, Grelmicro047Warning).message
+    )
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).lineno == decorated_at
 
 
 def test_a_method_without_other_parameters_suggests_its_name() -> None:
@@ -216,10 +227,14 @@ async def test_a_cache_added_by_reconfigure_warns_at_the_reconfigure() -> None:
         await guard.reconfigure(cached)
 
     # Assert
-    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
-    assert caught[0].filename == __file__
-    assert caught[0].lineno == reconfigured_at
-    assert "`_Accounts.load` with a cache" in str(caught[0].message)
+    assert [type(w.message) for w in without_resource_warnings(caught)] == [
+        Grelmicro047Warning
+    ]
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).lineno == reconfigured_at
+    assert "`_Accounts.load` with a cache" in str(
+        first_warning(caught, Grelmicro047Warning).message
+    )
     assert await load(_Accounts(), 1) == "1-eu"
 
 
@@ -238,7 +253,7 @@ async def test_a_second_reconfigure_warns_nothing_more() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         await guard.reconfigure(second)
-        messages = [str(w.message) for w in caught]
+        messages = [str(w.message) for w in without_resource_warnings(caught)]
 
     # Assert
     assert messages == []
@@ -259,7 +274,7 @@ async def test_a_reconfigure_with_a_cache_key_warns_nothing() -> None:
         await guard.reconfigure(keyed)
 
     # Assert
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in without_resource_warnings(caught)] == []
 
 
 async def test_a_template_shield_given_a_cache_warns_nothing() -> None:
@@ -277,7 +292,7 @@ async def test_a_template_shield_given_a_cache_warns_nothing() -> None:
         await guard.reconfigure(cached)
 
     # Assert
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in without_resource_warnings(caught)] == []
 
 
 async def test_a_reconfigure_without_a_cache_warns_nothing() -> None:
@@ -293,4 +308,4 @@ async def test_a_reconfigure_without_a_cache_warns_nothing() -> None:
         await guard.reconfigure(paced)
 
     # Assert
-    assert [str(w.message) for w in caught] == []
+    assert [str(w.message) for w in without_resource_warnings(caught)] == []

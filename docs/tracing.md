@@ -220,6 +220,8 @@ What is covered:
 
 A FastAPI, Starlette or Litestar app gets a span for every request and WebSocket connection, named by its route, such as `GET /v1/items/{item_id}`. `micro.install(app)` exports those spans through `Trace` and the request metrics through `Metrics`. FastAPI records them itself. On Starlette and Litestar, grelmicro records the same spans and metrics, with the same names and attributes.
 
+Every request span records `url.query` with each name kept and every value `REDACTED`, as the [access log](logging/access.md) writes it, on FastAPI too. A query part with no value, or whose name holds anything but letters, digits, `_`, `.`, `-` and brackets, is recorded as `REDACTED` whole. A URL with a password inside the path is redacted in `url.path`. This holds whichever tracer provider exports the spans, grelmicro's or one the app sets up itself.
+
 - `Trace(instrument={"fastapi": False})` turns the request spans off, and so do `"starlette"` and `"litestar"`. The request metrics stay. A `Trace` with no endpoint turns them off too.
 - An exception the app does not handle is an `exception` event on the request span. Set `OTEL_SEMCONV_EXCEPTION_SIGNAL_OPT_IN=logs` to leave it off the span.
 - `OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`, `OTEL_PYTHON_STARLETTE_EXCLUDED_URLS` or `OTEL_PYTHON_LITESTAR_EXCLUDED_URLS`, or `OTEL_PYTHON_EXCLUDED_URLS` when it is unset, lists comma-separated regular expressions. A request whose full URL, such as `http://api.example/healthz`, matches one is neither traced nor measured.

@@ -100,7 +100,7 @@ def test_fastapi_integration_refuses_an_older_fastapi() -> None:
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1. "
+        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.3. "
         "Add the fastapi extra to your app's dependencies, "
         'for example "grelmicro[fastapi]", and reinstall.'
     )
@@ -119,7 +119,7 @@ def test_fastapi_integration_refuses_an_older_fastapi_before_other_imports() -> 
 
     # Assert
     assert printed == (
-        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.1. "
+        "DependencyVersionError Module fastapi 0.135.0 is older than 0.142.3. "
         "Add the fastapi extra to your app's dependencies, "
         'for example "grelmicro[fastapi]", and reinstall.'
     )
@@ -275,7 +275,7 @@ def test_require_refuses_a_prerelease_of_the_fastapi_floor() -> None:
     # Act
     with pytest.raises(DependencyVersionError):
         require(
-            _framework("fastapi", "0.142.1.dev0"), "0.142.1", extra="fastapi"
+            _framework("fastapi", "0.142.3.dev0"), "0.142.3", extra="fastapi"
         )
 
 

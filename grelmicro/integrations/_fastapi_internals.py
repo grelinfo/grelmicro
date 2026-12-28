@@ -14,7 +14,7 @@ from __future__ import annotations
 import functools
 from itertools import chain, repeat
 from operator import attrgetter, is_
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
 try:
     from fastapi import routing
@@ -47,6 +47,7 @@ __all__ = [
     "is_route",
     "is_websocket_route",
     "low_priority_routes",
+    "mask_spans_of",
     "methods_of",
     "original_of",
     "path_of",
@@ -120,10 +121,44 @@ def telemetry_of(app: object) -> dict[str, Any]:
 
 _TELEMETRY_MOVED: Final = (
     "FastAPI no longer reads its telemetry settings from `_telemetry`, which "
-    "micro.install(app) sets. Install FastAPI 0.142.1 or a later release "
+    "micro.install(app) sets. Install FastAPI 0.142.3 or a later release "
     "grelmicro supports."
 )
 """Why install fails on a FastAPI release that moved its telemetry settings."""
+
+
+def mask_spans_of(app: object, mask: Callable[[Any], Any]) -> None:
+    """Hand each tracer FastAPI records the request spans of `app` with through `mask`.
+
+    It holds whichever tracer provider FastAPI uses: one passed to it, the
+    global one grelmicro's `Trace` installs, or one the app set up itself.
+
+    Raises:
+        RuntimeError: When FastAPI no longer picks its tracer in one place.
+    """
+    native = getattr(app, "_native_telemetry", None)
+    get_tracer = getattr(native, "_get_tracer", None)
+    if not callable(get_tracer):
+        raise RuntimeError(_TRACER_MOVED)  # noqa: TRY004
+    if getattr(get_tracer, _MASKED, False):
+        return
+
+    def masked(*, provider: Any) -> Any:  # noqa: ANN401
+        return mask(get_tracer(provider=provider))
+
+    setattr(masked, _MASKED, True)
+    cast("Any", native)._get_tracer = masked  # noqa: SLF001
+
+
+_MASKED: Final = "_grelmicro_masked"
+"""Marks the tracer lookup `mask_spans_of` set, so it is set once."""
+
+_TRACER_MOVED: Final = (
+    "FastAPI no longer picks the tracer of its request spans in "
+    "`_get_tracer`, which micro.install(app) reads to mask the request URL. "
+    "Install FastAPI 0.142.3 or a later release grelmicro supports."
+)
+"""Why install fails on a FastAPI release that moved the tracer lookup of its request spans."""
 
 
 def require(router: object) -> None:

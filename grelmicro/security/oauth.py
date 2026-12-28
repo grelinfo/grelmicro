@@ -75,7 +75,7 @@ from grelmicro._duration import (
     nanoseconds_from_seconds,
 )
 from grelmicro._json import json_loads_document
-from grelmicro._redact import redact_url
+from grelmicro._redact import PUBLIC, redact_url
 from grelmicro.errors import (
     DependencyNotFoundError,
     GrelmicroError,
@@ -530,6 +530,7 @@ class OAuthClientConfig(
     ] = None
     token_endpoint: Annotated[
         str | None,
+        PUBLIC,
         Doc(
             "The token endpoint, for a server that publishes no metadata. Must"
             " be `https`."
@@ -540,6 +541,7 @@ class OAuthClientConfig(
     ] = None
     assertion_file: Annotated[
         str | None,
+        PUBLIC,
         Doc("The assertion file, for `ClientAuth.assertion_file`."),
     ] = None
     refresh_before: Annotated[

@@ -24,6 +24,7 @@ from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import JobStatus
 from grelmicro.task._protocol import Beat, JobBackend
 from grelmicro.task.sqlite import SQLiteJobAdapter
+from tests._warnings import without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -614,7 +615,7 @@ def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
         yield found
     found.extend(
         warning
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroFutureWarning)
     )
 

@@ -35,7 +35,8 @@ def _postgres_url(value: str) -> str:
         pytest.param("token=abc&page=2", "token=***", id="token"),
         pytest.param("TOKEN=abc", "TOKEN=***", id="upper-case"),
         pytest.param("a=1&api_key=x", "a=1&api_key=***", id="not-first"),
-        pytest.param("mytoken=x", "mytoken=x", id="not-a-credential-key"),
+        pytest.param("mytoken=x", "mytoken=***", id="a-word-run-together"),
+        pytest.param("monkey=x", "monkey=x", id="not-a-credential-key"),
         pytest.param(
             "refresh_token=x&id_token=y",
             "refresh_token=***",
@@ -98,9 +99,11 @@ def test_access_log_redaction_masks_every_query_value() -> None:
     )
 
 
-def test_access_log_redaction_keeps_a_parameter_with_a_blank_value() -> None:
-    """A parameter sent without a value still shows its name."""
-    assert _redact_query_values("debug=&page=2") == "debug=***&page=***"
+def test_access_log_redaction_masks_a_parameter_with_a_blank_value_whole() -> (
+    None
+):
+    """A name sent with an empty value may be the capability, so it is masked whole."""
+    assert _redact_query_values("debug=&page=2") == "***&page=***"
 
 
 def test_multi_host_url_redacts_fragment_credential() -> None:
@@ -739,6 +742,8 @@ def test_url_assignment_separators_do_not_expose_credentials(
         "partition.key",
         "sort-key",
         "partition-key",
+        "primary_key",
+        "foreign_key",
     ],
 )
 def test_a_key_that_addresses_a_row_is_not_a_credential(key: str) -> None:
@@ -762,10 +767,8 @@ def test_a_key_that_addresses_a_row_is_not_a_credential(key: str) -> None:
         "unknown_key",
         "idempotency_key",
         "idempotency-key",
-        "foreign_key",
         "group_key",
         "order_key",
-        "primary_key",
     ],
 )
 def test_an_unrecognised_key_name_is_still_masked(key: str) -> None:

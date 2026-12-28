@@ -29,6 +29,7 @@ from grelmicro.metrics import Metrics
 from grelmicro.metrics import _component as metrics_component
 from grelmicro.trace import Trace
 from grelmicro.trace import _component as trace_component
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -142,9 +143,9 @@ async def test_auto_with_a_grpc_protocol_warns_at_the_build_line(
     with pytest.warns(Grelmicro047Warning) as caught:
         await build()
 
-    assert len(caught) == 1
-    assert caught[0].filename == __file__
-    message = str(caught[0].message)
+    assert len(without_resource_warnings(caught)) == 1
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f'`{component}` with `exporter="auto"` exports over gRPC' in message
     assert f"`{variable}` is `grpc`" in message
     assert "from 0.47.0" in message
@@ -208,7 +209,7 @@ async def test_a_restarted_app_warns_once(
         async with micro:
             pass
 
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
 
 
 async def test_auto_without_an_endpoint_is_silent(

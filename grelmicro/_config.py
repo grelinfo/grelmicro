@@ -58,7 +58,11 @@ from pydantic import AliasChoices, BaseModel, BeforeValidator, ValidationError
 
 from grelmicro._diagnostics import ENV_LOAD_OFF, diagnostic
 from grelmicro._json import json_loads
-from grelmicro.errors import EnvLoadOffWarning, SettingsValidationError
+from grelmicro.errors import (
+    EnvLoadOffWarning,
+    SettingsValidationError,
+    settings_error,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -589,7 +593,7 @@ def resolve_config[C: BaseModel](
         # sit behind any name. `SettingsValidationError` renders the field
         # and the reason without the input. The reload path already
         # redacts, so this makes both directions of the same layer agree.
-        raise SettingsValidationError(error) from None
+        raise settings_error(error, config_cls) from None
     return remember_keywords(config, provided.keys() - _filled_in.get())
 
 
@@ -970,7 +974,7 @@ def build_config[C: BaseModel](config_cls: type[C], /, **fields: object) -> C:
     try:
         return config_cls(**fields)
     except ValidationError as error:
-        raise SettingsValidationError(error) from None
+        raise settings_error(error, config_cls) from None
 
 
 def _is_env_settings(config: BaseModel) -> bool:

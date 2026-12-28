@@ -43,6 +43,7 @@ from grelmicro.http import (
 from grelmicro.integrations.fastapi import Anonymous
 from grelmicro.integrations.litestar import Anonymous as LitestarAnonymous
 from grelmicro.testing import FakeVerifier, fake_claims
+from tests._warnings import without_resource_warnings
 from tests.test_authentication_cases import Case, answered
 from tests.test_authentication_cases import (
     authenticated as table_authentication,
@@ -364,7 +365,7 @@ def test_authenticated_requests_integration_with_hooks_installs_without_a_warnin
     # Assert
     assert not [
         warning
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroConfigWarning)
     ]
 

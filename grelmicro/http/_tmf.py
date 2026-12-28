@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import Doc
 
 from grelmicro._json import json_dumps_bytes
+from grelmicro._redact import PUBLIC
 
 if TYPE_CHECKING:
     from grelmicro.http._kinds import Occurrence
@@ -50,6 +51,7 @@ class TMFError(BaseModel):
 
     code: Annotated[
         str,
+        PUBLIC,
         Doc(
             "Application code for the error, namespaced by the prefix the "
             "component was built with."

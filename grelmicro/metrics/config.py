@@ -12,6 +12,7 @@ from pydantic import (
 from typing_extensions import Doc
 
 from grelmicro._config import any_case
+from grelmicro._redact import PUBLIC
 from grelmicro.types import SecretUrl, _InputHidingModel
 
 type MetricsExporter = Literal[
@@ -64,6 +65,7 @@ class MetricsConfig(
     ] = Field(default_factory=dict)
     basic_auth_username: Annotated[
         str | None,
+        PUBLIC,
         Doc(
             "HTTP Basic auth username for the OTLP exporter. Set together "
             "with `basic_auth_password` to send an `Authorization: Basic` "

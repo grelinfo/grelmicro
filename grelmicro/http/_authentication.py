@@ -27,6 +27,7 @@ from typing_extensions import Doc
 from grelmicro._caller import is_authenticated, subject_of
 from grelmicro._config import build_config
 from grelmicro._discovery import load_integration
+from grelmicro._guards import OwnTextError
 from grelmicro._json import json_dumps_bytes
 from grelmicro._paths import (
     PathPatterns,
@@ -35,6 +36,7 @@ from grelmicro._paths import (
     route_template,
     selects,
 )
+from grelmicro._redact import PUBLIC
 from grelmicro.errors import (
     AmbiguousCredentialsError,
     AuthenticationRequiredError,
@@ -689,6 +691,7 @@ class AuthenticatedRequestsConfig(BaseModel, frozen=True, extra="forbid"):
     ] = None
     authorization_servers: Annotated[
         tuple[str, ...],
+        PUBLIC,
         Doc(
             "Issuers a client gets a token from, listed in the metadata. "
             "Left empty, the verifier's issuers are listed."
@@ -721,7 +724,7 @@ class AuthenticatedRequestsConfig(BaseModel, frozen=True, extra="forbid"):
                 "resource must be an https URL with no fragment, and no brace "
                 "in its path, which a router reads as a path parameter"
             )
-            raise ValueError(msg)
+            raise OwnTextError(msg)
         return value
 
     @field_validator("authorization_servers")

@@ -34,7 +34,7 @@ from grelmicro._wrapping import (
     refuse_registered,
 )
 from grelmicro.clock import monotonic, sleep
-from grelmicro.errors import SettingsValidationError
+from grelmicro.errors import SettingsValidationError, settings_error
 from grelmicro.metrics import _emit
 from grelmicro.metrics._naming import callable_name
 from grelmicro.resilience._match import Match
@@ -95,7 +95,7 @@ def _validate(
     try:
         return cls.model_validate(kwargs)
     except ValidationError as error:
-        raise SettingsValidationError(error) from None
+        raise settings_error(error, cls) from None
 
 
 def _fill_from_env(

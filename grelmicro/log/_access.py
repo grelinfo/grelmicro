@@ -37,7 +37,7 @@ from grelmicro._paths import (
     route_template,
     selects,
 )
-from grelmicro._redact import _redact_query_values
+from grelmicro._redact import _redact_query_values, redact_url
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, MutableMapping
@@ -329,6 +329,9 @@ class AccessLogMiddleware:
         level = _level_of(status, error=error, quiet=_is_quiet(state, route))
         if not logger.isEnabledFor(level):
             return
+        # The message and the field show the same path, a credential in it
+        # redacted: the text and pretty formats print only the message.
+        asked = redact_url(asked)
         fields = self._fields(
             scope,
             state=state,
