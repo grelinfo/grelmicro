@@ -506,6 +506,8 @@ core = "ctrace"
 [tool.coverage.report]
 sort = "-Cover"
 skip_covered = true
+# Name each missed line, so a flaky miss shows where it is.
+show_missing = true
 partial_also = [
     "if not (_typing\\.)?TYPE_CHECKING:",
 ]
