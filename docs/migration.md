@@ -1130,6 +1130,9 @@ limit = RateLimited(search)
 limit = RateLimited(search, trusted=proxies)
 ```
 
+An app that resolves the caller with `ClientAddressMiddleware` passes the
+same proxies as `trusted=` too.
+
 ### Two middleware take the name of their component {#0-46-middleware-names}
 
 Each HTTP middleware is named after the component that adds it, such as
