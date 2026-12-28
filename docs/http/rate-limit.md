@@ -86,7 +86,11 @@ same caller.
 
 `key=` replaces the whole thing, for a service that meters by tenant or by API
 key. It takes the ASGI scope and returns the bucket, or `None` to leave a
-request unmetered, on the component and on a route alike.
+request unmetered, on the component and on a route alike. Without `trusted=`,
+each limiter logs a warning the first time your key returns `None`. A key that
+calls `by_caller` or `by_claim(...)` itself returns `None` for a request with
+no verified caller and never meters it by its address: pass either as `key=`,
+with `trusted=`.
 
 ### Metering each authenticated caller
 

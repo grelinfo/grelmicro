@@ -1444,18 +1444,14 @@ def test_a_route_whose_caller_is_only_your_proxy_meters_nothing(
     assert "trusted= names a proxy that forwarded no caller" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "trusted",
-    [
-        pytest.param(None, id="no proxies"),
-        pytest.param(TrustedProxies(list(PROXIES)), id="trusted proxies"),
-    ],
-)
 def test_a_route_key_builder_that_returns_none_is_not_reported(
     caplog: pytest.LogCaptureFixture,
-    trusted: TrustedProxies | None,
 ) -> None:
-    """`None` is how a route's builder says this call is not metered."""
+    """`None` is how a route's builder says this call is not metered.
+
+    Without `trusted=` it is said once, as the tests of a `None` key show.
+    """
+    trusted = TrustedProxies(list(PROXIES))
     # Arrange
     app = FastAPI()
     Grelmicro(uses=[ErrorResponses()]).install(app)

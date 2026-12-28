@@ -23,6 +23,7 @@ from grelmicro.http._ratelimit import (
     key_name,
     spend,
     state_on,
+    unmetered_by_key,
 )
 from grelmicro.http._requirement import AUTHENTICATION_KEY
 from grelmicro.resilience.errors import RateLimitExceededError
@@ -156,7 +157,9 @@ class RouteMeter:
             )
         bucket = bucket_of(scope, key=key, trusted=self._trusted)
         if bucket.key is None:
-            if not self._reported and (key is None or is_caller_key(key)):
+            if self._reported:
+                return {}
+            if key is None or is_caller_key(key):
                 self._reported = True
                 self._logger.warning(
                     "RateLimited() found no caller to meter on %s, so this "
@@ -166,6 +169,13 @@ class RouteMeter:
                         degraded=bucket.degraded,
                         trusted=self._trusted is not None,
                     ),
+                )
+            elif self._trusted is None:
+                self._reported = True
+                self._logger.warning(
+                    "RateLimited() on %s lets a request through unmetered: %s",
+                    route_of(scope),
+                    unmetered_by_key(key),
                 )
             return {}
         try:

@@ -717,6 +717,15 @@ class RateLimitedRequestsMiddleware:
             self._key is None or is_caller_key(self._key)
         ):
             self._report_no_caller(degraded=bucket.degraded)
+        elif (
+            bucket.key is None and self._trusted is None and not self._reported
+        ):
+            self._reported = True
+            logger.warning(
+                "RateLimitedRequestsMiddleware lets a request through "
+                "unmetered: %s",
+                unmetered_by_key(self._key),
+            )
         return bucket.key
 
     def _report_no_caller(self, *, degraded: bool) -> None:
@@ -1174,6 +1183,17 @@ def bucket_of(
     if resolved.degraded:
         return _Bucket(None, degraded=True)
     return _Bucket(resolved.key, degraded=False)
+
+
+def unmetered_by_key(key: Callable[[Scope], str | None]) -> str:
+    """Return why a request your own `key` returned `None` for went through."""
+    name = getattr(key, "__qualname__", type(key).__qualname__)
+    return (
+        f"key={name} returned None for it, and None leaves a request "
+        "unmetered. A key that calls by_caller or by_claim(...) itself never "
+        "meters by the address: pass either as key= with trusted= for that. "
+        "Said once per limiter."
+    )
 
 
 class _Bucket(NamedTuple):
