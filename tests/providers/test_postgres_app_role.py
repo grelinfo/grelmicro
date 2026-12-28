@@ -317,7 +317,7 @@ async def test_owner_installs_a_function_whose_attributes_changed(
         await _apply_schema(conn, create("", "IMMUTABLE"))
         await _apply_schema(conn, create("p INT", "VOLATILE"))
         rows = await conn.fetch(
-            "SELECT pg_get_function_identity_arguments(oid), provolatile"
+            "SELECT pg_get_function_identity_arguments(oid), provolatile::text"
             " FROM pg_proc WHERE proname = $1 ORDER BY 1;",
             name,
         )
