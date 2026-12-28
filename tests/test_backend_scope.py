@@ -584,7 +584,7 @@ async def test_the_warning_for_a_pattern_names_the_component_to_register() -> (
     await micro.__aexit__(None, None, None)
 
     assert "Coordination(lock=..., requires='process')" in str(
-        warned[0].message
+        first_warning(warned, GrelmicroConfigWarning).message
     )
     del lock
 

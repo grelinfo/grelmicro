@@ -48,7 +48,7 @@ from grelmicro.resilience.circuitbreaker.memory import (
     MemoryCircuitBreakerAdapter,
 )
 from tests._future import assert_future_warning
-from tests._warnings import without_resource_warnings
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -465,7 +465,7 @@ def test_the_generator_warning_points_at_the_decorated_line(
     assert [
         warning.filename for warning in without_resource_warnings(caught)
     ] == [__file__]
-    assert by in str(caught[0].message)
+    assert by in str(first_warning(caught, Grelmicro047Warning).message)
     assert label
 
 

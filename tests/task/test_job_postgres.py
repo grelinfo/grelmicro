@@ -1202,12 +1202,14 @@ async def test_job_postgres_migration_warns_when_the_sequence_name_is_taken() ->
     # Assert
     executed = [str(call.args[0]) for call in conn.execute.await_args_list]
     assert not any("SEQUENCE" in sql or "setval" in sql for sql in executed)
-    assert str(caught[0].message).startswith(
+    assert str(first_warning(caught, Grelmicro047Warning).message).startswith(
         "`PostgresJobAdapter()` on the job table 'my_jobs' whose sequence "
         "name 'my_jobs__end_order_seq' another relation takes raises "
         "`SettingsValidationError` from 0.47.0."
     )
-    assert "Rename the job table or that relation." in str(caught[0].message)
+    assert "Rename the job table or that relation." in str(
+        first_warning(caught, Grelmicro047Warning).message
+    )
     assert backend._migrated is True
     assert backend._ordered is False
 
@@ -1228,7 +1230,7 @@ async def test_job_postgres_auto_migrate_off_warns_when_the_sequence_name_is_tak
         )
 
     # Assert
-    assert str(caught[0].message).startswith(
+    assert str(first_warning(caught, Grelmicro047Warning).message).startswith(
         "`PostgresJobAdapter(auto_migrate=False)` on the job table 'my_jobs' "
         "whose sequence name 'my_jobs__end_order_seq' another relation takes"
     )
@@ -1683,7 +1685,7 @@ async def test_job_postgres_migration_error_keeps_the_old_order(
         await backend._migrate(conn)
 
     # Assert
-    message = str(caught[0].message)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert message.startswith(
         "`PostgresJobAdapter()` on the job table 'my_jobs' with no column "
         "'end_order' raises `SettingsValidationError` from 0.47.0."
@@ -1926,7 +1928,7 @@ async def test_job_postgres_warning_sql_quotes_a_schema_with_a_quote() -> None:
         await backend._check_schema(conn)
 
     # Assert
-    message = str(caught[0].message)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "'\"O''Brien\".my_jobs'::regclass" in message
     assert "setval('\"O''Brien\".my_jobs__end_order_seq'" in message
 
@@ -1954,7 +1956,7 @@ async def test_job_postgres_warning_sql_keeps_an_odd_schema_name_whole(
         await backend._check_schema(conn)
 
     # Assert
-    message = str(caught[0].message)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"ALTER TABLE {schema}.my_jobs ADD COLUMN" in message
     [block] = [line for line in message.splitlines() if line.startswith("DO ")]
     tag = block.split()[1]
@@ -2504,7 +2506,9 @@ async def test_job_postgres_role_without_use_of_the_sequence_runs_the_old_order(
                 await _end(backend, "late", max_kept_succeeded=5)
 
         # Assert
-        assert "with no USAGE on sequence" in str(caught[0].message)
+        assert "with no USAGE on sequence" in str(
+            first_warning(caught, Grelmicro047Warning).message
+        )
         assert backend._migrated is True
         assert backend._ordered is False
         assert await _ids(provider, table_name) == ["first", "late"]
@@ -2555,7 +2559,7 @@ async def test_job_postgres_role_without_use_of_the_column_runs_the_old_order(
             with pytest.warns(Grelmicro047Warning) as caught:
                 await _end(backend, "late", max_kept_succeeded=5)
             late = await backend.get(name=NAME, job_id="late", owner=None)
-            message = str(caught[0].message)
+            message = str(first_warning(caught, Grelmicro047Warning).message)
             await provider.client.execute(
                 message.split("`auto_migrate=True`:\n")[1]
             )
@@ -2649,7 +2653,9 @@ async def test_job_postgres_role_that_may_not_migrate_runs_as_before(
         assert [
             warning.category for warning in without_resource_warnings(caught)
         ] == [Grelmicro047Warning]
-        assert "with no column 'end_order'" in str(caught[0].message)
+        assert "with no column 'end_order'" in str(
+            first_warning(caught, Grelmicro047Warning).message
+        )
         assert backend._ordered is False
         assert await _ids(provider, table_name) == ["before", "late", "later"]
     finally:
@@ -2801,7 +2807,9 @@ async def test_job_postgres_table_in_a_schema_with_an_odd_name_migrates(
             else:
                 with pytest.warns(Grelmicro047Warning) as caught:
                     await backend.purge(limit=1)
-                sql = str(caught[0].message).split("`auto_migrate=True`:\n")[1]
+                sql = str(
+                    first_warning(caught, Grelmicro047Warning).message
+                ).split("`auto_migrate=True`:\n")[1]
                 await app.client.execute(sql)
 
         # Assert
@@ -2861,7 +2869,9 @@ async def test_job_postgres_logged_sql_runs_twice(
     with pytest.warns(Grelmicro047Warning) as caught:
         await backend.purge(limit=1)
     if source == "warning":
-        sql = str(caught[0].message).split("`auto_migrate=True`:\n")[1]
+        sql = str(first_warning(caught, Grelmicro047Warning).message).split(
+            "`auto_migrate=True`:\n"
+        )[1]
     else:
         backend._survive(RuntimeError("failed"))
         sql = _logged(caplog).split("adds what the caps need:\n")[1].strip()
@@ -3092,7 +3102,9 @@ async def test_job_postgres_warning_sql_works_in_the_schema_of_the_table(
         backend = app.job_backend(table_name=table_name, auto_migrate=False)
         with pytest.warns(Grelmicro047Warning) as caught:
             await backend.purge(limit=1)
-        sql = str(caught[0].message).split("`auto_migrate=True`:\n")[1]
+        sql = str(first_warning(caught, Grelmicro047Warning).message).split(
+            "`auto_migrate=True`:\n"
+        )[1]
 
         # Act
         await app.client.execute(sql)
@@ -3123,7 +3135,9 @@ async def test_job_postgres_warning_sql_moves_a_new_sequence_past_the_ends(
     backend = provider.job_backend(table_name=table_name, auto_migrate=False)
     with pytest.warns(Grelmicro047Warning) as caught:
         await backend.purge(limit=1)
-    sql = str(caught[0].message).split("`auto_migrate=True`:\n")[1]
+    sql = str(first_warning(caught, Grelmicro047Warning).message).split(
+        "`auto_migrate=True`:\n"
+    )[1]
 
     # Act
     await provider.client.execute(sql)

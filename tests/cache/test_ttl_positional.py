@@ -20,6 +20,7 @@ from grelmicro._deprecation import PENDING, POSITIONAL_CACHE_SIZE
 from grelmicro.cache import TTLCache, TTLCacheConfig
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.errors import SettingsValidationError
+from tests._warnings import without_resource_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,7 +38,7 @@ def _built_at(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         exec(compile(code, "app.py", "exec"), namespace)  # noqa: S102
-    return caught
+    return without_resource_warnings(caught)
 
 
 def test_positional_maxsize_and_ttl_warn_at_the_line_that_built_the_cache() -> (

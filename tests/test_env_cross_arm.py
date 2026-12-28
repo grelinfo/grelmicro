@@ -37,6 +37,7 @@ from grelmicro.resilience import (
 )
 from grelmicro.resilience.ratelimiter import _union_for_env
 from grelmicro.resilience.timeout import Timeout
+from tests._warnings import first_warning
 
 _CAPACITY = 50
 _LIMIT = 100
@@ -115,7 +116,7 @@ def test_gate_off_logs_the_same_report_it_warns_for_a_foreign_field(
     ):
         RateLimiter.sliding_window("logged", limit=_LIMIT, window=_WINDOW)
 
-    warned = str(caught[0].message)
+    warned = str(first_warning(caught, EnvLoadOffWarning).message)
     assert "different algorithm" in warned
     assert [record.getMessage() for record in caplog.records] == [warned]
 
@@ -252,7 +253,7 @@ def test_gate_off_does_not_call_a_broadcast_variable_a_mistake(
             "broadcastadvice", limit=_LIMIT, window=_WINDOW
         )
 
-    message = str(caught[0].message)
+    message = str(first_warning(caught, EnvLoadOffWarning).message)
     assert "GREL_ENV_LOAD=1" in message
     assert "different algorithm" not in message
 

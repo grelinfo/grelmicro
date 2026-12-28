@@ -19,7 +19,7 @@ from grelmicro.http import (
     IdempotentRequestsMiddleware,
     RateLimitedRequestsMiddleware,
 )
-from tests._warnings import without_resource_warnings
+from tests._warnings import first_warning, without_resource_warnings
 
 _RENAMED = [
     ("IdempotencyMiddleware", IdempotentRequestsMiddleware),
@@ -40,7 +40,7 @@ def test_old_name_imports_the_new_class_and_warns_at_the_import_line(
     assert {
         (w.filename, w.lineno) for w in without_resource_warnings(caught)
     } == {("app.py", 3)}
-    assert str(caught[0].message) == (
+    assert str(first_warning(caught, Grelmicro047Warning).message) == (
         f"`{old}` is renamed to `{new.__name__}`. `{old}` is removed in 0.47.0."
     )
 

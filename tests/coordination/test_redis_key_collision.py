@@ -301,7 +301,7 @@ async def test_a_cron_task_warns_and_names_the_task() -> None:
         await adapter.claim("lock:orders", 0.0)
 
     assert "The cron task name 'lock:orders' reaches the key of " in str(
-        caught[0].message
+        first_warning(caught, Grelmicro047Warning).message
     )
 
 
@@ -418,14 +418,16 @@ async def test_message() -> None:
             name="rwlock:a:r", token="t", duration=timedelta(seconds=5)
         )
 
-    assert str(caught[0].message) == (
+    assert str(first_warning(caught, Grelmicro047Warning).message) == (
         "The ReadWriteLock name 'a:r' reaches the readers key of "
         "`ReadWriteLock('a')` on Redis, and is refused from 0.47.0. Until "
         "then both can take the same Redis key and break each other. Rename "
         "the lock."
     )
     assert COLLIDING_COORDINATION_NAME.category is Grelmicro047Warning
-    assert re.search(r"0\.47\.0", str(caught[0].message))
+    assert re.search(
+        r"0\.47\.0", str(first_warning(caught, Grelmicro047Warning).message)
+    )
 
 
 @pytest.mark.parametrize(

@@ -58,7 +58,7 @@ from grelmicro.errors import (
 )
 from grelmicro.log import _shared, configure
 from grelmicro.log._shared import _stdlib_json_dumps, record_dumps
-from tests._warnings import without_resource_warnings
+from tests._warnings import first_warning, without_resource_warnings
 from tests.logging.conftest import BACKENDS, log_message
 
 # ---------------------------------------------------------------------------
@@ -754,7 +754,7 @@ class TestSwitchedIn047:
         assert [type(w.message) for w in without_resource_warnings(caught)] == [
             Grelmicro047Warning
         ]
-        message = str(caught[0].message)
+        message = str(first_warning(caught, Grelmicro047Warning).message)
         assert kind in message
         assert "0.47.0" in message
         assert "once per kind of value per process" in message
@@ -830,7 +830,9 @@ class TestSwitchedIn047:
             record_dumps({"m": _Secret(user="alice", password=SecretStr("pw"))})
 
         # Assert
-        assert "alice" not in str(caught[0].message)
+        assert "alice" not in str(
+            first_warning(caught, Grelmicro047Warning).message
+        )
 
     def test_ordinary_record_warns_nothing(self) -> None:
         """Strings, numbers, a UUID, an Enum and a datetime warn nothing."""

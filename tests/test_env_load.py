@@ -20,7 +20,7 @@ from grelmicro.errors import (
 from grelmicro.http import OpsServer
 from grelmicro.resilience import Fallback
 from tests._logs import records_of
-from tests._warnings import without_resource_warnings
+from tests._warnings import first_warning, without_resource_warnings
 
 LEASE_OVERRIDE = 999
 LEASE_FROM_ENV = 42
@@ -436,8 +436,10 @@ def test_flag_off_keeps_the_variable_unread_and_reports_it(
     assert [w.category for w in without_resource_warnings(caught)] == [
         EnvLoadOffWarning
     ]
-    assert UNREAD in str(caught[0].message)
-    assert UNREAD_VALUE not in str(caught[0].message)
+    assert UNREAD in str(first_warning(caught, EnvLoadOffWarning).message)
+    assert UNREAD_VALUE not in str(
+        first_warning(caught, EnvLoadOffWarning).message
+    )
     assert lock.config.lease_duration == DEFAULT_LEASE
 
 
