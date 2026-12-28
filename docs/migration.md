@@ -1067,6 +1067,8 @@ cases:
 | A cron task named `le_us:leader:orders` | The record of `LeaderElection("orders")` | Any server with no provider `prefix` |
 | `Lock("x")` on `RedisLockAdapter(prefix="rwlock:")` | The state of `ReadWriteLock("lock:x")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
 | `LeaderElection("main")` on `RedisLeaderElectionAdapter(prefix="lock:")` | The key of `Lock("le_us:leader:main")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
+| A cron task named `semaphore:exports` | The key of `Semaphore("exports")`. Refused at once, with no warning | Any server with no provider `prefix` |
+| `Semaphore("x")` on `RedisSemaphoreAdapter(prefix="lock:")` | The key of `Lock("semaphore:x")`. Refused at once, with no warning | An adapter given its own `prefix`, with no provider `prefix` |
 
 An adapter given its own `prefix` is compared with the other families'
 default prefixes, so it can warn or miss.

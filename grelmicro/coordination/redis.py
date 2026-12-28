@@ -657,6 +657,8 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
 
+    _FAMILY: ClassVar[str] = "semaphore"
+    """The key family this adapter builds, for the shared-key check."""
     _LUA_NOW = """
         local t = redis.call('TIME')
         local now = t[1] * 1000 + math.floor(t[2] / 1000)
@@ -782,6 +784,7 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
         self._key_prefix = store_prefix(
             self._provider, self._prefix, kind="semaphore", tag=False
         )
+        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_acquire = client.register_script(self._LUA_ACQUIRE)
         self._lua_renew = client.register_script(self._LUA_RENEW)
@@ -816,10 +819,30 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
         """Return the one key that holds every permit of a semaphore."""
         return f"{self._key_prefix}{name}"
 
+    def _warn_if_shared(self, name: str, key: str) -> None:
+        """Refuse `name` when `key` is the key of another lock.
+
+        The name counts as checked only once the check returns, so a refused
+        name raises on every use.
+        """
+        if name in self._checked:
+            return
+        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
+
+        _shared_keys.warn_if_shared(
+            self._provider,
+            family=self._FAMILY,
+            prefix=self._key_prefix,
+            name=name,
+            key=key,
+        )
+        self._checked.add(name)
+
     async def acquire_permit(
         self, *, name: str, token: str, limit: int, duration: timedelta
     ) -> bool:
         """Take a permit, or renew the one `token` holds."""
+        self._warn_if_shared(name, self._key(name))
         return bool(
             await self._lua_acquire(
                 keys=[self._key(name)],
