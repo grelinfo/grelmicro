@@ -578,6 +578,14 @@ class TestRemovedIn048:
             pytest.param(
                 {"values": _SCALAR_DATACLASSES}, id="dataclass-scalar"
             ),
+            # Only these values, so the walk reaches each one: an odd key
+            # or a float subclass before them sends the record to the
+            # 0.45.7 writer first.
+            pytest.param({"payload": _payload()}, id="dataclass-dict-walked"),
+            pytest.param(
+                {"when": _When(2026, 1, 2, tzinfo=UTC), "id": _Id(int=7)},
+                id="dataclass-scalar-walked",
+            ),
             pytest.param(
                 {"by_id": {UUID(int=1): 1}, "values": _SCALAR_DATACLASSES},
                 id="dataclass-scalar-fallback",
