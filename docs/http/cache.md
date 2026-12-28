@@ -119,6 +119,8 @@ response for every caller the route admits, a credential included. The stored
 key carries what the route requires, so callers of another scope never read it.
 `CachedResponse()` without it on a route that requires a caller fails install,
 naming the route, because such a route would never answer from the cache.
+A path `AuthenticatedRequests(exclude=...)` names requires no caller, so a
+plain `CachedResponse()` there installs and answers from the cache.
 `shared=True` on an `Anonymous()` route fails install too: a request carrying a
 credential there is answered by its handler, so nothing is shared.
 
