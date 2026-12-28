@@ -310,3 +310,35 @@ async def test_owner_installs_a_function_whose_attributes_changed(
         )
 
     assert [tuple(row) for row in rows] == [("", "i"), ("p integer", "v")]
+
+
+async def test_a_changed_function_names_the_sql_to_run(
+    postgres_url: str,
+) -> None:
+    """A function that differs from this release names the SQL to run.
+
+    The role gets the note at startup, not a missing function at its first
+    call.
+    """
+    name = f"f_{secrets.token_hex(4)}"
+    body = " SELECT 1 "
+    async with PostgresProvider(postgres_url) as owner:
+        await owner.client.execute(
+            f"CREATE FUNCTION {name}(p INT) RETURNS INT"
+            f" AS $${body}$$ LANGUAGE sql;"
+        )
+    statement = (
+        f"CREATE OR REPLACE FUNCTION {name}() RETURNS INT"
+        f" AS $${body}$$ LANGUAGE sql;"
+    )
+    async with (
+        _app_role(postgres_url, "lock-only") as url,
+        PostgresProvider(url) as app,
+        app.client.acquire() as conn,
+    ):
+        with pytest.raises(InsufficientPrivilegeError) as caught:
+            async with conn.transaction():
+                await _apply_schema(conn, statement)
+
+    notes = "\n".join(getattr(caught.value, "__notes__", []))
+    assert statement in notes
