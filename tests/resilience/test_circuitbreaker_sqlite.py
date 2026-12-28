@@ -6,7 +6,7 @@ import logging
 import sqlite3
 import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import timedelta
 from pathlib import Path
 from time import time, time_ns
@@ -765,7 +765,7 @@ async def test_two_processes_widen_an_old_table_once(tmp_path: Path) -> None:
     """Two adapters that start together on an old table add its column once."""
     # Arrange
     path = tmp_path / "legacy.db"
-    with sqlite3.connect(path) as legacy:
+    with closing(sqlite3.connect(path)) as legacy, legacy:
         legacy.execute(
             "CREATE TABLE grelmicro_circuit_breaker ("
             "  name TEXT PRIMARY KEY,"
@@ -1258,7 +1258,7 @@ async def test_auto_migrate_adds_the_round_column_to_a_0_45_table(
 ) -> None:
     """A 0.45 table gains the round column on start, once."""
     # Arrange
-    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+    with closing(sqlite3.connect(tmp_path / "cb.db")) as legacy, legacy:
         legacy.execute(_TABLE_0_45)
     provider = SQLiteProvider(str(tmp_path / "cb.db"))
 
@@ -1282,7 +1282,7 @@ async def test_a_0_45_table_without_auto_migrate_warns_once_and_still_works(
 ) -> None:
     """A 0.45 table runs as before, and its start warns once with the SQL."""
     # Arrange
-    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+    with closing(sqlite3.connect(tmp_path / "cb.db")) as legacy, legacy:
         legacy.execute(_TABLE_0_45)
     provider = SQLiteProvider(str(tmp_path / "cb.db"))
     reset_timeout = timedelta(seconds=30)
@@ -1320,7 +1320,7 @@ async def test_a_table_with_the_round_column_warns_nothing_without_auto_migrate(
 ) -> None:
     """A table that has the round column gets it written, with no warning."""
     # Arrange
-    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+    with closing(sqlite3.connect(tmp_path / "cb.db")) as legacy, legacy:
         legacy.execute(_TABLE_0_45)
         legacy.execute(_ADD_ROUND)
     provider = SQLiteProvider(str(tmp_path / "cb.db"))
@@ -1393,7 +1393,7 @@ async def test_a_round_column_added_after_start_is_written(
     """A column added while the adapter runs gets the round written."""
     # Arrange
     monkeypatch.setattr(sqlite_module, "_SCHEMA_RECHECK", 0.0)
-    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+    with closing(sqlite3.connect(tmp_path / "cb.db")) as legacy, legacy:
         legacy.execute(_TABLE_0_45)
     provider = SQLiteProvider(str(tmp_path / "cb.db"))
     reset_timeout = timedelta(seconds=30)
@@ -1460,7 +1460,7 @@ async def test_the_round_warning_names_the_line_that_built_the_store(
 ) -> None:
     """The warning points at the line that built the store, not at its start."""
     # Arrange
-    with sqlite3.connect(tmp_path / "cb.db") as legacy:
+    with closing(sqlite3.connect(tmp_path / "cb.db")) as legacy, legacy:
         legacy.execute(_TABLE_0_45)
     provider = SQLiteProvider(str(tmp_path / "cb.db"))
     manual: dict[str, Any] = {
