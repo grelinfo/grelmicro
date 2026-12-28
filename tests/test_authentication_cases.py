@@ -51,6 +51,7 @@ from grelmicro.errors import MiddlewarePlacementWarning
 from grelmicro.http import AuthenticatedRequests, ErrorResponses
 from grelmicro.integrations.fastapi import Anonymous
 from grelmicro.integrations.litestar import Anonymous as LitestarAnonymous
+from tests._routing import NEWLINE_MATCHES_ROUTE
 from tests.test_authentication import bearer, token, verifier
 
 if TYPE_CHECKING:
@@ -174,8 +175,8 @@ CASES = (
     Case(
         "line feed after a protected route",
         "/private%0A",
-        fastapi=(401, 200),
-        starlette=(401, 200),
+        fastapi=(401, 200 if NEWLINE_MATCHES_ROUTE else 404),
+        starlette=(401, 200 if NEWLINE_MATCHES_ROUTE else 404),
         litestar=(401, 404),
     ),
     Case(

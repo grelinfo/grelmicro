@@ -50,6 +50,7 @@ from starlette.status import (
     HTTP_204_NO_CONTENT,
     HTTP_400_BAD_REQUEST,
     HTTP_401_UNAUTHORIZED,
+    HTTP_404_NOT_FOUND,
     HTTP_409_CONFLICT,
     HTTP_413_CONTENT_TOO_LARGE,
     HTTP_422_UNPROCESSABLE_CONTENT,
@@ -74,6 +75,7 @@ from grelmicro.idempotency.errors import (
 )
 from grelmicro.providers.memory import MemoryProvider
 from grelmicro.providers.sqlite import SQLiteProvider
+from tests._routing import NEWLINE_MATCHES_ROUTE
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -4038,8 +4040,12 @@ def test_a_trailing_newline_never_replays_past_a_route_dependency() -> None:
         unauthenticated = client.post("/private%0A", headers=KEY)
 
     # Assert
-    assert authorized.status_code == HTTP_200_OK
-    assert unauthenticated.status_code == HTTP_401_UNAUTHORIZED
+    assert authorized.status_code == (
+        HTTP_200_OK if NEWLINE_MATCHES_ROUTE else HTTP_404_NOT_FOUND
+    )
+    assert unauthenticated.status_code == (
+        HTTP_401_UNAUTHORIZED if NEWLINE_MATCHES_ROUTE else HTTP_404_NOT_FOUND
+    )
     assert "idempotent-replayed" not in unauthenticated.headers
 
 

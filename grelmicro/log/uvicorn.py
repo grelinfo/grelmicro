@@ -6,6 +6,7 @@ import sys
 from copy import copy
 from typing import TYPE_CHECKING, Any, cast
 
+from grelmicro._redact import redact_url
 from grelmicro.log._queue import QueueWriter, get_stream
 from grelmicro.log._shared import (
     as_log_config,
@@ -37,6 +38,40 @@ _ACCESS_LOGGER = "uvicorn.access"
 
 _ACCESS_MESSAGE = '%s - "%s %s HTTP/%s" %d'
 """Message template uvicorn logs every access record with."""
+
+_WEBSOCKET_MESSAGE = '%s - "WebSocket %s"'
+"""How each of uvicorn's WebSocket handshake lines starts.
+
+Accepted, refused with 403, or answered with an HTTP status: uvicorn logs
+all three to `uvicorn.error`, with the path and its query second.
+"""
+
+
+def _with_masked_path(record: logging.LogRecord) -> logging.LogRecord:
+    """Return `record` with a credential in uvicorn's request path masked.
+
+    Uvicorn passes the path and its query as an argument of its access line
+    and of its WebSocket handshake lines. A copy is returned when anything
+    is masked, so every other reader of the record still sees it whole.
+    """
+    args, msg = record.args, record.msg
+    if not isinstance(args, tuple) or not isinstance(msg, str):
+        return record
+    if msg.startswith(_WEBSOCKET_MESSAGE):
+        index = 1
+    elif msg == _ACCESS_MESSAGE:
+        index = 2
+    else:
+        return record
+    path = args[index] if len(args) > index else None
+    if not isinstance(path, str):
+        return record
+    masked = redact_url(path)
+    if masked == path:
+        return record
+    out = copy(record)
+    out.args = (*args[:index], masked, *args[index + 1 :])
+    return out
 
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
@@ -183,8 +218,8 @@ class UvicornFormatter(_BaseFormatter):
                 self._format_record = json_dumps
 
     def format(self, record: logging.LogRecord) -> str:
-        """Format the log record."""
-        return self._format_record(self._record(record))
+        """Format the log record, with a credential in its request path masked."""
+        return self._format_record(self._record(_with_masked_path(record)))
 
 
 class UvicornAccessFormatter(UvicornFormatter):
@@ -192,7 +227,8 @@ class UvicornAccessFormatter(UvicornFormatter):
 
     Parses uvicorn's access log tuple arguments into structured fields
     (``client_addr``, ``method``, ``full_path``, ``http_version``,
-    ``status_code``).
+    ``status_code``). A credential in the path's query is masked, as
+    the access log masks it.
     """
 
     def format(self, record: logging.LogRecord) -> str:
@@ -218,6 +254,8 @@ class UvicornAccessFormatter(UvicornFormatter):
             return super().format(record)
 
         client_addr, method, full_path, http_version, status_code, *_ = args
+        if isinstance(full_path, str):
+            full_path = redact_url(full_path)
         access = copy(record)
         access.__dict__.update(
             {
