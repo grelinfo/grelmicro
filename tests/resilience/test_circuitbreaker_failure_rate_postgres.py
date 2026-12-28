@@ -1,9 +1,11 @@
 """Tests for the failure-rate algorithm on Postgres."""
 
 import asyncio
+import secrets
 from collections.abc import AsyncGenerator, Generator
 
 import pytest
+from pytest_mock import MockerFixture
 from testcontainers.community.postgres import PostgresContainer
 
 from grelmicro.errors import SettingsValidationError
@@ -18,6 +20,7 @@ from grelmicro.resilience.circuitbreaker import postgres as pg_mod
 from grelmicro.resilience.circuitbreaker.postgres import (
     PostgresCircuitBreakerAdapter,
 )
+from tests._postgres import executed_statements, mock_pool
 from tests.resilience._failure_rate import (
     PAST_RESET,
     RESET_TIMEOUT,
@@ -334,3 +337,76 @@ async def test_a_name_with_a_nul_keeps_a_window_of_its_own(
 
     assert await failing.try_acquire() is False
     assert await other.try_acquire() is True
+
+
+async def test_migrate_installs_the_failure_rate_function_through_apply_schema(
+    mocker: MockerFixture,
+) -> None:
+    """The failure-rate schema goes through `_apply_schema`, as the rest does.
+
+    `_apply_schema` lets a role that does not own the schema start once the
+    owner installed it. A statement run around it would refuse that role.
+    """
+    # Arrange
+    pool = mock_pool()
+    mocker.patch.object(
+        PostgresProvider, "client", new=mocker.PropertyMock(return_value=pool)
+    )
+    applied = mocker.patch.object(pg_mod, "_apply_schema", mocker.AsyncMock())
+    adapter = PostgresCircuitBreakerAdapter(
+        provider=PostgresProvider("postgresql://test:test@localhost:1/test"),
+        table_name=TABLE,
+    )
+
+    # Act
+    await adapter._migrate()
+
+    # Assert
+    schema = [call.args[1] for call in applied.await_args_list]
+    assert any(f"{TABLE}_cb_fr_record_v1(" in sql for sql in schema)
+    assert any("ADD COLUMN IF NOT EXISTS fr_window" in sql for sql in schema)
+    assert [
+        sql for sql in executed_statements(pool) if "pg_advisory" not in sql
+    ] == []
+
+
+@pytest.mark.integration
+async def test_a_role_that_owns_nothing_runs_a_failure_rate_breaker(
+    container: PostgresContainer, backend: PostgresCircuitBreakerAdapter
+) -> None:
+    """Once the owner installed the schema, an app role opens a circuit.
+
+    The role has table rights only, so each schema statement is refused
+    and skipped as in place.
+    """
+    # Arrange: the `backend` fixture installed the schema as the owner.
+    role = f"app_{secrets.token_hex(4)}"
+    await backend.provider.client.execute(
+        f"CREATE ROLE {role} LOGIN PASSWORD 'app';"
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public"
+        f" TO {role};"
+    )
+    app = PostgresProvider(
+        _url(container).replace("test:test@", f"{role}:app@")
+    )
+    try:
+        async with (
+            app,
+            PostgresCircuitBreakerAdapter(
+                provider=app, table_name=TABLE, cleanup_interval=None
+            ) as adapter,
+        ):
+            strategy = adapter.bind(
+                name="api",
+                config=FailureRateConfig(failure_rate=1.0, minimum_calls=1),
+            )
+
+            # Act
+            await strategy.record_outcome(success=False)
+
+            # Assert
+            assert await strategy.try_acquire() is False
+    finally:
+        await backend.provider.client.execute(
+            f"DROP OWNED BY {role}; DROP ROLE {role};"
+        )
