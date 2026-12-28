@@ -316,3 +316,15 @@ async def test_names_are_independent(
     await backend.claim(name_b, OTHER)
     assert await backend.last_fired(name_a) == OLD
     assert await backend.last_fired(name_b) == OTHER
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+async def test_a_name_with_a_nul_is_claimed(
+    backend: PostgresScheduleAdapter,
+) -> None:
+    """A name that holds a NUL claims and reads back, apart from the name without it."""
+    name = "nul\x00" + uuid4().hex
+    assert await backend.claim(name, OLD) is True
+    assert await backend.last_fired(name) == OLD
+    assert await backend.last_fired(name.replace("\x00", "")) is None

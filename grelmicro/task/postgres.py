@@ -40,6 +40,7 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
     _longest_table_name,
+    _storable_key,
 )
 from grelmicro.task._protocol import (
     CLAIM_CATCH_UP,
@@ -1072,6 +1073,7 @@ class PostgresJobAdapter(JobBackend):
         lease: timedelta,
     ) -> Submitted:
         """Store a job, or refuse it."""
+        owner = _storable_owner(owner)
         async with self._transaction(
             ids=[job_id], name=None if max_queued is None else name
         ) as (conn, began):
@@ -1251,6 +1253,9 @@ class PostgresJobAdapter(JobBackend):
         progress: ProgressUpdate | None,
     ) -> Settled:
         """End a running job, and start its retention."""
+        if error is not None:
+            # Postgres text cannot hold a NUL, so it reads as U+FFFD.
+            error = error.replace("\x00", "\ufffd")
         async with self._transaction(ids=[job_id]) as (conn, now):
             ended: builtins.list[tuple[Any, ...]] = []
             row, caught = await self._look_up(conn, now, job_id, ended)
@@ -1283,6 +1288,7 @@ class PostgresJobAdapter(JobBackend):
         self, *, name: str, job_id: str, owner: str | None
     ) -> JobRecord | None:
         """Return the job when `owner` owns it, else `None`."""
+        job_id, owner = _storable_key(job_id), _storable_owner(owner)
         async with self._transaction(ids=[job_id]) as (conn, now):
             ended: builtins.list[tuple[Any, ...]] = []
             row = await self._owned(conn, now, name, job_id, owner, ended)
@@ -1295,6 +1301,7 @@ class PostgresJobAdapter(JobBackend):
         self, *, name: str, job_id: str, owner: str | None
     ) -> JobRecord | None:
         """Ask the job to stop when `owner` owns it, and return it."""
+        job_id, owner = _storable_key(job_id), _storable_owner(owner)
         async with self._transaction(ids=[job_id]) as (conn, now):
             ended: builtins.list[tuple[Any, ...]] = []
             row = await self._owned(conn, now, name, job_id, owner, ended)
@@ -1338,6 +1345,7 @@ class PostgresJobAdapter(JobBackend):
         lock while it waits for that move. The sweep ends the owner's other
         overdue jobs.
         """
+        owner = _storable_key(owner)
         below = FIRST if after is None else read_cursor(after)
         bound = scan_limit(limit)
         page: tuple[str, str, int, int] | None = None
@@ -2084,6 +2092,15 @@ class PostgresJobAdapter(JobBackend):
         if row is None or row.record.name != name or row.owner != owner:
             return None
         return row
+
+
+def _storable_owner(owner: str | None) -> str | None:
+    """Return the form of `owner` the table stores, `None` for no owner.
+
+    No read returns the owner, so a hashed form never shows. The store only
+    compares it with the stored form of the owner a call names.
+    """
+    return None if owner is None else _storable_key(owner)
 
 
 def _retried(

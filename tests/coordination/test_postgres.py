@@ -427,3 +427,44 @@ async def test_a_lease_is_rounded_up_never_down(
     assert held is not None
     assert held.holder == token
     assert gone is None
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+async def test_a_token_with_a_nul_leads(
+    backend: PostgresLeaderElectionAdapter,
+) -> None:
+    """A token that holds a NUL leads, renews and releases, and reads as itself."""
+    name = "test_nul" + uuid4().hex
+    token = f"worker\x00{uuid4().hex}"
+
+    record = await backend.acquire_or_renew(
+        name=name, token=token, duration=_DURATION
+    )
+    renewed = await backend.acquire_or_renew(
+        name=name, token=token, duration=_DURATION
+    )
+
+    current = await backend.get(name=name)
+
+    assert record.holder == token
+    assert renewed.holder == token
+    assert renewed.transitions == 0
+    assert current is not None
+    assert current.holder == token
+    assert await backend.release(name=name, token=token)
+
+
+@pytest.mark.parametrize(
+    "token", ["worker-1", "worker\x00eu", "\x1f\x1enot hex", "\x00\udcff"]
+)
+def test_a_stored_holder_reads_back_as_its_token(token: str) -> None:
+    """Every token reads back as itself, also one that looks like a stored form."""
+    from grelmicro.coordination.postgres import (  # noqa: PLC0415
+        _read_holder,
+        _stored_holder,
+    )
+
+    stored = _stored_holder(token)
+    assert "\x00" not in stored
+    assert _read_holder(stored) == token

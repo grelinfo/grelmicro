@@ -20,6 +20,7 @@ from grelmicro.providers.postgres import (
     PostgresProvider,
     _check_long_table_name,
     _longest_table_name,
+    _storable_key,
 )
 from grelmicro.resilience._protocol import (
     CircuitBreakerBackend,
@@ -111,6 +112,8 @@ _TABLE_NAME_MAX = _longest_table_name(
     "_cb_get_state_v2",
     "_cb_try_acquire_v3",
     "_cb_transition_v3",
+    "_cb_record_error_v3",
+    "_cb_record_success_v3",
 )
 """The longest table name that keeps every name built from it whole."""
 
@@ -511,6 +514,10 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         DECLARE
             v_round BIGINT;
         BEGIN
+            -- Lock first: `_v2` reads the clock when it is called.
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
             PERFORM {table_name}_cb_transition_v2(
                 p_name, p_desired, p_cool_down_us
             );
@@ -518,7 +525,52 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         END;
         $$ LANGUAGE plpgsql;
     """
-    """Transition as `_cb_transition_v2` does, and number a half-open round."""
+    """Transition as `_cb_transition_v2` does, timed after the lock, and number a round."""
+
+    _SQL_CREATE_FN_RECORD_ERROR_LOCKED = """
+        CREATE OR REPLACE FUNCTION {record_error_locked}(
+            p_name TEXT,
+            p_threshold INT,
+            p_reset_timeout_us BIGINT
+        ) RETURNS TABLE(
+            r_state TEXT, r_cerr INT, r_csucc INT,
+            r_opened_at DOUBLE PRECISION, r_retry_after DOUBLE PRECISION
+        ) AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
+            RETURN QUERY SELECT * FROM {table_name}_cb_record_error_v2(
+                p_name, p_threshold, p_reset_timeout_us
+            );
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+    """Record an error as `_cb_record_error_v2` does, timed after the lock.
+
+    `_v2` reads the clock when it is called. Called once the lock is held,
+    a call that waited for the lock opens the circuit from when it got it.
+    """
+
+    _SQL_CREATE_FN_RECORD_SUCCESS_LOCKED = """
+        CREATE OR REPLACE FUNCTION {record_success_locked}(
+            p_name TEXT,
+            p_threshold INT
+        ) RETURNS TABLE(
+            r_state TEXT, r_cerr INT, r_csucc INT,
+            r_opened_at DOUBLE PRECISION, r_retry_after DOUBLE PRECISION
+        ) AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(p_name, {lock_namespace})
+            );
+            RETURN QUERY SELECT * FROM {table_name}_cb_record_success_v2(
+                p_name, p_threshold
+            );
+        END;
+        $$ LANGUAGE plpgsql;
+    """
+    """Record a success as `_cb_record_success_v2` does, timed after the lock."""
 
     _SQL_HAS_ROUND = """
         SELECT
@@ -530,15 +582,25 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
                   AND NOT attisdropped
             ),
             to_regprocedure($2) IS NOT NULL
-                AND to_regprocedure($3) IS NOT NULL;
+                AND to_regprocedure($3) IS NOT NULL
+                AND to_regprocedure($4) IS NOT NULL
+                AND to_regprocedure($5) IS NOT NULL;
     """
     """Whether the table exists, has `ho_round`, and has the `_v3` functions."""
 
     _SQL_ROUND_FUNCTIONS = (
         _SQL_CREATE_FN_TRY_ACQUIRE_ROUND,
         _SQL_CREATE_FN_TRANSITION_ROUND,
+        _SQL_CREATE_FN_RECORD_ERROR_LOCKED,
+        _SQL_CREATE_FN_RECORD_SUCCESS_LOCKED,
     )
-    """The functions that write `ho_round`, after the column exists."""
+    """The `_v3` functions, after the `ho_round` column exists.
+
+    Each takes the breaker lock, then calls its `_v2` function, which reads
+    the clock once the lock is held. The `_v2` functions keep the bodies
+    earlier releases install, so a replica of an earlier release that
+    installs them again during a rolling deploy changes nothing here.
+    """
 
     _SQL_ADD_HO_ROUND = (
         "ALTER TABLE {table_name} "
@@ -766,6 +828,12 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             remaining=self._SQL_REMAINING.format(**_SQL_TIME),
             try_acquire_round=_round_function(self._table_name, "try_acquire"),
             transition_round=_round_function(self._table_name, "transition"),
+            record_error_locked=_round_function(
+                self._table_name, "record_error"
+            ),
+            record_success_locked=_round_function(
+                self._table_name, "record_success"
+            ),
             take_round=self._SQL_TAKE_ROUND.format(
                 table_name=self._table_name,
                 round_counter=_ROUND_COUNTER,
@@ -791,6 +859,8 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             table,
             f"{_round_function(table, 'try_acquire')}(text, integer)",
             f"{_round_function(table, 'transition')}(text, text, bigint)",
+            f"{_round_function(table, 'record_error')}(text, integer, bigint)",
+            f"{_round_function(table, 'record_success')}(text, integer)",
         )
         self._schema.has_round = bool(has_column and has_functions)
         if exists and not self._schema.has_round:
@@ -808,7 +878,9 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
             circuit_breaker_round(
                 adapter=type(self).__name__,
                 table=table,
-                missing="the `ho_round` column and the functions that write it",
+                missing="the `ho_round` column and the `_v3` functions, "
+                "which write the round and time a call that waited for the "
+                "breaker lock from when it got it",
                 sql="\n".join(statements),
             ).warn_at(self._site)
 
@@ -863,7 +935,7 @@ class PostgresCircuitBreakerAdapter(CircuitBreakerBackend):
         if config.kind == "consecutive_count":
             return _PostgresConsecutiveCountStrategy(
                 pool=self._provider.client,
-                name=f"{self._key_prefix}{name}",
+                name=f"{self._key_prefix}{_storable_key(name)}",
                 table_name=self._table_name,
                 config=config,
                 schema=self._schema,
@@ -934,6 +1006,8 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
     _SQL_RECORD_SUCCESS = (
         "SELECT * FROM {table_name}_cb_record_success_v2($1, $2);"
     )
+    _SQL_RECORD_ERROR_LOCKED = "SELECT * FROM {function}($1, $2, $3::bigint);"
+    _SQL_RECORD_SUCCESS_LOCKED = "SELECT * FROM {function}($1, $2);"
     _SQL_ABANDON = """
         UPDATE {table_name}
             SET ho_admit = ho_admit - 1,
@@ -969,6 +1043,14 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
         )
         self._record_success_sql = self._SQL_RECORD_SUCCESS.format(
             table_name=table_name
+        )
+        self._record_error_locked_sql = self._SQL_RECORD_ERROR_LOCKED.format(
+            function=_round_function(table_name, "record_error")
+        )
+        self._record_success_locked_sql = (
+            self._SQL_RECORD_SUCCESS_LOCKED.format(
+                function=_round_function(table_name, "record_success")
+            )
         )
         self._abandon_sql = self._SQL_ABANDON.format(table_name=table_name)
         self._schema = schema
@@ -1044,13 +1126,17 @@ class _PostgresConsecutiveCountStrategy(_RoundAwareStrategy):
             return self._unpack(row)
         if success:
             row = await self._pool.fetchrow(
-                self._record_success_sql,
+                self._record_success_locked_sql
+                if self._schema.has_round
+                else self._record_success_sql,
                 self._name,
                 self._success_threshold,
             )
         else:
             row = await self._pool.fetchrow(
-                self._record_error_sql,
+                self._record_error_locked_sql
+                if self._schema.has_round
+                else self._record_error_sql,
                 self._name,
                 self._error_threshold,
                 self._reset_timeout_us,

@@ -358,6 +358,21 @@ async def test_get_many_and_delete_many_take_many_keys(
     assert await backend.get_many(keys=[keys[0], keys[-1]]) == {}
 
 
+async def test_keys_and_tags_with_a_nul(backend: CacheBackend) -> None:
+    """Keys and tags with a NUL, which Postgres text refuses, work as others."""
+    ttl = timedelta(seconds=60)
+    await backend.set(key="nul\x00a", value=b"a", ttl=ttl, tags=["t\x00"])
+    await backend.set_many(items={"nul\x00b": b"b"}, ttl=ttl)
+
+    found = await backend.get_many(keys=["nul\x00a", "nul\x00b", "nul"])
+    await backend.delete_tags(tags=["t\x00"])
+    await backend.delete_many(keys=["nul\x00b"])
+
+    assert found == {"nul\x00a": b"a", "nul\x00b": b"b"}
+    assert await backend.get(key="nul\x00a") is None
+    assert await backend.get(key="nul\x00b") is None
+
+
 async def test_set_many_stores_all(backend: CacheBackend) -> None:
     """Test that set_many writes every key."""
     await backend.set_many(

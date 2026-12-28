@@ -11,7 +11,9 @@ from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
     _check_long_table_name,
+    _CurrentOrEarlierCall,
     _longest_table_name,
+    _storable_key,
 )
 from grelmicro.resilience._protocol import (
     RateLimiterBackend,
@@ -42,9 +44,9 @@ space, isolated from any other advisory lock in the same database.
 
 _TABLE_NAME_MAX = _longest_table_name(
     "_updated_at_idx",
-    "_tb_acquire",
+    "_tb_acquire_v2",
     "_tb_peek",
-    "_gcra_us_acquire",
+    "_gcra_acquire_v2",
     "_gcra_us_peek",
 )
 """The longest table name that keeps every name built from it whole."""
@@ -93,7 +95,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_TB_ACQUIRE = """
-        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire(
+        CREATE OR REPLACE FUNCTION {table_name}_tb_acquire_v2(
             p_key TEXT,
             p_capacity DOUBLE PRECISION,
             p_refill_rate DOUBLE PRECISION,
@@ -105,7 +107,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             reset_after DOUBLE PRECISION
         ) AS $$
         DECLARE
-            v_now TIMESTAMPTZ := clock_timestamp();
+            v_now TIMESTAMPTZ;
             v_tokens DOUBLE PRECISION;
             v_last TIMESTAMPTZ;
             v_new DOUBLE PRECISION;
@@ -113,6 +115,8 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_key, {lock_namespace})
             );
+            -- Read after the lock: an acquire that waited for it arrives now.
+            v_now := clock_timestamp();
             SELECT tokens, updated_at INTO v_tokens, v_last
                 FROM {table_name} WHERE key = p_key;
             IF v_tokens IS NULL THEN
@@ -193,7 +197,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
     """
 
     _SQL_CREATE_FN_GCRA_ACQUIRE = """
-        CREATE OR REPLACE FUNCTION {table_name}_gcra_us_acquire(
+        CREATE OR REPLACE FUNCTION {table_name}_gcra_acquire_v2(
             p_key TEXT,
             p_limit BIGINT,
             p_emission BIGINT,
@@ -205,8 +209,7 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             reset_after BIGINT
         ) AS $$
         DECLARE
-            v_now BIGINT :=
-                (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT;
+            v_now BIGINT;
             v_tat BIGINT;
             v_gap BIGINT;
             v_reset BIGINT;
@@ -215,6 +218,8 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(p_key, {lock_namespace})
             );
+            -- Read after the lock: an acquire that waited for it arrives now.
+            v_now := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000000)::BIGINT;
             SELECT tokens::BIGINT INTO v_tat FROM {table_name} WHERE key = p_key;
             v_gap := GREATEST(0, COALESCE(v_tat, v_now) - v_now);
             v_reset := v_gap + p_emission * p_cost;
@@ -466,7 +471,10 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     _ALGO_PREFIX = "gcra_us:"
 
-    _SQL_ACQUIRE = "SELECT * FROM {table_name}_gcra_us_acquire($1, $2, $3, $4);"
+    _SQL_ACQUIRE = "SELECT * FROM {table_name}_gcra_acquire_v2($1, $2, $3, $4);"
+    _SQL_EARLIER_ACQUIRE = (
+        "SELECT * FROM {table_name}_gcra_us_acquire($1, $2, $3, $4);"
+    )
     _SQL_PEEK = "SELECT * FROM {table_name}_gcra_us_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
@@ -479,7 +487,10 @@ class _PostgresGCRA(RateLimiterStrategy):
     ) -> None:
         self._pool = pool
         self._key_prefix = f"{prefix}{self._ALGO_PREFIX}"
-        self._acquire_sql = self._SQL_ACQUIRE.format(table_name=table_name)
+        self._acquire = _CurrentOrEarlierCall(
+            self._SQL_ACQUIRE.format(table_name=table_name),
+            self._SQL_EARLIER_ACQUIRE.format(table_name=table_name),
+        )
         self._peek_sql = self._SQL_PEEK.format(table_name=table_name)
         self._delete_sql = self._SQL_DELETE.format(table_name=table_name)
         self._limit = config.limit
@@ -487,9 +498,9 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (GCRA)."""
-        row = await self._pool.fetchrow(
-            self._acquire_sql,
-            f"{self._key_prefix}{key}",
+        row = await self._acquire.fetchrow(
+            self._pool,
+            f"{self._key_prefix}{_storable_key(key)}",
             self._limit,
             self._emission,
             cost,
@@ -500,7 +511,7 @@ class _PostgresGCRA(RateLimiterStrategy):
         """Async peek (GCRA)."""
         row = await self._pool.fetchrow(
             self._peek_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             self._limit,
             self._emission,
         )
@@ -518,7 +529,11 @@ class _PostgresGCRA(RateLimiterStrategy):
 
     async def reset(self, *, key: str) -> None:
         """Async reset (GCRA), under the key's lock."""
-        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")
+        await _reset(
+            self._pool,
+            self._delete_sql,
+            f"{self._key_prefix}{_storable_key(key)}",
+        )
 
 
 class _PostgresTokenBucket(RateLimiterStrategy):
@@ -538,7 +553,10 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     _ALGO_PREFIX = "tb:"
 
-    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire($1, $2, $3, $4);"
+    _SQL_ACQUIRE = "SELECT * FROM {table_name}_tb_acquire_v2($1, $2, $3, $4);"
+    _SQL_EARLIER_ACQUIRE = (
+        "SELECT * FROM {table_name}_tb_acquire($1, $2, $3, $4);"
+    )
     _SQL_PEEK = "SELECT * FROM {table_name}_tb_peek($1, $2, $3);"
     _SQL_DELETE = "DELETE FROM {table_name} WHERE key = $1;"
 
@@ -551,7 +569,10 @@ class _PostgresTokenBucket(RateLimiterStrategy):
     ) -> None:
         self._pool = pool
         self._key_prefix = f"{prefix}{self._ALGO_PREFIX}"
-        self._acquire_sql = self._SQL_ACQUIRE.format(table_name=table_name)
+        self._acquire = _CurrentOrEarlierCall(
+            self._SQL_ACQUIRE.format(table_name=table_name),
+            self._SQL_EARLIER_ACQUIRE.format(table_name=table_name),
+        )
         self._peek_sql = self._SQL_PEEK.format(table_name=table_name)
         self._delete_sql = self._SQL_DELETE.format(table_name=table_name)
         self._capacity = config.capacity
@@ -559,9 +580,9 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     async def acquire(self, *, key: str, cost: int) -> RateLimitResult:
         """Async acquire (token bucket)."""
-        row = await self._pool.fetchrow(
-            self._acquire_sql,
-            f"{self._key_prefix}{key}",
+        row = await self._acquire.fetchrow(
+            self._pool,
+            f"{self._key_prefix}{_storable_key(key)}",
             float(self._capacity),
             float(self._refill_rate),
             float(cost),
@@ -578,7 +599,7 @@ class _PostgresTokenBucket(RateLimiterStrategy):
         """Async peek (token bucket)."""
         row = await self._pool.fetchrow(
             self._peek_sql,
-            f"{self._key_prefix}{key}",
+            f"{self._key_prefix}{_storable_key(key)}",
             float(self._capacity),
             float(self._refill_rate),
         )
@@ -592,4 +613,8 @@ class _PostgresTokenBucket(RateLimiterStrategy):
 
     async def reset(self, *, key: str) -> None:
         """Async reset (token bucket), under the key's lock."""
-        await _reset(self._pool, self._delete_sql, f"{self._key_prefix}{key}")
+        await _reset(
+            self._pool,
+            self._delete_sql,
+            f"{self._key_prefix}{_storable_key(key)}",
+        )

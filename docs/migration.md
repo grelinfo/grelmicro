@@ -223,6 +223,8 @@ Do the upgrade in this order:
 - A value in a JSON log record that pydantic_core writes differently, such as a `set`, `bytes` or a pydantic model, is still written as before, and now warns with `Grelmicro047Warning`. From 0.47.0 it takes the pydantic_core form. [Keep or take the pydantic_core form](#0-46-log-json-values).
 - On Python 3.15, a `frozendict` value or error in a `logfmt` line is still written as its text, and now warns with `Grelmicro047Warning`. From 0.47.0 it is written in dot notation. [Log a dict](#0-46-logfmt-frozendict).
 - `GREL_LOG_JSON_SERIALIZER=orjson` still writes the way `auto` does, and now warns with `OrjsonSerializerFutureWarning`, a `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. Remove the setting, or set `auto`.
+- A key that the Postgres cache, rate limiter, circuit breaker or idempotency store keeps and that starts with the control characters U+001F U+001D is still stored as it is, and now warns with `Grelmicro047Warning`. From 0.47.0 it is stored under a form of its own. [Pick another key](#0-46-postgres-reserved-key).
+- A Postgres rate limiter with `auto_migrate=False`, on a schema without the stored functions of this release, still calls the functions an earlier release installed, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises. [Install the new functions](#0-46-postgres-functions).
 - Two lock names that share one Kubernetes Lease still share it. An acquire under one name while the other holds the Lease now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename one of them](#0-46-shared-lease).
 - `IdempotencyMiddleware` and `RateLimitMiddleware` still import, and now warn with `Grelmicro047Warning`. From 0.47.0 they raise `ImportError`. [Import the new names](#0-46-middleware-names).
 - `TTLCache` with `maxsize` or `ttl` passed by position still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass them by keyword](#0-46-ttl-cache-keywords).
@@ -767,6 +769,66 @@ logger.info("start", extra={"settings": settings})
 # After: dot notation now, the same in 0.47.0
 logger.info("start", extra={"settings": dict(settings)})
 ```
+### A Postgres key that starts with U+001F U+001D warns {#0-46-postgres-reserved-key}
+
+Postgres text cannot hold the NUL character. The Postgres cache, rate
+limiter, circuit breaker and idempotency store now keep a key with a NUL
+as the two control characters U+001F U+001D and the key's SHA-256, as the
+other backends take such a key.
+
+A key of your own that already starts with those two characters is still
+stored as it is in these stores, and warns with `Grelmicro047Warning`.
+From 0.47.0 it is stored under a form of its own too. What the key names,
+such as a cached value, a rate limit count, an idempotency record or a
+circuit, then starts over once. Pick a key that starts with other
+characters to keep it.
+
+The Postgres outbox is not covered. It hands a message's topic, key and
+dedup key back to its handler as they were given, so it keeps them as they
+are and does not warn.
+
+### Postgres rate limiter and circuit breaker functions {#0-46-postgres-functions}
+
+The Postgres rate limiter and circuit breaker time a call that waited for
+the key or breaker lock from when it gets the lock. The circuit breaker
+also numbers each half-open round. Both ship as stored functions under
+names no earlier release uses, next to the functions of earlier releases:
+
+| Function | What it does |
+| --- | --- |
+| `<table>_tb_acquire_v2` | Token bucket acquire, timed after the key lock. Replaces `<table>_tb_acquire`. |
+| `<table>_gcra_acquire_v2` | Sliding window acquire, timed after the key lock. Replaces `<table>_gcra_us_acquire`. |
+| `<table>_cb_try_acquire_v3` | Takes the breaker lock, admits as `_cb_try_acquire_v2` does, and numbers a new half-open round. |
+| `<table>_cb_transition_v3` | Takes the breaker lock, transitions as `_cb_transition_v2` does, and numbers a half-open round. |
+| `<table>_cb_record_error_v3` | Takes the breaker lock, then records as `_cb_record_error_v2` does. |
+| `<table>_cb_record_success_v3` | Takes the breaker lock, then records as `_cb_record_success_v2` does. |
+
+A circuit breaker `_v2` function reads the clock when it is called, so
+called by its `_v3` function once the lock is held, it times the call
+from then. The `_v2` functions keep the bodies earlier releases install.
+
+With `auto_migrate` on, the first start installs the new functions. A
+replica on an earlier release that starts during a rolling deploy or a
+rollback installs its own functions under their own names, which changes
+nothing for replicas on this release. Both read and write the same rows
+and take the same lock, so they never count a key or a circuit twice.
+
+With `auto_migrate=False`, nothing installs the new functions. Until
+0.47.0 a rate limiter that finds them missing calls the functions of the
+earlier release, with their timing, and warns with `Grelmicro047Warning`.
+From 0.47.0 it raises. A circuit breaker without its `_v3` functions warns
+at start with the SQL to run, and calls its `_v2` functions. Start one
+replica with `auto_migrate=True` once to install them.
+
+The rate limiter functions of earlier releases stay in the database for
+those replicas. Drop them once no replica runs an earlier release, here
+with the default table name:
+
+```sql
+DROP FUNCTION IF EXISTS grelmicro_rate_limiter_tb_acquire, grelmicro_rate_limiter_gcra_us_acquire;
+```
+
+Keep the circuit breaker `_v2` functions: the `_v3` functions call them.
 
 ### Two names that share a Kubernetes Lease warn {#0-46-shared-lease}
 
