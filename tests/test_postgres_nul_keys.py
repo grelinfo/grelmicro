@@ -20,6 +20,7 @@ from grelmicro.coordination.postgres import (
     PostgresLockAdapter,
     PostgresReadWriteLockAdapter,
     PostgresScheduleAdapter,
+    PostgresSemaphoreAdapter,
 )
 from grelmicro.idempotency import Idempotency
 from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
@@ -157,6 +158,30 @@ async def _leader_election(provider: PostgresProvider) -> None:
         assert await election.release(name="k\x00a", token="t\x00a")
 
 
+async def _semaphore(provider: PostgresProvider) -> None:
+    async with PostgresSemaphoreAdapter(
+        provider=provider, table_name="nul_semaphore"
+    ) as semaphore:
+        assert await semaphore.acquire_permit(
+            name="k\x00a", token="t\x00a", limit=1, duration=_LEASE
+        )
+        assert not await semaphore.acquire_permit(
+            name="k\x00a", token="t\x00b", limit=1, duration=_LEASE
+        )
+        assert await semaphore.acquire_permit(
+            name="k\x00b", token="t\x00b", limit=1, duration=_LEASE
+        )
+        assert await semaphore.owns_permit(name="k\x00a", token="t\x00a")
+        assert not await semaphore.owns_permit(name="k\x00a", token="t\x00b")
+        assert await semaphore.renew_permit(
+            name="k\x00a", token="t\x00a", duration=_LEASE
+        )
+        assert await semaphore.permits_held(name="k\x00a") == 1
+        assert await semaphore.release_permit(name="k\x00a", token="t\x00a")
+        assert await semaphore.permits_held(name="k\x00a") == 0
+        assert await semaphore.permits_held(name="k\x00b") == 1
+
+
 async def _job(provider: PostgresProvider) -> None:
     async with PostgresJobAdapter(
         provider=provider, table_name="nul_job"
@@ -198,6 +223,7 @@ NUL_KEY_SCENARIOS: dict[type, Scenario] = {
     PostgresReadWriteLockAdapter: _read_write_lock,
     PostgresScheduleAdapter: _schedule,
     PostgresLeaderElectionAdapter: _leader_election,
+    PostgresSemaphoreAdapter: _semaphore,
     PostgresJobAdapter: _job,
 }
 """A round trip of a key with a NUL, by store."""

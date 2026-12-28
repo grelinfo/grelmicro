@@ -878,7 +878,9 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
     A grant runs inside a PL/pgSQL function that takes
     `pg_advisory_xact_lock` for the semaphore name first, so the reap, the
     count, and the insert apply as one step across replicas. Every expiry is
-    computed from the database clock, never the caller's.
+    computed from the database clock, never the caller's. A name or token
+    that holds a NUL is stored in the form `_storable_key` gives it, which
+    Postgres text can hold.
 
     The table and its function are created at the first permit call, not on
     open, so an app that takes no semaphore adds nothing to its database.
@@ -1099,7 +1101,11 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
-                self._sql["acquire"], name, token, limit, microseconds(duration)
+                self._sql["acquire"],
+                _storable_key(name),
+                _storable_key(token),
+                limit,
+                microseconds(duration),
             )
         )
 
@@ -1110,7 +1116,10 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
-                self._sql["renew"], name, token, microseconds(duration)
+                self._sql["renew"],
+                _storable_key(name),
+                _storable_key(token),
+                microseconds(duration),
             )
         )
 
@@ -1119,7 +1128,7 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         await self._ensure_schema()
         return bool(
             await self._provider.client.fetchval(
-                self._sql["release"], name, token
+                self._sql["release"], _storable_key(name), _storable_key(token)
             )
         )
 
@@ -1127,14 +1136,18 @@ class PostgresSemaphoreAdapter(SemaphoreBackend):
         """Return how many live permits `name` holds."""
         await self._ensure_schema()
         return int(
-            await self._provider.client.fetchval(self._sql["held"], name)
+            await self._provider.client.fetchval(
+                self._sql["held"], _storable_key(name)
+            )
         )
 
     async def owns_permit(self, *, name: str, token: str) -> bool:
         """Check whether `token` holds a live permit."""
         await self._ensure_schema()
         return bool(
-            await self._provider.client.fetchval(self._sql["owns"], name, token)
+            await self._provider.client.fetchval(
+                self._sql["owns"], _storable_key(name), _storable_key(token)
+            )
         )
 
 
