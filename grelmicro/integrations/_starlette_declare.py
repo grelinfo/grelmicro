@@ -247,8 +247,8 @@ def RateLimited(  # noqa: N802
     trusted: Annotated[
         TrustedProxies | None,
         Doc(
-            "The proxies whose forwarded entries may be believed. Not "
-            "needed when a middleware already resolved the caller."
+            "The proxies whose forwarded entries may be believed. "
+            "Required unless `key` builds the bucket itself."
         ),
     ] = None,
     legacy_headers: Annotated[
@@ -262,7 +262,7 @@ def RateLimited(  # noqa: N802
     from grelmicro.integrations.starlette import RateLimited
 
 
-    @RateLimited(searches, cost=5)
+    @RateLimited(searches, cost=5, trusted=proxies)
     async def search(request: Request) -> JSONResponse: ...
     ```
 
@@ -273,9 +273,9 @@ def RateLimited(  # noqa: N802
     `RateLimitExceededError`, which a registered `ErrorResponses()` answers
     `429`.
 
-    The caller is the address a middleware already resolved, or the one
-    `trusted` resolves here. Without either, and without `key`, the call is
-    left unmetered rather than metered under the ingress.
+    The caller is the address `trusted` resolves here, or one a
+    middleware already resolved. Without `trusted`, and without a `key`
+    of your own, it is refused, as `RateLimitedRequests` is.
 
     `micro.install(app)` refuses `key=by_caller` or `key=by_claim(...)` on
     an app that registers no `AuthenticatedRequests`.
@@ -284,8 +284,9 @@ def RateLimited(  # noqa: N802
     docs.
 
     Raises:
-        TypeError: If no limiter is given, or the endpoint takes no
-            `request` argument.
+        TypeError: If no limiter is given, if neither `trusted` nor `key`
+            is given, if `key` meters by caller without `trusted`, or if
+            the endpoint takes no `request` argument.
         ValueError: If a limiter is named something a `RateLimit` header
             cannot carry, or `cost` is more than one of them can serve.
     """

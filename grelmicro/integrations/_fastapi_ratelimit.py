@@ -59,8 +59,9 @@ def RateLimited(  # noqa: N802
     trusted: Annotated[
         TrustedProxies | None,
         Doc(
-            "The proxies whose forwarded entries may be believed. Not "
-            "needed when a middleware already resolved the caller."
+            "The proxies whose forwarded entries may be believed. "
+            "Without it, and without a `key` of your own, this warns "
+            "until 0.47.0, and raises `TypeError` from then."
         ),
     ] = None,
     legacy_headers: Annotated[
@@ -77,7 +78,7 @@ def RateLimited(  # noqa: N802
     from grelmicro.integrations.fastapi import RateLimited
 
 
-    @app.post("/search", dependencies=[RateLimited(searches, cost=5)])
+    @app.post("/search", dependencies=[RateLimited(searches, cost=5, trusted=proxies)])
     async def search(query: str) -> list[Hit]: ...
     ```
 
@@ -91,9 +92,10 @@ def RateLimited(  # noqa: N802
     builds itself, and not into one a handler already built. The tokens
     are spent either way.
 
-    The caller is the address a middleware already resolved, or the one
-    `trusted` resolves here. Without either, and without `key`, the call
-    is left unmetered rather than metered under the ingress.
+    The caller is the address `trusted` resolves here, or one a
+    middleware already resolved. Without `trusted`, and without a `key`
+    of your own, this warns with `Grelmicro047Warning` and leaves a call
+    no middleware resolved unmetered. From 0.47.0 it raises `TypeError`.
 
     `micro.install(app)` refuses `key=by_caller` or `key=by_claim(...)` on
     an app that registers no `AuthenticatedRequests`.
@@ -114,6 +116,7 @@ def RateLimited(  # noqa: N802
         trusted=trusted,
         legacy_headers=legacy_headers,
         logger=_logger,
+        warn_unresolved=True,
     )
 
     async def metered(request: _Request, response: _Response) -> None:

@@ -246,6 +246,8 @@ Do the upgrade in this order:
 - Request spans, `UvicornAccessFormatter` and uvicorn's WebSocket handshake lines record every query value as masked, on FastAPI too. [Read the name, not the value](#0-46-request-queries).
 - `describe()` and `grelmicro check` show `***` for a value a custom type or serializer writes differently, and for a key no field declares. [Check what describe shows](#0-46-describe-values).
 
+- FastAPI's `RateLimited(...)` without `trusted=` and without a `key=` of your own still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `trusted=`](#0-46-route-rate-limit-trusted).
+
 ### Changes that raise {#0-46-raising}
 
 - A `requires=` value that names no scope, such as `requires="clustr"` or `requires=""`, raises `SettingsValidationError`. [Name a scope](#0-46-unknown-requires).
@@ -1101,6 +1103,32 @@ ReadWriteLock("orders-reader")
 ```
 
 Full list: [Unreleased in the changelog](changelog.md#unreleased)
+
+### A FastAPI route rate limit takes `trusted=` {#0-46-route-rate-limit-trusted}
+
+FastAPI's `RateLimited(...)` meters the caller `trusted=` resolves, or an
+address a middleware such as `ClientAddressMiddleware` resolved before it.
+Without either, it meters nothing and logs it once. `RateLimitedRequests`
+refuses the same setup where it is written, and so do Litestar's and
+Starlette's `RateLimited(...)`.
+
+Without `trusted=` and without a `key=` of your own, or with
+`key=by_caller` or `key=by_claim(...)` and no `trusted=`, FastAPI's
+`RateLimited(...)` now warns with `Grelmicro047Warning` at the line that
+declared it. From 0.47.0 it raises `TypeError`. Pass the proxies you trust:
+
+```python
+from grelmicro.integrations.fastapi import RateLimited
+from grelmicro.security import TrustedProxies
+
+proxies = TrustedProxies(["10.0.0.0/8"])
+
+# Before: warns, and raises TypeError from 0.47.0
+limit = RateLimited(search)
+
+# After: meters the caller in 0.46 and 0.47
+limit = RateLimited(search, trusted=proxies)
+```
 
 ### Two middleware take the name of their component {#0-46-middleware-names}
 

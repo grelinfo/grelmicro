@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from grelmicro import Grelmicro
 from grelmicro.clock import VirtualClock
+from grelmicro.errors import Grelmicro047Warning
 from grelmicro.http import (
     ErrorResponses,
     RateLimitedRequests,
@@ -796,7 +797,12 @@ def test_a_route_spends_its_own_quota_as_well() -> None:
     micro.install(app)
     search = _limiter("search", 1)
 
-    @app.get("/search", dependencies=[RateLimited(search)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(search, trusted=TrustedProxies(list(PROXIES)))
+        ],
+    )
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -829,7 +835,14 @@ def test_a_route_states_its_own_quota_too() -> None:
     app = FastAPI()
     micro.install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 5))])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                _limiter("search", 5), trusted=TrustedProxies(list(PROXIES))
+            )
+        ],
+    )
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -856,7 +869,14 @@ def test_a_route_refusal_carries_what_it_spent() -> None:
     app = FastAPI()
     micro.install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 1))])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                _limiter("search", 1), trusted=TrustedProxies(list(PROXIES))
+            )
+        ],
+    )
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -877,7 +897,12 @@ def test_a_route_with_no_caller_to_meter_leaves_the_call_alone() -> None:
     app = FastAPI()
     Grelmicro(uses=[ErrorResponses()]).install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 1))])
+    with pytest.warns(
+        Grelmicro047Warning, match="neither `trusted=` nor `key=`"
+    ):
+        limit = RateLimited(_limiter("search", 1))
+
+    @app.get("/search", dependencies=[limit])
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -1136,7 +1161,13 @@ def test_the_superseded_fields_carry_a_tighter_route(
 
     @app.get(
         "/search",
-        dependencies=[RateLimited(_limiter("search", 2), legacy_headers=True)],
+        dependencies=[
+            RateLimited(
+                _limiter("search", 2),
+                legacy_headers=True,
+                trusted=TrustedProxies(list(PROXIES)),
+            )
+        ],
     )
     async def do_search() -> Any:  # noqa: ANN401
         return JSONResponse({"hits": 1}) if own_response else {"hits": 1}
@@ -1197,7 +1228,13 @@ def test_two_meters_state_one_field_each() -> None:
 
     @app.get(
         "/search",
-        dependencies=[RateLimited(_limiter("search", 2), legacy_headers=True)],
+        dependencies=[
+            RateLimited(
+                _limiter("search", 2),
+                legacy_headers=True,
+                trusted=TrustedProxies(list(PROXIES)),
+            )
+        ],
     )
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
@@ -1259,14 +1296,20 @@ def test_a_route_cost_no_limiter_can_serve_is_refused(cost: int) -> None:
     """The route checks what the middleware checks, where it is written."""
     # Act / Assert
     with pytest.raises(ValueError, match="cost"):
-        RateLimited(_limiter("search", 5), cost=cost)
+        RateLimited(
+            _limiter("search", 5),
+            cost=cost,
+            trusted=TrustedProxies(list(PROXIES)),
+        )
 
 
 def test_a_route_name_a_header_cannot_carry_is_refused() -> None:
     """It would fail on every call it was declared to meter."""
     # Act / Assert
     with pytest.raises(ValueError, match="RateLimit header"):
-        RateLimited(_limiter('bad"name', 5))
+        RateLimited(
+            _limiter('bad"name', 5), trusted=TrustedProxies(list(PROXIES))
+        )
 
 
 def test_a_route_metering_nothing_says_so(
@@ -1277,7 +1320,12 @@ def test_a_route_metering_nothing_says_so(
     app = FastAPI()
     Grelmicro(uses=[ErrorResponses()]).install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 1))])
+    with pytest.warns(
+        Grelmicro047Warning, match="neither `trusted=` nor `key=`"
+    ):
+        limit = RateLimited(_limiter("search", 1))
+
+    @app.get("/search", dependencies=[limit])
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -1291,7 +1339,9 @@ def test_a_route_metering_nothing_says_so(
 
     # Assert
     assert response.status_code == HTTP_200_OK
-    assert "metered not at all" in caplog.text
+    assert "metered not at all: no trusted= is given and no middleware " in (
+        caplog.text
+    )
     assert len(records_of(caplog, "grelmicro.integrations")) == 1
 
 
@@ -1303,7 +1353,12 @@ def test_a_route_metering_nothing_logs_as_the_fastapi_integration(
     app = FastAPI()
     Grelmicro(uses=[ErrorResponses()]).install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 1))])
+    with pytest.warns(
+        Grelmicro047Warning, match="neither `trusted=` nor `key=`"
+    ):
+        limit = RateLimited(_limiter("search", 1))
+
+    @app.get("/search", dependencies=[limit])
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 
@@ -1352,6 +1407,41 @@ def test_a_route_that_resolves_nobody_meters_nothing(
     assert response.status_code == HTTP_200_OK
     assert "metered not at all" in caplog.text
     assert "trusted=" not in caplog.text
+
+
+def test_a_route_whose_caller_is_only_your_proxy_meters_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Metering every caller behind one of your proxies as one lets any spend all."""
+    # Arrange
+    app = FastAPI()
+    Grelmicro(uses=[ErrorResponses()]).install(app)
+
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                _limiter("search", 1),
+                trusted=TrustedProxies(list(PROXIES)),
+            )
+        ],
+    )
+    async def do_search() -> dict[str, int]:
+        return {"hits": 1}
+
+    # Act
+    with (
+        caplog.at_level(logging.WARNING, logger="grelmicro.integrations"),
+        TestClient(app, client=("10.1.2.3", 5000)) as client,
+    ):
+        client.get("/search", headers={"X-Forwarded-For": "10.9.9.9"})
+        response = client.get(
+            "/search", headers={"X-Forwarded-For": "10.9.9.9"}
+        )
+
+    # Assert
+    assert response.status_code == HTTP_200_OK
+    assert "trusted= names a proxy that forwarded no caller" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1413,7 +1503,11 @@ def test_the_superseded_fields_carry_the_meter_that_refuses_first() -> None:
     @app.get(
         "/search",
         dependencies=[
-            RateLimited(_limiter("route", 1000), legacy_headers=True)
+            RateLimited(
+                _limiter("route", 1000),
+                legacy_headers=True,
+                trusted=TrustedProxies(list(PROXIES)),
+            )
         ],
     )
     async def do_search() -> dict[str, int]:
@@ -1484,7 +1578,14 @@ def test_a_route_returning_a_response_states_its_quota_too() -> None:
     app = FastAPI()
     micro.install(app)
 
-    @app.get("/search", dependencies=[RateLimited(_limiter("search", 5))])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                _limiter("search", 5), trusted=TrustedProxies(list(PROXIES))
+            )
+        ],
+    )
     async def do_search() -> Response:
         return JSONResponse({"hits": 1})
 
@@ -1575,7 +1676,12 @@ def test_one_policy_metered_twice_states_the_smaller_count() -> None:
     app = FastAPI()
     micro.install(app)
 
-    @app.get("/search", dependencies=[RateLimited(shared, cost=10)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(shared, cost=10, trusted=TrustedProxies(list(PROXIES)))
+        ],
+    )
     async def do_search() -> dict[str, int]:
         return {"hits": 1}
 

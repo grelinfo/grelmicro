@@ -123,7 +123,7 @@ The sixth call in a minute gets a `429` with `Retry-After`, `RateLimit` and `Rat
 
 | slowapi | grelmicro |
 |---|---|
-| `@limiter.limit("5/minute")` | `dependencies=[RateLimited(RateLimiter.sliding_window("home", limit=5, window=60))]` |
+| `@limiter.limit("5/minute")` | `dependencies=[RateLimited(RateLimiter.sliding_window("home", limit=5, window=60), trusted=proxies)]` |
 | `Limiter(default_limits=["100/minute"])` | `RateLimitedRequests(limiter, trusted=...)` for every route |
 | `Limiter(storage_uri="redis://...")` | `RedisProvider(...)` in `Grelmicro(uses=[...])` |
 | `key_func=get_remote_address` | `trusted=TrustedProxies([...])` |

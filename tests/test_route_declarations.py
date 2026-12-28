@@ -37,6 +37,7 @@ from starlette.testclient import TestClient as StarletteClient
 from grelmicro import Grelmicro
 from grelmicro.cache import Cache
 from grelmicro.cache.memory import MemoryCacheAdapter
+from grelmicro.errors import Grelmicro047Warning
 from grelmicro.http import (
     AuthenticatedRequests,
     CachedResponses,
@@ -54,6 +55,7 @@ from grelmicro.integrations import starlette as on_starlette
 from grelmicro.providers.memory import MemoryProvider
 from grelmicro.resilience import RateLimiter
 from grelmicro.resilience.ratelimiter.memory import MemoryRateLimiterAdapter
+from grelmicro.security import TrustedProxies
 from tests.test_authentication import bearer, token, verifier
 
 if TYPE_CHECKING:
@@ -70,6 +72,8 @@ BAD_REQUEST = 400
 UNAUTHORIZED = 401
 PRECONDITION_REQUIRED = 428
 TOO_MANY_REQUESTS = 429
+
+TRUSTED = TrustedProxies(["10.0.0.0/8"])
 
 
 def _limiter(name: str = "search", limit: int = 1) -> RateLimiter:
@@ -266,7 +270,7 @@ def test_route_rate_limit_by_caller_needs_authentication(
     limiter = _limiter()
     if framework == "starlette":
 
-        @on_starlette.RateLimited(limiter, key=by_caller)
+        @on_starlette.RateLimited(limiter, key=by_caller, trusted=TRUSTED)
         async def search(request: Request) -> JSONResponse:  # noqa: ARG001
             return JSONResponse({})
 
@@ -275,7 +279,9 @@ def test_route_rate_limit_by_caller_needs_authentication(
 
         @get(
             "/search",
-            middleware=[on_litestar.RateLimited(limiter, key=by_caller)],
+            middleware=[
+                on_litestar.RateLimited(limiter, key=by_caller, trusted=TRUSTED)
+            ],
         )
         async def litestar_search() -> None: ...
 
@@ -297,6 +303,52 @@ def test_route_rate_limit_without_a_limiter_is_refused(
     # Act / Assert
     with pytest.raises(TypeError, match="at least one limiter"):
         module.RateLimited()
+
+
+@pytest.mark.parametrize("framework", ["starlette", "litestar"])
+@pytest.mark.parametrize(
+    ("key", "match"),
+    [
+        pytest.param(None, r"RateLimited\(\) needs trusted=", id="no-key"),
+        pytest.param(
+            by_caller,
+            r"RateLimited\(key=by_caller\) needs trusted=",
+            id="by-caller",
+        ),
+    ],
+)
+def test_route_rate_limit_with_no_caller_to_resolve_is_refused(
+    framework: Framework,
+    key: Any,  # noqa: ANN401
+    match: str,
+) -> None:
+    """Without trusted=, a route limit could only meter the socket peer."""
+    # Arrange
+    module: Any = on_starlette if framework == "starlette" else on_litestar
+
+    # Act / Assert
+    with pytest.raises(TypeError, match=match):
+        module.RateLimited(_limiter(), key=key)
+
+
+@pytest.mark.parametrize(
+    ("key", "match"),
+    [
+        pytest.param(None, "neither `trusted=` nor `key=`", id="no-key"),
+        pytest.param(
+            by_caller, r"`RateLimited\(key=by_caller\)` without", id="by-caller"
+        ),
+    ],
+)
+def test_fastapi_route_rate_limit_with_no_caller_to_resolve_warns(
+    key: Any,  # noqa: ANN401
+    match: str,
+) -> None:
+    """FastAPI shipped this form, so it warns until 0.47.0, at the caller's line."""
+    with pytest.warns(Grelmicro047Warning, match=match) as caught:
+        on_fastapi.RateLimited(_limiter(), key=key)
+
+    assert [warning.filename for warning in caught] == [__file__]
 
 
 # --- Response cache ------------------------------------------------------

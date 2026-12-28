@@ -69,7 +69,10 @@ caller spends everybody's budget. A limiter keyed on a raw `X-Forwarded-For`
 meters whatever the caller wrote there, so nobody spends anything.
 [`TrustedProxies`](../security/clientip.md) is what tells the two apart, and
 it is required: without it, and without a `key` of your own, the component is
-refused where it is written rather than metering the wrong thing.
+refused where it is written rather than metering the wrong thing. So is a
+route's own `RateLimited`, which takes the same `trusted=`. FastAPI's
+`RateLimited` shipped without that rule, so it warns with
+`Grelmicro047Warning` until 0.47.0 and raises `TypeError` from then.
 
 The address is resolved once per request and left where
 `ClientAddressMiddleware` leaves it, so a route that meters itself reads the
@@ -125,7 +128,7 @@ anew with each token or session is refused where it is written: `jti`,
 The same key works on a route:
 
 ```python title="fragment"
-@app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
+@app.get("/search", dependencies=[RateLimited(search, key=by_caller, trusted=proxies)])
 ```
 
 On each framework:
@@ -144,7 +147,7 @@ On each framework:
 
     A second `RateLimitedRequests` with `include=` and a `name=` of its own
     gives a group of paths its own budget. One handler takes
-    `middleware=[RateLimited(search, key=by_claim("tenant_id"))]`, as
+    `middleware=[RateLimited(search, key=by_claim("tenant_id"), trusted=proxies)]`, as
     [Declare it on a route](#declare-it-on-a-route) shows.
 
 === "Starlette"
@@ -204,7 +207,7 @@ or has a quota of its own, declares it:
 from grelmicro.integrations.fastapi import RateLimited
 
 
-@app.get("/search", dependencies=[RateLimited(search, cost=5)])
+@app.get("/search", dependencies=[RateLimited(search, cost=5, trusted=proxies)])
 async def do_search(query: str) -> list[Hit]: ...
 ```
 
@@ -219,7 +222,7 @@ example of [Declared on a route](index.md#declared-on-a-route):
     from grelmicro.integrations.fastapi import RateLimited
 
 
-    @app.get("/search", dependencies=[RateLimited(search, cost=5)])
+    @app.get("/search", dependencies=[RateLimited(search, cost=5, trusted=proxies)])
     async def do_search(query: str) -> list[Hit]: ...
     ```
 
@@ -229,7 +232,7 @@ example of [Declared on a route](index.md#declared-on-a-route):
     from grelmicro.integrations.litestar import RateLimited
 
 
-    @get("/search", middleware=[RateLimited(search, cost=5)])
+    @get("/search", middleware=[RateLimited(search, cost=5, trusted=proxies)])
     async def do_search(query: str) -> list[Hit]: ...
     ```
 
@@ -242,7 +245,7 @@ example of [Declared on a route](index.md#declared-on-a-route):
     from grelmicro.integrations.starlette import RateLimited
 
 
-    @RateLimited(search, cost=5)
+    @RateLimited(search, cost=5, trusted=proxies)
     async def do_search(request: Request) -> JSONResponse: ...
     ```
 

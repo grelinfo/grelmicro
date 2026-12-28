@@ -53,7 +53,7 @@ declares it where it is, in the spelling its framework uses:
 |---|---|---|---|
 | public route | `dependencies=[Anonymous()]` | `opt=Anonymous()` | `@Anonymous()` |
 | response cache | `dependencies=[CachedResponse(ttl=60)]` | `opt=CachedResponse(ttl=60)` | `@CachedResponse(ttl=60)` |
-| rate limit | `dependencies=[RateLimited(search)]` | `middleware=[RateLimited(search)]` | `@RateLimited(search)` |
+| rate limit | `dependencies=[RateLimited(search, trusted=proxies)]` | `middleware=[RateLimited(search, trusted=proxies)]` | `@RateLimited(search, trusted=proxies)` |
 | idempotency key | `dependencies=[Idempotent(required=True)]` | `opt=Idempotent(required=True)` | `@Idempotent(required=True)` |
 | precondition | `conditional: ConditionalRequired` | `guards=[ConditionalRequired()]` | `@ConditionalRequired()` |
 

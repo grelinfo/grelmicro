@@ -92,11 +92,19 @@ class RouteMeter:
         trusted: TrustedProxies | None,
         legacy_headers: bool,
         logger: Logger,
+        warn_unresolved: bool = False,
     ) -> None:
         """Check what the route declares, where it declares it.
 
+        A route with no `trusted` to resolve its caller, and no `key` of
+        its own, is refused, as `RateLimitedRequestsMiddleware` is. With
+        `warn_unresolved`, the form FastAPI shipped with, it warns until
+        0.47.0 instead.
+
         Raises:
-            TypeError: If no limiter is given.
+            TypeError: If no limiter is given, if neither `trusted` nor
+                `key` is given, or if `key` is `by_caller` or one
+                `by_claim` returned and `trusted` is not given.
             ValueError: If a limiter is named something a `RateLimit`
                 header cannot carry, or `cost` is more than one of them
                 can serve.
@@ -107,6 +115,8 @@ class RouteMeter:
                 "none would meter nothing while reporting that it does."
             )
             raise TypeError(msg)
+        if trusted is None and (key is None or is_caller_key(key)):
+            _refuse_unresolved(key, warn=warn_unresolved)
         check_route_limiters(limiters, cost=cost)
         self._limiters = tuple(limiters)
         self._cost = cost
@@ -152,11 +162,10 @@ class RouteMeter:
                     "RateLimited() found no caller to meter on %s, so this "
                     "route is metered not at all: %s",
                     route_of(scope),
-                    "trusted= names a proxy that forwarded no caller, so "
-                    "every caller behind it would share one budget"
-                    if bucket.degraded
-                    else "no proxy vouched for one and the transport peer "
-                    "is absent or unreadable",
+                    _unmetered_because(
+                        degraded=bucket.degraded,
+                        trusted=self._trusted is not None,
+                    ),
                 )
             return {}
         try:
@@ -171,6 +180,56 @@ class RouteMeter:
             state_on(scope, getattr(refusal, "headers", {}))
             raise
         return state_on(scope, stated)
+
+
+def _refuse_unresolved(
+    key: Callable[[Any], str | None] | None, *, warn: bool
+) -> None:
+    """Refuse a route limit with no caller to resolve, or warn when asked.
+
+    Raises:
+        TypeError: Unless `warn`, naming what to pass.
+    """
+    if warn:
+        from grelmicro._deprecation import (  # noqa: PLC0415
+            route_rate_limit_unresolved,
+        )
+
+        route_rate_limit_unresolved(
+            None if key is None else key_name(key)
+        ).warn(outside=True)
+        return
+    if key is None:
+        msg = (
+            "RateLimited() needs trusted= to resolve the caller it meters, "
+            "or key= to build the bucket key itself. Without either, the "
+            "only key left is the socket peer, which is the ingress rather "
+            "than the caller behind it."
+        )
+    else:
+        msg = (
+            f"RateLimited(key={key_name(key)}) needs trusted= too. A request "
+            "without a verified caller is metered by its client address, and "
+            "trusted= says which proxies to believe when resolving it."
+        )
+    raise TypeError(msg)
+
+
+def _unmetered_because(*, degraded: bool, trusted: bool) -> str:
+    """Return why a route found no caller to meter, for its log."""
+    if degraded:
+        return (
+            "trusted= names a proxy that forwarded no caller, so every caller "
+            "behind it would share one budget"
+        )
+    if trusted:
+        return (
+            "no proxy vouched for one and the transport peer is absent or "
+            "unreadable"
+        )
+    return (
+        "no trusted= is given and no middleware resolved the caller before it"
+    )
 
 
 def route_of(scope: Scope) -> str:
