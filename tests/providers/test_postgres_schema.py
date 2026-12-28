@@ -102,10 +102,17 @@ async def test_function_without_a_dollar_body_always_runs(
             "ALTER TABLE t\n    ADD COLUMN IF NOT EXISTS c INT NOT NULL DEFAULT 0;",
             ("t", "c"),
         ),
-        (FUNCTION, ("f_v1", "\nBEGIN RETURN 1; END;\n", "app")),
+        (FUNCTION, ("app.f_v1(TEXT)", "\nBEGIN RETURN 1; END;\n")),
         (
             "CREATE OR REPLACE FUNCTION f() RETURNS INT AS $$ 1 $$;",
-            ("f", " 1 ", None),
+            ("f()", " 1 "),
+        ),
+        (
+            (
+                "CREATE OR REPLACE FUNCTION f(p_a TEXT, p_b NUMERIC(10, 2),"
+                " DOUBLE) RETURNS INT AS $$ 1 $$;"
+            ),
+            ("f(TEXT, NUMERIC(10, 2), DOUBLE)", " 1 "),
         ),
     ],
 )
@@ -194,4 +201,13 @@ async def test_other_errors_pass_unchanged() -> None:
         await _apply_schema(conn, "CREATE TABLE IF NOT EXISTS t (a INT);")
 
     assert getattr(caught.value, "__notes__", None) is None
+    conn.fetchval.assert_not_awaited()
+
+
+async def test_function_with_open_arguments_always_runs() -> None:
+    """A function whose argument list never closes is never taken as in place."""
+    conn = _conn(in_place=True)
+    statement = "CREATE OR REPLACE FUNCTION f(p INT RETURNS INT AS DQ 1 DQ"
+
+    assert await _in_place(conn, statement.replace("DQ", "$" + "$")) is False
     conn.fetchval.assert_not_awaited()

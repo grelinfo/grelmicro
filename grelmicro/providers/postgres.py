@@ -1038,11 +1038,7 @@ _SQL_COLUMN_EXISTS = """
 _SQL_FUNCTION_CURRENT = """
     SELECT EXISTS (
         SELECT 1 FROM pg_proc
-        WHERE proname = $1 AND prosrc = $2
-            AND CASE WHEN $3::text IS NULL
-                THEN pg_function_is_visible(oid)
-                ELSE pronamespace = to_regnamespace($3::text)
-            END
+        WHERE oid = to_regprocedure($1) AND prosrc = $2
     );
 """
 
@@ -1078,6 +1074,27 @@ def _split_statements(sql: str) -> list[str]:
     return [statement for statement in statements if statement != ";"]
 
 
+def _function_signature(statement: str, start: int) -> str | None:
+    """Return the argument types of a `CREATE FUNCTION`, from its `(`.
+
+    Each argument is a name, then its type, as every store writes them.
+    """
+    depth = 0
+    for index in range(start, len(statement)):
+        depth += {"(": 1, ")": -1}.get(statement[index], 0)
+        if depth == 0:
+            arguments = statement[start + 1 : index]
+            break
+    else:
+        return None
+    types = []
+    for argument in re.split(r",(?![^(]*\))", arguments):
+        words = argument.split()
+        if words:
+            types.append(" ".join(words[1:] or words))
+    return ", ".join(types)
+
+
 def _function_body(statement: str) -> str | None:
     """Return the dollar-quoted body of a `CREATE FUNCTION`, as Postgres keeps it."""
     match = _DOLLAR_QUOTE.search(statement)
@@ -1091,7 +1108,7 @@ async def _in_place(conn: Any, statement: str) -> bool:  # noqa: ANN401
     """Tell whether the database already holds what `statement` would make.
 
     Only a table, an index or a column that exists, or a function with the
-    same name and the same body text, counts. It is read only after
+    same name, argument types and body text, counts. It is read only after
     Postgres refused the statement for a missing right.
     """
     if match := _CREATE_TABLE.match(statement) or _CREATE_INDEX.match(
@@ -1106,12 +1123,12 @@ async def _in_place(conn: Any, statement: str) -> bool:  # noqa: ANN401
         )
     if match := _CREATE_FUNCTION.match(statement):
         body = _function_body(statement)
-        if body is None:
+        types = _function_signature(statement, match.end() - 1)
+        if body is None or types is None:
             return False
-        schema, _, name = match.group(1).rpartition(".")
         return bool(
             await conn.fetchval(
-                _SQL_FUNCTION_CURRENT, name, body, schema or None
+                _SQL_FUNCTION_CURRENT, f"{match.group(1)}({types})", body
             )
         )
     return False

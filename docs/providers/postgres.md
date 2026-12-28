@@ -89,7 +89,7 @@ GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO app;
 Each store still runs every statement, so the owner installs each release as
 before. When Postgres refuses a statement for a missing right, the store skips
 it if its object is already in place: a table, index or column that exists, or
-a function with the same name and body text. The role then needs no `CREATE`
+a function with the same name, argument types and body text. The role then needs no `CREATE`
 right and owns nothing. When an object is missing or outdated and the role may
 not change it, the store raises the Postgres error, such as
 `InsufficientPrivilegeError`. A note on the error holds the SQL the schema
