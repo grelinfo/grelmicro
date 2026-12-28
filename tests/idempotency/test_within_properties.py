@@ -376,12 +376,12 @@ async def _refusal(db: Database, key: str) -> str:
 @given(
     prefix=KEYS,
     suffix=KEYS,
-    bad=st.sampled_from(["\x00", "\ud800", "\udfff"]),
+    bad=st.sampled_from(["\ud800", "\udfff"]),
 )
 def test_a_key_postgres_cannot_hold_is_refused_alike(
     database: Database, prefix: str, suffix: str, bad: str
 ) -> None:
-    """A key with NUL or a lone surrogate is refused, the same way twice, and stores nothing."""
+    """A key with a lone surrogate is refused, the same way twice, and stores nothing."""
     database.runner.run(database.empty())
     key = prefix + bad + suffix
 

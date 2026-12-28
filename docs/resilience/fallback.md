@@ -26,6 +26,8 @@ Use `factory=` instead of `default=` when the fallback value should be computed 
 
 `default=` and `factory=` are mutually exclusive. Exactly one must be set.
 
+On an async function or an `async with` block, an `async def` factory is awaited.
+
 For inline fallback that spans multiple statements, use the block form:
 
 ```python

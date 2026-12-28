@@ -140,6 +140,7 @@ from grelmicro.security import (
     TrustedProxies,
 )
 from tests._future import NO_ISSUER
+from tests._routing import NEWLINE_MATCHES_ROUTE
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
@@ -3911,7 +3912,11 @@ class TestRouting:
         ).install(app)
         client = TestClient(app)
 
-        assert client.get("/users/me%0A").status_code == HTTP_401_UNAUTHORIZED
+        answer = client.get("/users/me%0A")
+        if NEWLINE_MATCHES_ROUTE:
+            assert answer.status_code == HTTP_401_UNAUTHORIZED
+        else:
+            assert answer.json() == {"user": "me\n"}
         assert client.get("/users/alice").json() == {"user": "alice"}
 
     def test_a_root_path_ending_in_a_slash_is_read_as_the_router_reads_it(

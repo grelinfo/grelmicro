@@ -434,6 +434,8 @@ class CronTask(Task):
             self._watch = LeaderWatch(chosen, self._name)
         # Set when a leader-gated tick skipped a fire as a follower.
         self._owes_catchup = False
+        # The last fire a gated tick claimed, ran or reported.
+        self._ticked_due: float | None = None
         self._gate_label = gate_label
         self._sync = sync
 
@@ -538,9 +540,13 @@ class CronTask(Task):
             # is no past state, so startup is the baseline.
             await self._tick_guarded(catchup=True)
             leader = self._leader
+            # The fire an ungated task last ran, past which the next one is.
+            ran: datetime | None = None
             while True:
                 now = _now(self._tz)
-                next_fire = self._expr.next_after(now)
+                next_fire = self._expr.next_after(
+                    now if ran is None else max(now, ran)
+                )
                 self._next_fire_time = next_fire
                 _emit.observe(
                     "grelmicro.task.next_run",
@@ -581,7 +587,7 @@ class CronTask(Task):
                 # Wait until the next fire instant, waking early on stop.
                 elif await sleep_or_stop(delay, stop):
                     break
-                await self._tick_guarded(catchup=False)
+                ran = await self._tick_scheduled(next_fire)
         finally:
             self._running = False
             logger.info("Task stopped: %s", self.name)
@@ -676,11 +682,36 @@ class CronTask(Task):
                 return True
         return False
 
-    async def _tick_guarded(self, *, catchup: bool) -> None:
-        """Run one tick, catching the errors a single fire may raise."""
-        await self._fire.guard(self._tick(catchup=catchup))
+    async def _tick_scheduled(self, fire: datetime) -> datetime | None:
+        """Run the tick of the fire a sleep waited for.
 
-    async def _tick(self, *, catchup: bool) -> None:
+        Returns the fire an ungated task ran, past which its next fire is.
+        Without a gate every tick runs the body, so the tick is for `fire`,
+        also when the wall clock stepped back or ran slow during the sleep
+        and still reads before it. Read from that clock, it would run the
+        fire before again. A gate claims each fire once, so its tick reads
+        the clock.
+        """
+        if self._gate is not None:
+            await self._tick_guarded(catchup=False)
+            return None
+        await self._tick_guarded(catchup=False, fire=fire)
+        return fire
+
+    async def _tick_guarded(
+        self, *, catchup: bool, fire: datetime | None = None
+    ) -> None:
+        """Run one tick, catching the errors a single fire may raise."""
+        tick = (
+            self._tick(catchup=catchup)
+            if fire is None
+            else self._tick(catchup=catchup, fire=fire)
+        )
+        await self._fire.guard(tick)
+
+    async def _tick(
+        self, *, catchup: bool, fire: datetime | None = None
+    ) -> None:
         """Evaluate the current fire and run the body when this worker claims it.
 
         Computes ``due``, the most recent scheduled fire at or before now.
@@ -689,9 +720,11 @@ class CronTask(Task):
         the durable ``last_fired`` and runs only on a won claim, dropping
         coalesced or out-of-grace fires. A leader gate skips the fire on a
         worker that is not the leader before touching the backend.
+
+        `fire`, given on an ungated scheduled tick, is the fire it runs.
         """
         now = _now(self._tz)
-        due_dt = self._expr.previous_or_equal(now)
+        due_dt = self._expr.previous_or_equal(now) if fire is None else fire
         if due_dt is None:  # pragma: no cover - schedule always has a past fire
             return
         due = due_dt.timestamp()
@@ -713,14 +746,19 @@ class CronTask(Task):
             # running, so only later fires count as missed and replay. No
             # fire was ever due here, so nothing is reported.
             await backend.claim(self.name, due)
+            self._ticked_due = due
             return
         if due <= last:
             # Already handled (coalesce: only the most recent fire matters).
             # On a scheduled tick that means a peer claimed this fire while
-            # this worker was reading, which is where most losers land.
-            if not catchup:
+            # this worker was reading, which is where most losers land. A
+            # wake before the fire, the wall clock stepped back or slow,
+            # reads the fire before, which this worker handled already.
+            if not catchup and due != self._ticked_due:
                 self._fire.unrun(now, FireOutcome.SKIPPED)
+                self._ticked_due = due
             return
+        self._ticked_due = due
         if (
             self._misfire_grace is not None
             and now.astimezone(UTC) - due_dt.astimezone(UTC)

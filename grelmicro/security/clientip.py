@@ -21,7 +21,7 @@ from ipaddress import (
     ip_address,
     ip_network,
 )
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Final
 
 from typing_extensions import Doc
 
@@ -103,7 +103,10 @@ class ClientAddressReason(StrEnum):
     """An entry was not an address, which stops the walk."""
 
     HEADER_TOO_LARGE = "header-too-large"
-    """The header was longer than `max_header_bytes`."""
+    """The header was longer than `max_header_bytes`, and every entry read was trusted.
+
+    Only its last `max_header_bytes` are read.
+    """
 
     TOO_MANY_ENTRIES = "too-many-entries"
     """More entries than `max_entries`, and every one read was trusted."""
@@ -390,22 +393,45 @@ def _warn_untrusted_peer(
     )
 
 
+_SPACES: Final = b" \t"
+"""The optional whitespace RFC 9110 allows around a list separator."""
+
+_COMMA: Final = ord(",")
+"""The list separator, as the byte `bytes` indexing returns."""
+
+
 def _collect_header(
     headers: Sequence[tuple[bytes, bytes]], limit: int
-) -> bytes | None:
-    """Join every `X-Forwarded-For` value, or None past `limit` bytes."""
-    parts: list[bytes] = []
+) -> tuple[bytes, bool]:
+    """Join the `X-Forwarded-For` values, keeping at most their last `limit` bytes.
+
+    Returns the joined header and whether it was cut. A cut header keeps
+    its rightmost entries, the ones your own proxies wrote, and drops the
+    entry the cut fell inside. The values are read from the last, so the
+    bytes past the cap are never copied.
+    """
+    kept: list[bytes] = []
     total = 0
-    for name, value in headers:
+    for name, value in reversed(headers):
         if name.lower() != _FORWARDED_FOR:
             continue
-        total += len(value) + (1 if parts else 0)
+        total += len(value) + (1 if kept else 0)
         if total > limit:
-            return None
-        parts.append(value)
-    if not parts:
-        return b""
-    return b",".join(parts)
+            kept.append(value)
+            joined = b",".join(reversed(kept))
+            cut = len(joined) - limit
+            tail = joined[cut:]
+            # The entry the cut starts is whole when what lies before it,
+            # past any spaces or tabs, is a comma or nothing.
+            before = cut - 1
+            while before >= 0 and joined[before] in _SPACES:
+                before -= 1
+            if before >= 0 and joined[before] != _COMMA:
+                # The cut fell inside an entry, which must not be read.
+                _, _, tail = tail.partition(b",")
+            return tail, True
+        kept.append(value)
+    return b",".join(reversed(kept)), False
 
 
 def resolve_client_address(  # noqa: C901, PLR0911
@@ -459,17 +485,26 @@ def resolve_client_address(  # noqa: C901, PLR0911
             _warn_untrusted_peer(trusted, warned, headers, peer)
         return from_peer(ClientAddressReason.UNTRUSTED_PEER)
 
-    raw = _collect_header(
+    raw, cut = _collect_header(
         headers,
         trusted._max_header_bytes,  # noqa: SLF001
     )
-    if raw is None:
-        return from_peer(ClientAddressReason.HEADER_TOO_LARGE)
     entries = [part.strip() for part in raw.split(b",")]
     entries = [part for part in entries if part]
     if not entries:
-        return from_peer(ClientAddressReason.NO_FORWARDED_HEADER)
-    exhausted = ClientAddressReason.CHAIN_EXHAUSTED
+        return from_peer(
+            ClientAddressReason.HEADER_TOO_LARGE
+            if cut
+            else ClientAddressReason.NO_FORWARDED_HEADER
+        )
+    # A header cut at `max_header_bytes` keeps its rightmost entries, as
+    # one over `max_entries` does, so padding written by the caller never
+    # forces every request onto the proxy's key.
+    exhausted = (
+        ClientAddressReason.HEADER_TOO_LARGE
+        if cut
+        else ClientAddressReason.CHAIN_EXHAUSTED
+    )
     if len(entries) > trusted._max_entries:  # noqa: SLF001
         # Keep the rightmost entries, the ones our own proxies wrote.
         # Discarding the header instead would let prepended padding force

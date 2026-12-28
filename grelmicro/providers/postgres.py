@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
 
 from asyncpg import InterfaceError, Pool, create_pool
+from asyncpg.exceptions import UndefinedFunctionError
 from pydantic import (
     BeforeValidator,
     ConfigDict,
@@ -850,6 +851,78 @@ def _compose_url(
             path=database,
         )
     )
+
+
+_STORED_FORM_MARK = "\x1f\x1d"
+"""Leads the stored form of a key that Postgres text cannot hold."""
+
+
+def _storable_key(key: str) -> str:
+    """Return the form of `key` that a Postgres `TEXT` column stores.
+
+    Postgres refuses the NUL character in text, which the other backends
+    take. A key with a NUL is stored as two control characters and the
+    key's SHA-256, so it keeps a row of its own. Every other key is stored
+    as it is. A key that already starts with those two characters warns,
+    and takes a stored form of its own from 0.47.0.
+    """
+    if "\x00" in key:
+        import hashlib  # noqa: PLC0415 - only a key with a NUL needs it
+
+        digest = hashlib.sha256(key.encode("utf-8", "surrogatepass"))
+        return f"{_STORED_FORM_MARK}{digest.hexdigest()}"
+    if key.startswith(_STORED_FORM_MARK):
+        from grelmicro._deprecation import (  # noqa: PLC0415 - rare path
+            POSTGRES_RESERVED_KEY,
+        )
+
+        POSTGRES_RESERVED_KEY.warn(outside=True)
+    return key
+
+
+class _CurrentOrEarlierCall:
+    """A statement that calls a stored function of this release.
+
+    A schema that `auto_migrate=False` left without the function, because
+    an earlier release installed it, gets the statement that calls the
+    function of that release instead, with a warning. From 0.47.0 the call
+    raises.
+    """
+
+    __slots__ = ("_earlier", "_sql")
+
+    def __init__(self, sql: str, earlier: str) -> None:
+        self._sql = sql
+        self._earlier = earlier
+
+    async def fetchrow(self, pool: Pool, *args: Any) -> Any:  # noqa: ANN401
+        """Run the statement and return its first row."""
+        try:
+            return await pool.fetchrow(self._sql, *args)
+        except UndefinedFunctionError:
+            if self._sql == self._earlier:
+                raise
+            self._fall_back()
+            return await pool.fetchrow(self._sql, *args)
+
+    async def execute(self, pool: Pool, *args: Any) -> None:  # noqa: ANN401
+        """Run the statement."""
+        try:
+            await pool.execute(self._sql, *args)
+        except UndefinedFunctionError:
+            if self._sql == self._earlier:
+                raise
+            self._fall_back()
+            await pool.execute(self._sql, *args)
+
+    def _fall_back(self) -> None:
+        """Call the earlier release's function from now on, and warn."""
+        from grelmicro._deprecation import (  # noqa: PLC0415 - rare path
+            POSTGRES_EARLIER_FUNCTIONS,
+        )
+
+        POSTGRES_EARLIER_FUNCTIONS.warn(outside=True)
+        self._sql = self._earlier
 
 
 _IDENTIFIER_MAX = 63

@@ -22,6 +22,7 @@ from opentelemetry import metrics, propagate, trace
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, StatusCode
 
+from grelmicro._redact import _is_credential_query_key, redact_url
 from grelmicro.integrations._fastapi_internals import TELEMETRY_KEY
 from grelmicro.trace._otel import exceptions_on_spans
 
@@ -285,14 +286,37 @@ _SERVER_ERROR: Final = 500
 
 
 def _query(query_string: bytes) -> str:
-    """Return the query with every sensitive value redacted."""
-    return urlencode(
-        [
-            (key, "REDACTED" if key in _SENSITIVE_QUERY_PARAMETERS else value)
-            for key, value in parse_qsl(
-                query_string.decode("latin-1"), keep_blank_values=True
-            )
-        ]
+    """Return the query with every sensitive value redacted.
+
+    The parameters the OpenTelemetry conventions name are redacted, and so
+    is every parameter the access log masks any part of: a name it reads as
+    a credential, such as `code`, and a value that carries a credential of
+    its own, such as a redirect holding `?code=`, raw or percent-encoded.
+    """
+    pairs: list[tuple[str, str]] = []
+    for raw in query_string.decode("latin-1").split("&"):
+        pairs.extend(
+            (key, "REDACTED" if _is_sensitive(key, raw) else value)
+            for key, value in parse_qsl(raw, keep_blank_values=True)
+        )
+    return urlencode(pairs)
+
+
+def _is_sensitive(key: str, raw: str) -> bool:
+    """Return whether the span records `REDACTED` for one raw parameter.
+
+    `redact_url` reads the parameter as part of a query, the way it reads
+    the URL of an access log line, so both mask the same parameters, `;`
+    separators included. The span redacts one parameter at a time, as the
+    OpenTelemetry conventions do, where the access log masks a query from
+    its first credential to its end: the server reads `password=a&b=c` as
+    two parameters, so `b=c` is no part of the password it received.
+    """
+    probe = f"/?{raw}"
+    return (
+        key in _SENSITIVE_QUERY_PARAMETERS
+        or _is_credential_query_key(key)
+        or redact_url(probe) != probe
     )
 
 

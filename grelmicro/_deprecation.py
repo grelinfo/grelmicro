@@ -578,6 +578,33 @@ ORJSON_SERIALIZER_REFUSED = FutureChange(
 """The orjson log serializer, warned since 0.45.7, is refused."""
 
 
+POSTGRES_EARLIER_FUNCTIONS = FutureChange(
+    change="A Postgres rate limiter raises when its schema lacks the stored "
+    "functions of this release",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="auto_migrate=True",
+    remedy="Until then it calls the functions an earlier release installed, "
+    "which time a call that waited for the lock from when it arrived. Start "
+    "one replica with `auto_migrate=True` to install them.",
+)
+"""A schema without the 0.46 rate limiter functions is refused."""
+
+
+POSTGRES_RESERVED_KEY = FutureChange(
+    change="A key that the Postgres cache, rate limiter, circuit breaker or "
+    "idempotency store keeps and that starts with the control characters "
+    "U+001F U+001D is stored under a form of its own",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="key=",
+    remedy="What the key names, such as a cached value, a rate limit count, "
+    "an idempotency record or a circuit, then starts over once. Pick a key "
+    "that starts with other characters to keep it.",
+)
+"""A Postgres key that starts with the reserved characters changes its stored form."""
+
+
 COLLIDING_LEASE_NAME = FutureChange(
     change="A coordination name that shares a Kubernetes Lease with another "
     "name raises `SettingsValidationError` when it acquires",
@@ -1051,6 +1078,30 @@ def colliding_coordination_name(
     )
 
 
+RATE_LIMITER_NAME_COLON = FutureChange(
+    change="A `RateLimiter` name that holds `:` raises "
+    "`SettingsValidationError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="name",
+    remedy="Rename it.",
+)
+"""A rate limiter name holding the separator of its bucket keys is refused."""
+
+
+def rate_limiter_name_colon(name: str) -> FutureChange:
+    """Return `RATE_LIMITER_NAME_COLON` worded for `name`."""
+    head, _, rest = name.partition(":")
+    return replace(
+        RATE_LIMITER_NAME_COLON,
+        change=f"The `RateLimiter` name {name!r} holds `:`, and raises "
+        "`SettingsValidationError`",
+        remedy=f"Until then its buckets are shared with a limiter named "
+        f"{head!r}: the key {rest + ':x'!r} there meters what the key 'x' "
+        f"meters here. Rename it, such as {name.replace(':', '-')!r}.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -1078,5 +1129,8 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     SHIELD_METHOD_KEY,
     JSON_WRITE,
     COLLIDING_COORDINATION_NAME,
+    RATE_LIMITER_NAME_COLON,
+    POSTGRES_RESERVED_KEY,
+    POSTGRES_EARLIER_FUNCTIONS,
 )
 """Every behavior change, rename and removal that currently warns."""

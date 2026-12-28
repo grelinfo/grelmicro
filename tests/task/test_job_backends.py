@@ -1751,6 +1751,83 @@ async def test_job_backend_id_past_retention_is_free_for_another_name(
     assert submitted.record.name == "app:other"
 
 
+async def test_job_backend_takes_a_nul_in_an_owner_an_id_or_an_error(
+    store: _Store,
+) -> None:
+    """A NUL in an owner, a looked-up id or an error is taken, as any character.
+
+    An id from a request path such as `/jobs/a%00` finds no job, and an
+    owner with a NUL owns its jobs apart from the owner without it.
+    """
+    # Arrange
+    owner = "alice\x00eu"
+    record = await store.submit(owner=owner, start_as="r")
+
+    # Act
+    missing = await store.backend.get(name=NAME, job_id="a\x00", owner=OWNER)
+    not_cancelled = await store.backend.cancel(
+        name=NAME, job_id="a\x00", owner=OWNER
+    )
+    listed = await store.backend.list(
+        name=NAME, owner=owner, status=None, limit=10, after=None
+    )
+    foreign = await store.backend.get(
+        name=NAME, job_id=record.id, owner="alice"
+    )
+    settled = await store.backend.settle(
+        name=NAME,
+        job_id=record.id,
+        runner="r",
+        status=JobStatus.FAILED,
+        error="bad row\x00",
+        result=None,
+        progress=None,
+    )
+    ended = await store.backend.get(name=NAME, job_id=record.id, owner=owner)
+
+    # Assert
+    assert missing is None
+    assert not_cancelled is None
+    assert [job.id for job in listed.records] == [record.id]
+    assert foreign is None
+    assert settled.settled is True
+    assert ended is not None
+    assert ended.status is JobStatus.FAILED
+    assert ended.error is not None
+    assert ended.error.startswith("bad row")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        pytest.param({}, id="same-caller"),
+        pytest.param({"owner": "bob"}, id="another-owner"),
+        pytest.param({"name": "app:other"}, id="another-name"),
+    ],
+)
+async def test_job_backend_submit_reuses_an_id_its_cap_forgets_on_the_read(
+    store: _Store, other: dict[str, Any]
+) -> None:
+    """A job its cap forgets as the submit ends it frees its id at once."""
+    # Arrange
+    arguments = store.args(
+        start_as="r", max_run=store.ticks(10), max_kept_failed=0
+    )
+    await store.backend.submit(**arguments)
+    await store.elapse(10 + MARGIN)
+
+    again: dict[str, Any] = {**arguments, "max_run": None, **other}
+
+    # Act
+    retried = await store.backend.submit(**again)
+
+    # Assert
+    assert retried.started is True
+    assert retried.record is not None
+    assert retried.record.status is JobStatus.RUNNING
+    assert retried.record.version == 1
+
+
 @pytest.mark.parametrize(
     "other",
     [

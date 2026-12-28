@@ -23,7 +23,11 @@ from grelmicro.idempotency.errors import (
     IdempotencyWaitTimeoutError,
 )
 from grelmicro.providers._sqlalchemy import EnginePool
-from grelmicro.providers.postgres import PostgresProvider, _longest_table_name
+from grelmicro.providers.postgres import (
+    PostgresProvider,
+    _longest_table_name,
+    _storable_key,
+)
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -435,7 +439,7 @@ class PostgresIdempotencyAdapter:
         stored = await self._replay(conn, name, key, fingerprint)
         if stored is not None:
             return stored
-        lock_key = self._lock_key(self._table_name, name, key)
+        lock_key = self._lock_key(self._table_name, name, _storable_key(key))
         namespace = _ADVISORY_NAMESPACE
         deadline = None if max_wait is None else monotonic() + max_wait
         pause = _POLL_FIRST
@@ -479,7 +483,7 @@ class PostgresIdempotencyAdapter:
         Raises:
             IdempotencyConflictError: If the stored fingerprint differs.
         """
-        row = await conn.fetchrow(self._read_sql, name, key)
+        row = await conn.fetchrow(self._read_sql, name, _storable_key(key))
         if row is None or row["pending"] is not None or row["expired"]:
             return None
         _check_fingerprint(row["fingerprint"], fingerprint, name, key)
@@ -501,10 +505,10 @@ class PostgresIdempotencyAdapter:
         """
         while True:
             if await conn.fetchval(
-                self._claim_sql, name, key, fingerprint, whole
+                self._claim_sql, name, _storable_key(key), fingerprint, whole
             ):
                 return None
-            row = await conn.fetchrow(self._read_sql, name, key)
+            row = await conn.fetchrow(self._read_sql, name, _storable_key(key))
             if row is None:
                 continue
             if row["pending"] is not None:
@@ -516,7 +520,11 @@ class PostgresIdempotencyAdapter:
                 raise IdempotencyStateError(msg)
             if row["expired"]:
                 if await conn.fetchval(
-                    self._takeover_sql, name, key, fingerprint, whole
+                    self._takeover_sql,
+                    name,
+                    _storable_key(key),
+                    fingerprint,
+                    whole,
                 ):
                     return None
                 continue
@@ -542,7 +550,11 @@ class PostgresIdempotencyAdapter:
         """
         self._check_transaction(conn)
         status = await conn.execute(
-            self._store_sql, name, key, response, microseconds(ttl)
+            self._store_sql,
+            name,
+            _storable_key(key),
+            response,
+            microseconds(ttl),
         )
         if status != "UPDATE 1":
             msg = (
@@ -561,7 +573,7 @@ class PostgresIdempotencyAdapter:
         A plain read that takes no lock. A missing, pending or expired
         record returns None.
         """
-        row = await conn.fetchrow(self._read_sql, name, key)
+        row = await conn.fetchrow(self._read_sql, name, _storable_key(key))
         if row is None or row["pending"] is not None or row["expired"]:
             return None
         return row["fingerprint"], row["response"]

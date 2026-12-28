@@ -7,7 +7,7 @@ blocks anyone.
 """
 
 import time
-from asyncio import sleep
+from asyncio import gather, sleep
 from collections.abc import AsyncGenerator, Generator
 from datetime import timedelta
 from uuid import uuid4
@@ -201,6 +201,30 @@ async def test_readers_share(backend: ReadWriteLockBackend) -> None:
     state = await backend.state(name=name)
     assert state.readers == _READERS
     assert not state.writing
+
+
+async def test_concurrent_reader_releases_all_succeed(
+    backend: ReadWriteLockBackend,
+) -> None:
+    """Many readers that release at once each drop their lease.
+
+    On Kubernetes each release is a write that races the others for the one
+    Lease, so most of them lose the first write and retry.
+    """
+    name = "test_concurrent_reader_releases_all_succeed"
+    tokens = [uuid4().hex for _ in range(16)]
+    for token in tokens:
+        assert (
+            await backend.acquire_read(name=name, token=token, duration=LEASE)
+            is not None
+        )
+
+    released = await gather(
+        *(backend.release_read(name=name, token=token) for token in tokens)
+    )
+
+    assert released == [True] * len(tokens)
+    assert (await backend.state(name=name)).readers == 0
 
 
 async def test_writer_excludes_readers(backend: ReadWriteLockBackend) -> None:
@@ -546,3 +570,22 @@ async def test_a_lease_is_rounded_up_never_down(
     assert count(held) == 1
     assert count(gone) == 0
     assert gone.readers == reader_left
+
+
+async def test_a_token_with_a_nul_holds_the_lock(
+    backend: ReadWriteLockBackend,
+) -> None:
+    """A token that holds a NUL reads, writes and releases, as any other."""
+    name = "test_nul_token"
+    reader, writer = f"r\x00{uuid4().hex}", f"w\x00{uuid4().hex}"
+
+    assert (
+        await backend.acquire_read(name=name, token=reader, duration=LEASE)
+        is not None
+    )
+    assert await backend.owned_read(name=name, token=reader)
+    assert await backend.release_read(name=name, token=reader)
+    assert await backend.acquire_write(name=name, token=writer, duration=LEASE)
+    assert await backend.owned_write(name=name, token=writer)
+    assert await backend.release_write(name=name, token=writer)
+    assert (await backend.state(name=name)).readers == 0

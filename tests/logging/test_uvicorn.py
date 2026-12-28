@@ -17,6 +17,7 @@ import pytest
 from grelmicro.log.uvicorn import (
     UvicornAccessFormatter,
     UvicornFormatter,
+    _with_masked_path,
 )
 
 
@@ -179,6 +180,48 @@ class TestUvicornAccessFormatter:
             output["msg"]
             == "GET /api/v1/meals?from=2026-03-30&to=2026-04-05 200"
         )
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/invites/preview?code=s3cr3t",
+            "/verify?token=s3cr3t&lang=fr",
+            "/login?redirect=/fr/welcome?code=s3cr3t",
+            "/login?redirect=%2Ffr%2Fwelcome%3Fcode%3Ds3cr3t",
+        ],
+    )
+    def test_access_log_redacts_a_credential_in_the_query(
+        self, access_formatter: UvicornAccessFormatter, path: str
+    ) -> None:
+        """A credential in the query stays out of the access log."""
+        # Arrange
+        record = _make_record(
+            args=("10.0.0.1:12345", "GET", path, "1.1", HTTPStatus.OK),
+        )
+
+        # Act
+        line = access_formatter.format(record)
+
+        # Assert
+        assert "s3cr3t" not in line
+        assert _parse(line)["full_path"].startswith(
+            path.partition("?")[0] + "?"
+        )
+
+    def test_access_log_keeps_a_path_that_is_not_text(
+        self, access_formatter: UvicornAccessFormatter
+    ) -> None:
+        """A path argument that is not a string is written as it came."""
+        # Arrange
+        record = _make_record(
+            args=("10.0.0.1:12345", "GET", None, "1.1", HTTPStatus.OK),
+        )
+
+        # Act
+        output = _parse(access_formatter.format(record))
+
+        # Assert
+        assert output["full_path"] is None
 
     def test_access_log_various_status_codes(
         self, access_formatter: UvicornAccessFormatter
@@ -791,3 +834,129 @@ class TestAccessRecordIsLeftIntact:
         # Assert
         assert '"method":"GET"' in line
         assert '"status_code":200' in line
+
+
+_WS_SECRET = "s3cr3tWS"
+
+
+async def _ws_app(scope, receive, send) -> None:  # noqa: ANN001
+    """Accept a WebSocket on /ws, refuse it anywhere else; answer HTTP with 200."""
+    if scope["type"] == "http":
+        await receive()
+        await send(
+            {"type": "http.response.start", "status": 200, "headers": []}
+        )
+        await send({"type": "http.response.body", "body": b"ok"})
+        return
+    await receive()
+    if scope["path"] == "/ws":
+        await send({"type": "websocket.accept"})
+    await send({"type": "websocket.close"})
+
+
+class _Keep(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("ws", ["websockets-sansio", "wsproto"])
+def test_real_uvicorn_lines_never_carry_a_query_credential(
+    ws: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uvicorn's own records: accepted, refused and HTTP, through both formatters."""
+    import socket  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    import uvicorn  # noqa: PLC0415
+    from websockets.exceptions import InvalidStatus  # noqa: PLC0415
+    from websockets.sync.client import connect  # noqa: PLC0415
+
+    # Arrange
+    monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+    keep = _Keep()
+    loggers = [
+        logging.getLogger(n) for n in ("uvicorn.error", "uvicorn.access")
+    ]
+    levels = [lg.level for lg in loggers]
+    for lg in loggers:
+        lg.addHandler(keep)
+        lg.setLevel(logging.INFO)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(_ws_app, log_config=None, ws=ws, lifespan="off")
+    )
+    thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [sock]}, daemon=True
+    )
+    thread.start()
+    try:
+        deadline = time.monotonic() + _STARTUP_TIMEOUT
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(_POLL_INTERVAL)
+        assert server.started, "uvicorn did not start in time"
+
+        # Act
+        with connect(f"ws://127.0.0.1:{port}/ws?token={_WS_SECRET}&page=2"):
+            pass
+        with pytest.raises(InvalidStatus):
+            connect(f"ws://127.0.0.1:{port}/refused?token={_WS_SECRET}")
+        urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/p?token={_WS_SECRET}", timeout=10
+        ).read()
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        for lg, level in zip(loggers, levels, strict=True):
+            lg.removeHandler(keep)
+            lg.setLevel(level)
+
+    # Assert
+    lines = [
+        (record.getMessage(), formatter.format(record))
+        for record in keep.records
+        for formatter in (UvicornFormatter(), UvicornAccessFormatter())
+    ]
+    raw = [message for message, _ in lines]
+    assert any("[accepted]" in m for m in raw)
+    assert any('"WebSocket /refused' in m and "403" in m for m in raw)
+    assert any("GET /p?" in m for m in raw)
+    assert any(_WS_SECRET in m for m in raw), "uvicorn no longer logs the query"
+    for _, line in lines:
+        assert _WS_SECRET not in line
+
+
+@pytest.mark.parametrize(
+    ("msg", "args"),
+    [
+        pytest.param(
+            '%s - "WebSocket %s" [accepted]',
+            ("1.2.3.4:5",),
+            id="websocket-without-path",
+        ),
+        pytest.param(
+            '%s - "WebSocket %s" 403',
+            ("1.2.3.4:5", None),
+            id="websocket-path-not-text",
+        ),
+        pytest.param(42, ("/ws?token=x",), id="message-not-text"),
+        pytest.param("%(path)s", {"path": "/ws?token=x"}, id="mapping-args"),
+    ],
+)
+def test_a_record_shaped_unlike_uvicorns_lines_is_left_as_it_came(
+    msg: object, args: object
+) -> None:
+    """Only uvicorn's own templates have a path masked; anything else is untouched."""
+    record = logging.LogRecord(
+        "uvicorn.error", logging.INFO, "", 0, msg, None, None
+    )
+    record.args = args  # ty: ignore[invalid-assignment]
+
+    assert _with_masked_path(record) is record
+    assert record.args is args
