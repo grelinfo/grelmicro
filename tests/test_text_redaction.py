@@ -17,12 +17,15 @@ _RUNS = 3
 
 
 def _read_time(text: str) -> float:
-    """Return the shortest of a few times `redact_text` takes to read `text`."""
+    """Return the least processor time of a few `redact_text` readings of `text`.
+
+    Processor time leaves out the time other processes hold the processor.
+    """
     best = float("inf")
     for _ in range(_RUNS):
-        started = time.perf_counter()
+        started = time.process_time()
         redact_text(text)
-        best = min(best, time.perf_counter() - started)
+        best = min(best, time.process_time() - started)
     return best
 
 
