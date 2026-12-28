@@ -210,6 +210,12 @@ class RateLimiter(Reconfigurable["RateLimiterConfig"]):
         true. The factory classmethods register. `from_config` stays
         static.
         """
+        if ":" in name:
+            from grelmicro._deprecation import (  # noqa: PLC0415
+                rate_limiter_name_colon,
+            )
+
+            rate_limiter_name_colon(name).warn(outside=True)
         self._name = name
         self._call_attrs: dict[str, dict[str, Any]] = {
             outcome: {
