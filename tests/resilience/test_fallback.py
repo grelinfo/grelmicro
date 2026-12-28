@@ -575,3 +575,52 @@ def test_when_rejects_a_container_that_refuses_to_be_walked(
     """Classifying a container walks it, and `__iter__` is caller code."""
     with pytest.raises(SettingsValidationError):
         Fallback("api", when=value, default=0)  # ty: ignore[invalid-argument-type]
+
+
+# --- Async factory --------------------------------------------------------
+
+
+async def _async_factory(exc: BaseException) -> str:
+    """Build the fallback value the way an async lookup does."""
+    await _asyncio.sleep(0)
+    return f"cached:{exc}"
+
+
+async def test_decorator_awaits_async_factory() -> None:
+    """An async function falls back to what an async factory returns."""
+
+    @fallback(when=ValueError, factory=_async_factory)
+    async def fn() -> str:
+        msg = "boom"
+        raise ValueError(msg)
+
+    assert await fn() == "cached:boom"
+
+
+async def test_class_form_awaits_async_factory() -> None:
+    """A `Fallback` instance awaits an async factory on an async function."""
+    policy = Fallback("test", when=ValueError, factory=_async_factory)
+
+    @policy
+    async def fn() -> str:
+        msg = "boom"
+        raise ValueError(msg)
+
+    assert await fn() == "cached:boom"
+
+
+async def test_async_block_awaits_async_factory() -> None:
+    """`async with falling_back(...)` awaits an async factory."""
+    async with falling_back(when=ValueError, factory=_async_factory) as result:
+        msg = "boom"
+        raise ValueError(msg)
+    assert result.value == "cached:boom"
+
+
+def test_sync_block_reraises_unmatched_exception() -> None:
+    """`with falling_back(...)` lets an unmatched exception through."""
+    with (
+        pytest.raises(TypeError),
+        falling_back(when=ValueError, default=_NINETY_NINE),
+    ):
+        raise TypeError

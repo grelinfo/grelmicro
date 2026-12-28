@@ -339,6 +339,25 @@ async def test_get_many_empty_keys(backend: CacheBackend) -> None:
     assert await backend.get_many(keys=[]) == {}
 
 
+_MANY_KEYS = 40_000
+"""More keys than SQLite binds in one statement (32766)."""
+
+
+async def test_get_many_and_delete_many_take_many_keys(
+    backend: CacheBackend,
+) -> None:
+    """A batch longer than one statement can bind is read and deleted whole."""
+    keys = [f"big_{i}" for i in range(_MANY_KEYS)]
+    await backend.set(key=keys[0], value=b"first", ttl=timedelta(seconds=60))
+    await backend.set(key=keys[-1], value=b"last", ttl=timedelta(seconds=60))
+
+    found = await backend.get_many(keys=keys)
+    await backend.delete_many(keys=keys)
+
+    assert found == {keys[0]: b"first", keys[-1]: b"last"}
+    assert await backend.get_many(keys=[keys[0], keys[-1]]) == {}
+
+
 async def test_set_many_stores_all(backend: CacheBackend) -> None:
     """Test that set_many writes every key."""
     await backend.set_many(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -124,6 +125,21 @@ def _resolve_value(config: FallbackConfig, exc: BaseException) -> Any:  # noqa: 
     if config.factory is not None:
         return config.factory(exc)
     return config.default
+
+
+async def _resolve_value_async(
+    config: FallbackConfig, exc: BaseException
+) -> Any:  # noqa: ANN401
+    """Compute the fallback value in async code, awaiting an async factory.
+
+    An async function falls back to what the factory produces, so a
+    factory that returns an awaitable, such as an `async def`, is awaited
+    rather than handed to the caller as the result.
+    """
+    value = _resolve_value(config, exc)
+    if config.factory is not None and inspect.isawaitable(value):
+        value = await value
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,17 +306,26 @@ class _FallbackBlock[T]:
         tb: TracebackType | None,
     ) -> bool:
         """Suppress matched exceptions and fill the result."""
-        return self._handle_exit(exc)
+        if not self._matches(exc):
+            return False
+        self._result.set(
+            await _resolve_value_async(self._config, cast("Exception", exc))
+        )
+        return True
 
-    def _handle_exit(self, exc: BaseException | None) -> bool:
+    def _matches(self, exc: BaseException | None) -> bool:
+        """Return whether the block falls back on `exc`."""
         if exc is None:
             return False
         # Never catch CancelledError, KeyboardInterrupt, SystemExit.
         if not isinstance(exc, Exception):
             return False
-        if not self._matcher(Outcome.from_exception(exc)):
+        return self._matcher(Outcome.from_exception(exc))
+
+    def _handle_exit(self, exc: BaseException | None) -> bool:
+        if not self._matches(exc):
             return False
-        self._result.set(_resolve_value(self._config, exc))
+        self._result.set(_resolve_value(self._config, cast("Exception", exc)))
         return True
 
 
@@ -435,7 +460,7 @@ class Fallback(Reconfigurable[FallbackConfig]):
                 except Exception as exc:
                     if not state.matcher(Outcome.from_exception(exc)):
                         raise
-                    return _resolve_value(state.config, exc)
+                    return await _resolve_value_async(state.config, exc)
 
             return async_wrapper
 
@@ -491,7 +516,7 @@ def fallback(
                 except Exception as exc:
                     if not matcher(Outcome.from_exception(exc)):
                         raise
-                    return _resolve_value(config, exc)
+                    return await _resolve_value_async(config, exc)
 
             return cast("F", async_wrapper)
 
