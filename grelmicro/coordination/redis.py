@@ -660,10 +660,11 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
     _KEY_END: ClassVar[str] = "|"
     """What every semaphore key ends with.
 
-    A lock, read-write lock, leader election or cron task key ends with a
-    character of its name, which can never be `|`, or with a fixed suffix
-    such as `:r`. So no such name reaches a semaphore key, whatever the
-    provider or adapter `prefix`.
+    A lock, read-write lock, leader election or semaphore name can never
+    hold `|`, so its key ends with a character of its name or with a fixed
+    suffix such as `:r`, whatever the provider or adapter `prefix`. A cron
+    task name can hold `|`: such a name warns with `Grelmicro047Warning`
+    the first time it fires, and is refused from 0.47.0.
     """
 
     _LUA_NOW = """
@@ -824,7 +825,7 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
     def _key(self, name: str) -> str:
         """Return the one key that holds every permit of a semaphore.
 
-        It ends with `_KEY_END`, so no other coordination key is ever it.
+        It ends with `_KEY_END`, which only a cron task name can also hold.
         """
         return f"{self._key_prefix}{name}{self._KEY_END}"
 

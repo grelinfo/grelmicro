@@ -112,9 +112,11 @@ the limit from the next acquire on.
 
 On a Redis or Valkey Cluster, every call touches one key, so no call crosses a
 slot and the semaphores spread across shards without a hash tag. The key is
-`semaphore:<name>|`. No name can hold `|`, so no `Lock`, `ReadWriteLock`,
-`LeaderElection` or cron task reaches a semaphore's key, whatever the provider
-or adapter `prefix`. The key expires with its last permit.
+`semaphore:<name>|`. A `Lock`, `ReadWriteLock` or `LeaderElection` name cannot
+hold `|`, so none reaches a semaphore's key, whatever the provider or adapter
+`prefix`. A gated cron task name can: one that holds `|` warns with
+`Grelmicro047Warning` the first time it fires, and is refused from 0.47.0. The
+key expires with its last permit.
 
 Postgres and SQLite create the `grelmicro_semaphores` table at the first permit
 call, not when the app starts. Postgres also creates the function
