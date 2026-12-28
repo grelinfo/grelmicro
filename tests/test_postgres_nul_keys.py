@@ -97,27 +97,110 @@ async def _circuit_breaker(provider: PostgresProvider) -> None:
         assert await other.try_acquire() is True
 
 
+_LEASE = timedelta(seconds=60)
+_DUE = 100.0
+"""The UTC epoch of a schedule fire."""
+
+
+async def _lock(provider: PostgresProvider) -> None:
+    async with PostgresLockAdapter(
+        provider=provider, table_name="nul_lock"
+    ) as lock:
+        fence = await lock.acquire(
+            name="k\x00a", token="t\x00a", duration=_LEASE
+        )
+        assert fence is not None
+        assert await lock.owned(name="k\x00a", token="t\x00a")
+        assert not await lock.owned(name="k\x00a", token="t\x00b")
+        assert not await lock.locked(name="k\x00b")
+        assert await lock.release(name="k\x00a", token="t\x00a")
+        assert not await lock.locked(name="k\x00a")
+
+
+async def _read_write_lock(provider: PostgresProvider) -> None:
+    async with PostgresReadWriteLockAdapter(
+        provider=provider, table_name="nul_read_write_lock"
+    ) as lock:
+        generation = await lock.acquire_read(
+            name="k\x00a", token="t\x00a", duration=_LEASE
+        )
+        assert generation is not None
+        assert await lock.owned_read(name="k\x00a", token="t\x00a")
+        assert not await lock.owned_read(name="k\x00a", token="t\x00b")
+        assert not await lock.owned_read(name="k\x00b", token="t\x00a")
+        assert await lock.release_read(name="k\x00a", token="t\x00a")
+        assert not await lock.owned_read(name="k\x00a", token="t\x00a")
+
+
+async def _schedule(provider: PostgresProvider) -> None:
+    async with PostgresScheduleAdapter(
+        provider=provider, table_name="nul_schedule"
+    ) as schedule:
+        assert await schedule.claim("s\x00a", _DUE)
+        assert not await schedule.claim("s\x00a", _DUE)
+        assert await schedule.last_fired("s\x00a") == _DUE
+        assert await schedule.last_fired("s\x00b") is None
+
+
+async def _leader_election(provider: PostgresProvider) -> None:
+    async with PostgresLeaderElectionAdapter(
+        provider=provider, table_name="nul_leader_election"
+    ) as election:
+        record = await election.acquire_or_renew(
+            name="k\x00a", token="t\x00a", duration=_LEASE
+        )
+        assert record.holder == "t\x00a"
+        current = await election.get(name="k\x00a")
+        assert current is not None
+        assert current.holder == "t\x00a"
+        assert await election.get(name="k\x00b") is None
+        assert await election.release(name="k\x00a", token="t\x00a")
+
+
+async def _job(provider: PostgresProvider) -> None:
+    async with PostgresJobAdapter(
+        provider=provider, table_name="nul_job"
+    ) as jobs:
+        submitted = await jobs.submit(
+            name="reports",
+            job_id="j-a",
+            owner="o\x00a",
+            payload="{}",
+            context={},
+            max_queued=None,
+            max_wait=None,
+            max_run=None,
+            keep=timedelta(hours=1),
+            max_kept_succeeded=None,
+            max_kept_failed=None,
+            start_as=None,
+            lease=_LEASE,
+        )
+        assert submitted.record is not None
+        found = await jobs.get(name="reports", job_id="j-a", owner="o\x00a")
+        assert found is not None
+        assert found.id == "j-a"
+        assert (
+            await jobs.get(name="reports", job_id="j-a", owner="o\x00b") is None
+        )
+        assert (
+            await jobs.get(name="reports", job_id="j-a\x00", owner="o\x00a")
+            is None
+        )
+
+
 NUL_KEY_SCENARIOS: dict[type, Scenario] = {
     PostgresCacheAdapter: _cache,
     PostgresRateLimiterAdapter: _rate_limiter,
     PostgresIdempotencyAdapter: _idempotency,
     PostgresCircuitBreakerAdapter: _circuit_breaker,
+    PostgresLockAdapter: _lock,
+    PostgresReadWriteLockAdapter: _read_write_lock,
+    PostgresScheduleAdapter: _schedule,
+    PostgresLeaderElectionAdapter: _leader_election,
+    PostgresJobAdapter: _job,
 }
 """A round trip of a key with a NUL, by store."""
-
-NOT_YET: frozenset[type] = frozenset(
-    {
-        PostgresLockAdapter,
-        PostgresReadWriteLockAdapter,
-        PostgresScheduleAdapter,
-        PostgresLeaderElectionAdapter,
-        PostgresJobAdapter,
-    }
-)
-"""Stores whose keys do not take the stored form yet.
-
-Each one moves to `NUL_KEY_SCENARIOS` when it does.
-"""
 
 EXEMPT: dict[type, str] = {
     PostgresOutboxAdapter: (
@@ -130,7 +213,7 @@ EXEMPT: dict[type, str] = {
 
 def test_every_postgres_store_is_checked_for_nul_keys() -> None:
     """Each Postgres store has a NUL key scenario, or is listed with its reason."""
-    listed = set(NUL_KEY_SCENARIOS) | NOT_YET | set(EXEMPT)
+    listed = set(NUL_KEY_SCENARIOS) | set(EXEMPT)
 
     assert postgres_stores() == listed
 

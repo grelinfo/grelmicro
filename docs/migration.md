@@ -778,10 +778,10 @@ other backends take such a key.
 
 A key of your own that already starts with those two characters is still
 stored as it is in these stores, and warns with `Grelmicro047Warning`.
-From 0.47.0 it is stored under a form of its own too, so it never shares a
-row with a key that holds a NUL. What the key names, such as a cached
-value, a rate limit count, an idempotency record or a circuit, then starts
-over once. Pick a key that starts with other characters to keep it.
+From 0.47.0 it is stored under a form of its own too. What the key names,
+such as a cached value, a rate limit count, an idempotency record or a
+circuit, then starts over once. Pick a key that starts with other
+characters to keep it.
 
 The Postgres outbox is not covered. It hands a message's topic, key and
 dedup key back to its handler as they were given, so it keeps them as they

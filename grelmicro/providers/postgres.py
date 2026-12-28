@@ -864,8 +864,7 @@ def _storable_key(key: str) -> str:
     take. A key with a NUL is stored as two control characters and the
     key's SHA-256, so it keeps a row of its own. Every other key is stored
     as it is. A key that already starts with those two characters warns,
-    and takes a stored form of its own from 0.47.0, so it never meets the
-    stored form of a key with a NUL.
+    and takes a stored form of its own from 0.47.0.
     """
     if "\x00" in key:
         import hashlib  # noqa: PLC0415 - only a key with a NUL needs it
