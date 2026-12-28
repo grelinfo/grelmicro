@@ -170,7 +170,7 @@ def test_one_key_per_semaphore() -> None:
     """A semaphore name is one key, so no call can cross a slot."""
     adapter = RedisSemaphoreAdapter(provider=RedisProvider(REDIS_URL))
 
-    assert adapter._key("semaphore:exports") == "semaphore:exports"
+    assert adapter._key("semaphore:exports") == "semaphore:exports|"
 
 
 @pytest.mark.parametrize("provider_prefix", ["", "app:"])
@@ -178,8 +178,8 @@ def test_no_semaphore_key_reaches_another_pattern(provider_prefix: str) -> None:
     """No semaphore name reaches a key a lock, read-write lock or leader uses.
 
     A lock name can reach another lock's key on Redis (`fence:`, `:r`,
-    `:i`, `le_us:`). A semaphore adds one key under its own `semaphore:`
-    marker and no suffix, so neither side reaches the other.
+    `:i`, `le_us:`). A semaphore key ends with `|`, which no name holds, so
+    neither side reaches the other.
     """
     # Arrange
     provider = RedisProvider(REDIS_URL, prefix=provider_prefix)

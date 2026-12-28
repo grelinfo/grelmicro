@@ -1,7 +1,5 @@
 """A coordination name whose Redis key is another lock's key warns until 0.47.0.
 
-A name that shares a key with a semaphore is refused at once.
-
 Each primitive passes its adapter a name in its own namespace, and the Redis
 adapter adds a prefix that depends on the provider `prefix` and on whether
 the server is a Redis Cluster. So the check runs in the Redis adapter, the
@@ -10,9 +8,8 @@ first time it builds a key for a name, and compares the real keys.
 The matrix test builds every primitive's real keys for many names, on each
 Redis layout, and asserts that a name warns exactly when one of its keys is
 another name's key: a warned name always shares a key, and each pair that
-shares a key has a name that warns. A refused name counts as warned. A new
-primitive, key layout or prefix rule that shares a key without a warning
-fails it.
+shares a key has a name that warns. A new primitive, key layout or prefix
+rule that shares a key without a warning fails it.
 """
 
 import itertools
@@ -44,11 +41,7 @@ from grelmicro.coordination.redis import (
     RedisScheduleAdapter,
     RedisSemaphoreAdapter,
 )
-from grelmicro.errors import (
-    Grelmicro047Warning,
-    GrelmicroFutureWarning,
-    SettingsValidationError,
-)
+from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.task._cron import CronTask
 from tests._warnings import first_warning, without_resource_warnings
@@ -130,14 +123,7 @@ def client() -> Iterator[None]:
         yield
 
 
-KINDS = (
-    "Lock",
-    "TaskLock",
-    "ReadWriteLock",
-    "LeaderElection",
-    "Semaphore",
-    "cron task",
-)
+KINDS = ("Lock", "TaskLock", "ReadWriteLock", "LeaderElection", "cron task")
 
 NAMES = [
     f"{start}{stem}{end}"
@@ -168,7 +154,6 @@ class _Keys:
         self.rw = RedisReadWriteLockAdapter(provider=provider)
         self.schedule = RedisScheduleAdapter(provider=provider)
         self.election = RedisLeaderElectionAdapter(provider=provider)
-        self.semaphore = RedisSemaphoreAdapter(provider=provider)
 
     def of(self, kind: str, name: str) -> set[str]:
         """Return every key `kind` keeps for `name`."""
@@ -179,12 +164,10 @@ class _Keys:
             return set(self.rw._keys(f"rwlock:{name}"))
         if kind == "LeaderElection":
             return {self.election._key(f"leader:{name}")}
-        if kind == "Semaphore":
-            return {self.semaphore._key(f"semaphore:{name}")}
         return {self.schedule._key(name)}
 
     def warns(self, kind: str, name: str) -> bool:
-        """Return whether the adapter warns or refuses the first time it takes `name`."""
+        """Return whether the adapter warns the first time it takes `name`."""
         adapter: Any
         if kind in {"Lock", "TaskLock"}:
             adapter, given = self.lock, f"{kind.lower()}:{name}"
@@ -195,9 +178,6 @@ class _Keys:
         elif kind == "LeaderElection":
             adapter, given = self.election, f"leader:{name}"
             key = adapter._key(given)
-        elif kind == "Semaphore":
-            adapter, given = self.semaphore, f"semaphore:{name}"
-            key = adapter._key(given)
         else:
             adapter, given = self.schedule, name
             key = adapter._key(given)
@@ -205,10 +185,7 @@ class _Keys:
         _shared_keys._WARNED.clear()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            try:
-                adapter._warn_if_shared(given, key)
-            except SettingsValidationError:
-                return True
+            adapter._warn_if_shared(given, key)
         return any(
             issubclass(warning.category, Grelmicro047Warning)
             for warning in without_resource_warnings(caught)
@@ -461,7 +438,6 @@ async def test_message() -> None:
         (_shared_keys.SCHEDULE, "lock:x", ("cron task", "lock:x")),
         (_shared_keys.READ_WRITE, "rwlock:a:r", ("ReadWriteLock", "a:r")),
         (_shared_keys.ELECTION, "leader:main", ("LeaderElection", "main")),
-        (_shared_keys.SEMAPHORE, "semaphore:jobs", ("Semaphore", "jobs")),
         (_shared_keys.LOCK, "lock:x", ("Lock", "x")),
         (_shared_keys.LOCK, "tasklock:x", ("TaskLock", "x")),
         (_shared_keys.LOCK, "x", ("Lock", "x")),
@@ -566,45 +542,89 @@ def test_a_cron_task_without_a_gate_warns_nothing() -> None:
         CronTask(function=_job, expr="* * * * *", name="lock:orders")
 
 
-@pytest.mark.usefixtures("client")
-async def test_a_cron_task_on_a_semaphore_key_is_refused_on_every_use() -> None:
-    """A cron task named after a semaphore's key raises, with no warning first."""
-    adapter = RedisScheduleAdapter(provider=_provider())
-    expected = (
-        "The cron task name 'semaphore:exports' reaches the key of "
-        "`Semaphore('exports')` on Redis, and is refused: both would take the "
-        "same Redis key and break each other. Rename the task."
+PREFIXES = {
+    "default": {},
+    "myapp everywhere": dict.fromkeys(
+        ("lock", "rw", "schedule", "election", "semaphore"), "myapp:"
+    ),
+    "myapp on semaphore and cron": {
+        "semaphore": "myapp:",
+        "schedule": "myapp:",
+    },
+    "myapp on semaphore and lock": {"semaphore": "myapp:", "lock": "myapp:"},
+    "cron under semaphore": {"schedule": "semaphore:"},
+    "semaphore under lock": {"semaphore": "lock:"},
+    "semaphore under rwlock": {"semaphore": "rwlock:"},
+    "semaphore under leader": {"semaphore": "le_us:"},
+}
+"""Adapter `prefix` setups, keyed by what they put together."""
+
+
+@pytest.mark.parametrize("setup", list(PREFIXES), ids=list(PREFIXES))
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+def test_no_coordination_name_reaches_a_semaphore_key(
+    layout: RedisProvider, setup: str
+) -> None:
+    """Every family's keys for every name stay off every semaphore key."""
+    prefixes = PREFIXES[setup]
+    lock = RedisLockAdapter(provider=layout, prefix=prefixes.get("lock", ""))
+    rw = RedisReadWriteLockAdapter(
+        provider=layout, prefix=prefixes.get("rw", "")
+    )
+    schedule = RedisScheduleAdapter(
+        provider=layout, prefix=prefixes.get("schedule", "")
+    )
+    election = RedisLeaderElectionAdapter(
+        provider=layout, prefix=prefixes.get("election", "")
+    )
+    semaphore = RedisSemaphoreAdapter(
+        provider=layout, prefix=prefixes.get("semaphore", "")
     )
 
-    for _ in range(2):
-        with pytest.raises(SettingsValidationError, match=re.escape(expected)):
-            await adapter.claim("semaphore:exports", 0.0)
+    ours = {semaphore._key(f"semaphore:{name}") for name in NAMES}
+    theirs: set[str] = set()
+    for name in NAMES:
+        for kind in ("lock", "tasklock"):
+            theirs |= {
+                lock._key(f"{kind}:{name}"),
+                lock._fence_key(f"{kind}:{name}"),
+            }
+        theirs |= set(rw._keys(f"rwlock:{name}"))
+        theirs.add(election._key(f"leader:{name}"))
+        theirs.add(schedule._key(name))
+
+    assert len(ours) == len(NAMES)
+    assert not ours & theirs
+    assert all(key.endswith("|") for key in ours)
+    assert not any(key.endswith("|") for key in theirs)
 
 
-@pytest.mark.usefixtures("client")
-async def test_a_semaphore_on_a_lock_key_is_refused_on_every_use() -> None:
-    """A semaphore adapter given its own `prefix` can take a lock's key."""
-    adapter = RedisSemaphoreAdapter(provider=_provider(), prefix="lock:")
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+async def test_a_cron_task_named_like_a_semaphore_key_still_fires(
+    layout: RedisProvider,
+) -> None:
+    """A cron task named `semaphore:<name>` claims its fire, with no warning."""
+    adapter = RedisScheduleAdapter(provider=layout)
 
-    for _ in range(2):
-        with pytest.raises(
-            SettingsValidationError,
-            match=r"The Semaphore name 'x' reaches the key of "
-            r"`Lock\('semaphore:x'\)` on Redis, and is refused: .* "
-            r"Rename the semaphore\.$",
-        ):
-            await adapter.acquire_permit(
-                name="semaphore:x", token="t", limit=1, duration=DURATION
-            )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(2):
+            assert await adapter.claim("semaphore:exports", 0.0)
+
+    assert adapter._key("semaphore:exports") != RedisSemaphoreAdapter(
+        provider=layout
+    )._key("semaphore:exports")
 
 
-@pytest.mark.usefixtures("client")
-async def test_a_semaphore_on_its_own_key_takes_a_permit() -> None:
-    """With its default prefix, a semaphore's key is its own."""
-    adapter = RedisSemaphoreAdapter(provider=_provider())
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+async def test_a_semaphore_takes_a_permit_with_no_warning(
+    layout: RedisProvider,
+) -> None:
+    """A semaphore is never compared with other families: its key is its own."""
+    adapter = RedisSemaphoreAdapter(provider=layout, prefix="lock:")
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert await adapter.acquire_permit(
-            name="semaphore:exports", token="t", limit=1, duration=DURATION
+            name="semaphore:x", token="t", limit=1, duration=DURATION
         )

@@ -657,8 +657,15 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
     scope: ClassVar[BackendScope] = "cluster"
     """State is shared by every process that connects to it."""
 
-    _FAMILY: ClassVar[str] = "semaphore"
-    """The key family this adapter builds, for the shared-key check."""
+    _KEY_END: ClassVar[str] = "|"
+    """What every semaphore key ends with.
+
+    A lock, read-write lock, leader election or cron task key ends with a
+    character of its name, which can never be `|`, or with a fixed suffix
+    such as `:r`. So no such name reaches a semaphore key, whatever the
+    provider or adapter `prefix`.
+    """
+
     _LUA_NOW = """
         local t = redis.call('TIME')
         local now = t[1] * 1000 + math.floor(t[2] / 1000)
@@ -784,7 +791,6 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
         self._key_prefix = store_prefix(
             self._provider, self._prefix, kind="semaphore", tag=False
         )
-        self._checked: set[str] = set()
         client = self._provider.client
         self._lua_acquire = client.register_script(self._LUA_ACQUIRE)
         self._lua_renew = client.register_script(self._LUA_RENEW)
@@ -816,33 +822,16 @@ class RedisSemaphoreAdapter(SemaphoreBackend):
             await self._provider.__aexit__(exc_type, exc_value, traceback)
 
     def _key(self, name: str) -> str:
-        """Return the one key that holds every permit of a semaphore."""
-        return f"{self._key_prefix}{name}"
+        """Return the one key that holds every permit of a semaphore.
 
-    def _warn_if_shared(self, name: str, key: str) -> None:
-        """Refuse `name` when `key` is the key of another lock.
-
-        The name counts as checked only once the check returns, so a refused
-        name raises on every use.
+        It ends with `_KEY_END`, so no other coordination key is ever it.
         """
-        if name in self._checked:
-            return
-        from grelmicro.coordination import _shared_keys  # noqa: PLC0415
-
-        _shared_keys.warn_if_shared(
-            self._provider,
-            family=self._FAMILY,
-            prefix=self._key_prefix,
-            name=name,
-            key=key,
-        )
-        self._checked.add(name)
+        return f"{self._key_prefix}{name}{self._KEY_END}"
 
     async def acquire_permit(
         self, *, name: str, token: str, limit: int, duration: timedelta
     ) -> bool:
         """Take a permit, or renew the one `token` holds."""
-        self._warn_if_shared(name, self._key(name))
         return bool(
             await self._lua_acquire(
                 keys=[self._key(name)],
