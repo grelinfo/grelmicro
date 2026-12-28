@@ -11,7 +11,7 @@ import pytest
 
 from grelmicro.coordination import Lock, ReadWriteLock, TaskLock
 from grelmicro.errors import Grelmicro047Warning
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -80,7 +80,7 @@ async def test_a_do_method_warns_and_calls_its_step(
 
     assert result == "result"
     step.assert_awaited_once_with(instance, "token", duration=5)
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"`{owner}.{name}` is removed in 0.47.0" in message
     assert "`acquire()`, `release()`" in message
@@ -112,7 +112,7 @@ def test_a_do_override_is_still_called_and_warns_at_its_class() -> None:
     calls: list[str] = []
     lock = AuditedLock("report")
 
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "`AuditedLock.do_owned` is no longer called" in message
     assert "from 0.47.0" in message

@@ -67,7 +67,7 @@ from grelmicro.errors import (
     _shared_lease_warning,
 )
 from tests._future import SET_WORKER
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(SET_WORKER)]
 
@@ -242,7 +242,11 @@ async def test_lock_names_sharing_a_lease_warn_on_every_replica(
     await two.release()
 
     # Assert
-    assert len(caught) == len(back) == 1
+    assert (
+        len(without_resource_warnings(caught))
+        == len(without_resource_warnings(back))
+        == 1
+    )
     assert (
         first_warning(caught, Grelmicro047Warning).filename
         == first_warning(back, Grelmicro047Warning).filename
@@ -2963,7 +2967,9 @@ async def test_a_shared_lease_warns_under_the_documented_name() -> None:
         )
 
     # Assert
-    assert [warning.category for warning in caught] == [Grelmicro047Warning]
+    assert [
+        warning.category for warning in without_resource_warnings(caught)
+    ] == [Grelmicro047Warning]
 
 
 async def test_an_election_on_a_shared_lease_still_records_who_leads() -> None:

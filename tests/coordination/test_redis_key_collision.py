@@ -43,7 +43,7 @@ from grelmicro.coordination.redis import (
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.task._cron import CronTask
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 URL = "redis://localhost:1/0"
 
@@ -186,7 +186,7 @@ class _Keys:
             adapter._warn_if_shared(given, key)
         return any(
             issubclass(warning.category, Grelmicro047Warning)
-            for warning in caught
+            for warning in without_resource_warnings(caught)
         )
 
 
@@ -286,7 +286,7 @@ async def test_a_read_write_lock_warns_once_at_the_line_that_took_it() -> None:
         )
 
     # Assert
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
@@ -402,7 +402,9 @@ def test_building_an_object_warns_nothing(build: Callable[[], object]) -> None:
         build()
 
     assert [
-        w for w in caught if issubclass(w.category, GrelmicroFutureWarning)
+        w
+        for w in without_resource_warnings(caught)
+        if issubclass(w.category, GrelmicroFutureWarning)
     ] == []
 
 

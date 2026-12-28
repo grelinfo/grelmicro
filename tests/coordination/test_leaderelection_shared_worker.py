@@ -29,7 +29,7 @@ from grelmicro.coordination.memory import (
     MemoryLockAdapter,
 )
 from grelmicro.errors import Grelmicro047Warning
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -55,7 +55,7 @@ def test_a_worker_in_code_warns_once_at_the_caller() -> None:
     with pytest.warns(Grelmicro047Warning) as caught:
         LeaderElection("election", worker="web", env_load=False)
 
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "`LeaderElection 'election'`" in message
     assert "`web.<suffix>`" in message

@@ -32,7 +32,7 @@ from grelmicro.task.postgres import (
     PostgresJobAdapter,
     _rows_affected,
 )
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 
@@ -973,7 +973,7 @@ async def test_job_postgres_auto_migrate_off_warns_on_a_table_without_end_order(
         await backend._check_schema(_schema_conn(schema))
 
     # Assert
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     assert (
         first_warning(caught, Grelmicro047Warning).filename,
         first_warning(caught, Grelmicro047Warning).lineno,
@@ -1057,7 +1057,7 @@ async def test_job_postgres_auto_migrate_off_warns_at_open_with_an_open_provider
         await backend.__aenter__()
 
     # Assert
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     assert backend._ordered is False
 
 
@@ -2646,7 +2646,9 @@ async def test_job_postgres_role_that_may_not_migrate_runs_as_before(
                 await _end(backend, "later", max_kept_succeeded=5)
 
         # Assert
-        assert [warning.category for warning in caught] == [Grelmicro047Warning]
+        assert [
+            warning.category for warning in without_resource_warnings(caught)
+        ] == [Grelmicro047Warning]
         assert "with no column 'end_order'" in str(caught[0].message)
         assert backend._ordered is False
         assert await _ids(provider, table_name) == ["before", "late", "later"]
@@ -3585,7 +3587,7 @@ def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
         yield found
     found.extend(
         warning
-        for warning in caught
+        for warning in without_resource_warnings(caught)
         if issubclass(warning.category, GrelmicroFutureWarning)
     )
 

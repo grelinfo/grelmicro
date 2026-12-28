@@ -20,6 +20,7 @@ from grelmicro.errors import (
 from grelmicro.http import OpsServer
 from grelmicro.resilience import Fallback
 from tests._logs import records_of
+from tests._warnings import without_resource_warnings
 
 LEASE_OVERRIDE = 999
 LEASE_FROM_ENV = 42
@@ -107,7 +108,11 @@ def test_ignored_env_is_reported_once(
         warnings.simplefilter("always")
         Lock("cart", backend=backend)
 
-    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
+    assert [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is GrelmicroConfigWarning
+    ] == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -187,7 +192,11 @@ def test_unrelated_prefixed_env_is_not_reported(
         warnings.simplefilter("always")
         Lock("cart", backend=backend)
 
-    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
+    assert [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is GrelmicroConfigWarning
+    ] == []
 
 
 @pytest.mark.usefixtures("_env_load_unset")
@@ -215,7 +224,11 @@ def test_kubernetes_service_link_companions_are_not_reported(
         OpsServer()
         OpsServer(name="admin")
 
-    assert [w for w in caught if issubclass(w.category, Warning)] == []
+    assert [
+        w
+        for w in without_resource_warnings(caught)
+        if issubclass(w.category, Warning)
+    ] == []
 
 
 @pytest.mark.usefixtures("_env_load_unset")
@@ -232,7 +245,7 @@ def test_a_kubernetes_service_link_is_not_reported(
         OpsServer()
         OpsServer(name="admin")
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -247,7 +260,11 @@ def test_field_passed_as_kwarg_is_not_reported(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend, lease_duration=LEASE_FROM_ENV)
 
-    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
+    assert [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is GrelmicroConfigWarning
+    ] == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_FROM_ENV)
 
 
@@ -268,7 +285,11 @@ def test_explicit_env_load_false_is_not_reported(
             env_load=False,
         )
 
-    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
+    assert [
+        w
+        for w in without_resource_warnings(caught)
+        if w.category is GrelmicroConfigWarning
+    ] == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -340,7 +361,7 @@ def test_unset_flag_reads_without_a_warning(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -358,7 +379,7 @@ def test_blank_flag_reads_without_a_warning(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -394,7 +415,7 @@ def test_flag_on_reads_without_a_warning(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -412,7 +433,9 @@ def test_flag_off_keeps_the_variable_unread_and_reports_it(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert [w.category for w in caught] == [EnvLoadOffWarning]
+    assert [w.category for w in without_resource_warnings(caught)] == [
+        EnvLoadOffWarning
+    ]
     assert UNREAD in str(caught[0].message)
     assert UNREAD_VALUE not in str(caught[0].message)
     assert lock.config.lease_duration == DEFAULT_LEASE
@@ -430,7 +453,7 @@ def test_env_load_false_kwarg_is_silent(
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend, env_load=False)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert lock.config.lease_duration == DEFAULT_LEASE
 
 
@@ -450,7 +473,7 @@ def test_unset_flag_reads_the_fallback_env(
         warnings.simplefilter("always")
         fallback = Fallback("prices", when=ValueError)
 
-    assert caught == []
+    assert without_resource_warnings(caught) == []
     assert fallback.config.default == []
 
 

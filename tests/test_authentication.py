@@ -141,6 +141,7 @@ from grelmicro.security import (
 )
 from tests._future import NO_ISSUER
 from tests._routing import NEWLINE_MATCHES_ROUTE
+from tests._warnings import without_resource_warnings
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
@@ -5933,7 +5934,7 @@ class TestResourceMetadataOnLitestar:
         )
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6000,7 +6001,7 @@ class TestResourceMetadataOnLitestar:
 
         placement = [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
         assert len(placement) == 1
@@ -6065,7 +6066,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6079,7 +6080,7 @@ class TestResourceMetadataOnLitestar:
 
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6101,7 +6102,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6121,7 +6122,7 @@ class TestResourceMetadataOnLitestar:
         assert document.json()["resource"] == "https://api.example.com/orders/"
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6156,7 +6157,7 @@ class TestResourceMetadataOnLitestar:
 
         placement = [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
         assert len(placement) == 1
@@ -6251,7 +6252,7 @@ class TestResourceMetadataOnLitestar:
         assert document.json()["resource"] == RESOURCE
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6363,7 +6364,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in caught
+            for warning in without_resource_warnings(caught)
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 

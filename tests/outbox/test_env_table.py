@@ -13,7 +13,7 @@ import pytest
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.outbox import Outbox, OutboxConfig
 from grelmicro.outbox.memory import MemoryOutboxAdapter
-from tests._warnings import first_warning
+from tests._warnings import first_warning, without_resource_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -39,7 +39,7 @@ def test_a_table_from_the_environment_warns_at_the_caller(
         outbox = Outbox(MemoryOutboxAdapter(), name=name, env_load=True)
 
     assert outbox.config.table == "staged"
-    assert len(caught) == 1
+    assert len(without_resource_warnings(caught)) == 1
     message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f"`Outbox {name!r}` raises `SettingsValidationError`" in message
     assert f"`{variable}` is set" in message

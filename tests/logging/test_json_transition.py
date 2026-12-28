@@ -58,6 +58,7 @@ from grelmicro.errors import (
 )
 from grelmicro.log import _shared, configure
 from grelmicro.log._shared import _stdlib_json_dumps, record_dumps
+from tests._warnings import without_resource_warnings
 from tests.logging.conftest import BACKENDS, log_message
 
 # ---------------------------------------------------------------------------
@@ -750,7 +751,9 @@ class TestSwitchedIn047:
 
         # Assert
         assert first == second == oracle(record)
-        assert [type(w.message) for w in caught] == [Grelmicro047Warning]
+        assert [type(w.message) for w in without_resource_warnings(caught)] == [
+            Grelmicro047Warning
+        ]
         message = str(caught[0].message)
         assert kind in message
         assert "0.47.0" in message
@@ -816,7 +819,9 @@ class TestSwitchedIn047:
             record_dumps({"tags": {"b"}})
 
         # Assert
-        assert [type(w.message) for w in caught] == [Grelmicro047Warning]
+        assert [type(w.message) for w in without_resource_warnings(caught)] == [
+            Grelmicro047Warning
+        ]
 
     def test_secret_in_a_model_is_not_in_the_warning(self) -> None:
         """The warning names the kind, never the value."""
@@ -849,7 +854,7 @@ class TestSwitchedIn047:
             record_dumps(record)
 
         # Assert
-        assert caught == []
+        assert without_resource_warnings(caught) == []
 
     @pytest.mark.parametrize(
         ("record", "kinds"),
@@ -921,7 +926,7 @@ class TestSwitchedIn047:
         # Assert
         assert written == oracle(record)
         assert kinds == _shared._LOG_JSON_WARNED
-        assert len(caught) == len(kinds)
+        assert len(without_resource_warnings(caught)) == len(kinds)
 
     def test_kind_in_each_of_many_dataclasses_warns(self) -> None:
         """Each dataclass is scanned, however many the record holds."""
@@ -1020,7 +1025,7 @@ class TestSwitchedIn047:
         # Assert
         assert written == oracle(record)
         assert stdlib == oracle_stdlib(record)
-        assert caught == []
+        assert without_resource_warnings(caught) == []
 
     @pytest.mark.parametrize("length", [0, 1, 5, 2**100])
     def test_list_whose_length_disagrees_is_written_by_iteration(
@@ -1148,7 +1153,7 @@ class TestSwitchedIn047:
             _stdlib_json_dumps({"value": value})
 
         # Assert
-        assert caught == []
+        assert without_resource_warnings(caught) == []
 
     def test_a_warning_turned_into_an_error_still_writes_the_line(self) -> None:
         """An error filter cannot fail a log call: the line keeps its old form."""
@@ -1473,7 +1478,7 @@ class TestKeyTableIsComplete:
             written = record_dumps({"by": {key: 1}})
 
         # Assert
-        assert caught == []
+        assert without_resource_warnings(caught) == []
         assert written == oracle({"by": {key: 1}})
 
 
@@ -1597,7 +1602,10 @@ class TestWritesAFrozendictAsADict:
 
         # Assert
         assert json.loads(written) == {"v": {str(key): 0}}
-        assert any(issubclass(w.category, Grelmicro047Warning) for w in caught)
+        assert any(
+            issubclass(w.category, Grelmicro047Warning)
+            for w in without_resource_warnings(caught)
+        )
 
 
 class _WhenSubclass(datetime):
