@@ -571,3 +571,6 @@ pytest_add_cli_args = [
     "--deselect=tests/test_backend_scope.py::test_the_warning_for_a_pattern_names_the_line_that_built_it",
 ]
 also_copy = ["README.md"]
+# String-literal mutations only change message text. The string method swaps
+# (such as lower to upper) stay on: they change behaviour.
+disable_mutation_types = ["string.wrap", "string.lower", "string.upper"]
