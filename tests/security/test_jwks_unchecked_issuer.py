@@ -14,6 +14,7 @@ import pytest
 
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.security import JWKSConfig, JWTKey, JWTVerifier
+from tests._warnings import first_warning
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -28,12 +29,12 @@ def test_a_key_set_with_no_issuer_warns_once_at_the_caller() -> None:
         JWTVerifier.jwks(URL, audience=AUDIENCE, env_load=False)
 
     assert len(caught) == 1
-    message = str(caught[0].message)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert "`JWTVerifier 'default'`" in message
     assert "from 0.47.0" in message
     assert "any issuer" in message
     assert "`issuer=[]`" in message
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 def test_a_config_with_no_issuer_warns() -> None:

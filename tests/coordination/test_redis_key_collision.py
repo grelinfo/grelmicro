@@ -43,6 +43,7 @@ from grelmicro.coordination.redis import (
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.task._cron import CronTask
+from tests._warnings import first_warning
 
 URL = "redis://localhost:1/0"
 
@@ -286,7 +287,7 @@ async def test_a_read_write_lock_warns_once_at_the_line_that_took_it() -> None:
 
     # Assert
     assert len(caught) == 1
-    assert caught[0].filename == __file__
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 @pytest.mark.usefixtures("client")

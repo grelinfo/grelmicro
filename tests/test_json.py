@@ -98,6 +98,7 @@ from grelmicro.errors import Grelmicro047Warning
 from grelmicro.task._protocol import JOB_LOST, JOB_NOT_STARTED, JOB_TIMED_OUT
 from grelmicro.task.redis import _LUA_JOB
 from tests._future import assert_future_warning
+from tests._warnings import first_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -873,7 +874,7 @@ class TestWritesWhatAnEarlierReleaseWrote:
         with pytest.warns(Grelmicro047Warning) as caught:
             json_dumps_str({None: 1})  # ty: ignore[invalid-argument-type]
 
-        assert caught[0].filename == __file__
+        assert first_warning(caught, Grelmicro047Warning).filename == __file__
 
 
 def _same(found: object, expected: object) -> bool:

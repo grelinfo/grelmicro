@@ -30,6 +30,7 @@ from grelmicro._deprecation import (
 )
 from grelmicro.metrics import Metrics
 from grelmicro.metrics import _hub as hub
+from tests._warnings import first_warning
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -192,7 +193,10 @@ async def test_provider_installed_during_a_run(
         async with _app():
             _install(proxy, monkeypatch)
 
-    assert (record[0].filename, record[0].lineno) == (__file__, _APP_LINE)
+    assert (
+        first_warning(record, Grelmicro047Warning).filename,
+        first_warning(record, Grelmicro047Warning).lineno,
+    ) == (__file__, _APP_LINE)
     assert otel_internal._METER_PROVIDER is None
 
     monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)

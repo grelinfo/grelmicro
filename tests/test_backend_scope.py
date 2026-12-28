@@ -56,6 +56,7 @@ from grelmicro.resilience.ratelimiter.memory import MemoryRateLimiterAdapter
 from grelmicro.task._cron import CronTask
 from grelmicro.types import Environment
 from tests._logs import records_of
+from tests._warnings import first_warning
 
 STRICT_ENVIRONMENTS: list[Environment] = ["staging", "production"]
 QUIET_ENVIRONMENTS: list[Environment] = ["development", "test"]
@@ -833,7 +834,7 @@ async def test_the_warning_for_a_pattern_names_the_line_that_built_it() -> None:
         with pytest.warns(GrelmicroConfigWarning) as warned:
             lock = Lock("cart", backend=MemoryLockAdapter())
 
-    assert warned[0].filename == __file__
+    assert first_warning(warned, GrelmicroConfigWarning).filename == __file__
     del lock
 
 

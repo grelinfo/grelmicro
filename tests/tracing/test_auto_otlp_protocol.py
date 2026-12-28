@@ -29,6 +29,7 @@ from grelmicro.metrics import Metrics
 from grelmicro.metrics import _component as metrics_component
 from grelmicro.trace import Trace
 from grelmicro.trace import _component as trace_component
+from tests._warnings import first_warning
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -143,8 +144,8 @@ async def test_auto_with_a_grpc_protocol_warns_at_the_build_line(
         await build()
 
     assert len(caught) == 1
-    assert caught[0].filename == __file__
-    message = str(caught[0].message)
+    assert first_warning(caught, Grelmicro047Warning).filename == __file__
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert f'`{component}` with `exporter="auto"` exports over gRPC' in message
     assert f"`{variable}` is `grpc`" in message
     assert "from 0.47.0" in message

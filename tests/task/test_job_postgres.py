@@ -32,6 +32,7 @@ from grelmicro.task.postgres import (
     PostgresJobAdapter,
     _rows_affected,
 )
+from tests._warnings import first_warning
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 
@@ -973,8 +974,11 @@ async def test_job_postgres_auto_migrate_off_warns_on_a_table_without_end_order(
 
     # Assert
     assert len(caught) == 1
-    assert (caught[0].filename, caught[0].lineno) == (__file__, built_at)
-    message = str(caught[0].message)
+    assert (
+        first_warning(caught, Grelmicro047Warning).filename,
+        first_warning(caught, Grelmicro047Warning).lineno,
+    ) == (__file__, built_at)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert message.startswith(
         "`PostgresJobAdapter(auto_migrate=False)` on the job table "
         f"'my_jobs' {missing} raises `SettingsValidationError` from 0.47.0."
@@ -3354,8 +3358,11 @@ async def test_job_postgres_migration_without_use_of_the_sequence_warns() -> (
         await backend._migrate(conn)
 
     # Assert
-    assert (caught[0].filename, caught[0].lineno) == (__file__, built_at)
-    message = str(caught[0].message)
+    assert (
+        first_warning(caught, Grelmicro047Warning).filename,
+        first_warning(caught, Grelmicro047Warning).lineno,
+    ) == (__file__, built_at)
+    message = str(first_warning(caught, Grelmicro047Warning).message)
     assert message.startswith(
         "`PostgresJobAdapter()` on the job table 'my_jobs' with no USAGE on "
         "sequence 'my_jobs__end_order_seq' or no SELECT and UPDATE on column "
