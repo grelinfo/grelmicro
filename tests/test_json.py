@@ -2889,7 +2889,9 @@ class TestWarnsForEveryPydanticJsonSetting:
             written = json_dumps_bytes(value)
 
         assert json.loads(written) == released
-        assert bool(caught) is not _same_read_back(real, released)
+        assert bool(without_resource_warnings(caught)) is not _same_read_back(
+            real, released
+        )
 
     @pytest.mark.parametrize("name", list(_SER_JSON_VALUES))
     @pytest.mark.parametrize(
@@ -3284,7 +3286,7 @@ class TestWritesAnEnumWhoseValueIsNotItsContent:
 
         text = written.decode() if isinstance(written, bytes) else written
         assert text == expected
-        assert caught
+        assert first_warning(caught, Grelmicro047Warning)
         assert to_json(public_view(value())) == changed
 
 

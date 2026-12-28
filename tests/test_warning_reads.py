@@ -1,4 +1,4 @@
-"""Tests read a recorded warning by its kind, never by its place."""
+"""No test reads a warning `pytest.warns` or `catch_warnings(record=True)` recorded by index."""
 
 import ast
 from pathlib import Path
@@ -24,7 +24,10 @@ def _recorded_names(function: ast.AST) -> set[str]:
 
 
 def test_no_test_reads_a_recorded_warning_by_index() -> None:
-    """A warning another test left behind may come first, so none is read by index."""
+    """A name such a recorder binds is never read as `caught[i]`.
+
+    A warning another test left behind may come first in the list.
+    """
     found = []
     for path in sorted(_TESTS.rglob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
