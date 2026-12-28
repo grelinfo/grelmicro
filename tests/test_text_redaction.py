@@ -10,28 +10,60 @@ from grelmicro._redact import redact_text
 
 _SECRET = "hunter2SECRET"
 _PLAIN = "Xk9mQ2vL"
-_LONG = 100_000
-_LONG_TEXT_SECONDS = 2.0
+_SMALL = 10_000
+_GROWTH = 4
+_MAX_TIME_GROWTH = 8.0
+_RUNS = 3
+
+
+def _read_time(text: str) -> float:
+    """Return the shortest of a few times `redact_text` takes to read `text`."""
+    best = float("inf")
+    for _ in range(_RUNS):
+        started = time.perf_counter()
+        redact_text(text)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def _time_growth(head: str, unit: str, tail: str) -> float:
+    """Return how much longer `_GROWTH` times as much text takes to read.
+
+    The text is `head`, `unit` repeated and `tail`. Linear time grows by
+    `_GROWTH`, quadratic time by its square. The growth is measured again
+    when a pause on a busy machine slows one reading down.
+    """
+
+    def text(size: int) -> str:
+        return head + unit * (size // len(unit)) + tail
+
+    small, large = text(_SMALL), text(_SMALL * _GROWTH)
+    growth = float("inf")
+    for _ in range(_RUNS):
+        growth = min(growth, _read_time(large) / max(_read_time(small), 1e-6))
+        if growth < _MAX_TIME_GROWTH:
+            break
+    return growth
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("head", "unit", "tail"),
     [
-        "a" * _LONG,
-        "a=" * (_LONG // 2),
-        "?a=" * (_LONG // 3),
-        "a:" * (_LONG // 2),
-        "'\"" * (_LONG // 2),
-        "a://" * (_LONG // 4),
-        "a" + " " * _LONG + "=",
-        "password" + "=" * _LONG,
-        "mysql " * (_LONG // 6),
-        "htpasswd -b " * (_LONG // 12),
-        "--a " * (_LONG // 4),
-        "u:p@" * (_LONG // 4),
-        "hooks.slack.com/" * (_LONG // 16),
-        "b@x " * (_LONG // 4),
-        "a:b c@d " * (_LONG // 8),
+        ("", "a", ""),
+        ("", "a=", ""),
+        ("", "?a=", ""),
+        ("", "a:", ""),
+        ("", "'\"", ""),
+        ("", "a://", ""),
+        ("a", " ", "="),
+        ("password", "=", ""),
+        ("", "mysql ", ""),
+        ("", "htpasswd -b ", ""),
+        ("", "--a ", ""),
+        ("", "u:p@", ""),
+        ("", "hooks.slack.com/", ""),
+        ("", "b@x ", ""),
+        ("", "a:b c@d ", ""),
     ],
     ids=[
         "one-token",
@@ -51,12 +83,11 @@ _LONG_TEXT_SECONDS = 2.0
         "spaced-passwords",
     ],
 )
-def test_long_text_is_read_in_linear_time(text: str) -> None:
-    """Long text of any shape is read in time that grows with its length."""
-    started = time.perf_counter()
-    redact_text(text)
-
-    assert time.perf_counter() - started < _LONG_TEXT_SECONDS
+def test_long_text_is_read_in_linear_time(
+    head: str, unit: str, tail: str
+) -> None:
+    """Text of any shape takes time that grows with its length, not faster."""
+    assert _time_growth(head, unit, tail) < _MAX_TIME_GROWTH
 
 
 @pytest.mark.parametrize(
@@ -246,9 +277,5 @@ _TAILS = ("", " @", "@", ":", "://", "=")
 def test_long_text_of_a_repeated_unit_is_read_in_linear_time(
     unit: str, tail: str
 ) -> None:
-    """Long text of one repeated unit and a tail is read in linear time."""
-    text = unit * (_LONG // len(unit)) + tail
-    started = time.perf_counter()
-    redact_text(text)
-
-    assert time.perf_counter() - started < _LONG_TEXT_SECONDS
+    """Text of one repeated unit and a tail takes time that grows with its length."""
+    assert _time_growth("", unit, tail) < _MAX_TIME_GROWTH
