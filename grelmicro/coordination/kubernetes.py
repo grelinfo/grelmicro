@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import random
 import re
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from time import monotonic
 from types import TracebackType
 from typing import Annotated, ClassVar, Final, Self, cast
 
@@ -709,13 +711,33 @@ class _WriterSpec:
 _READERS_ANNOTATION = f"{_METADATA_ANNOTATION_PREFIX}readers"
 _INTENTS_ANNOTATION = f"{_METADATA_ANNOTATION_PREFIX}intents"
 _CONFLICT_RETRIES = 5
+_RELEASE_PATIENCE = 5.0
+"""Seconds a release, an intent withdrawal or a downgrade retries conflicts."""
+_RELEASE_BACKOFF = (0.005, 0.1)
+"""The first and the longest pause between two of those retries, in seconds."""
+
+
+async def _release_attempts() -> AsyncIterator[None]:
+    """Yield once per attempt of a release until `_RELEASE_PATIENCE` ends.
+
+    Each concurrent release of one Lease wins at most one write per round,
+    so a fixed number of tries fails the last of many holders. Retrying
+    until a deadline, with a random pause that doubles, lets each one in.
+    """
+    deadline = monotonic() + _RELEASE_PATIENCE
+    pause, longest = _RELEASE_BACKOFF
+    yield
+    while monotonic() < deadline:
+        await asyncio.sleep(random.uniform(0, pause))  # noqa: S311
+        pause = min(pause * 2, longest)
+        yield
 
 
 def _conflicts_exhausted(lease_name: str) -> RuntimeError:
-    """Return the error for a write that lost every conflict retry."""
+    """Return the error for a release that lost every conflict retry."""
     return RuntimeError(
-        f"Lease {lease_name!r} kept answering 409 Conflict after"
-        f" {_CONFLICT_RETRIES} attempts"
+        f"Lease {lease_name!r} kept answering 409 Conflict for"
+        f" {_RELEASE_PATIENCE:g} seconds"
     )
 
 
@@ -733,8 +755,9 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     reads the Lease with its `resourceVersion` and writes it back with the
     same one, so a concurrent writer loses with a 409 Conflict and the call
     retries. A refused acquire that needs no write costs one read. A release
-    or downgrade that loses every retry raises, so the lock reports a backend
-    error and keeps the lease to release again.
+    or downgrade retries conflicts for a few seconds. One that loses every
+    retry raises, so the lock reports a backend error and keeps the lease to
+    release again.
 
     This backend is coarse-grained on purpose. Every reader acquire and
     renewal is a full object write against the API server and etcd, and the
@@ -1074,7 +1097,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     ) -> bool:
         """Drop `token` from one holder map, returning whether it was there."""
         lease_name = self._lease_name(name)
-        for _ in range(_CONFLICT_RETRIES):
+        async for _ in _release_attempts():
             lease = await self._read(lease_name)
             if lease is None:
                 return False
@@ -1112,7 +1135,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     async def release_write(self, *, name: str, token: str) -> bool:
         """Drop the write lease, leaving the Lease object and its counter."""
         lease_name = self._lease_name(name)
-        for _ in range(_CONFLICT_RETRIES):
+        async for _ in _release_attempts():
             lease = await self._read(lease_name)
             if lease is None:
                 return False
@@ -1141,7 +1164,7 @@ class KubernetesReadWriteLockAdapter(ReadWriteLockBackend):
     ) -> int | None:
         """Turn a held write lease into a read lease."""
         lease_name = self._lease_name(name)
-        for _ in range(_CONFLICT_RETRIES):
+        async for _ in _release_attempts():
             lease = await self._read(lease_name)
             if lease is None:
                 return None

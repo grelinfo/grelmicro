@@ -1754,6 +1754,37 @@ async def test_job_backend_id_past_retention_is_free_for_another_name(
 @pytest.mark.parametrize(
     "other",
     [
+        pytest.param({}, id="same-caller"),
+        pytest.param({"owner": "bob"}, id="another-owner"),
+        pytest.param({"name": "app:other"}, id="another-name"),
+    ],
+)
+async def test_job_backend_submit_reuses_an_id_its_cap_forgets_on_the_read(
+    store: _Store, other: dict[str, Any]
+) -> None:
+    """A job its cap forgets as the submit ends it frees its id at once."""
+    # Arrange
+    arguments = store.args(
+        start_as="r", max_run=store.ticks(10), max_kept_failed=0
+    )
+    await store.backend.submit(**arguments)
+    await store.elapse(10 + MARGIN)
+
+    again: dict[str, Any] = {**arguments, "max_run": None, **other}
+
+    # Act
+    retried = await store.backend.submit(**again)
+
+    # Assert
+    assert retried.started is True
+    assert retried.record is not None
+    assert retried.record.status is JobStatus.RUNNING
+    assert retried.record.version == 1
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
         pytest.param({"owner": "bob"}, id="another-owner"),
         pytest.param({"owner": None}, id="no-owner"),
         pytest.param({"name": "app:other"}, id="another-name"),
