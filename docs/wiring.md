@@ -272,7 +272,26 @@ The [Frameworks](frameworks.md) page lists every framework `install` supports.
 
 `micro.describe()` answers what the app is wired with: every component, the
 backend behind it, the provider it borrows, and the checks that passed or
-failed. Credential-like values are masked.
+failed. A config value shows only when it is what the declared field it is
+written under holds, and that field holds no credential. Any other value is
+masked.
+
+A field is masked by its name when the name holds a credential word, such as
+`password`, `secret`, `token`, `key`, `auth`, `authorization`, `session`,
+`pin` or `seed`, whatever words come before or after it. Words run together,
+plurals, numbers and any case count. A field of type `int` or `float` shows
+its value when its name starts with a flag word, such as `max_` or `use_`, or
+ends in a word that says what the number is, such as `_count`, `_size`,
+`_ttl`, `_timeout`, `_id`, `_url`, `_name`, `_path`, `_user` or `_type`. A
+`bool` or `Literal` field shows whatever its name.
+
+Masking in `describe()`, request spans, the access log, uvicorn's lines and
+settings errors works from field and parameter names and from the credential
+forms described above. Everything else shows as written. It is a safety net,
+not a guarantee: declare a field that holds a credential as a secret type, such
+as `SecretStr` or [`SecretUrl`][grelmicro.types.SecretUrl], and it shows as
+`**********` everywhere. Send a credential in a header or the request body,
+never in the URL path or query.
 
 ```python title="fragment"
 report = micro.describe()
