@@ -15,6 +15,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Final
 
 from grelmicro._paths import read_route, route_path, selects
+from grelmicro._redact import redact_url
 from grelmicro.http._gate import DECLARATION_KEY, edge_at, hand_on
 from grelmicro.http._kinds import (
     _IN_FLIGHT_RETRY_AFTER,
@@ -430,7 +431,7 @@ class TransactionIdempotencyMiddleware:
             _logger.exception(
                 "The stored response of %s could not be read, so the "
                 "request was refused rather than run again.",
-                read_route(scope) or scope.get("path", ""),
+                redact_url(read_route(scope) or scope.get("path", "")),
             )
             await answer(
                 send,

@@ -64,7 +64,10 @@ from grelmicro.health._served import (
 )
 from grelmicro.http import Gate, RouteDeclaration
 from grelmicro.integrations import _fastapi_internals as _fastapi
-from grelmicro.integrations._fastapi_internals import telemetry_of
+from grelmicro.integrations._fastapi_internals import (
+    mask_spans_of,
+    telemetry_of,
+)
 from grelmicro.integrations.starlette import (
     HTTP_422_UNPROCESSABLE_CONTENT,
     _keep_watching_outside,
@@ -413,12 +416,19 @@ def _wire_telemetry(app: FastAPI, micro: Grelmicro) -> None:
     the global providers. When a `Trace` or `Metrics` component exports
     them, FastAPI stops setting up exporters of its own from the
     environment. A `Trace` that is off, or whose `instrument` leaves out
-    `fastapi`, turns the request spans off and keeps the metrics.
+    `fastapi`, turns the request spans off and keeps the metrics. The
+    request spans mask the URL as grelmicro's own do, whoever exports them.
     """
     settings = telemetry_of(app)
     if app in _WIRED:
         return
     _WIRED.add(app)
+    from grelmicro.integrations._span_masking import (  # noqa: PLC0415
+        masked_tracer,
+    )
+
+    # Before any return: the URL is masked whoever exports the spans.
+    mask_spans_of(app, masked_tracer)
     kinds = {getattr(component, "kind", None) for component in micro.components}
     if "trace" not in kinds and "metrics" not in kinds:
         return

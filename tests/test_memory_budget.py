@@ -85,7 +85,7 @@ _MAX_MODULES = {
     "tasks": 131,
     "starlette": 128,
     "litestar": 127,
-    "redis": 107,
+    "redis": 108,
     "postgres": 103,
 }
 """The most grelmicro modules each case may load, by case."""

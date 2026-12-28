@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Final
 import anyio
 
 from grelmicro._paths import read_route
+from grelmicro._redact import redact_url
 from grelmicro.errors import OutOfContextError
 from grelmicro.http._component import ErrorResponses, send_error
 from grelmicro.http._kinds import (
@@ -379,7 +380,7 @@ async def connection_of(scope: Scope) -> asyncpg.Connection:
     """
     transaction: RequestTransaction | None = scope.get(TRANSACTION_KEY)
     if transaction is None:
-        route = read_route(scope) or scope.get("path", "")
+        route = redact_url(read_route(scope) or scope.get("path", ""))
         owners = " or ".join(_OWNERS) or "a component that runs it in one"
         msg = (
             f"The route {route} asked for the transaction connection, and no "
@@ -447,7 +448,7 @@ def watch_raises(scope: Scope, transaction: RequestTransaction) -> bool:
             "so a raise could not be told from a response. It was rolled "
             "back and answered 500. This Starlette (%s) is not one grelmicro "
             "reads the maps of.",
-            read_route(scope) or scope.get("path", ""),
+            redact_url(read_route(scope) or scope.get("path", "")),
             HANDLERS_KEY,
             _starlette_version(),
         )
@@ -940,7 +941,9 @@ class _Holder:
 
     def _route(self) -> str:
         """Return the route of the request, for a log line."""
-        return read_route(self._scope) or self._scope.get("path", "")
+        return redact_url(
+            read_route(self._scope) or self._scope.get("path", "")
+        )
 
     async def returned(self) -> None:
         """Settle a route that returned.

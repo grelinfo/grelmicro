@@ -62,10 +62,10 @@ from grelmicro import Grelmicro
 from grelmicro.http import RateLimitedRequests
 from grelmicro.integrations._request_telemetry import (
     RequestTelemetry,
-    _query,
     _url_of,
     known_methods,
 )
+from grelmicro.integrations._span_masking import redact_span_attributes
 from grelmicro.metrics import Metrics
 from grelmicro.metrics._endpoints import render_prometheus
 from grelmicro.resilience import RateLimiter
@@ -1164,6 +1164,14 @@ def test_request_telemetry_request_matches_fastapi(
     assert recorded == _recorded("fastapi", method, path)
 
 
+def _query(query_string: bytes) -> str:
+    """Return `url.query` as a request span records it."""
+    attributes = redact_span_attributes(
+        {"url.query": query_string.decode("latin-1")}
+    )
+    return (attributes or {})["url.query"]
+
+
 def _limited() -> RateLimitedRequests:
     """Return a rate limit that answers nothing, for a request to pass through."""
     return RateLimitedRequests(
@@ -1649,7 +1657,7 @@ def test_request_telemetry_url_without_host_leaves_out_the_default_port(
 
 
 def test_url_query_redacts_every_semconv_sensitive_parameter() -> None:
-    """Each parameter the OpenTelemetry conventions name is `REDACTED`."""
+    """Each parameter the OpenTelemetry conventions name is `REDACTED`, as every one is."""
     # Arrange
     names = (
         "AWSAccessKeyId",
@@ -1667,7 +1675,7 @@ def test_url_query_redacts_every_semconv_sensitive_parameter() -> None:
 
     # Assert
     assert recorded == (
-        "&".join(f"{name}=REDACTED" for name in names) + "&page=2"
+        "&".join(f"{name}=REDACTED" for name in names) + "&page=REDACTED"
     )
 
 
@@ -1683,7 +1691,7 @@ def test_url_query_redacts_a_credential_the_access_log_masks(
     recorded = _query(f"{name}=s3cr3t&page=2".encode())
 
     # Assert
-    assert recorded == f"{name}=REDACTED&page=2"
+    assert recorded == f"{name}=REDACTED&page=REDACTED"
 
 
 @pytest.mark.parametrize(
@@ -1712,18 +1720,18 @@ def test_url_query_redacts_a_credential_nested_in_another_value(
 
     # Assert
     assert "s3cr3t" not in recorded
-    assert recorded.endswith("=REDACTED&page=2")
+    assert recorded.endswith("=REDACTED&page=REDACTED")
 
 
 @pytest.mark.parametrize(
     "value", ["/fr/bienvenue", "/fr/page?lang=fr", "alice@example.com"]
 )
-def test_url_query_keeps_a_nested_value_without_a_credential(
+def test_url_query_redacts_a_value_without_a_credential_too(
     value: str,
 ) -> None:
-    """A URL or an address with no credential in it stays readable."""
+    """Every value is `REDACTED` and each name kept, as the access log does."""
     # Act
     recorded = _query(urlencode({"redirect": value}).encode())
 
     # Assert
-    assert recorded == urlencode({"redirect": value})
+    assert recorded == "redirect=REDACTED"

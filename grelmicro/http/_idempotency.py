@@ -58,6 +58,7 @@ from grelmicro._paths import (
     route_path,
     selects,
 )
+from grelmicro._redact import PUBLIC
 from grelmicro.cache.ttl import _CACHE_KEY
 from grelmicro.errors import (
     OutOfContextError,
@@ -442,6 +443,7 @@ class IdempotentRequestsConfig(BaseModel, frozen=True, extra="forbid"):
 
     key_header: Annotated[
         StrictStr,
+        PUBLIC,
         Doc("Request header carrying the idempotency key."),
     ] = "Idempotency-Key"
     replay_header: Annotated[

@@ -15,6 +15,7 @@ from pydantic import BaseModel, PositiveFloat, field_validator, model_validator
 from typing_extensions import Doc
 
 from grelmicro._key_checks import KeyTemplate, check_key_choice
+from grelmicro._redact import PUBLIC
 from grelmicro.resilience._when import OutcomeFilter
 
 KEY_TEMPLATE = "Shield key template"
@@ -114,6 +115,7 @@ class _BaseShieldConfig(BaseModel, frozen=True, extra="forbid"):
 
     key_template: Annotated[
         str | None,
+        PUBLIC,
         Doc(
             "Optional cache key template rendered from the call's "
             'arguments, so `key_template="user:{user_id}"` keys the copy '
