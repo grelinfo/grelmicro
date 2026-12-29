@@ -639,7 +639,7 @@ are those of [Cutting a release](#cutting-a-release): for `0.40.1`,
 `just release`, `release-check` and `release-audit` find `release/0.40` on
 `origin` and work on it in place of `main`. CI runs on the branch and on
 pull requests to it as it does for `main`. When `origin` has no
-`release/0.40`, both say the patch is cut from `main`. `just release`
+`release/0.40`, all three say the patch is cut from `main`. `just release`
 refuses a patch whose `## Unreleased` holds Breaking or Deprecated entries
 before it cuts anything, since only a minor ships those.
 
