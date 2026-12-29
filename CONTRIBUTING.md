@@ -639,9 +639,15 @@ are those of [Cutting a release](#cutting-a-release): for `0.40.1`,
 `just release`, `release-check` and `release-audit` find `release/0.40` on
 `origin` and work on it in place of `main`. CI runs on the branch and on
 pull requests to it as it does for `main`. When `origin` has no
-`release/0.40`, all three say the patch is cut from `main`. `just release`
-refuses a patch whose `## Unreleased` holds Breaking or Deprecated entries
-before it cuts anything, since only a minor ships those.
+`release/0.40`, all three say the patch is cut from `main`.
+
+Before it cuts anything, `just release` refuses a patch whose
+`## Unreleased` holds a Breaking or Deprecated entry or a `💥` entry, since
+only a minor ships those. It also refuses a heading no release reads, such as
+`###Deprecated` or `### Upgrading`, and names it to rename. The audit applies
+the same rule. Older spellings count as today's sections: Features as Added,
+Fixes as Fixed, Performance as Changed, Deprecations as Deprecated and
+Removals as Breaking.
 
 1. The fix merges to `main` first. A branch from `origin/release/0.40`
    cherry-picks its squash commit with `git cherry-pick -x <commit>`, and a
