@@ -1,4 +1,4 @@
-"""Tests record warnings with `recorded_warnings`, and read `pytest.warns` by kind."""
+"""Tests record warnings with `recorded_warnings`, and read `pytest.warns` or `recwarn` by kind."""
 
 import ast
 import warnings
@@ -21,7 +21,8 @@ def _raw_reads(tree: ast.Module) -> list[int]:
     """Return the lines that read recorded warnings raw.
 
     That is a `catch_warnings(record=True)`, or a read of a list
-    `pytest.warns` recorded other than through `_READERS`.
+    `pytest.warns` or the `recwarn` fixture recorded other than through
+    `_READERS`.
     """
     parents = {
         child: node
@@ -29,24 +30,30 @@ def _raw_reads(tree: ast.Module) -> list[int]:
         for child in ast.iter_child_nodes(node)
     }
     lines = []
+    lists: list[tuple[ast.AST, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _called(node) == "catch_warnings":
             lines += [k.lineno for k in node.keywords if k.arg == "record"]
-        if not (
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            arguments = node.args.posonlyargs + node.args.args
+            arguments += node.args.kwonlyargs
+            lists += [(node, a.arg) for a in arguments if a.arg == "recwarn"]
+        if (
             isinstance(node, ast.withitem)
             and isinstance(node.context_expr, ast.Call)
             and _called(node.context_expr) == "warns"
             and isinstance(node.optional_vars, ast.Name)
         ):
-            continue
-        scope: ast.AST = node
-        while not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
-            scope = parents[scope]
+            scope: ast.AST = node
+            while not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
+                scope = parents[scope]
+            lists.append((scope, node.optional_vars.id))
+    for scope, recorded in lists:
         lines += [
             name.lineno
             for name in ast.walk(scope)
             if isinstance(name, ast.Name)
-            and name.id == node.optional_vars.id
+            and name.id == recorded
             and isinstance(name.ctx, ast.Load)
             and not (
                 isinstance(call := parents[name], ast.Call)
@@ -60,7 +67,8 @@ def test_no_test_reads_recorded_warnings_raw() -> None:
     """A `ResourceWarning` another test left behind may land in a raw list."""
     found = [
         f"{path.relative_to(_TESTS)}:{line}"
-        for path in sorted(_TESTS.rglob("test_*.py"))
+        for path in sorted(_TESTS.rglob("*.py"))
+        if path.name != "_warnings.py"
         for line in _raw_reads(ast.parse(path.read_text(encoding="utf-8")))
     ]
 

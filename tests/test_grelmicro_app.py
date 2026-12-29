@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import warnings
 from datetime import timedelta
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import pytest
+
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -983,20 +986,20 @@ async def test_provider_base_leader_election_raises_not_implemented() -> None:
         bare.leaderelection_backend()
 
 
-async def test_discovers_provider_not_in_uses(
-    recwarn: pytest.WarningsRecorder,
-) -> None:
+async def test_discovers_provider_not_in_uses() -> None:
     """`Coordination(provider)` without the provider in `uses=` adopts and lifecycles it."""
-    provider = _RecordingProvider()
-    micro = Grelmicro(uses=[Coordination(provider)])
-    async with micro:
-        pass
+    with recorded_warnings() as caught:
+        warnings.simplefilter("always")
+        provider = _RecordingProvider()
+        micro = Grelmicro(uses=[Coordination(provider)])
+        async with micro:
+            pass
 
     assert provider.entered == 1
     assert provider.exited == 1
     assert not any(
         issubclass(w.category, UserWarning) and "listed" in str(w.message)
-        for w in recwarn
+        for w in caught
     )
 
 
@@ -1122,9 +1125,7 @@ async def test_explicit_provider_takes_precedence_over_discovery() -> None:
     assert provider.exited == 1
 
 
-async def test_provider_listed_after_component_is_reordered(
-    recwarn: pytest.WarningsRecorder,
-) -> None:
+async def test_provider_listed_after_component_is_reordered() -> None:
     """A provider listed after its Component is moved ahead of it, quietly.
 
     Omitting the provider already worked, so listing it must not be worse.
@@ -1132,14 +1133,16 @@ async def test_provider_listed_after_component_is_reordered(
     from grelmicro.coordination import Coordination  # noqa: PLC0415
     from grelmicro.providers.redis import RedisProvider  # noqa: PLC0415
 
-    redis = RedisProvider("redis://localhost:6379/0")
-    micro = Grelmicro(uses=[Coordination(redis), redis])
-    async with micro:
-        pass
+    with recorded_warnings() as caught:
+        warnings.simplefilter("always")
+        redis = RedisProvider("redis://localhost:6379/0")
+        micro = Grelmicro(uses=[Coordination(redis), redis])
+        async with micro:
+            pass
 
     order = [type(item).__name__ for item in micro._items]
     assert order.index("RedisProvider") < order.index("Coordination")
-    assert not [w for w in recwarn if "listed after" in str(w.message)]
+    assert not [w for w in caught if "listed after" in str(w.message)]
 
 
 async def test_strict_still_reports_a_provider_listed_late() -> None:

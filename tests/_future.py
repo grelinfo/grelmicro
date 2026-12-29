@@ -22,6 +22,7 @@ import pytest
 
 from grelmicro._deprecation import FutureChange, Moved, Removal, Rename
 from grelmicro.errors import GrelmicroFutureWarning
+from tests._warnings import recorded_warnings
 from tools import changelog
 
 _RELEASE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -41,7 +42,7 @@ def assert_future_warning(
     """
     with pytest.warns(entry.category, match=re.escape(entry.message)):
         default()
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         explicit()
     leaked = [
