@@ -242,9 +242,7 @@ a partially-correct PR is faster than guessing.
   tagged on `main`.
 - A fix lands on `main` first. Then a PR to `release/0.N` brings it over
   with `git cherry-pick -x`. A fix that applies only to the old line says
-  so in its PR. CI does not run on `release/*` yet, so that PR lists the
-  checks of [Cutting a patch from a release branch](#cutting-a-patch-from-a-release-branch)
-  it ran.
+  so in its PR.
 - Exception: an embargoed security fix is prepared privately. On release
   day it lands on `main` and on `release/0.N`, and is tagged the same day.
 - Before the `0.N+1.0` tag, every commit on `release/0.N` is covered on
@@ -534,8 +532,10 @@ the Release workflow will run:
 just release-check 0.33.1
 ```
 
-It refuses unless the working tree is clean and `HEAD` is `origin/main`,
-because anything else is not what would be tagged. It then checks that
+It refuses unless the working tree is clean and `HEAD` is the tip of the
+branch the version is cut from on `origin`, because anything else is not
+what would be tagged. That branch is `release/0.N` for a `0.N.y` while it
+exists, and `main` otherwise. It then checks that
 `docs/changelog.md` has a section for the version, dated today or, while
 the version is untagged, any day since the last release. It runs the
 full test tier, builds the docs with `--strict`, runs the tests on every
@@ -561,9 +561,11 @@ about. It fails on a deprecation due at this version, on a patch that adds
 a warning, and on a changed default that switches less than 4 weeks after
 the release that first warned about it. It fails a Python floor raised in
 a patch or above the newest supported Python minus two. It also needs a
-green nightly on `main` and a green dry run of `release.yml` for this
-version at `HEAD`. It fails a tree with uncommitted changes, a `HEAD` that
-is not `main` on GitHub, and a version that is already tagged or not above
+green CI run and a green dry run of `release.yml` for this version at
+`HEAD`. On `main` the CI run is the latest nightly. On a release branch it
+is the push run of `HEAD`, since a release branch has no nightly. It fails
+a tree with uncommitted changes, a `HEAD` that is not the tip of the branch
+the version is cut from on GitHub, and a version already tagged or not above
 the newest release. It asks the public [OSV](https://osv.dev) database about
 every declared minimum version and every locked Python and Rust package, and
 fails on any known advisory. Raise the minimum or update the lock to clear
@@ -630,54 +632,26 @@ When the workflow finishes, confirm the published artifacts with
 ### Cutting a patch from a release branch
 
 While the breaking window is open, `main` already holds the next minor, so
-a patch for the current one is cut from its release branch. The example
-cuts `0.40.1` from `release/0.40`.
+a patch for the current one is cut from its release branch. The commands
+are those of [Cutting a release](#cutting-a-release): for `0.40.1`,
+`just release`, `release-check` and `release-audit` find `release/0.40` on
+`origin` and work on it in place of `main`. CI runs on the branch and on
+pull requests to it as it does for `main`.
 
 1. The fix merges to `main` first. A branch from `origin/release/0.40`
    cherry-picks its squash commit with `git cherry-pick -x <commit>`, and a
-   PR with the base `release/0.40` brings it in. Its changelog entry goes
-   under `## Unreleased` in that branch's `docs/changelog.md`.
-2. On a branch from `release/0.40`, run `just release 0.40.1`, commit the
-   cut changelog as `🔖 Prepare the 0.40.1 release`, and merge it to
-   `release/0.40` by a PR. The command's hint names `main`: use
-   `release/0.40` instead.
-3. Run the preflight on the release branch by hand. `just release-check`
-   refuses any `HEAD` that is not `origin/main`, and `just release-audit`
-   fails its check 6 for the same reason. Every other step must pass:
-
-   ```bash
-   git switch --detach origin/release/0.40
-   uv run python tools/changelog.py check 0.40.1
-   uv run --no-project python tools/core_release.py plan
-   just test-full
-   uv run mkdocs build --strict
-   just test-matrix
-   just demo-smoke
-   just release-audit 0.40.1
-   ```
-
-   The audit's nightly line reads `main`, not the release branch, so it
-   says nothing about the patch.
-4. Dry run the workflow on the branch:
-
-   ```bash
-   gh workflow run release.yml --ref release/0.40 -f version=0.40.1 -f dry_run=true
-   ```
-
-5. Tag the full hash of the commit the preflight checked, as for a release
-   from `main`:
-
-   ```bash
-   just release-notes 0.40.1 > /tmp/notes-0.40.1.md
-   gh release create 0.40.1 --target <full commit hash> \
-       --title 0.40.1 --notes-file /tmp/notes-0.40.1.md --latest=false
-   ```
-
-   `release.yml` publishes it like any release. It also deploys the docs of
-   that tag to the site, which is right while `0.40` is the newest release.
-6. Bring the release's changelog section to `main` by a PR, so the
+   PR with the base `release/0.40` brings it in, with its changelog entry
+   under `## Unreleased`.
+2. `just release 0.40.1` on a branch from `release/0.40` cuts the changelog
+   and prints the PR to open against `release/0.40`. Run it again from
+   `release/0.40` once that PR merged. It runs the preflight and prints the
+   dry run and the tag command for the branch. The audit then reads the CI
+   run of `HEAD` on the branch in place of the nightly on `main`.
+3. Bring the release's changelog section to `main` by a PR, so the
    changelog on `main` lists every release.
-7. Check the published artifacts with `just verify-release 0.40.1`.
+
+`release.yml` publishes the patch like any release. It also deploys the docs
+of that tag to the site, which is right while `0.40` is the newest release.
 
 ### Verifying a published release
 
