@@ -221,6 +221,39 @@ a partially-correct PR is faster than guessing.
   line, so one PR carries one change. Split unrelated work into
   separate PRs.
 
+### Branches and releases
+
+- `main` is the next release. Every commit on `main` can be released that
+  day.
+- Work happens on a short branch and merges by one squash PR. Aim for days,
+  not weeks. A branch that cannot merge yet stays a draft PR.
+- A PR merges only when it is complete: code, tests, docs and its
+  `docs/changelog.md` entry. Unfinished work stays off `main`. A large
+  feature may land in steps if each step can be released and exports
+  nothing unfinished.
+- A PR with a `### Breaking` or `### Deprecated` entry merges only while
+  the breaking window is open. The maintainer opens the window, at most
+  about once a month, and keeps it to a few days before the `0.x.0`
+  release.
+- Opening the window cuts `release/0.N` from the newest `0.N.y` tag. From
+  then on `main` is `0.N+1`, and patches for `0.N` are tagged on
+  `release/0.N`.
+- While no window is open there is no release branch, and patches are
+  tagged on `main`.
+- A fix lands on `main` first. Then a PR to `release/0.N` brings it over
+  with `git cherry-pick -x`. A fix that applies only to the old line says
+  so in its PR. CI does not run on `release/*` yet, so that PR lists the
+  checks of [Cutting a patch from a release branch](#cutting-a-patch-from-a-release-branch)
+  it ran.
+- Exception: an embargoed security fix is prepared privately. On release
+  day it lands on `main` and on `release/0.N`, and is tagged the same day.
+- Before the `0.N+1.0` tag, every commit on `release/0.N` is covered on
+  `main`: the same code, or a test that proves the same behaviour.
+- `release/0.N` is deleted when `0.N` stops getting patches. Only the
+  newest release gets fixes, as the [security policy](.github/SECURITY.md)
+  says, so that is when `0.N+1.0` is tagged. The tags keep the history.
+- The maintainer, or someone he names, merges, one PR at a time.
+
 ## Code style
 
 ### Type annotations
@@ -594,6 +627,58 @@ never becomes Latest, and neither does a manual run of the workflow.
 When the workflow finishes, confirm the published artifacts with
 `just verify-release 0.40.0`.
 
+### Cutting a patch from a release branch
+
+While the breaking window is open, `main` already holds the next minor, so
+a patch for the current one is cut from its release branch. The example
+cuts `0.40.1` from `release/0.40`.
+
+1. The fix merges to `main` first. A branch from `origin/release/0.40`
+   cherry-picks its squash commit with `git cherry-pick -x <commit>`, and a
+   PR with the base `release/0.40` brings it in. Its changelog entry goes
+   under `## Unreleased` in that branch's `docs/changelog.md`.
+2. On a branch from `release/0.40`, run `just release 0.40.1`, commit the
+   cut changelog as `🔖 Prepare the 0.40.1 release`, and merge it to
+   `release/0.40` by a PR. The command's hint names `main`: use
+   `release/0.40` instead.
+3. Run the preflight on the release branch by hand. `just release-check`
+   refuses any `HEAD` that is not `origin/main`, and `just release-audit`
+   fails its check 6 for the same reason. Every other step must pass:
+
+   ```bash
+   git switch --detach origin/release/0.40
+   uv run python tools/changelog.py check 0.40.1
+   uv run --no-project python tools/core_release.py plan
+   just test-full
+   uv run mkdocs build --strict
+   just test-matrix
+   just demo-smoke
+   just release-audit 0.40.1
+   ```
+
+   The audit's nightly line reads `main`, not the release branch, so it
+   says nothing about the patch.
+4. Dry run the workflow on the branch:
+
+   ```bash
+   gh workflow run release.yml --ref release/0.40 -f version=0.40.1 -f dry_run=true
+   ```
+
+5. Tag the full hash of the commit the preflight checked, as for a release
+   from `main`:
+
+   ```bash
+   just release-notes 0.40.1 > /tmp/notes-0.40.1.md
+   gh release create 0.40.1 --target <full commit hash> \
+       --title 0.40.1 --notes-file /tmp/notes-0.40.1.md --latest=false
+   ```
+
+   `release.yml` publishes it like any release. It also deploys the docs of
+   that tag to the site, which is right while `0.40` is the newest release.
+6. Bring the release's changelog section to `main` by a PR, so the
+   changelog on `main` lists every release.
+7. Check the published artifacts with `just verify-release 0.40.1`.
+
 ### Verifying a published release
 
 The README advertises SLSA Build Level 2. That claim holds only while
@@ -690,8 +775,10 @@ A patch upgrade never changes what an app relied on or what its test suite
 sees. [Versions and upgrades](docs/versioning.md) is the promise to users,
 and `just release-audit` enforces it.
 
-Every release is cut from `main`. A breaking change waits on `main` behind its
-warning until the release that switches it. The
+A release is cut from `main`, or from its release branch while the breaking
+window is open, as [Branches and releases](#branches-and-releases) says. A
+breaking change waits on `main` behind its warning until the release that
+switches it. The
 public API is guarded by a snapshot test
 (`tests/test_public_api.py`), so an accidental change to the public
 surface fails CI. Every intentional break appears under **Breaking** in
