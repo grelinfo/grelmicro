@@ -6,7 +6,6 @@ import asyncio
 from typing import TYPE_CHECKING, Protocol
 
 from grelmicro._async import run_to_completion
-from grelmicro.coordination._handle import LockHandle
 from grelmicro.coordination.errors import LockNotOwnedError
 
 if TYPE_CHECKING:
@@ -86,7 +85,7 @@ class Hold[H]:
         return await self._exit(exc_type, exc_value, traceback)
 
 
-class RenewedHold(Hold[LockHandle]):
+class RenewedHold[H](Hold[H]):
     """The lock held for the body of `async with`, its lease kept alive.
 
     Entering acquires the lock as `Hold` does, then renews the lease from a
@@ -112,7 +111,7 @@ class RenewedHold(Hold[LockHandle]):
 
     def __init__(
         self,
-        acquire: _Acquire[LockHandle],
+        acquire: _Acquire[H],
         exit_: Callable[
             [
                 type[BaseException] | None,
@@ -124,9 +123,7 @@ class RenewedHold(Hold[LockHandle]):
         timeout: Seconds | None,
         *,
         name: str,
-        keep: Callable[
-            [LockHandle, asyncio.Event, Callable[[], None]], Awaitable[None]
-        ],
+        keep: Callable[[H, asyncio.Event, Callable[[], None]], Awaitable[None]],
         drop: Callable[[], Awaitable[None]],
     ) -> None:
         """Renew through `keep`, and leave a lost lease through `drop`.
@@ -144,7 +141,7 @@ class RenewedHold(Hold[LockHandle]):
         self._revoked = False
         self._cancelling = 0
 
-    async def __aenter__(self) -> LockHandle:
+    async def __aenter__(self) -> H:
         """Acquire the lock, then start renewing its lease.
 
         Raises:
@@ -168,7 +165,7 @@ class RenewedHold(Hold[LockHandle]):
         )
         return held
 
-    async def _renew(self, held: LockHandle) -> None:
+    async def _renew(self, held: H) -> None:
         """Keep the lease until the body ends."""
         await self._keep(held, self._stop, self._revoke)
 

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         RedisLockAdapter,
         RedisReadWriteLockAdapter,
         RedisScheduleAdapter,
+        RedisSemaphoreAdapter,
     )
     from grelmicro.resilience.circuitbreaker.redis import (
         RedisCircuitBreakerAdapter,
@@ -616,6 +617,17 @@ class RedisProvider(Provider):
         from grelmicro.task.redis import RedisJobAdapter  # noqa: PLC0415
 
         return RedisJobAdapter(provider=self, **kwargs)
+
+    def semaphore_backend(
+        self,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> RedisSemaphoreAdapter:
+        """Build a `RedisSemaphoreAdapter` bound to this provider."""
+        from grelmicro.coordination.redis import (  # noqa: PLC0415
+            RedisSemaphoreAdapter,
+        )
+
+        return RedisSemaphoreAdapter(provider=self, **kwargs)
 
     def cache_backend(self, **kwargs: Any) -> RedisCacheAdapter:  # noqa: ANN401
         """Build a `RedisCacheAdapter` bound to this provider."""

@@ -39,6 +39,7 @@ from grelmicro.coordination.redis import (
     RedisLockAdapter,
     RedisReadWriteLockAdapter,
     RedisScheduleAdapter,
+    RedisSemaphoreAdapter,
 )
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
@@ -137,6 +138,7 @@ NAMES = [
         "fence:tasklock:",
         "le_us:",
         "le_us:leader:",
+        "semaphore:",
     )
     for stem in ("orders", "a:r")
     for end in ("", ":r", ":i")
@@ -538,3 +540,91 @@ def test_a_cron_task_without_a_gate_warns_nothing() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         CronTask(function=_job, expr="* * * * *", name="lock:orders")
+
+
+PREFIXES = {
+    "default": {},
+    "myapp everywhere": dict.fromkeys(
+        ("lock", "rw", "schedule", "election", "semaphore"), "myapp:"
+    ),
+    "myapp on semaphore and cron": {
+        "semaphore": "myapp:",
+        "schedule": "myapp:",
+    },
+    "myapp on semaphore and lock": {"semaphore": "myapp:", "lock": "myapp:"},
+    "cron under semaphore": {"schedule": "semaphore:"},
+    "semaphore under lock": {"semaphore": "lock:"},
+    "semaphore under rwlock": {"semaphore": "rwlock:"},
+    "semaphore under leader": {"semaphore": "le_us:"},
+}
+"""Adapter `prefix` setups, keyed by what they put together."""
+
+
+@pytest.mark.parametrize("setup", list(PREFIXES), ids=list(PREFIXES))
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+def test_no_coordination_name_reaches_a_semaphore_key(
+    layout: RedisProvider, setup: str
+) -> None:
+    """Every family's keys for every name stay off every semaphore key."""
+    prefixes = PREFIXES[setup]
+    lock = RedisLockAdapter(provider=layout, prefix=prefixes.get("lock", ""))
+    rw = RedisReadWriteLockAdapter(
+        provider=layout, prefix=prefixes.get("rw", "")
+    )
+    schedule = RedisScheduleAdapter(
+        provider=layout, prefix=prefixes.get("schedule", "")
+    )
+    election = RedisLeaderElectionAdapter(
+        provider=layout, prefix=prefixes.get("election", "")
+    )
+    semaphore = RedisSemaphoreAdapter(
+        provider=layout, prefix=prefixes.get("semaphore", "")
+    )
+
+    ours = {semaphore._key(f"semaphore:{name}") for name in NAMES}
+    theirs: set[str] = set()
+    for name in NAMES:
+        for kind in ("lock", "tasklock"):
+            theirs |= {
+                lock._key(f"{kind}:{name}"),
+                lock._fence_key(f"{kind}:{name}"),
+            }
+        theirs |= set(rw._keys(f"rwlock:{name}"))
+        theirs.add(election._key(f"leader:{name}"))
+        theirs.add(schedule._key(name))
+
+    assert len(ours) == len(NAMES)
+    assert not ours & theirs
+    assert all(key.endswith("|") for key in ours)
+    assert not any(key.endswith("|") for key in theirs)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+async def test_a_cron_task_named_like_a_semaphore_key_still_fires(
+    layout: RedisProvider,
+) -> None:
+    """A cron task named `semaphore:<name>` claims its fire, with no warning."""
+    adapter = RedisScheduleAdapter(provider=layout)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for _ in range(2):
+            assert await adapter.claim("semaphore:exports", 0.0)
+
+    assert adapter._key("semaphore:exports") != RedisSemaphoreAdapter(
+        provider=layout
+    )._key("semaphore:exports")
+
+
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS, indirect=True)
+async def test_a_semaphore_takes_a_permit_with_no_warning(
+    layout: RedisProvider,
+) -> None:
+    """A semaphore is never compared with other families: its key is its own."""
+    adapter = RedisSemaphoreAdapter(provider=layout, prefix="lock:")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert await adapter.acquire_permit(
+            name="semaphore:x", token="t", limit=1, duration=DURATION
+        )

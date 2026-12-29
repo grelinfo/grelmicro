@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         SQLiteLockAdapter,
         SQLiteReadWriteLockAdapter,
         SQLiteScheduleAdapter,
+        SQLiteSemaphoreAdapter,
     )
     from grelmicro.resilience.circuitbreaker.sqlite import (
         SQLiteCircuitBreakerAdapter,
@@ -474,6 +475,17 @@ class SQLiteProvider(Provider):
         from grelmicro.task.sqlite import SQLiteJobAdapter  # noqa: PLC0415
 
         return SQLiteJobAdapter(provider=self, **kwargs)
+
+    def semaphore_backend(
+        self,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> SQLiteSemaphoreAdapter:
+        """Build a `SQLiteSemaphoreAdapter` bound to this provider."""
+        from grelmicro.coordination.sqlite import (  # noqa: PLC0415
+            SQLiteSemaphoreAdapter,
+        )
+
+        return SQLiteSemaphoreAdapter(provider=self, **kwargs)
 
     def cache_backend(self, **kwargs: Any) -> SQLiteCacheAdapter:  # noqa: ANN401
         """Build a `SQLiteCacheAdapter` bound to this provider."""

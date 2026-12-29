@@ -7,6 +7,10 @@ prefix, which depends on the provider `prefix` and on whether the server is
 a Redis Cluster. So whether two names share a key is only known from the
 keys an adapter really builds, when it is first used.
 
+A semaphore key ends with `|`, which no lock, read-write lock, election or
+semaphore name can hold. A cron task name can, so a cron task name that holds
+`|` warns on every layout.
+
 The other families are taken with their default adapter prefix. With that
 prefix, a lock or election key starts with its own namespace and never takes
 another lock's key, but an adapter given its own `prefix` can.
@@ -118,6 +122,17 @@ def _election_at(key: str, prefix: str, own: tuple[str, str]) -> str | None:
     return None
 
 
+SEMAPHORE_KEY_END: Final = "|"
+"""What every Redis semaphore key ends with, and no lock name holds."""
+
+
+def _semaphore_end_in(family: str, name: str) -> str | None:
+    """Return what a cron task name holding `|` can reach, or None."""
+    if family != SCHEDULE or SEMAPHORE_KEY_END not in name:
+        return None
+    return f"the `{SEMAPHORE_KEY_END}` that ends every `Semaphore` key"
+
+
 def other_lock_at(
     key: str, prefixes: dict[str, str], own: tuple[str, str]
 ) -> str | None:
@@ -170,7 +185,7 @@ def warn_if_shared(
         return
     reached = other_lock_at(
         key, family_prefixes(provider, family, prefix), (family, name)
-    )
+    ) or _semaphore_end_in(family, name)
     if reached is None:
         return
     from grelmicro._deprecation import colliding_coordination_name  # noqa: PLC0415

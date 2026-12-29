@@ -27,6 +27,7 @@ from grelmicro.coordination import (
     LeaderElection,
     Lock,
     ReadWriteLock,
+    Semaphore,
     TaskLock,
 )
 from grelmicro.coordination.memory import (
@@ -34,6 +35,7 @@ from grelmicro.coordination.memory import (
     MemoryLockAdapter,
     MemoryReadWriteLockAdapter,
     MemoryScheduleAdapter,
+    MemorySemaphoreAdapter,
 )
 from grelmicro.coordination.redis import RedisLockAdapter
 from grelmicro.coordination.sqlite import SQLiteLockAdapter
@@ -462,6 +464,12 @@ def _patterns_on_memory() -> list[tuple[str, Callable[[], object]]]:
             "ReadWriteLock('stock')",
             lambda: ReadWriteLock(
                 "stock", backend=MemoryReadWriteLockAdapter()
+            ),
+        ),
+        (
+            "Semaphore('exports')",
+            lambda: Semaphore(
+                "exports", limit=2, backend=MemorySemaphoreAdapter()
             ),
         ),
         (

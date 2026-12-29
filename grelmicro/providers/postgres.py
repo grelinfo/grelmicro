@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         PostgresLockAdapter,
         PostgresReadWriteLockAdapter,
         PostgresScheduleAdapter,
+        PostgresSemaphoreAdapter,
     )
     from grelmicro.idempotency.postgres import PostgresIdempotencyAdapter
     from grelmicro.outbox.postgres import PostgresOutboxAdapter
@@ -544,6 +545,17 @@ class PostgresProvider(Provider):
         from grelmicro.task.postgres import PostgresJobAdapter  # noqa: PLC0415
 
         return PostgresJobAdapter(provider=self, **kwargs)
+
+    def semaphore_backend(
+        self,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> PostgresSemaphoreAdapter:
+        """Build a `PostgresSemaphoreAdapter` bound to this provider."""
+        from grelmicro.coordination.postgres import (  # noqa: PLC0415
+            PostgresSemaphoreAdapter,
+        )
+
+        return PostgresSemaphoreAdapter(provider=self, **kwargs)
 
     def cache_backend(self, **kwargs: Any) -> PostgresCacheAdapter:  # noqa: ANN401
         """Build a `PostgresCacheAdapter` bound to this provider."""

@@ -18,6 +18,7 @@ from grelmicro.coordination._protocol import (
     ReadWriteLockBackend,
     ReadWriteLockState,
     ScheduleBackend,
+    SemaphoreBackend,
     WriteGrant,
 )
 from grelmicro.providers.redis import RedisProvider, store_prefix
@@ -630,6 +631,251 @@ class RedisReadWriteLockAdapter(ReadWriteLockBackend):
         return bool(
             await self._lua_owned_write(
                 keys=self._keys(name),
+                args=[token],
+                client=self._provider.client,
+            )
+        )
+
+
+class RedisSemaphoreAdapter(SemaphoreBackend):
+    """Redis Semaphore Adapter.
+
+    Wraps a `RedisProvider` and implements the `SemaphoreBackend` protocol.
+    Every operation is one Lua script, so the reap, the count, and the grant
+    apply atomically across processes and machines.
+
+    Each semaphore name is one sorted set of permit tokens, scored by the
+    lease expiry in milliseconds. The expiry is computed inside Lua against
+    the Redis server clock, never the caller's, so replicas whose clocks
+    disagree still agree on which permit expired. The key itself expires
+    with its last permit, so an idle semaphore leaves nothing behind.
+
+    One key per name means no call touches two keys, so a Redis Cluster
+    never sees a cross-slot call and the semaphores spread across shards.
+    """
+
+    scope: ClassVar[BackendScope] = "cluster"
+    """State is shared by every process that connects to it."""
+
+    _KEY_END: ClassVar[str] = "|"
+    """What every semaphore key ends with.
+
+    A lock, read-write lock, leader election or semaphore name can never
+    hold `|`, so its key ends with a character of its name or with a fixed
+    suffix such as `:r`, whatever the provider or adapter `prefix`. A cron
+    task name can hold `|`: such a name warns with `Grelmicro047Warning`
+    the first time it fires, and is refused from 0.47.0.
+    """
+
+    _LUA_NOW = """
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+    """
+    _LUA_KEEP_UNTIL_LAST = """
+        local last = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
+        redis.call('PEXPIREAT', KEYS[1], last[2])
+    """
+
+    _LUA_ACQUIRE = (
+        _LUA_NOW
+        + """
+        -- KEYS[1] = permits key
+        -- ARGV[1] = token, ARGV[2] = duration in ms, ARGV[3] = limit
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+        if not redis.call('ZSCORE', KEYS[1], ARGV[1])
+            and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then
+            return 0
+        end
+        redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1])
+    """
+        + _LUA_KEEP_UNTIL_LAST
+        + """
+        return 1
+    """
+    )
+
+    _LUA_RENEW = (
+        _LUA_NOW
+        + """
+        -- KEYS[1] = permits key, ARGV[1] = token, ARGV[2] = duration in ms
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+        if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+            return 0
+        end
+        redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1])
+    """
+        + _LUA_KEEP_UNTIL_LAST
+        + """
+        return 1
+    """
+    )
+
+    _LUA_RELEASE = (
+        _LUA_NOW
+        + """
+        -- KEYS[1] = permits key, ARGV[1] = token
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+        return redis.call('ZREM', KEYS[1], ARGV[1])
+    """
+    )
+
+    _LUA_HELD = (
+        _LUA_NOW
+        + """
+        return redis.call('ZCOUNT', KEYS[1], '(' .. now, '+inf')
+    """
+    )
+
+    _LUA_OWNS = (
+        _LUA_NOW
+        + """
+        local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+        if score and tonumber(score) > now then
+            return 1
+        end
+        return 0
+    """
+    )
+
+    def __init__(
+        self,
+        *,
+        provider: Annotated[
+            RedisProvider | None,
+            Doc(
+                """
+                A pre-built `RedisProvider`. When set, the adapter borrows
+                the provider's client and does not manage its lifecycle.
+                """,
+            ),
+        ] = None,
+        env_prefix: Annotated[
+            str,
+            Doc(
+                """
+                Environment variable prefix used by the implicit
+                `RedisProvider` when `provider` is not set. Defaults to
+                `REDIS_`. Use a custom prefix to split pools.
+                """,
+            ),
+        ] = "REDIS_",
+        prefix: Annotated[
+            str,
+            Doc(
+                """
+                Prefix for every Redis key (semaphore isolation), after the
+                provider's `prefix`. Each call touches one key, so the keys
+                never take a Redis Cluster hash tag of their own.
+                """
+            ),
+        ] = "",
+    ) -> None:
+        """Initialize the adapter."""
+        if provider is None:
+            self._provider = RedisProvider(env_prefix=env_prefix)
+            self._owns_provider = True
+        else:
+            self._provider = provider
+            self._owns_provider = False
+        self._env_prefix = env_prefix
+        self._prefix = prefix
+        self._bind_scripts()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def provider(self) -> RedisProvider:
+        """The bound `RedisProvider`."""
+        return self._provider
+
+    def _bind_scripts(self) -> None:
+        """(Re)register the Lua scripts against the current client."""
+        self._key_prefix = store_prefix(
+            self._provider, self._prefix, kind="semaphore", tag=False
+        )
+        client = self._provider.client
+        self._lua_acquire = client.register_script(self._LUA_ACQUIRE)
+        self._lua_renew = client.register_script(self._LUA_RENEW)
+        self._lua_release = client.register_script(self._LUA_RELEASE)
+        self._lua_held = client.register_script(self._LUA_HELD)
+        self._lua_owns = client.register_script(self._LUA_OWNS)
+
+    def _rebind_provider(self, provider: RedisProvider) -> None:
+        """Swap the underlying provider (used by `Grelmicro` for sharing)."""
+        self._provider = provider
+        self._owns_provider = False
+        self._bind_scripts()
+
+    async def __aenter__(self) -> Self:
+        """Open the adapter and its provider when owned."""
+        self._loop = asyncio.get_running_loop()
+        if self._owns_provider:
+            await self._provider.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the provider when owned. External providers are left alone."""
+        if self._owns_provider:
+            await self._provider.__aexit__(exc_type, exc_value, traceback)
+
+    def _key(self, name: str) -> str:
+        """Return the one key that holds every permit of a semaphore.
+
+        It ends with `_KEY_END`, which only a cron task name can also hold.
+        """
+        return f"{self._key_prefix}{name}{self._KEY_END}"
+
+    async def acquire_permit(
+        self, *, name: str, token: str, limit: int, duration: timedelta
+    ) -> bool:
+        """Take a permit, or renew the one `token` holds."""
+        return bool(
+            await self._lua_acquire(
+                keys=[self._key(name)],
+                args=[token, _duration_ms(duration), limit],
+                client=self._provider.client,
+            )
+        )
+
+    async def renew_permit(
+        self, *, name: str, token: str, duration: timedelta
+    ) -> bool:
+        """Extend the live permit `token` holds."""
+        return bool(
+            await self._lua_renew(
+                keys=[self._key(name)],
+                args=[token, _duration_ms(duration)],
+                client=self._provider.client,
+            )
+        )
+
+    async def release_permit(self, *, name: str, token: str) -> bool:
+        """Drop the live permit `token` holds."""
+        return bool(
+            await self._lua_release(
+                keys=[self._key(name)],
+                args=[token],
+                client=self._provider.client,
+            )
+        )
+
+    async def permits_held(self, *, name: str) -> int:
+        """Return how many live permits `name` holds."""
+        return int(
+            await self._lua_held(
+                keys=[self._key(name)], client=self._provider.client
+            )
+        )
+
+    async def owns_permit(self, *, name: str, token: str) -> bool:
+        """Check whether `token` holds a live permit."""
+        return bool(
+            await self._lua_owns(
+                keys=[self._key(name)],
                 args=[token],
                 client=self._provider.client,
             )

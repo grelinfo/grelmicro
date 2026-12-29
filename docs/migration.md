@@ -1065,6 +1065,7 @@ cases:
 | `ReadWriteLock("orders:r")`, `ReadWriteLock("orders:i")` | The readers or intents of `ReadWriteLock("orders")`, which add `:r` and `:i` after its key | Every Redis layout |
 | A cron task named `lock:orders`, `tasklock:orders`, `fence:lock:orders`, `fence:tasklock:orders` or `rwlock:orders` | The key of that lock, because a gated cron task keeps its schedule under its bare name | A single server with no provider `prefix` |
 | A cron task named `le_us:leader:orders` | The record of `LeaderElection("orders")` | Any server with no provider `prefix` |
+| A cron task whose name holds `\|`, such as `semaphore:exports\|` | The key of `Semaphore("exports")` | Every layout warns. The key is shared on any server with no provider `prefix` |
 | `Lock("x")` on `RedisLockAdapter(prefix="rwlock:")` | The state of `ReadWriteLock("lock:x")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
 | `LeaderElection("main")` on `RedisLeaderElectionAdapter(prefix="lock:")` | The key of `Lock("le_us:leader:main")` | An adapter given its own `prefix`, on a single server with no provider `prefix` |
 
