@@ -611,3 +611,37 @@ def test_a_cut_of_the_shipped_changelog_passes_check(
     monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
     assert changelog.release("99.0.0", TODAY) == 0
     assert changelog.check("99.0.0", TODAY) == 0
+
+
+@pytest.mark.parametrize(
+    "heading", ["### Breaking", "### Breaking Changes", "### Deprecated"]
+)
+def test_release_refuses_a_patch_with_entries_only_a_minor_may_ship(
+    changelog_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    heading: str,
+) -> None:
+    """A patch is refused before the cut, so `main`'s next minor stays put."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 💥 A break.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    assert capsys.readouterr().err == (
+        "0.39.1 is a patch, but 'Unreleased' holds Breaking or Deprecated "
+        "entries, which only a minor ships. Cut the patch from its release "
+        "branch, or release the next minor.\n"
+    )
+
+
+def test_release_cuts_a_patch_of_fixes(changelog_file: Path) -> None:
+    """A patch with no Breaking or Deprecated entry is cut as before."""
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0

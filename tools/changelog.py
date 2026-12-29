@@ -209,6 +209,15 @@ BREAKING_HEADINGS = frozenset({"### Breaking", "### Breaking Changes"})
 """The headings a `💥` entry may sit under. `Breaking Changes` is the older spelling."""
 
 
+NOT_IN_PATCH = BREAKING_HEADINGS | {"### Deprecated"}
+"""The headings whose entries only a minor or a major release may ship."""
+
+
+def _is_patch(version: str) -> bool:
+    """Return whether `version` is `X.Y.Z` with a patch number above 0."""
+    return version.rsplit(".", 1)[-1] not in {"", "0"}
+
+
 def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
     """Return `(heading, line)` for each `💥` entry of `body` outside a breaking heading."""
     return [
@@ -425,6 +434,29 @@ def _recut(
     return 0
 
 
+def _unreleased_problem(
+    version: str, found: dict[str, tuple[str | None, str]]
+) -> str | None:
+    """Return why `Unreleased` cannot be cut as `version`, or None."""
+    if "Unreleased" not in found:
+        return (
+            "changelog has no 'Unreleased' section to cut. Add entries "
+            "under '## Unreleased' first."
+        )
+    body = found["Unreleased"][1]
+    if not has_entries(body):
+        return "the 'Unreleased' section holds no entries, only headings"
+    if _is_patch(version) and any(
+        heading in NOT_IN_PATCH for heading, _ in entries(body)
+    ):
+        return (
+            f"{version} is a patch, but 'Unreleased' holds Breaking or "
+            "Deprecated entries, which only a minor ships. Cut the patch from "
+            "its release branch, or release the next minor."
+        )
+    return None
+
+
 def release(version: str, today: str) -> int:
     """Rename the `Unreleased` heading to `version`. Returns an exit code.
 
@@ -439,18 +471,8 @@ def release(version: str, today: str) -> int:
     text, found = read
     if version in found:
         return _recut(text, found, version, today)
-    if "Unreleased" not in found:
-        print(
-            "changelog has no 'Unreleased' section to cut. Add entries "
-            "under '## Unreleased' first.",
-            file=sys.stderr,
-        )
-        return 1
-    if not has_entries(found["Unreleased"][1]):
-        print(
-            "the 'Unreleased' section holds no entries, only headings",
-            file=sys.stderr,
-        )
+    if problem := _unreleased_problem(version, found):
+        print(problem, file=sys.stderr)
         return 1
     # Rewritten through the pattern `sections` matches, not a literal
     # string. A literal replace missed `## Unreleased ` while the parser

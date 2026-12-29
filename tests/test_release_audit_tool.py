@@ -759,7 +759,11 @@ def test_commit_check_fails_a_head_off_the_release_branch(head: str) -> None:
         TAGS,
     )
     assert check.failures == [
-        f"`HEAD` is `{head[:8]}`, but `release/0.43` is `{'c' * 8}` on GitHub"
+        (
+            f"`HEAD` is `{head[:8]}`, but `release/0.43` is `{'c' * 8}` on"
+            " GitHub. GitHub has `release/0.43`: delete it if the breaking"
+            " window is closed"
+        )
     ]
 
 
@@ -2168,7 +2172,11 @@ def test_head_check_refuses_main_while_its_line_has_a_release_branch(
     git("switch", "-q", "main")
     assert release_audit.head_check("0.43.2", git) == (
         "release/0.43",
-        "HEAD is not origin/release/0.43, so this is not what would be tagged",
+        (
+            "HEAD is not origin/release/0.43, so this is not what would be"
+            " tagged. origin has release/0.43; delete it if the breaking"
+            " window is closed"
+        ),
     )
 
 
@@ -2181,9 +2189,15 @@ def test_head_check_refuses_a_head_on_neither_branch(
     if branch != "main":
         git("push", "-q", "origin", f"main:{branch}")
     git("commit", "-q", "--allow-empty", "-m", "local only")
+    stale = (
+        f". origin has {branch}; delete it if the breaking window is closed"
+        if branch != "main"
+        else ""
+    )
     assert release_audit.head_check("0.43.2", git) == (
         branch,
-        f"HEAD is not origin/{branch}, so this is not what would be tagged",
+        f"HEAD is not origin/{branch}, so this is not what would be tagged"
+        + stale,
     )
 
 
@@ -2217,11 +2231,16 @@ def test_ci_runs_on_release_branches_with_no_new_right() -> None:
         assert not re.search(rf"^\s*{right}", text, re.MULTILINE), right
 
 
+NOTE = "origin has no release/0.43, so 0.43.2 is cut from main\n"
+
+
 @pytest.mark.parametrize(
     ("argv", "result", "code", "out", "err"),
     [
-        (["branch", "0.43.2"], ("main", "off"), 0, "main\n", ""),
-        (["head", "0.43.2"], ("main", None), 0, "main\n", ""),
+        (["branch", "0.43.2"], ("main", "off"), 0, "main\n", NOTE),
+        (["head", "0.43.2"], ("main", None), 0, "main\n", NOTE),
+        (["head", "0.44.0"], ("main", None), 0, "main\n", ""),
+        (["head", "0.43.2"], ("release/0.43", None), 0, "release/0.43\n", ""),
         (["head", "0.43.2"], ("main", "off"), 1, "", "off\n"),
         (["branch", "0.43.2"], (None, "no origin"), 1, "", "no origin\n"),
         (
@@ -2247,3 +2266,34 @@ def test_branch_commands_print_the_branch_or_why_not(
     monkeypatch.setattr("sys.argv", ["release_audit.py", *argv])
     assert release_audit.main() == code
     assert capsys.readouterr() == (out, err)
+
+
+@pytest.mark.parametrize(
+    ("version", "branch", "note"),
+    [
+        ("0.43.2", "main", "no release/0.43, so 0.43.2 is cut from main"),
+        ("0.44.0", "main", None),
+        ("0.43.2", "release/0.43", None),
+    ],
+)
+def test_fallback_note_names_a_patch_cut_from_main(
+    version: str, branch: str, note: str | None
+) -> None:
+    """A patch that finds no release branch says so, a minor never does."""
+    assert release_audit.fallback_note(version, branch) == note
+
+
+def test_commit_check_says_when_a_patch_falls_back_to_main() -> None:
+    """A missing or misnamed release branch is named in the report."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch({**NO_RELEASE, MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        TAGS,
+    )
+    assert check.status == "PASS"
+    assert (
+        "- GitHub has no release/0.43, so 0.43.2 is cut from main."
+        in check.lines
+    )

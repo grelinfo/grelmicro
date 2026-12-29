@@ -1303,6 +1303,21 @@ def release_branch(version: str) -> str:
     return f"release/{major}.{minor}"
 
 
+def fallback_note(version: str, branch: str) -> str | None:
+    """Return why a patch is cut from `main`, or None.
+
+    A patch of a line whose release branch is missing or misnamed falls
+    back to `main`, so the preflight and the audit say so.
+    """
+    if branch != "main" or release_kind(version) != "patch":
+        return None
+    return f"no {release_branch(version)}, so {version} is cut from main"
+
+
+STALE = "delete it if the breaking window is closed"
+"""What to do with a release branch that outlived its window."""
+
+
 def _branch_sha(fetch: Callable[[str], Any], branch: str) -> str:
     """Return the commit `branch` points at on GitHub."""
     answer = fetch(f"/git/ref/heads/{branch}")
@@ -1388,9 +1403,15 @@ def commit_check(
         check.fail(str(error))
     else:
         check.lines.append(f"- `{branch}` on GitHub is `{tip}`.")
+        if note := fallback_note(version, branch):
+            check.lines.append(f"- GitHub has {note}.")
         if tip != sha:
+            stale = (
+                f". GitHub has `{branch}`: {STALE}" if branch != "main" else ""
+            )
             check.fail(
                 f"`HEAD` is `{sha[:8]}`, but `{branch}` is `{tip[:8]}` on GitHub"
+                + stale
             )
     try:
         tags = _remote_tags(fetch)
@@ -1969,8 +1990,10 @@ def head_check(
     if branch not in tips:
         return None, "could not read origin: it has no `main`"
     if git("rev-parse", "HEAD").stdout.strip() != tips[branch]:
+        stale = f". origin has {branch}; {STALE}" if branch != "main" else ""
         return branch, (
             f"HEAD is not origin/{branch}, so this is not what would be tagged"
+            + stale
         )
     return branch, None
 
@@ -1981,6 +2004,8 @@ def _branch_command(command: str, version: str) -> int:
     if branch is None or (command == "head" and problem):
         print(problem, file=sys.stderr)
         return 1
+    if note := fallback_note(version, branch):
+        print(f"origin has {note}", file=sys.stderr)
     print(branch)
     return 0
 
