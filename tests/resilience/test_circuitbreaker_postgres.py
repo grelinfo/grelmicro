@@ -27,6 +27,7 @@ from grelmicro.resilience.circuitbreaker.postgres import (
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
+from tests._warnings import recorded_warnings
 from tests.resilience._postgres_0_45_9_functions import CIRCUIT_BREAKER
 from tests.resilience._rounds import (
     ROUND_SCENARIOS,
@@ -1073,7 +1074,7 @@ async def test_a_schema_without_the_round_warns_once_and_still_works(
                 await provider.client.execute(adapter._format(sql))
 
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             async with adapter:
                 for scenario in ROUND_SCENARIOS:
@@ -1106,7 +1107,7 @@ async def test_the_sql_in_the_warning_turns_the_round_on(
 
     async with provider:
         await _install_0_45(provider, table)
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             async with _adapter_on(provider, table, auto_migrate=False):
                 pass
@@ -1191,7 +1192,7 @@ async def test_start_without_auto_migrate_checks_the_column_and_the_functions(
     adapter._owns_provider = False
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with adapter:
             pass

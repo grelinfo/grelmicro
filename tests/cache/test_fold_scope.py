@@ -31,7 +31,10 @@ from grelmicro.errors import (
 )
 from grelmicro.metrics._naming import callable_name
 from tests._logs import records_of
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -378,13 +381,11 @@ async def test_cached_fold_with_no_lock_backend_warns_at_open(
     micro = Grelmicro(environment=environment)
     finding = _no_lock_backend(callable_name(_double))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await micro.__aenter__()
     try:
-        categories = [
-            warning.category for warning in without_resource_warnings(caught)
-        ]
+        categories = [warning.category for warning in caught]
         assert categories == [BackendScopeWarning]
         message = str(first_warning(caught, BackendScopeWarning).message)
         assert f"{finding} in environment {environment!r}." in message

@@ -44,7 +44,11 @@ from grelmicro.coordination.redis import (
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.task._cron import CronTask
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+    without_resource_warnings,
+)
 
 URL = "redis://localhost:1/0"
 
@@ -183,12 +187,12 @@ class _Keys:
             key = adapter._key(given)
         adapter._checked.clear()
         _shared_keys._WARNED.clear()
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             adapter._warn_if_shared(given, key)
         return any(
             issubclass(warning.category, Grelmicro047Warning)
-            for warning in without_resource_warnings(caught)
+            for warning in caught
         )
 
 
@@ -399,14 +403,12 @@ async def test_other_backends_never_warn() -> None:
 )
 def test_building_an_object_warns_nothing(build: Callable[[], object]) -> None:
     """The backend is not known when an object is built, so nothing is checked."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         build()
 
     assert [
-        w
-        for w in without_resource_warnings(caught)
-        if issubclass(w.category, GrelmicroFutureWarning)
+        w for w in caught if issubclass(w.category, GrelmicroFutureWarning)
     ] == []
 
 

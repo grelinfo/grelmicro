@@ -17,7 +17,7 @@ from grelmicro.http import (
 )
 from grelmicro.idempotency import Idempotency
 from grelmicro.providers.memory import MemoryProvider
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 HEADER = "Idempotency-Key"
 HTTP_413_CONTENT_TOO_LARGE = 413
@@ -35,12 +35,12 @@ def _middleware(**options: object) -> IdempotentRequestsMiddleware:
 
 def _future_warnings(build: Callable[[], object]) -> list[str]:
     """Return the message of each future warning `build` emits."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         build()
     return [
         str(warning.message)
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
 

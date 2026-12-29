@@ -20,7 +20,10 @@ from grelmicro.errors import (
 from grelmicro.http import OpsServer
 from grelmicro.resilience import Fallback
 from tests._logs import records_of
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 
 LEASE_OVERRIDE = 999
 LEASE_FROM_ENV = 42
@@ -104,15 +107,11 @@ def test_ignored_env_is_reported_once(
     ):
         Lock("cart", backend=backend)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         Lock("cart", backend=backend)
 
-    assert [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is GrelmicroConfigWarning
-    ] == []
+    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -188,15 +187,11 @@ def test_unrelated_prefixed_env_is_not_reported(
     """
     monkeypatch.setenv("GREL_LOCK_CART_SERVICE_HOST", "10.0.0.1")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         Lock("cart", backend=backend)
 
-    assert [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is GrelmicroConfigWarning
-    ] == []
+    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
 
 
 @pytest.mark.usefixtures("_env_load_unset")
@@ -219,16 +214,12 @@ def test_kubernetes_service_link_companions_are_not_reported(
     """The variables Kubernetes injects beside `{SVCNAME}_PORT` never warn."""
     monkeypatch.setenv(variable, "tcp://10.0.0.5:8080")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         OpsServer()
         OpsServer(name="admin")
 
-    assert [
-        w
-        for w in without_resource_warnings(caught)
-        if issubclass(w.category, Warning)
-    ] == []
+    assert [w for w in caught if issubclass(w.category, Warning)] == []
 
 
 @pytest.mark.usefixtures("_env_load_unset")
@@ -240,12 +231,12 @@ def test_a_kubernetes_service_link_is_not_reported(
     monkeypatch.setenv(variable, "tcp://10.0.0.5:8080")
     monkeypatch.setenv(f"{variable}_8080_TCP", "tcp://10.0.0.5:8080")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         OpsServer()
         OpsServer(name="admin")
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -256,15 +247,11 @@ def test_field_passed_as_kwarg_is_not_reported(
     """A keyword argument outranks the environment, so there is nothing to report."""
     monkeypatch.setenv("GREL_LOCK_CART_LEASE_DURATION", str(LEASE_OVERRIDE))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend, lease_duration=LEASE_FROM_ENV)
 
-    assert [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is GrelmicroConfigWarning
-    ] == []
+    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_FROM_ENV)
 
 
@@ -275,7 +262,7 @@ def test_explicit_env_load_false_is_not_reported(
     """An explicit opt-out is a decision, so it is never reported."""
     monkeypatch.setenv("GREL_LOCK_TEST_LEASE_DURATION", str(LEASE_FROM_ENV))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         resolve_config(
             LockConfig,
@@ -285,11 +272,7 @@ def test_explicit_env_load_false_is_not_reported(
             env_load=False,
         )
 
-    assert [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is GrelmicroConfigWarning
-    ] == []
+    assert [w for w in caught if w.category is GrelmicroConfigWarning] == []
 
 
 @pytest.mark.usefixtures("_no_env_opt_in")
@@ -357,11 +340,11 @@ def test_unset_flag_reads_without_a_warning(
     """With `GREL_ENV_LOAD` unset, a `GREL_*` variable is read and nothing warns."""
     monkeypatch.setenv(UNREAD, str(LEASE_OVERRIDE))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -375,11 +358,11 @@ def test_blank_flag_reads_without_a_warning(
     monkeypatch.setenv("GREL_ENV_LOAD", value)
     monkeypatch.setenv(UNREAD, str(LEASE_OVERRIDE))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -411,11 +394,11 @@ def test_flag_on_reads_without_a_warning(
     monkeypatch.setenv("GREL_ENV_LOAD", value)
     monkeypatch.setenv(UNREAD, str(LEASE_OVERRIDE))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert lock.config.lease_duration == timedelta(seconds=LEASE_OVERRIDE)
 
 
@@ -429,13 +412,11 @@ def test_flag_off_keeps_the_variable_unread_and_reports_it(
     monkeypatch.setenv("GREL_ENV_LOAD", value)
     monkeypatch.setenv(UNREAD, UNREAD_VALUE)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend)
 
-    assert [w.category for w in without_resource_warnings(caught)] == [
-        EnvLoadOffWarning
-    ]
+    assert [w.category for w in caught] == [EnvLoadOffWarning]
     assert UNREAD in str(first_warning(caught, EnvLoadOffWarning).message)
     assert UNREAD_VALUE not in str(
         first_warning(caught, EnvLoadOffWarning).message
@@ -451,11 +432,11 @@ def test_env_load_false_kwarg_is_silent(
     """`env_load=False` leaves the variable unread and warns nothing."""
     monkeypatch.setenv(UNREAD, UNREAD_VALUE)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         lock = Lock("cart", backend=backend, env_load=False)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert lock.config.lease_duration == DEFAULT_LEASE
 
 
@@ -471,11 +452,11 @@ def test_unset_flag_reads_the_fallback_env(
     """`Fallback` resolves its own config and reads the variable by default too."""
     monkeypatch.setenv("GREL_FALLBACK_PRICES_DEFAULT", "[]")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         fallback = Fallback("prices", when=ValueError)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert fallback.config.default == []
 
 

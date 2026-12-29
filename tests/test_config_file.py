@@ -15,7 +15,7 @@ import pytest
 from grelmicro._json import json_dumps_str
 from grelmicro.config.file import FileConfigAdapter
 from grelmicro.errors import DependencyNotFoundError, Grelmicro047Warning
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -466,7 +466,7 @@ def test_a_config_poll_in_another_thread_keeps_this_threads_warnings(
     writes = 0
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         poller = threading.Thread(target=poll)
         poller.start()
@@ -479,6 +479,6 @@ def test_a_config_poll_in_another_thread_keeps_this_threads_warnings(
             poller.join()
 
     # Assert
-    assert [
-        warning.category for warning in without_resource_warnings(caught)
-    ] == [Grelmicro047Warning] * writes
+    assert [warning.category for warning in caught] == [
+        Grelmicro047Warning
+    ] * writes

@@ -22,7 +22,7 @@ from grelmicro.errors import (
     UngatedCronWarning,
     UnknownEnvironmentWarning,
 )
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 _CATEGORIES: list[type[GrelmicroConfigWarning]] = [
     EnvLoadOffWarning,
@@ -93,26 +93,24 @@ def test_message_trails_the_code_and_the_link() -> None:
 
 def test_one_diagnostic_silences_without_silencing_the_rest() -> None:
     """Filtering is by category, never by matching the message text."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         warnings.filterwarnings("ignore", category=EnvLoadOffWarning)
         warnings.warn("a", EnvLoadOffWarning, stacklevel=1)
         warnings.warn("b", BackendScopeWarning, stacklevel=1)
 
-    assert [w.category for w in without_resource_warnings(caught)] == [
-        BackendScopeWarning
-    ]
+    assert [w.category for w in caught] == [BackendScopeWarning]
 
 
 def test_base_category_silences_every_diagnostic() -> None:
     """The promise `GrelmicroConfigWarning` already documents still holds."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         warnings.filterwarnings("ignore", category=GrelmicroConfigWarning)
         warnings.warn("a", EnvLoadOffWarning, stacklevel=1)
         warnings.warn("b", BackendScopeWarning, stacklevel=1)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
 
 
 def test_warning_and_error_share_one_code() -> None:

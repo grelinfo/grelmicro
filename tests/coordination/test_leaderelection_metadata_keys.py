@@ -21,7 +21,7 @@ from grelmicro.coordination.sqlite import SQLiteLeaderElectionAdapter
 from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.providers.sqlite import SQLiteProvider
 from tests._future import assert_future_warning
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings, without_resource_warnings
 from tests.task._helpers import cancel_group, start_task
 
 pytestmark = [pytest.mark.timeout(15)]
@@ -58,12 +58,12 @@ VALID_KEYS = [
 def _no_future_warning(build: object) -> None:
     """Assert calling `build` emits no `GrelmicroFutureWarning`."""
     assert callable(build)
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         build()
     leaked = [
         str(warning.message)
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
     assert not leaked, leaked

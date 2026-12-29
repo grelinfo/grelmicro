@@ -141,7 +141,7 @@ from grelmicro.security import (
 )
 from tests._future import NO_ISSUER
 from tests._routing import NEWLINE_MATCHES_ROUTE
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 from tests.security.jwt_signing import Signer
 
 if TYPE_CHECKING:
@@ -5922,7 +5922,7 @@ class TestResourceMetadataOnLitestar:
             uses=[ErrorResponses(), AuthenticatedRequests(issuing())]
         ).install(app)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             with LitestarTestClient(app) as client:
                 document = client.get(WELL_KNOWN)
@@ -5934,7 +5934,7 @@ class TestResourceMetadataOnLitestar:
         )
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -5992,7 +5992,7 @@ class TestResourceMetadataOnLitestar:
         """Nothing added the route, so the document would be answered `404`."""
         app = declared_on_litestar()
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             Grelmicro(uses=[ErrorResponses()]).install(app)
             with LitestarTestClient(app) as client:
@@ -6001,7 +6001,7 @@ class TestResourceMetadataOnLitestar:
 
         placement = [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
         assert len(placement) == 1
@@ -6056,7 +6056,7 @@ class TestResourceMetadataOnLitestar:
 
         outer = Litestar(route_handlers=[mount], openapi_config=None)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             with LitestarTestClient(outer) as client:
                 document = client.get(f"/in{WELL_KNOWN}")
@@ -6066,7 +6066,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6074,13 +6074,13 @@ class TestResourceMetadataOnLitestar:
         """A hand-built middleware without `resource=` has no document to route."""
         app = declared_on_litestar(resource=None)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             Grelmicro(uses=[ErrorResponses()]).install(app)
 
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6093,7 +6093,7 @@ class TestResourceMetadataOnLitestar:
 
         app = declared_on_litestar(own)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             Grelmicro(uses=[ErrorResponses()]).install(app)
             with LitestarTestClient(app) as client:
@@ -6102,7 +6102,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6113,7 +6113,7 @@ class TestResourceMetadataOnLitestar:
             uses=[ErrorResponses(), AuthenticatedRequests(issuing())]
         ).install(app)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             with LitestarTestClient(app) as client:
                 document = client.get(f"{WELL_KNOWN}/")
@@ -6122,7 +6122,7 @@ class TestResourceMetadataOnLitestar:
         assert document.json()["resource"] == "https://api.example.com/orders/"
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6149,7 +6149,7 @@ class TestResourceMetadataOnLitestar:
 
         app = declared_on_litestar(own)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             Grelmicro(uses=[ErrorResponses()]).install(app)
             with LitestarTestClient(app) as client:
@@ -6157,7 +6157,7 @@ class TestResourceMetadataOnLitestar:
 
         placement = [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
         assert len(placement) == 1
@@ -6243,7 +6243,7 @@ class TestResourceMetadataOnLitestar:
             uses=[ErrorResponses(), AuthenticatedRequests(issuing())]
         ).install(app)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             with LitestarTestClient(app) as client:
                 document = client.get(WELL_KNOWN)
@@ -6252,7 +6252,7 @@ class TestResourceMetadataOnLitestar:
         assert document.json()["resource"] == RESOURCE
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 
@@ -6354,7 +6354,7 @@ class TestResourceMetadataOnLitestar:
         async def sub(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
             await inner(scope, receive, send)
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             with LitestarTestClient(
                 Litestar(route_handlers=[sub], openapi_config=None)
@@ -6364,7 +6364,7 @@ class TestResourceMetadataOnLitestar:
         assert refused.status_code == HTTP_401_UNAUTHORIZED
         assert not [
             warning
-            for warning in without_resource_warnings(caught)
+            for warning in caught
             if issubclass(warning.category, MiddlewarePlacementWarning)
         ]
 

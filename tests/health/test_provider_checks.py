@@ -24,6 +24,7 @@ from grelmicro.providers._base import Provider
 from grelmicro.providers.memory import MemoryProvider
 from grelmicro.providers.redis import RedisProvider
 from grelmicro.providers.sqlite import SQLiteProvider
+from tests._warnings import recorded_warnings
 
 pytestmark = [pytest.mark.timeout(5)]
 
@@ -491,7 +492,7 @@ class TestProvidersDefault:
         self, uses: Callable[[], tuple[object, ...]]
     ) -> None:
         """Opening an app beside a Provider warns nothing, set or unset."""
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             _start(*uses())
 
@@ -538,7 +539,7 @@ class TestProvidersDefault:
             async with micro.fake(), micro:
                 pass
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             asyncio.run(open_faked())
 

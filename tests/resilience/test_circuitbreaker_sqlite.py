@@ -36,7 +36,7 @@ from grelmicro.resilience.circuitbreaker.sqlite import (
 )
 from grelmicro.resilience.errors import CircuitBreakerError
 from tests._clock import run_passes
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 from tests.resilience._rounds import (
     ROUND_SCENARIOS,
     Scenario,
@@ -1290,7 +1290,7 @@ async def test_a_0_45_table_without_auto_migrate_warns_once_and_still_works(
 
     # Act
     async with provider:
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             async with SQLiteCircuitBreakerAdapter(
                 provider=provider,
@@ -1303,11 +1303,7 @@ async def test_a_0_45_table_without_auto_migrate_warns_once_and_still_works(
 
         # Assert
         assert not await _has_round_column(provider)
-    future = [
-        w
-        for w in without_resource_warnings(caught)
-        if issubclass(w.category, Grelmicro047Warning)
-    ]
+    future = [w for w in caught if issubclass(w.category, Grelmicro047Warning)]
     assert len(future) == 1
     message = str(future[0].message)
     assert "0.47.0" in message
@@ -1476,17 +1472,13 @@ async def test_the_round_warning_names_the_line_that_built_the_store(
 
     # Act
     async with provider:
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             async with adapter:
                 pass
 
     # Assert
-    future = [
-        w
-        for w in without_resource_warnings(caught)
-        if issubclass(w.category, Grelmicro047Warning)
-    ]
+    future = [w for w in caught if issubclass(w.category, Grelmicro047Warning)]
     assert len(future) == 1
     assert (future[0].filename, future[0].lineno) == (__file__, built_at)
     assert "SettingsValidationError" in str(future[0].message)

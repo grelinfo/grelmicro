@@ -32,7 +32,11 @@ from grelmicro.task.postgres import (
     PostgresJobAdapter,
     _rows_affected,
 )
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+    without_resource_warnings,
+)
 
 pytestmark = [pytest.mark.timeout(30, func_only=True)]
 
@@ -2644,15 +2648,13 @@ async def test_job_postgres_role_that_may_not_migrate_runs_as_before(
             backend = app.job_backend(table_name=table_name)
 
             # Act
-            with warnings.catch_warnings(record=True) as caught:
+            with recorded_warnings() as caught:
                 warnings.simplefilter("always")
                 await _end(backend, "late", max_kept_succeeded=5)
                 await _end(backend, "later", max_kept_succeeded=5)
 
         # Assert
-        assert [
-            warning.category for warning in without_resource_warnings(caught)
-        ] == [Grelmicro047Warning]
+        assert [warning.category for warning in caught] == [Grelmicro047Warning]
         assert "with no column 'end_order'" in str(
             first_warning(caught, Grelmicro047Warning).message
         )
@@ -3595,13 +3597,13 @@ def _line() -> int:
 @contextmanager
 def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
     """Record the future warnings the body emits, each once per line."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("default", GrelmicroFutureWarning)
         found: list[warnings.WarningMessage] = []
         yield found
     found.extend(
         warning
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, GrelmicroFutureWarning)
     )
 

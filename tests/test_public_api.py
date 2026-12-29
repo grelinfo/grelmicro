@@ -61,7 +61,7 @@ from syrupy.extensions.json import JSONSnapshotExtension
 
 import grelmicro
 from grelmicro import Grelmicro047Warning
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -626,13 +626,12 @@ def test_star_import_emits_no_warning(module_name: str) -> None:
     """
     namespace: dict[str, object] = {}
     module = importlib.import_module(module_name)
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         exec(f"from {module_name} import *", namespace)  # noqa: S102
 
     assert sorted(
-        (str(w.message).split("`")[1], w.category)
-        for w in without_resource_warnings(caught)
+        (str(w.message).split("`")[1], w.category) for w in caught
     ) == [(name, Grelmicro047Warning) for name in sorted(_renamed(module))]
     assert set(module.__all__) <= set(namespace)
 
