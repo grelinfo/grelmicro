@@ -562,8 +562,10 @@ a warning, and on a changed default that switches less than 4 weeks after
 the release that first warned about it. It fails a Python floor raised in
 a patch or above the newest supported Python minus two. It also needs a
 green CI run and a green dry run of `release.yml` for this version at
-`HEAD`. On `main` the CI run is the latest nightly. On a release branch it
-is the push run of `HEAD`, since a release branch has no nightly. It fails
+`HEAD`. On `main` the CI run is the latest nightly. A release branch has
+no nightly, so there it is the push run of `HEAD`, and the full tier (the
+Python matrix, the slow, integration and demo tiers) comes from the
+required dry run of `release.yml`. It fails
 a tree with uncommitted changes, a `HEAD` that is not the tip of the branch
 the version is cut from on GitHub, and a version already tagged or not above
 the newest release. It asks the public [OSV](https://osv.dev) database about
@@ -595,9 +597,9 @@ It renames `## Unreleased` to `## 0.40.0 - <today>`, then runs the full
 preflight, then prints the tag command for you to run.
 
 The first run stops after the rename, because the changelog change has to
-be on `main` before it can be released: `release-check` refuses unless
-`HEAD` is `origin/main`, and `main` is protected. So the rename goes in its
-own pull request:
+be on its branch before it can be released: `release-check` refuses unless
+`HEAD` is the tip of that branch on `origin`, and `main` is protected. So the
+rename goes in its own pull request:
 
 ```bash
 git checkout -b chore/release-0.40.0
@@ -636,7 +638,10 @@ a patch for the current one is cut from its release branch. The commands
 are those of [Cutting a release](#cutting-a-release): for `0.40.1`,
 `just release`, `release-check` and `release-audit` find `release/0.40` on
 `origin` and work on it in place of `main`. CI runs on the branch and on
-pull requests to it as it does for `main`.
+pull requests to it as it does for `main`. When `origin` has no
+`release/0.40`, both say the patch is cut from `main`. `just release`
+refuses a patch whose `## Unreleased` holds Breaking or Deprecated entries
+before it cuts anything, since only a minor ships those.
 
 1. The fix merges to `main` first. A branch from `origin/release/0.40`
    cherry-picks its squash commit with `git cherry-pick -x <commit>`, and a
