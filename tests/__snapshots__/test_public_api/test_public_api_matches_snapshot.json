@@ -820,6 +820,7 @@
     "CircuitBreaker": {
       "()": "(name, *, backend=None, maxsize=1024, env_load=None) -> 'None'",
       ".consecutive_count": "(name, *, when=None, error_threshold=None, success_threshold=None, reset_timeout=None, half_open_capacity=None, log_level=None, backend=None, maxsize=1024, env_load=None) -> 'Self'",
+      ".failure_rate": "(name, *, failure_rate=None, window=None, minimum_calls=None, when=None, success_threshold=None, reset_timeout=None, half_open_capacity=None, log_level=None, backend=None, maxsize=1024, env_load=None) -> 'Self'",
       ".from_config": "(name, config, *, backend=None, maxsize=1024) -> 'Self'"
     },
     "CircuitBreakerBackend": {
@@ -860,6 +861,9 @@
     },
     "ExponentialBackoff": {
       "()": "(*, kind='exponential', base_delay=0.1, max_delay=30.0, jitter='full') -> None"
+    },
+    "FailureRateConfig": {
+      "()": "(*, kind='failure_rate', when=Match.exception(Exception), failure_rate=0.5, window=datetime.timedelta(seconds=60), minimum_calls=20, success_threshold=2, reset_timeout=datetime.timedelta(seconds=30), half_open_capacity=1, log_level='WARNING') -> None"
     },
     "Fallback": {
       "()": "(name, *, when=None, default=<object object at 0x...>, factory=None, env_load=None) -> 'None'",
@@ -1046,6 +1050,7 @@
     "CircuitBreaker": {
       "()": "(name, *, backend=None, maxsize=1024, env_load=None) -> 'None'",
       ".consecutive_count": "(name, *, when=None, error_threshold=None, success_threshold=None, reset_timeout=None, half_open_capacity=None, log_level=None, backend=None, maxsize=1024, env_load=None) -> 'Self'",
+      ".failure_rate": "(name, *, failure_rate=None, window=None, minimum_calls=None, when=None, success_threshold=None, reset_timeout=None, half_open_capacity=None, log_level=None, backend=None, maxsize=1024, env_load=None) -> 'Self'",
       ".from_config": "(name, config, *, backend=None, maxsize=1024) -> 'Self'"
     },
     "CircuitBreakerConfig": {
@@ -1065,6 +1070,9 @@
     },
     "ErrorDetails": {
       "()": "(time, type, msg) -> None"
+    },
+    "FailureRateConfig": {
+      "()": "(*, kind='failure_rate', when=Match.exception(Exception), failure_rate=0.5, window=datetime.timedelta(seconds=60), minimum_calls=20, success_threshold=2, reset_timeout=datetime.timedelta(seconds=30), half_open_capacity=1, log_level='WARNING') -> None"
     }
   },
   "grelmicro.resilience.ratelimiter": {

@@ -82,10 +82,11 @@ _EXPECTED_SUBPACKAGES = {
 _MAX_MODULES = {
     "import": 1,
     "scheduler": 30,
-    "tasks": 131,
+    "tasks": 132,
     "starlette": 128,
     "litestar": 127,
-    "redis": 108,
+    # 109: a bare `CircuitBreaker` loads every algorithm config to check env.
+    "redis": 109,
     "postgres": 103,
 }
 """The most grelmicro modules each case may load, by case."""

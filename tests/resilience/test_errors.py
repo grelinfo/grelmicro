@@ -102,6 +102,7 @@ def test_resilience_module_exports() -> None:
         "ExponentialBackoff",
         "Fallback",
         "FallbackConfig",
+        "FailureRateConfig",
         "FallbackResult",
         "FibonacciBackoff",
         "InternalShieldConfig",

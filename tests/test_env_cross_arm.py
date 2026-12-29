@@ -67,11 +67,12 @@ def test_circuit_breaker_reads_env_at_construction(
         "GREL_CIRCUITBREAKER_PAYMENTS_ERROR_THRESHOLD", str(_THRESHOLD)
     )
 
-    assert CircuitBreaker("payments").config.error_threshold == _THRESHOLD
-    assert (
-        CircuitBreaker.consecutive_count("payments").config.error_threshold
-        == _THRESHOLD
-    )
+    for breaker in (
+        CircuitBreaker("payments"),
+        CircuitBreaker.consecutive_count("payments"),
+    ):
+        assert isinstance(breaker.config, ConsecutiveCountConfig)
+        assert breaker.config.error_threshold == _THRESHOLD
 
 
 def test_instance_address_refuses_another_algorithms_field(
@@ -163,6 +164,7 @@ def test_from_config_ignores_the_environment(
 
     breaker = CircuitBreaker.from_config("payments", ConsecutiveCountConfig())
 
+    assert isinstance(breaker.config, ConsecutiveCountConfig)
     assert breaker.config.error_threshold != _THRESHOLD
 
 

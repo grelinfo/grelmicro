@@ -2,7 +2,7 @@
 
 Check its [maturity level](../capabilities.md#patterns-on-a-backend).
 
-A **Circuit Breaker** prevents repeated failures when calling an unreliable downstream. After too many consecutive failures it **opens** to block further calls for a cool-down period, so the dependency can recover.
+A **Circuit Breaker** prevents repeated failures when calling an unreliable downstream. After too many failures it **opens** to block further calls for a cool-down period, so the dependency can recover.
 
 **Why**
 
@@ -20,6 +20,42 @@ Wrap the protected call with `async with cb:` or decorate an async function with
 
 !!! warning "Thread safety"
     The Circuit Breaker is not thread-safe. The async API (`async with cb:` or `@cb` on `async def`) is the default. From a synchronous handler running in a worker thread (for example a sync route in your web framework), use `with cb.from_thread:` or apply `@cb` to a sync function. The adapter dispatches state changes onto the parent event loop captured by the backend, so calls stay serialized. See [Sync from thread](../architecture/sync-from-thread.md).
+
+## Algorithms
+
+A breaker runs one of two algorithms. Both share the state machine, the cool-down and the probes. They differ in what opens the circuit.
+
+| Algorithm | Opens when | Pick it for |
+|---|---|---|
+| `CircuitBreaker.consecutive_count(...)` | `error_threshold` calls in a row failed (default 5) | Low or bursty traffic, and outages where every call fails |
+| `CircuitBreaker.failure_rate(...)` | the share of failed calls over the last `window` reaches `failure_rate` | Steady traffic where errors mix with successes |
+
+Under mixed traffic, one success between two failures resets a consecutive count. A dependency that fails 80% of its calls can then keep a consecutive-count breaker closed. The failure-rate algorithm counts every call in the window, so it opens:
+
+```python
+--8<-- "resilience/circuitbreaker_failure_rate.py"
+```
+
+```text
+call 1: failed, CLOSED
+call 2: ok, CLOSED
+call 3: failed, CLOSED
+call 4: ok, OPEN
+call 5: refused, retry in 30 s
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `failure_rate` | `0.5` | Share of failed calls that opens the circuit, above `0` and at most `1`. |
+| `window` | `60` | How far back the rate looks, from 1 second to 1 day. |
+| `minimum_calls` | `20` | Calls the window must hold before the rate can open the circuit. |
+
+`when=`, `success_threshold`, `reset_timeout` and `half_open_capacity` keep their meaning. In `HALF_OPEN`, `success_threshold` successful probes in a row close the circuit, and one failed probe opens it again. A circuit that closes starts with an empty window. The fields read from `GREL_CIRCUITBREAKER_{NAME_UPPER}_FAILURE_RATE`, `_WINDOW` and `_MINIMUM_CALLS` too. In `metrics()`, a failure-rate breaker reports no consecutive errors, and consecutive successes only for its probes.
+
+The window is counted in buckets on the backend's clock: one bucket a second, or 60 equal buckets for a window over a minute. Old calls leave it one bucket at a time, and a circuit stores at most 60 buckets.
+
+!!! note "Rolling deploys and existing tables"
+    A failure-rate circuit keeps its window beside the state of a consecutive-count circuit: a field of the Redis hash, or a new `fr_window` column in Postgres and SQLite. Consecutive-count circuits store what they stored before. With `auto_migrate=True`, the default, the adapter adds the column on start. With `auto_migrate=False`, the first call of a failure-rate breaker raises `SettingsValidationError` with the SQL to run. A replica of 0.45 that shares the backend ignores the window. Running the same breaker name with consecutive-count on it, it obeys the shared state, can open the circuit after its own consecutive errors, and empties the window when it closes the circuit.
 
 ## Which errors count
 

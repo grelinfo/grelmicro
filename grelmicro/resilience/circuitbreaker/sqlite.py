@@ -40,6 +40,7 @@ from grelmicro.resilience.circuitbreaker import (
     CircuitBreakerState,
     _next_round,
     _resolve_state_ttl,
+    _window,
 )
 
 logger = getLogger("grelmicro")
@@ -60,6 +61,9 @@ if TYPE_CHECKING:
 
     from grelmicro.resilience.circuitbreaker.consecutive_count import (
         ConsecutiveCountConfig,
+    )
+    from grelmicro.resilience.circuitbreaker.failure_rate import (
+        FailureRateConfig,
     )
     from grelmicro.types import BackendScope
 
@@ -83,8 +87,9 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
     or
     [`PostgresCircuitBreakerAdapter`][grelmicro.resilience.PostgresCircuitBreakerAdapter].
 
-    Today the consecutive-count algorithm is the only strategy. Future
-    algorithm configs plug in through the same `bind` entry point.
+    Runs the consecutive-count and the failure-rate algorithms. A
+    failure-rate circuit keeps its recent outcomes in the `fr_window`
+    column, which a process of an earlier release leaves alone.
 
     `last_error` and `last_error_time` stay per-replica.
 
@@ -117,16 +122,18 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
             csucc INTEGER NOT NULL DEFAULT 0,
             ho_admit INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL DEFAULT 0,
-            ho_round INTEGER NOT NULL DEFAULT 0
+            ho_round INTEGER NOT NULL DEFAULT 0,
+            fr_window TEXT
         );
     """
 
     _SQL_COLUMNS = """
         SELECT count(*), coalesce(sum(name = 'updated_at'), 0),
-            coalesce(sum(name = 'ho_round'), 0)
+            coalesce(sum(name = 'ho_round'), 0),
+            coalesce(sum(name = 'fr_window'), 0)
             FROM pragma_table_info('{table_name}');
     """
-    """Whether the table exists, has `updated_at`, and has `ho_round`."""
+    """Whether the table exists, has `updated_at`, `ho_round` and `fr_window`."""
 
     _SQL_ADD_UPDATED_AT = """
         ALTER TABLE {table_name} ADD COLUMN updated_at REAL NOT NULL DEFAULT 0;
@@ -136,6 +143,9 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
         "ALTER TABLE {table_name} "
         "ADD COLUMN ho_round INTEGER NOT NULL DEFAULT 0;"
     )
+
+    _SQL_ADD_FR_WINDOW = "ALTER TABLE {table_name} ADD COLUMN fr_window TEXT;"
+    """The column a failure-rate circuit keeps its window in."""
 
     _SQL_CREATE_INDEX = """
         CREATE INDEX IF NOT EXISTS {table_name}_updated_at_idx
@@ -300,7 +310,12 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
             )
             # SQLite has no ADD COLUMN IF NOT EXISTS, so an existing
             # table is widened only when a column is really missing.
-            _, has_updated_at, has_round = await self._schema.columns(client)
+            (
+                _,
+                has_updated_at,
+                has_round,
+                has_window,
+            ) = await self._schema.columns(client)
             if not has_updated_at:
                 await client.execute(
                     self._SQL_ADD_UPDATED_AT.format(table_name=self._table_name)
@@ -309,10 +324,15 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
                 await client.execute(
                     self._SQL_ADD_HO_ROUND.format(table_name=self._table_name)
                 )
+            if not has_window:
+                await client.execute(
+                    self._SQL_ADD_FR_WINDOW.format(table_name=self._table_name)
+                )
             await client.execute(
                 self._SQL_CREATE_INDEX.format(table_name=self._table_name)
             )
         self._schema.has_round = True
+        self._schema.has_window = True
 
     async def _check_schema(self) -> None:
         """Read whether a table the app manages has `ho_round`.
@@ -386,15 +406,39 @@ class SQLiteCircuitBreakerAdapter(CircuitBreakerBackend):
         self,
         *,
         name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
     ) -> CircuitBreakerStrategy:
         """Build a strategy for the named breaker and config.
 
-        Dispatches on the `config.kind` discriminator. Today only
-        `consecutive_count` is supported.
+        Dispatches on the `config.kind` discriminator.
+
+        Raises:
+            SettingsValidationError: If `config` is failure-rate and the
+                table, which the app manages with `auto_migrate=False`,
+                has no `fr_window` column.
         """
         if config.kind == "consecutive_count":
             return _SQLiteConsecutiveCountStrategy(
+                conn=self._provider.client,
+                lock=self._provider.connection_lock,
+                name=f"{self._key_prefix}{name}",
+                table_name=self._table_name,
+                config=config,
+                schema=self._schema,
+            )
+        if config.kind == "failure_rate":
+            if not self._schema.has_window:
+                sql = self._SQL_ADD_FR_WINDOW.format(
+                    table_name=self._table_name
+                )
+                msg = (
+                    f"CircuitBreaker({name!r}) runs the failure-rate "
+                    f"algorithm, which needs the `fr_window` column in the "
+                    f"table '{self._table_name}'. Run this SQL and start "
+                    f"again, or set `auto_migrate=True`:\n{sql}"
+                )
+                raise SettingsValidationError(msg)
+            return _SQLiteFailureRateStrategy(
                 conn=self._provider.client,
                 lock=self._provider.connection_lock,
                 name=f"{self._key_prefix}{name}",
@@ -453,7 +497,7 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
         lock: asyncio.Lock,
         name: str,
         table_name: str,
-        config: ConsecutiveCountConfig,
+        config: ConsecutiveCountConfig | FailureRateConfig,
         schema: _Schema,
     ) -> None:
         """Bind the strategy to the breaker's name and config.
@@ -464,7 +508,8 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
         self._conn = conn
         self._lock = lock
         self._name = name
-        self._error_threshold = config.error_threshold
+        if config.kind == "consecutive_count":
+            self._error_threshold = config.error_threshold
         self._success_threshold = config.success_threshold
         self._reset_timeout_us = microseconds(config.reset_timeout)
         self._half_open_capacity = config.half_open_capacity
@@ -686,6 +731,132 @@ class _SQLiteConsecutiveCountStrategy(_RoundAwareStrategy):
         return _snapshot_of(row)
 
 
+class _SQLiteFailureRateStrategy(_SQLiteConsecutiveCountStrategy):
+    """SQLite failure-rate strategy.
+
+    Admits, gives back, transitions and reads as the consecutive-count
+    strategy does, on the same row. An outcome of a closed circuit also
+    reads and writes the row's `fr_window`, in the same transaction. The
+    window is counted on the wall clock every process sharing the file
+    reads. Every close deletes the row, so the window starts empty again.
+    """
+
+    _SQL_READ_WINDOW = "SELECT fr_window FROM {table_name} WHERE name = ?;"
+    _SQL_WRITE_WINDOW = "UPDATE {table_name} SET fr_window = ? WHERE name = ?;"
+
+    def __init__(
+        self,
+        *,
+        conn: aiosqlite.Connection,
+        lock: asyncio.Lock,
+        name: str,
+        table_name: str,
+        config: FailureRateConfig,
+        schema: _Schema,
+    ) -> None:
+        """Bind the strategy and plan the window's buckets once."""
+        super().__init__(
+            conn=conn,
+            lock=lock,
+            name=name,
+            table_name=table_name,
+            config=config,
+            schema=schema,
+        )
+        self._failure_rate = config.failure_rate
+        self._minimum_calls = config.minimum_calls
+        self._buckets, self._width_us = _window.plan(config.window)
+        self._read_window_sql = self._SQL_READ_WINDOW.format(
+            table_name=table_name
+        )
+        self._write_window_sql = self._SQL_WRITE_WINDOW.format(
+            table_name=table_name
+        )
+
+    async def _read_window(self) -> list[int] | None:
+        """Return the stored window, or `None` when there is none to read.
+
+        A window past its lifetime holds only buckets older than the
+        window, which `_window.record` drops.
+        """
+        async with self._conn.execute(
+            self._read_window_sql, (self._name,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or not row[0]:
+            return None
+        try:
+            return [int(value) for value in str(row[0]).split(",")]
+        except ValueError:
+            return None
+
+    async def _write_window(self, window: list[int] | None) -> None:
+        """Store `window` on the row, which `_write` already wrote."""
+        await self._conn.execute(
+            self._write_window_sql,
+            (
+                None if window is None else ",".join(map(str, window)),
+                self._name,
+            ),
+        )
+
+    async def _open(self, row: _Row) -> CircuitBreakerSnapshot:
+        """Open the circuit, which starts its next window empty."""
+        row.state = CircuitBreakerState.OPEN
+        row.opened_at_us = clock_microseconds_up()
+        row.cool_down_us = self._reset_timeout_us
+        row.cerr = 0
+        row.csucc = 0
+        row.ho_admit = 0
+        await self._write(row)
+        await self._write_window(None)
+        return _snapshot_of(row)
+
+    async def _record_in_transaction(
+        self, *, success: bool, admission: _Admission
+    ) -> CircuitBreakerSnapshot:
+        row = await self._read()
+        if row.state in (
+            CircuitBreakerState.FORCED_OPEN,
+            CircuitBreakerState.FORCED_CLOSED,
+            CircuitBreakerState.OPEN,
+        ) or _outside_its_round(
+            admission, half_open=row.state == CircuitBreakerState.HALF_OPEN
+        ):
+            return _snapshot_of(row)
+
+        if row.state == CircuitBreakerState.HALF_OPEN:
+            if row.ho_admit > 0:  # pragma: no branch
+                row.ho_admit -= 1
+            if not success:
+                return await self._open(row)
+            row.csucc += 1
+            row.cerr = 0
+            if row.csucc >= self._success_threshold:
+                await self._delete()
+                return _DEFAULT_SNAPSHOT
+            await self._write(row)
+            return _snapshot_of(row)
+
+        window, calls, failures = _window.record(
+            await self._read_window(),
+            now_us=clock_microseconds(),
+            width_us=self._width_us,
+            buckets=self._buckets,
+            failed=not success,
+        )
+        if _window.trips(
+            calls,
+            failures,
+            failure_rate=self._failure_rate,
+            minimum_calls=self._minimum_calls,
+        ):
+            return await self._open(row)
+        await self._write(row)
+        await self._write_window(window)
+        return _snapshot_of(row)
+
+
 _FORCED_STATES = (
     CircuitBreakerState.FORCED_OPEN,
     CircuitBreakerState.FORCED_CLOSED,
@@ -738,7 +909,7 @@ class _Row:
         self.ho_round = ho_round
 
 
-_NO_TABLE = (0, 0, 0)
+_NO_TABLE = (0, 0, 0, 0)
 """What reading the columns of a missing table returns."""
 
 
@@ -754,15 +925,19 @@ class _Schema:
     adapter runs is taken up.
     """
 
-    __slots__ = ("_checked_at", "_table_name", "has_round")
+    __slots__ = ("_checked_at", "_table_name", "has_round", "has_window")
 
     def __init__(self, table_name: str) -> None:
         self._table_name = table_name
         self._checked_at = 0.0
         self.has_round = False
         """Whether the table has the `ho_round` column."""
+        self.has_window = False
+        """Whether the table has the `fr_window` column, read at start."""
 
-    async def columns(self, conn: aiosqlite.Connection) -> tuple[int, int, int]:
+    async def columns(
+        self, conn: aiosqlite.Connection
+    ) -> tuple[int, int, int, int]:
         """Return the table's column count, then whether it has each new one."""
         async with conn.execute(
             SQLiteCircuitBreakerAdapter._SQL_COLUMNS.format(  # noqa: SLF001
@@ -770,7 +945,7 @@ class _Schema:
             )
         ) as cursor:
             row = await cursor.fetchone() or _NO_TABLE
-        return row[0], row[1], row[2]
+        return row[0], row[1], row[2], row[3]
 
     async def check(self, conn: aiosqlite.Connection) -> bool:
         """Read whether the table has `ho_round`, and return whether it exists.
@@ -779,8 +954,9 @@ class _Schema:
         under a warning filter.
         """
         self._checked_at = monotonic()
-        columns, _, has_round = await self.columns(conn)
+        columns, _, has_round, has_window = await self.columns(conn)
         self.has_round = bool(has_round)
+        self.has_window = self.has_window or bool(has_window)
         return bool(columns)
 
     async def refresh(self, conn: aiosqlite.Connection) -> None:
