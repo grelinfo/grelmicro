@@ -18,6 +18,7 @@ from grelmicro.coordination._base import jittered_interval
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _check_long_table_name,
     _longest_table_name,
     _storable_key,
@@ -301,8 +302,8 @@ class PostgresCacheAdapter(CacheBackend):
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", self._table_name
             )
-            await conn.execute(
-                self._SQL_CREATE_TABLE.format(table_name=self._table_name)
+            await _apply_schema(
+                conn, self._SQL_CREATE_TABLE.format(table_name=self._table_name)
             )
 
     async def __aexit__(

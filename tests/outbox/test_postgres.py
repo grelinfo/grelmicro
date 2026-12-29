@@ -312,10 +312,17 @@ async def test_migrate_runs_ddl_under_advisory_lock() -> None:
     """Entering with auto_migrate runs the guarded DDL."""
     adapter, pool = _mock_pool_adapter(notify=False)
     conn = _mock_conn()
+    conn.fetchval = AsyncMock(return_value=False)
     pool.acquire = lambda: _acquire_cm(conn)
     async with adapter:
         pass
-    assert conn.execute.await_count == 2  # noqa: PLR2004
+    statements = [call.args[0] for call in conn.execute.await_args_list]
+    assert "pg_advisory_xact_lock" in statements[0]
+    assert [sql.split("(")[0].split()[:3] for sql in statements[1:]] == [
+        ["CREATE", "TABLE", "IF"],
+        ["CREATE", "INDEX", "IF"],
+        ["CREATE", "UNIQUE", "INDEX"],
+    ]
 
 
 async def test_listener_open_close_and_wake() -> None:

@@ -10,6 +10,7 @@ from typing_extensions import Doc
 from grelmicro.errors import SettingsValidationError
 from grelmicro.providers.postgres import (
     PostgresProvider,
+    _apply_schema,
     _check_long_table_name,
     _CurrentOrEarlierCall,
     _longest_table_name,
@@ -398,11 +399,12 @@ class PostgresRateLimiterAdapter(RateLimiterBackend):
                 self._SQL_CREATE_FN_GCRA_ACQUIRE,
                 self._SQL_CREATE_FN_GCRA_PEEK,
             ):
-                await conn.execute(
+                await _apply_schema(
+                    conn,
                     sql.format(
                         table_name=self._table_name,
                         lock_namespace=_RATE_LIMITER_ADVISORY_NAMESPACE,
-                    )
+                    ),
                 )
 
     async def __aexit__(

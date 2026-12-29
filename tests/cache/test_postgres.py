@@ -380,6 +380,7 @@ class TestAsyncMethods:
         """`__aenter__` runs the create-table SQL when `auto_migrate=True`."""
         backend, pool = _build_with_mock_pool()
         conn = _mock_conn()
+        conn.fetchval = AsyncMock(return_value=False)
         pool.acquire = lambda: _acquire_cm(conn)
 
         async with backend:
