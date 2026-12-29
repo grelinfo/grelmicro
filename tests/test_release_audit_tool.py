@@ -567,6 +567,47 @@ def test_ci_check_reports_a_rate_limit_without_passing() -> None:
     assert all("rate limited" in failure for failure in check.failures)
 
 
+BRANCH_CI = "/actions/workflows/ci.yml/runs?branch=release/0.43&event=push"
+
+
+def test_ci_check_reads_the_push_run_of_head_on_a_release_branch() -> None:
+    """A release branch has no nightly, so its run for `HEAD` stands in."""
+    fetch = _fetch(
+        {
+            BRANCH_CI: _runs("success"),
+            NIGHTLY: _runs("failure"),
+            DRY_RUN: _runs("success"),
+        }
+    )
+    check = release_audit.ci_check(fetch, SHA, AUDITED, "release/0.43")
+    assert check.status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("conclusions", "message"),
+    [
+        (
+            ("failure",),
+            "the `ci.yml` run of `aaaaaaaa` on `release/0.43` concluded failure",
+        ),
+        ((), "no `ci.yml` push run of `aaaaaaaa` on `release/0.43`"),
+    ],
+)
+def test_ci_check_fails_a_release_branch_without_a_green_run_of_head(
+    conclusions: tuple[str, ...], message: str
+) -> None:
+    """A green nightly on `main` says nothing about the release branch."""
+    fetch = _fetch(
+        {
+            BRANCH_CI: _runs(*conclusions),
+            NIGHTLY: _runs("success"),
+            DRY_RUN: _runs("success"),
+        }
+    )
+    check = release_audit.ci_check(fetch, SHA, AUDITED, "release/0.43")
+    assert check.failures == [message]
+
+
 def test_summary_names_every_failure() -> None:
     """The summary is READY only with no failure, and lists each one."""
     good = release_audit.Check("1. Good")
@@ -582,6 +623,8 @@ def test_summary_names_every_failure() -> None:
 
 SHA = "a" * 40
 MAIN = "/git/ref/heads/main"
+RELEASE = "/git/ref/heads/release/0.43"
+NO_RELEASE = {"/git/ref/heads/release/": GitHubError("HTTP 404")}
 TAGS = ["0.43.0", "0.43.1", "core-0.1.0"]
 
 
@@ -604,7 +647,7 @@ def test_commit_check_passes_a_clean_main_head_and_a_new_version() -> None:
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        _fetch({**NO_RELEASE, MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
         TAGS,
     )
     assert check.status == "PASS"
@@ -616,7 +659,7 @@ def test_commit_check_fails_a_dirty_tree() -> None:
         "0.43.2",
         SHA,
         " M docs/changelog.md\n?? notes.md\n",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        _fetch({**NO_RELEASE, MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
         TAGS,
     )
     assert check.failures == [
@@ -633,7 +676,9 @@ def test_commit_check_fails_a_head_that_is_not_main() -> None:
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: _main_at("b" * 40), REMOTE_TAGS: _tags(*TAGS)}),
+        _fetch(
+            {**NO_RELEASE, MAIN: _main_at("b" * 40), REMOTE_TAGS: _tags(*TAGS)}
+        ),
         TAGS,
     )
     assert check.failures == [
@@ -650,7 +695,7 @@ def test_commit_check_fails_when_main_cannot_be_read(answer: object) -> None:
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: answer, REMOTE_TAGS: _tags(*TAGS)}),
+        _fetch({**NO_RELEASE, MAIN: answer, REMOTE_TAGS: _tags(*TAGS)}),
         TAGS,
     )
     assert check.status == "FAIL"
@@ -672,10 +717,70 @@ def test_commit_check_fails_a_version_that_will_not_be_tagged(
         version,
         SHA,
         "",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
+        _fetch({**NO_RELEASE, MAIN: _main_at(SHA), REMOTE_TAGS: _tags(*TAGS)}),
         TAGS,
     )
     assert check.failures == [message]
+
+
+def test_commit_check_passes_a_head_at_the_release_branch_of_its_line() -> None:
+    """A patch of a line with a release branch is cut from that branch."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch(
+            {
+                RELEASE: _main_at(SHA),
+                MAIN: _main_at("b" * 40),
+                REMOTE_TAGS: _tags(*TAGS),
+            }
+        ),
+        TAGS,
+    )
+    assert check.status == "PASS"
+    assert f"- `release/0.43` on GitHub is `{SHA}`." in check.lines
+
+
+@pytest.mark.parametrize("head", ["b" * 40, "d" * 40])
+def test_commit_check_fails_a_head_off_the_release_branch(head: str) -> None:
+    """While `release/0.43` exists, neither `main` nor another commit passes."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        head,
+        "",
+        _fetch(
+            {
+                RELEASE: _main_at("c" * 40),
+                MAIN: _main_at("b" * 40),
+                REMOTE_TAGS: _tags(*TAGS),
+            }
+        ),
+        TAGS,
+    )
+    assert check.failures == [
+        f"`HEAD` is `{head[:8]}`, but `release/0.43` is `{'c' * 8}` on GitHub"
+    ]
+
+
+def test_commit_check_fails_when_the_release_branch_cannot_be_read() -> None:
+    """Only a missing release branch falls back to `main`."""
+    check = release_audit.commit_check(
+        "0.43.2",
+        SHA,
+        "",
+        _fetch(
+            {
+                RELEASE: GitHubError("HTTP 500"),
+                MAIN: _main_at(SHA),
+                REMOTE_TAGS: _tags(*TAGS),
+            }
+        ),
+        TAGS,
+    )
+    assert check.failures == [
+        "could not read `release/0.43` on GitHub: HTTP 500"
+    ]
 
 
 def test_release_recipe_targets_the_checked_commit() -> None:
@@ -792,6 +897,7 @@ def _audit(
         {
             NIGHTLY: _runs("success"),
             DRY_RUN: _runs("success"),
+            **NO_RELEASE,
             MAIN: _main_at(SHA),
             REMOTE_TAGS: _tags("0.45.1", RELEASED),
         }
@@ -1117,7 +1223,13 @@ def test_commit_check_reads_the_tags_on_github() -> None:
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags("0.43.1", "0.43.2")}),
+        _fetch(
+            {
+                **NO_RELEASE,
+                MAIN: _main_at(SHA),
+                REMOTE_TAGS: _tags("0.43.1", "0.43.2"),
+            }
+        ),
         [],
     )
     assert "0.43.2 is already tagged" in check.failures
@@ -1134,7 +1246,7 @@ def test_commit_check_fails_when_the_tags_cannot_be_read(
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: answer}),
+        _fetch({**NO_RELEASE, MAIN: _main_at(SHA), REMOTE_TAGS: answer}),
         TAGS,
     )
     assert check.status == "FAIL"
@@ -1147,7 +1259,13 @@ def test_commit_check_fails_stale_local_tags() -> None:
         "0.43.2",
         SHA,
         "",
-        _fetch({MAIN: _main_at(SHA), REMOTE_TAGS: _tags("0.43.0", "0.43.1")}),
+        _fetch(
+            {
+                **NO_RELEASE,
+                MAIN: _main_at(SHA),
+                REMOTE_TAGS: _tags("0.43.0", "0.43.1"),
+            }
+        ),
         ["0.43.0"],
     )
     assert check.failures == [
@@ -1203,6 +1321,7 @@ def test_audit_reports_an_unreadable_changelog_as_one_failure(
         {
             NIGHTLY: _runs("success"),
             DRY_RUN: _runs("success"),
+            **NO_RELEASE,
             MAIN: _main_at(SHA),
             REMOTE_TAGS: _tags("0.45.1", RELEASED),
         }
@@ -1984,3 +2103,147 @@ def test_api_gate_fails_a_name_removed_with_no_warning(
     # Assert
     assert code == 1
     assert "`grelmicro.NeverWarned`" in capsys.readouterr().out
+
+
+def _origin(tmp_path: Path) -> tuple[Path, Any]:
+    """Return a clone with one commit on `main` at its `origin`, and its git."""
+    work = tmp_path / "work"
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            ["git", *args],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=work,
+        )
+
+    subprocess.run(  # noqa: S603
+        ["git", "init", "-q", "--bare", str(tmp_path / "origin.git")],  # noqa: S607
+        check=True,
+    )
+    subprocess.run(  # noqa: S603
+        ["git", "init", "-q", "-b", "main", str(work)],  # noqa: S607
+        check=True,
+    )
+    for key, value in (
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ):
+        git("config", key, value)
+    git("commit", "-q", "--allow-empty", "-m", "first")
+    git("remote", "add", "origin", str(tmp_path / "origin.git"))
+    git("push", "-q", "origin", "main")
+    return work, git
+
+
+def test_head_check_passes_main_while_its_line_has_no_release_branch(
+    tmp_path: Path,
+) -> None:
+    """With no `release/0.43` on origin, the patch is cut from `main`."""
+    _, git = _origin(tmp_path)
+    assert release_audit.head_check("0.43.2", git) == ("main", None)
+
+
+def test_head_check_passes_the_release_branch_of_its_line(
+    tmp_path: Path,
+) -> None:
+    """With `release/0.43` on origin, its tip is what would be tagged."""
+    _, git = _origin(tmp_path)
+    git("switch", "-q", "-c", "release/0.43")
+    git("commit", "-q", "--allow-empty", "-m", "patch")
+    git("push", "-q", "origin", "release/0.43")
+    assert release_audit.head_check("0.43.2", git) == ("release/0.43", None)
+
+
+def test_head_check_refuses_main_while_its_line_has_a_release_branch(
+    tmp_path: Path,
+) -> None:
+    """`main` already holds the next minor once the release branch is cut."""
+    _, git = _origin(tmp_path)
+    git("switch", "-q", "-c", "release/0.43")
+    git("commit", "-q", "--allow-empty", "-m", "patch")
+    git("push", "-q", "origin", "release/0.43")
+    git("switch", "-q", "main")
+    assert release_audit.head_check("0.43.2", git) == (
+        "release/0.43",
+        "HEAD is not origin/release/0.43, so this is not what would be tagged",
+    )
+
+
+@pytest.mark.parametrize("branch", ["main", "release/0.43"])
+def test_head_check_refuses_a_head_on_neither_branch(
+    tmp_path: Path, branch: str
+) -> None:
+    """A commit that no branch on origin points at is never tagged."""
+    _, git = _origin(tmp_path)
+    if branch != "main":
+        git("push", "-q", "origin", f"main:{branch}")
+    git("commit", "-q", "--allow-empty", "-m", "local only")
+    assert release_audit.head_check("0.43.2", git) == (
+        branch,
+        f"HEAD is not origin/{branch}, so this is not what would be tagged",
+    )
+
+
+def test_head_check_refuses_when_origin_cannot_be_read(tmp_path: Path) -> None:
+    """An unreadable origin never reads as a match."""
+    _, git = _origin(tmp_path)
+    git("remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    branch, problem = release_audit.head_check("0.43.2", git)
+    assert branch is None
+    assert problem is not None
+    assert problem.startswith("could not read origin")
+
+
+def test_release_recipes_take_the_branch_of_the_version() -> None:
+    """The preflight and the printed commands use the branch of the line."""
+    justfile = (release_audit.ROOT / "justfile").read_text(encoding="utf-8")
+    assert 'tools/release_audit.py head "{{version}}"' in justfile
+    assert 'tools/release_audit.py branch "{{version}}"' in justfile
+    assert "--ref main" not in justfile
+    assert "--ref $branch " in justfile
+
+
+def test_ci_runs_on_release_branches_with_no_new_right() -> None:
+    """A release branch gets CI, and CI never gets a deploy or write right."""
+    text = (release_audit.ROOT / ".github/workflows/ci.yml").read_text(
+        encoding="utf-8"
+    )
+    on = text.split("\npermissions:", 1)[0]
+    assert on.count("      - release/**") == 2  # noqa: PLR2004
+    for right in (r"id-token:", r"pages:", r"contents: write", r"environment:"):
+        assert not re.search(rf"^\s*{right}", text, re.MULTILINE), right
+
+
+@pytest.mark.parametrize(
+    ("argv", "result", "code", "out", "err"),
+    [
+        (["branch", "0.43.2"], ("main", "off"), 0, "main\n", ""),
+        (["head", "0.43.2"], ("main", None), 0, "main\n", ""),
+        (["head", "0.43.2"], ("main", "off"), 1, "", "off\n"),
+        (["branch", "0.43.2"], (None, "no origin"), 1, "", "no origin\n"),
+        (
+            ["branch", "v1"],
+            ("main", None),
+            2,
+            "",
+            "'v1' is not a release version.\n",
+        ),
+    ],
+)
+def test_branch_commands_print_the_branch_or_why_not(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    result: tuple[str | None, str | None],
+    code: int,
+    out: str,
+    err: str,
+) -> None:
+    """`branch` prints the branch, and `head` also refuses an off `HEAD`."""
+    monkeypatch.setattr(release_audit, "head_check", lambda _version: result)
+    monkeypatch.setattr("sys.argv", ["release_audit.py", *argv])
+    assert release_audit.main() == code
+    assert capsys.readouterr() == (out, err)
