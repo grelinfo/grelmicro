@@ -109,35 +109,27 @@ def test_count_entries_keeps_an_unexpected_heading() -> None:
     assert counts["Removed"] == 1
 
 
-@pytest.mark.parametrize(
-    ("kind", "expected"),
-    [
-        ("patch", ["Breaking"]),
-        ("minor", []),
-        ("major", []),
-    ],
-)
-def test_patch_violations_hold_a_patch_to_no_break(
-    kind: release_audit.Kind, expected: list[str]
-) -> None:
+def test_patch_refusals_hold_a_patch_to_no_break() -> None:
     """A patch may not carry Breaking or Deprecated entries."""
-    counts = release_audit.count_entries(BODY)
-    assert release_audit.patch_violations(kind, counts) == expected
+    assert changelog.patch_refusals(BODY) == {"Breaking": 1}
 
 
 def test_a_patch_of_features_and_fixes_passes_the_policy() -> None:
     """Added, Changed, Fixed, Security, Docs and Internal may ship in a patch."""
-    counts = release_audit.count_entries(
-        "### Added\n* ✨ w\n### Changed\n* ⚡️ v\n### Fixed\n* 🐛 x\n"
-        "### Security\n* 🔒 s\n### Internal\n* y\n"
+    assert (
+        changelog.patch_refusals(
+            "### Added\n* ✨ w\n### Changed\n* ⚡️ v\n### Fixed\n* 🐛 x\n"
+            "### Security\n* 🔒 s\n### Internal\n* y\n"
+        )
+        == {}
     )
-    assert release_audit.patch_violations("patch", counts) == []
 
 
 def test_a_patch_with_a_new_warning_fails_the_policy() -> None:
     """A Deprecated entry announces a change, so it waits for a minor."""
-    counts = release_audit.count_entries("### Deprecated\n* 🗑️ x\n")
-    assert release_audit.patch_violations("patch", counts) == ["Deprecated"]
+    assert changelog.patch_refusals("### Deprecated\n* 🗑️ x\n") == {
+        "Deprecated": 1
+    }
 
 
 @pytest.fixture
@@ -225,7 +217,11 @@ def test_changelog_check_fails_a_breaking_entry_filed_outside_breaking(
         (
             "a `💥` entry sits outside `### Breaking`: "
             "`* 💥 A break filed as a change.`"
-        )
+        ),
+        (
+            "a patch carries 1 Breaking entries. A patch never breaks or "
+            "announces a change (docs/versioning.md)."
+        ),
     ]
 
 
@@ -2297,3 +2293,59 @@ def test_commit_check_says_when_a_patch_falls_back_to_main() -> None:
         "- GitHub has no release/0.43, so 0.43.2 is cut from main."
         in check.lines
     )
+
+
+@pytest.mark.parametrize(
+    ("heading", "entry"),
+    [
+        ("###  Breaking", "* 💥 A break."),
+        ("### breaking", "* 💥 A break."),
+        ("### BREAKING", "* 💥 A break."),
+        ("### Breaking changes", "* 💥 A break."),
+        ("### Deprecations", "* 🗑️ A warning."),
+        ("### Removals", "* 🔥 A removal."),
+        ("### Changed", "* 💥 A break."),
+        ("### Fixed", "* 💥 A break."),
+    ],
+)
+def test_changelog_check_fails_a_patch_by_the_rule_the_cut_uses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heading: str, entry: str
+) -> None:
+    """The audit refuses every patch the cut refuses."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n{entry}\n\n## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert any(
+        failure.startswith("a patch carries") for failure in check.failures
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "body"),
+    [
+        ("0.44.0", "### Breaking\n\n* 💥 A break.\n"),
+        (
+            "0.43.2",
+            (
+                "### Fixed\n\n* 🐛 A fix.\n\n```md\n### Breaking\n\n"
+                "* 💥 Not an entry.\n```\n\n### Breaking\n"
+            ),
+        ),
+    ],
+)
+def test_changelog_check_passes_what_the_cut_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, body: str
+) -> None:
+    """A minor's break, a code block and an empty heading pass the patch rule."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## {version} - {TODAY}\n\n{body}\n"
+        "## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check(version, "0.43.1", text, TODAY)
+    assert not [f for f in check.failures if f.startswith("a patch carries")]

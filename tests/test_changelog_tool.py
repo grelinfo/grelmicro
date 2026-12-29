@@ -613,28 +613,83 @@ def test_a_cut_of_the_shipped_changelog_passes_check(
     assert changelog.check("99.0.0", TODAY) == 0
 
 
-@pytest.mark.parametrize(
-    "heading", ["### Breaking", "### Breaking Changes", "### Deprecated"]
-)
+REFUSED_IN_A_PATCH = [
+    ("### Breaking", "* 💥 A break."),
+    ("### Breaking Changes", "* 💥 A break."),
+    ("###  Breaking", "* 💥 A break."),
+    ("### breaking", "* 💥 A break."),
+    ("### BREAKING", "* 💥 A break."),
+    ("### Breaking changes", "* 💥 A break."),
+    ("### Deprecated", "* 🗑️ A warning."),
+    ("### Deprecations", "* 🗑️ A warning."),
+    ("### Removals", "* 🔥 A removal."),
+    ("### Changed", "* 💥 A break."),
+    ("### Fixed", "* 💥 A break."),
+]
+"""Entries a patch may not ship, as a heading and an entry line."""
+
+
+@pytest.mark.parametrize(("heading", "entry"), REFUSED_IN_A_PATCH)
 def test_release_refuses_a_patch_with_entries_only_a_minor_may_ship(
     changelog_file: Path,
     capsys: pytest.CaptureFixture[str],
     heading: str,
+    entry: str,
 ) -> None:
     """A patch is refused before the cut, so `main`'s next minor stays put."""
     text = (
         "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
-        f"{heading}\n\n* 💥 A break.\n\n"
+        f"{heading}\n\n{entry}\n\n"
         "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
     )
     changelog_file.write_text(text, encoding="utf-8")
     assert changelog.release("0.39.1", TODAY) == 1
     assert changelog_file.read_text(encoding="utf-8") == text
-    assert capsys.readouterr().err == (
-        "0.39.1 is a patch, but 'Unreleased' holds Breaking or Deprecated "
-        "entries, which only a minor ships. Cut the patch from its release "
-        "branch, or release the next minor.\n"
+    assert capsys.readouterr().err.startswith(
+        "0.39.1 is a patch, but 'Unreleased' holds entries only a minor ships"
     )
+
+
+def test_release_refuses_to_date_a_hand_written_patch_with_a_break(
+    changelog_file: Path,
+) -> None:
+    """An undated `## 0.39.1` with a break is held to the same rule."""
+    text = (
+        "# Changelog\n\n## 0.39.1\n\n### Breaking\n\n* 💥 A break.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.usefixtures("changelog_file")
+@pytest.mark.parametrize("version", ["0.40.0", "1.0.0"])
+def test_release_cuts_a_minor_or_a_major_with_a_break(version: str) -> None:
+    """Only a patch is held back: a minor or a major ships its breaks."""
+    assert changelog.release(version, TODAY) == 0
+
+
+@pytest.mark.parametrize(
+    ("version", "patch"),
+    [("0.46.00", False), ("0.46.0", False), ("0.46.01", True)],
+)
+def test_a_patch_is_read_from_the_number(version: str, *, patch: bool) -> None:
+    """`0.46.00` is the minor `0.46.0`, not a patch."""
+    assert changelog.is_patch(version) is patch
+
+
+def test_release_ignores_a_break_in_a_code_block_or_an_empty_heading(
+    changelog_file: Path,
+) -> None:
+    """Only a real entry counts, as for every other changelog rule."""
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "```md\n### Breaking\n\n* 💥 Not an entry.\n```\n\n### Breaking\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
 
 
 def test_release_cuts_a_patch_of_fixes(changelog_file: Path) -> None:

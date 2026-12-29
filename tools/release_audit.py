@@ -123,23 +123,8 @@ PYTHON_MINORS = 100
 SUPPORTED_PYTHONS = 3
 """How many Python versions are kept, counted back from the newest."""
 
-SECTIONS = (
-    "Breaking",
-    "Added",
-    "Changed",
-    "Deprecated",
-    "Fixed",
-    "Security",
-    "Docs",
-    "Internal",
-)
+SECTIONS = changelog.SECTIONS
 """The changelog headings counted, in the order the report lists them."""
-
-ALIASES = {"Breaking Changes": "Breaking"}
-"""Older heading spellings, counted under the current name."""
-
-NOT_IN_PATCH = ("Breaking", "Deprecated")
-"""The sections a patch release may not carry: a break or a new warning."""
 
 KINDS = frozenset({"FutureChange", "Rename", "Removal", "Moved"})
 """The `PENDING` entry classes the deprecation file declares."""
@@ -240,14 +225,6 @@ def last_release(version: str, tags: Iterable[str]) -> str | None:
     return max(found)[1] if found else None
 
 
-def _section(heading: str | None) -> str | None:
-    """Return the counted name of a `###` heading line, an alias resolved."""
-    if heading is None:
-        return None
-    name = heading[4:].strip()
-    return ALIASES.get(name, name)
-
-
 def count_entries(body: str) -> dict[str, int]:
     """Return the number of entries under each `###` heading of `body`.
 
@@ -257,7 +234,7 @@ def count_entries(body: str) -> dict[str, int]:
     """
     counts = dict.fromkeys(SECTIONS, 0)
     for heading, _ in changelog.entries(body):
-        name = _section(heading)
+        name = changelog.section_name(heading)
         if name is not None:
             counts[name] = counts.get(name, 0) + 1
     return counts
@@ -268,18 +245,8 @@ def entries_under(body: str, section: str) -> list[str]:
     return [
         line
         for heading, line in changelog.entries(body)
-        if _section(heading) == section
+        if changelog.section_name(heading) == section
     ]
-
-
-def patch_violations(kind: Kind, counts: Mapping[str, int]) -> list[str]:
-    """Return the sections a patch release carries but may not.
-
-    Empty for a minor or a major, which may carry any section.
-    """
-    if kind != "patch":
-        return []
-    return [name for name in NOT_IN_PATCH if counts.get(name)]
 
 
 def release_body(version: str, text: str) -> tuple[str, str]:
@@ -340,9 +307,10 @@ def changelog_check(
         )
     for _, line in changelog.misfiled_entries(body):
         check.fail(f"a `💥` entry sits outside `### Breaking`: `{line}`")
-    for name in patch_violations(kind, counts):
+    refused = changelog.patch_refusals(body) if kind == "patch" else {}
+    for name, count in refused.items():
         check.fail(
-            f"a patch carries {counts[name]} {name} entries. "
+            f"a patch carries {count} {name} entries. "
             f"A patch never breaks or announces a change "
             f"(docs/versioning.md)."
         )

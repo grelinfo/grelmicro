@@ -205,17 +205,77 @@ def entries(body: str) -> list[tuple[str | None, str]]:
     return found
 
 
-BREAKING_HEADINGS = frozenset({"### Breaking", "### Breaking Changes"})
-"""The headings a `💥` entry may sit under. `Breaking Changes` is the older spelling."""
+SECTIONS = (
+    "Breaking",
+    "Added",
+    "Changed",
+    "Deprecated",
+    "Fixed",
+    "Security",
+    "Docs",
+    "Internal",
+)
+"""The changelog headings counted, in the order the audit report lists them."""
+
+ALIASES = {"breaking changes": "Breaking"}
+"""Older heading spellings, lowercased, read as the current name."""
+
+NOT_IN_PATCH = ("Breaking", "Deprecated")
+"""The sections a patch release may not carry: a break or a new warning."""
+
+BREAK = "* 💥"
+"""How an entry that breaks starts, whatever heading it sits under."""
 
 
-NOT_IN_PATCH = BREAKING_HEADINGS | {"### Deprecated"}
-"""The headings whose entries only a minor or a major release may ship."""
+def section_name(heading: str | None) -> str | None:
+    """Return the section a `###` heading line names.
+
+    Read trimmed and case-insensitive, so `###  breaking` and
+    `### Breaking changes` both name `Breaking`. A heading outside
+    `SECTIONS` keeps its trimmed text. None stands for no heading.
+    """
+    if heading is None:
+        return None
+    name = " ".join(heading.removeprefix("###").split())
+    key = name.lower()
+    if key in ALIASES:
+        return ALIASES[key]
+    return next((known for known in SECTIONS if known.lower() == key), name)
 
 
-def _is_patch(version: str) -> bool:
+def is_patch(version: str) -> bool:
     """Return whether `version` is `X.Y.Z` with a patch number above 0."""
-    return version.rsplit(".", 1)[-1] not in {"", "0"}
+    return is_version(version) and int(version.rsplit(".", 1)[1]) > 0
+
+
+def patch_refusals(body: str) -> dict[str, int]:
+    """Return `{section: entries}` a patch may not ship from a section `body`.
+
+    That is every entry under Breaking or Deprecated, every `💥` entry
+    (counted as Breaking wherever it sits), and every entry under a heading
+    outside `SECTIONS`. The cut, the re-cut and the release audit all ask
+    this, so they never disagree on what a patch may carry.
+    """
+    refused: dict[str, int] = {}
+    for heading, line in entries(body):
+        name = "Breaking" if line.startswith(BREAK) else section_name(heading)
+        if name in NOT_IN_PATCH or name not in SECTIONS:
+            key = name or "no heading"
+            refused[key] = refused.get(key, 0) + 1
+    return refused
+
+
+def _patch_problem(version: str, section: str, body: str) -> str | None:
+    """Return why `section` cannot ship as the patch `version`, or None."""
+    refused = patch_refusals(body) if is_patch(version) else {}
+    if not refused:
+        return None
+    listed = ", ".join(f"{count} {name}" for name, count in refused.items())
+    return (
+        f"{version} is a patch, but '{section}' holds entries only a minor "
+        f"ships ({listed}). Cut the patch from its release branch, or "
+        "release the next minor."
+    )
 
 
 def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
@@ -223,7 +283,7 @@ def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
     return [
         (heading, line)
         for heading, line in entries(body)
-        if line.startswith("* 💥") and heading not in BREAKING_HEADINGS
+        if line.startswith(BREAK) and section_name(heading) != "Breaking"
     ]
 
 
@@ -402,6 +462,9 @@ def _recut(
     if not has_entries(body):
         print(f"section for {version} holds no entries", file=sys.stderr)
         return 1
+    if problem := _patch_problem(version, version, body):
+        print(problem, file=sys.stderr)
+        return 1
     if date != today and is_tagged(version):
         print(
             f"{version} is already tagged, and a tagged section describes "
@@ -446,15 +509,7 @@ def _unreleased_problem(
     body = found["Unreleased"][1]
     if not has_entries(body):
         return "the 'Unreleased' section holds no entries, only headings"
-    if _is_patch(version) and any(
-        heading in NOT_IN_PATCH for heading, _ in entries(body)
-    ):
-        return (
-            f"{version} is a patch, but 'Unreleased' holds Breaking or "
-            "Deprecated entries, which only a minor ships. Cut the patch from "
-            "its release branch, or release the next minor."
-        )
-    return None
+    return _patch_problem(version, "Unreleased", body)
 
 
 def release(version: str, today: str) -> int:
