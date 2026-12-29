@@ -2390,3 +2390,27 @@ def test_changelog_check_passes_a_patch_under_an_old_heading_spelling(
     )
     check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
     assert check.failures == []
+
+
+@pytest.mark.parametrize(
+    ("line", "refused"),
+    [
+        (" ### Deprecated", True),
+        ("   ### Deprecated", True),
+        ("    ### Deprecated", False),
+        ("  #1590 and its cousins.", False),
+    ],
+)
+def test_changelog_check_reads_a_patch_heading_as_markdown_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, *, refused: bool
+) -> None:
+    """An indented heading fails, a wrapped issue number or code does not."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Fixed\n\n* 🐛 A fix.\n"
+        f"{line}\n\n## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    failed = any("Rename" in failure for failure in check.failures)
+    assert failed is refused

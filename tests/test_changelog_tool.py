@@ -778,3 +778,62 @@ def test_shipped_patches_pass_the_rule_but_the_two_that_broke() -> None:
         and (changelog.patch_refusals(body) or changelog.unread_headings(body))
     )
     assert refused == ["0.42.1", "0.9.1"]
+
+
+@pytest.mark.parametrize("heading", [" ### Deprecated", "   ### Deprecated"])
+def test_release_refuses_a_patch_heading_indented_as_markdown_reads_it(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str], heading: str
+) -> None:
+    """Up to three spaces still make a heading, which the cut would not read."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    assert f"Rename `{heading.strip()}`" in capsys.readouterr().err
+
+
+def test_release_refuses_to_date_a_patch_with_an_indented_heading(
+    changelog_file: Path,
+) -> None:
+    """The re-cut of a hand-written section is held to the same rule."""
+    text = (
+        "# Changelog\n\n## 0.39.1\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "  ### Deprecated\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+def test_release_cuts_a_wrapped_issue_number_and_indented_code(
+    changelog_file: Path,
+) -> None:
+    """A line that starts with `#` but that Markdown reads as text passes."""
+    body = (
+        "### Fixed\n\n* 🐛 A fix for the case in\n  #1590 and its cousins.\n\n"
+        "    ### Deprecated\n"
+    )
+    assert changelog.unread_headings(body) == []
+    changelog_file.write_text(
+        f"# Changelog\n\n## Unreleased\n\n{body}\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+def test_the_changelog_parses_with_no_unread_heading_in_a_patch() -> None:
+    """Every shipped section parses, and no shipped patch hides a heading."""
+    text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    _, problems = changelog.parse(text)
+    assert problems == []
+    assert not [
+        version
+        for version, (_, body) in changelog.sections(text).items()
+        if changelog.is_patch(version) and changelog.unread_headings(body)
+    ]

@@ -275,19 +275,33 @@ def patch_refusals(body: str) -> dict[str, int]:
     return refused
 
 
+MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+"""A line Markdown reads as a heading: up to three spaces, then one to six
+`#` and a space or the end of the line."""
+
+UNSPACED_HEADING = re.compile(r"^#{2,}[^#\s]")
+"""A heading written with no space after its `#`, such as `###Deprecated`."""
+
+
 def unread_headings(body: str) -> list[str]:
     """Return each heading of a section `body` that no release reads.
 
-    That is a `#` line that is not a `### ` heading, such as `###Deprecated`
-    or `#### Deprecated`, whose entries would count under the heading above,
-    and a `### ` heading outside `SECTIONS` and `ALIASES` that holds an
-    entry. Lines in a code block are content. A patch is held to this, so
+    That is a line Markdown reads as a heading but that is not a `### `
+    heading at the margin, such as `#### Deprecated` or ` ### Deprecated`,
+    and one written with no space, such as `###Deprecated`. Their entries
+    would count under the heading above. A wrapped line that starts with an
+    issue number, or code indented four spaces, is text, not a heading. So is
+    a line in a code block. The list also holds a `### ` heading outside
+    `SECTIONS` and `ALIASES` that holds an entry. A patch is held to this, so
     no entry escapes the rule by its spelling.
     """
-    unread: list[str] = []
-    for line, structure in _structure(body):
-        if structure and line.startswith("#") and not line.startswith("### "):
-            unread.append(line.strip())
+    unread = [
+        line.strip()
+        for line, structure in _structure(body)
+        if structure
+        and not line.startswith("### ")
+        and (MARKDOWN_HEADING.match(line) or UNSPACED_HEADING.match(line))
+    ]
     unread += [
         heading or "no heading"
         for heading in dict.fromkeys(heading for heading, _ in entries(body))
