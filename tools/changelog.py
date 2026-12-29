@@ -40,8 +40,11 @@ refused at every command, so nothing the cut writes is refused later by
 `check` or the release audit.
 """
 
-FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
-"""The opening or closing line of a fenced code block."""
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+"""A fence line: up to three spaces, then three or more backticks or tildes.
+
+Four spaces make indented code instead, as in Markdown.
+"""
 
 INDENTED_BULLET = re.compile(r"^\s+[*+-] ")
 """A bullet that starts indented."""
@@ -55,29 +58,48 @@ def is_version(version: str) -> bool:
     return VERSION.fullmatch(version) is not None
 
 
-def _fenced(lines: list[str]) -> list[bool]:
+def _fence_flags(lines: list[str]) -> tuple[list[bool], bool]:
     """Return, for each line, whether it belongs to a fenced code block.
 
-    The opening and closing fences belong to the block.
+    Also return whether a fence is still open after the last line. The
+    opening and closing fences belong to the block. A backtick fence whose
+    info text holds a backtick is no fence. A fence closes only on the same
+    character, at least as long, with nothing after it.
     """
     flags: list[bool] = []
     fence: str | None = None
     for line in lines:
         match = FENCE.match(line)
         if fence is None:
-            fence = match[1] if match else None
+            opens = match is not None and not (
+                match[1][0] == "`" and "`" in match[2]
+            )
+            fence = match[1] if match and opens else None
             flags.append(fence is not None)
             continue
         flags.append(True)
-        stripped = line.strip()
         if (
             match
-            and stripped[0] == fence[0]
-            and set(stripped) == {fence[0]}
-            and len(stripped) >= len(fence)
+            and match[1][0] == fence[0]
+            and len(match[1]) >= len(fence)
+            and not match[2].strip()
         ):
             fence = None
-    return flags
+    return flags, fence is not None
+
+
+def _fenced(lines: list[str]) -> list[bool]:
+    """Return, for each line, whether it belongs to a fenced code block."""
+    return _fence_flags(lines)[0]
+
+
+def unclosed_fence(body: str) -> bool:
+    """Return whether a fence in `body` is still open at its end.
+
+    Everything after such a fence reads as code, so no heading or entry
+    after it would be checked.
+    """
+    return _fence_flags(body.splitlines())[1]
 
 
 def _structure(text: str) -> list[tuple[str, bool]]:
@@ -275,12 +297,23 @@ def patch_refusals(body: str) -> dict[str, int]:
     return refused
 
 
+FENCE_OPEN = (
+    "a code fence in '{section}' never closes, so nothing after it would be "
+    "read. Close it with the same fence."
+)
+"""Why a section with an open fence is refused."""
+
+
 MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 """A line Markdown reads as a heading: up to three spaces, then one to six
 `#` and a space or the end of the line."""
 
-UNSPACED_HEADING = re.compile(r"^#{2,}[^#\s]")
-"""A heading written with no space after its `#`, such as `###Deprecated`."""
+UNSPACED_HEADING = re.compile(r"^#{1,6}[^#\s]")
+"""A heading written with no space after its `#`, such as `###Deprecated`.
+
+The docs site's Python-Markdown renders such a line, `#1590 was the cause.`
+included, as a heading.
+"""
 
 
 def unread_headings(body: str) -> list[str]:
@@ -514,7 +547,9 @@ def _recut(
     if not has_entries(body):
         print(f"section for {version} holds no entries", file=sys.stderr)
         return 1
-    if problem := _patch_problem(version, version, body):
+    if problem := (
+        FENCE_OPEN.format(section=version) if unclosed_fence(body) else None
+    ) or _patch_problem(version, version, body):
         print(problem, file=sys.stderr)
         return 1
     if date != today and is_tagged(version):
@@ -561,6 +596,8 @@ def _unreleased_problem(
     body = found["Unreleased"][1]
     if not has_entries(body):
         return "the 'Unreleased' section holds no entries, only headings"
+    if unclosed_fence(body):
+        return FENCE_OPEN.format(section="Unreleased")
     return _patch_problem(version, "Unreleased", body)
 
 

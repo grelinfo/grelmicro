@@ -2414,3 +2414,44 @@ def test_changelog_check_reads_a_patch_heading_as_markdown_does(
     check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
     failed = any("Rename" in failure for failure in check.failures)
     assert failed is refused
+
+
+HIDDEN = [
+    ("#Deprecated\n\n* 🗑️ A warning.\n", "unspaced h1"),
+    ("#1590 was the cause.\n\n* 🗑️ A warning.\n", "issue number at the margin"),
+    ("```\n### Breaking\n\n* 💥 A break.\n", "fence never closed"),
+    (
+        "```\ncode\n~~~\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backticks closed with tildes",
+    ),
+    (
+        "    ```\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "four spaces and backticks",
+    ),
+    (
+        "* 🐛 A fix:\n\n    ```py\n    code\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "fence in a list item",
+    ),
+    (
+        "```py`x\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backtick in the info text",
+    ),
+]
+"""Section text that once hid an entry or a heading from the patch rule."""
+
+
+@pytest.mark.parametrize(
+    ("hidden", "case"), HIDDEN, ids=[case for _, case in HIDDEN]
+)
+def test_changelog_check_fails_a_patch_that_hides_an_entry_from_the_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: str, case: str
+) -> None:
+    """The audit reads what the cut reads, so it fails the same sections."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{hidden}\n## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.status == "FAIL", case

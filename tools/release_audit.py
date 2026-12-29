@@ -307,6 +307,8 @@ def changelog_check(
         )
     for _, line in changelog.misfiled_entries(body):
         check.fail(f"a `💥` entry sits outside `### Breaking`: `{line}`")
+    if changelog.unclosed_fence(body):
+        check.fail(changelog.FENCE_OPEN.format(section=heading))
     refused = changelog.patch_refusals(body) if kind == "patch" else {}
     for name, count in refused.items():
         check.fail(

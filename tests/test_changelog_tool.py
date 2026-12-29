@@ -837,3 +837,56 @@ def test_the_changelog_parses_with_no_unread_heading_in_a_patch() -> None:
         for version, (_, body) in changelog.sections(text).items()
         if changelog.is_patch(version) and changelog.unread_headings(body)
     ]
+
+
+HIDDEN = [
+    ("#Deprecated\n\n* 🗑️ A warning.\n", "unspaced h1"),
+    ("#1590 was the cause.\n\n* 🗑️ A warning.\n", "issue number at the margin"),
+    ("```\n### Breaking\n\n* 💥 A break.\n", "fence never closed"),
+    (
+        "```\ncode\n~~~\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backticks closed with tildes",
+    ),
+    (
+        "    ```\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "four spaces and backticks",
+    ),
+    (
+        "* 🐛 A fix:\n\n    ```py\n    code\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "fence in a list item",
+    ),
+    (
+        "```py`x\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backtick in the info text",
+    ),
+]
+"""Section text that once hid an entry or a heading from the patch rule."""
+
+
+@pytest.mark.parametrize(
+    ("hidden", "case"), HIDDEN, ids=[case for _, case in HIDDEN]
+)
+def test_release_refuses_a_patch_that_hides_an_entry_from_the_reader(
+    changelog_file: Path, hidden: str, case: str
+) -> None:
+    """What the page renders as a heading or an entry is what the rule reads."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{hidden}\n## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1, case
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+def test_release_refuses_a_minor_whose_fence_never_closes(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An open fence hides the rest of the page in any release."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Added\n\n* ✨ New.\n\n```py\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "never closes" in capsys.readouterr().err
