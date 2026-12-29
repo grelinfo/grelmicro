@@ -2349,3 +2349,44 @@ def test_changelog_check_passes_what_the_cut_passes(
     )
     check = release_audit.changelog_check(version, "0.43.1", text, TODAY)
     assert not [f for f in check.failures if f.startswith("a patch carries")]
+
+
+@pytest.mark.parametrize(
+    ("heading", "named"),
+    [
+        ("###Deprecated", "`###Deprecated`"),
+        ("#### Deprecated", "`#### Deprecated`"),
+        ("### Upgrading", "`### Upgrading`"),
+    ],
+)
+def test_changelog_check_fails_a_patch_heading_no_release_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heading: str, named: str
+) -> None:
+    """The audit names the heading to rename, as the cut does."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 🗑️ An entry.\n\n## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert any(
+        named in failure and "Rename" in failure for failure in check.failures
+    )
+
+
+@pytest.mark.parametrize(
+    "heading", ["### Features", "### Fixes", "### Performance"]
+)
+def test_changelog_check_passes_a_patch_under_an_old_heading_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heading: str
+) -> None:
+    """A patch may ship features, fixes and performance work."""
+    text = _patch_changelog(
+        tmp_path,
+        monkeypatch,
+        f"# Changelog\n\n## 0.43.2 - {TODAY}\n\n{heading}\n\n* ✨ An entry.\n\n"
+        "## 0.43.1 - 2026-10-25\n",
+    )
+    check = release_audit.changelog_check("0.43.2", "0.43.1", text, TODAY)
+    assert check.failures == []

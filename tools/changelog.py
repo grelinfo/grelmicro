@@ -217,8 +217,19 @@ SECTIONS = (
 )
 """The changelog headings counted, in the order the audit report lists them."""
 
-ALIASES = {"breaking changes": "Breaking"}
-"""Older heading spellings, lowercased, read as the current name."""
+ALIASES = {
+    "breaking changes": "Breaking",
+    "removals": "Breaking",
+    "features": "Added",
+    "performance": "Changed",
+    "deprecations": "Deprecated",
+    "fixes": "Fixed",
+}
+"""Older heading spellings, lowercased, read as the current name.
+
+A removal breaks code, so it counts as Breaking. Performance work may ship
+in a patch, so it counts as Changed.
+"""
 
 NOT_IN_PATCH = ("Breaking", "Deprecated")
 """The sections a patch release may not carry: a break or a new warning."""
@@ -249,33 +260,60 @@ def is_patch(version: str) -> bool:
 
 
 def patch_refusals(body: str) -> dict[str, int]:
-    """Return `{section: entries}` a patch may not ship from a section `body`.
+    """Return `{section: entries}` only a minor ships, from a section `body`.
 
-    That is every entry under Breaking or Deprecated, every `💥` entry
-    (counted as Breaking wherever it sits), and every entry under a heading
-    outside `SECTIONS`. The cut, the re-cut and the release audit all ask
-    this, so they never disagree on what a patch may carry.
+    That is every entry under Breaking or Deprecated and every `💥` entry,
+    counted as Breaking wherever it sits. The cut, the re-cut and the
+    release audit all ask this, so they never disagree on what a patch may
+    carry.
     """
     refused: dict[str, int] = {}
     for heading, line in entries(body):
         name = "Breaking" if line.startswith(BREAK) else section_name(heading)
-        if name in NOT_IN_PATCH or name not in SECTIONS:
-            key = name or "no heading"
-            refused[key] = refused.get(key, 0) + 1
+        if name in NOT_IN_PATCH:
+            refused[name] = refused.get(name, 0) + 1
     return refused
+
+
+def unread_headings(body: str) -> list[str]:
+    """Return each heading of a section `body` that no release reads.
+
+    That is a `#` line that is not a `### ` heading, such as `###Deprecated`
+    or `#### Deprecated`, whose entries would count under the heading above,
+    and a `### ` heading outside `SECTIONS` and `ALIASES` that holds an
+    entry. Lines in a code block are content. A patch is held to this, so
+    no entry escapes the rule by its spelling.
+    """
+    unread: list[str] = []
+    for line, structure in _structure(body):
+        if structure and line.startswith("#") and not line.startswith("### "):
+            unread.append(line.strip())
+    unread += [
+        heading or "no heading"
+        for heading in dict.fromkeys(heading for heading, _ in entries(body))
+        if section_name(heading) not in SECTIONS
+    ]
+    return unread
 
 
 def _patch_problem(version: str, section: str, body: str) -> str | None:
     """Return why `section` cannot ship as the patch `version`, or None."""
-    refused = patch_refusals(body) if is_patch(version) else {}
-    if not refused:
+    if not is_patch(version):
         return None
-    listed = ", ".join(f"{count} {name}" for name, count in refused.items())
-    return (
-        f"{version} is a patch, but '{section}' holds entries only a minor "
-        f"ships ({listed}). Cut the patch from its release branch, or "
-        "release the next minor."
-    )
+    problems = []
+    if refused := patch_refusals(body):
+        listed = ", ".join(f"{count} {name}" for name, count in refused.items())
+        problems.append(
+            f"{version} is a patch, but '{section}' holds entries only a minor "
+            f"ships ({listed}). Cut the patch from its release branch, or "
+            "release the next minor."
+        )
+    problems += [
+        f"'{section}' has a heading no release reads. Rename `{heading}` to "
+        f"`### ` and one of {', '.join(SECTIONS)}."
+        for heading in unread_headings(body)
+    ]
+    return "\n".join(problems) or None
 
 
 def misfiled_entries(body: str) -> list[tuple[str | None, str]]:

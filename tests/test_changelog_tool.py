@@ -700,3 +700,81 @@ def test_release_cuts_a_patch_of_fixes(changelog_file: Path) -> None:
         encoding="utf-8",
     )
     assert changelog.release("0.39.1", TODAY) == 0
+
+
+@pytest.mark.parametrize("heading", ["###Deprecated", "#### Deprecated"])
+def test_release_refuses_a_patch_with_a_heading_no_release_reads(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str], heading: str
+) -> None:
+    """A malformed heading would file its entries under the heading above."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    err = capsys.readouterr().err
+    assert f"`{heading}`" in err
+    assert "Rename" in err
+
+
+def test_release_says_to_rename_an_unknown_heading(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unknown heading is a spelling to fix, not a reason to branch."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Upgrading\n\n* 📝 A note.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    err = capsys.readouterr().err
+    assert "Rename `### Upgrading`" in err
+    assert "release branch" not in err
+
+
+@pytest.mark.parametrize(
+    ("heading", "section"),
+    [
+        ("### Features", "Added"),
+        ("### Fixes", "Fixed"),
+        ("### Performance", "Changed"),
+        ("### Deprecations", "Deprecated"),
+        ("### Removals", "Breaking"),
+    ],
+)
+def test_an_old_heading_spelling_names_its_section(
+    heading: str, section: str
+) -> None:
+    """The headings older releases used read as today's sections."""
+    assert changelog.section_name(heading) == section
+
+
+@pytest.mark.parametrize(
+    "heading", ["### Features", "### Fixes", "### Performance"]
+)
+def test_release_cuts_a_patch_under_an_old_heading_spelling(
+    changelog_file: Path, heading: str
+) -> None:
+    """New features, fixes and performance work may ship in a patch."""
+    changelog_file.write_text(
+        f"# Changelog\n\n## Unreleased\n\n{heading}\n\n* ✨ An entry.\n\n"
+        "```md\n###Deprecated\n```\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+def test_shipped_patches_pass_the_rule_but_the_two_that_broke() -> None:
+    """Only 0.9.1 and 0.42.1 shipped a minor's entries in a patch."""
+    text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    refused = sorted(
+        version
+        for version, (_, body) in changelog.sections(text).items()
+        if changelog.is_patch(version)
+        and (changelog.patch_refusals(body) or changelog.unread_headings(body))
+    )
+    assert refused == ["0.42.1", "0.9.1"]

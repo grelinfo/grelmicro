@@ -314,6 +314,12 @@ def changelog_check(
             f"A patch never breaks or announces a change "
             f"(docs/versioning.md)."
         )
+    unread = changelog.unread_headings(body) if kind == "patch" else []
+    for heading in unread:
+        check.fail(
+            f"a patch has a heading no release reads. Rename `{heading}` to "
+            f"`### ` and one of {', '.join(SECTIONS)}."
+        )
     return check
 
 
