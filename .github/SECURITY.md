@@ -3,9 +3,8 @@
 ## Supported versions
 
 grelmicro is pre-1.0. Security fixes land on the latest released version.
-Every release is cut from `main`, and there are no maintenance branches, so an
-older minor gets no new patch. Always upgrade to the newest release to stay
-protected.
+Only the newest release gets fixes, so an older minor gets no new patch.
+Always upgrade to the newest release to stay protected.
 
 | Version | Supported |
 | ------- | --------- |
