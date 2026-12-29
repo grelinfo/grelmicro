@@ -14,7 +14,7 @@ import re
 import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any
+from typing import Any, TextIO
 
 import pytest
 
@@ -519,6 +519,35 @@ def _what_each_misses() -> list[tuple[str, str, Callable[[Any], Any]]]:
     ]
 
 
+def _grelmicro_047_messages(call: Callable[[], object]) -> list[str]:
+    """Return the message of each `Grelmicro047Warning` that `call` raises.
+
+    Every other warning keeps the filters of the run, so a `ResourceWarning`
+    the collector raises for an object another test left open stays out.
+    """
+    messages: list[str] = []
+    shown = warnings.showwarning
+
+    def record(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: TextIO | None = None,
+        line: str | None = None,
+    ) -> None:
+        if issubclass(category, Grelmicro047Warning):
+            messages.append(str(message))
+        else:
+            shown(message, category, filename, lineno, file, line)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always", Grelmicro047Warning)
+        warnings.showwarning = record  # ty: ignore[invalid-assignment]
+        call()
+    return messages
+
+
 @pytest.mark.parametrize(
     ("label", "pattern", "apply"),
     _what_each_misses(),
@@ -528,11 +557,10 @@ def test_the_generator_warning_says_what_the_pattern_misses(
     label: str, pattern: str, apply: Callable[[Any], Any]
 ) -> None:
     """The warning says what goes unprotected today, not only what changes."""
-    with pytest.warns(Grelmicro047Warning) as caught:
-        apply(sync_gen)
+    messages = _grelmicro_047_messages(lambda: apply(sync_gen))
 
-    assert len(caught) == 1
-    assert _MISSED[pattern] in str(caught[0].message)
+    assert len(messages) == 1
+    assert _MISSED[pattern] in messages[0]
     assert label
 
 
@@ -548,12 +576,11 @@ def test_calling_the_wrapped_generator_warns_nothing_more(
     with pytest.warns(Grelmicro047Warning):
         wrapped = apply(sync_gen)
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GrelmicroFutureWarning)
         assert list(wrapped()) == [1]
         assert list(wrapped()) == [1]
 
-    assert caught == []
     assert label
     assert by
 
