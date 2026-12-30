@@ -85,9 +85,11 @@ _MAX_MODULES = {
     "tasks": 132,
     "starlette": 128,
     "litestar": 127,
-    # 109: a bare `CircuitBreaker` loads every algorithm config to check env.
-    "redis": 109,
-    "postgres": 103,
+    # A bare `CircuitBreaker` loads every algorithm config to check env, and a
+    # client that does not bound replies (redis-py before 8.0) loads the warning.
+    "redis": 111,
+    # 104: a provider with no command timeout loads the warning for it.
+    "postgres": 104,
 }
 """The most grelmicro modules each case may load, by case."""
 

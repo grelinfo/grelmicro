@@ -8,6 +8,8 @@ from pydantic import BeforeValidator, UrlConstraints
 from pydantic_core import MultiHostUrl
 from typing_extensions import Doc
 
+from grelmicro._unset import UNSET, Unset
+
 # Runtime import: pydantic resolves the annotation on `_ValkeyEnvSettings.url`
 # from module globals when it builds the model.
 from grelmicro.providers._url import escape_commas
@@ -15,7 +17,9 @@ from grelmicro.providers.redis import (
     RedisConfig,
     RedisProvider,
     _checked_prefix,
+    _config_timeouts,
     _RedisEnvSettings,
+    _resolve_timeouts,
     _resolve_url,
     _sentinel_kwargs,
 )
@@ -120,10 +124,12 @@ class ValkeyProvider(RedisProvider):
     """
 
     short_name: ClassVar[str] = "valkey"
+    _distribution: ClassVar[str] = "valkey"
+    _public_name: ClassVar[str] = "ValkeyProvider"
 
     _valkey_bound: ClassVar[bool] = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         url: Annotated[
             RedisDsn | str | None,
@@ -151,6 +157,28 @@ class ValkeyProvider(RedisProvider):
                 """
             ),
         ] = None,
+        socket_timeout: Annotated[
+            float | Unset | None,
+            Doc(
+                """
+                Seconds to wait for each reply. A call to a server that stops
+                answering raises `TimeoutError` after it. Reads
+                `{env_prefix}SOCKET_TIMEOUT` when left out. Left out
+                everywhere, the client library's default applies: 5 s from
+                valkey-py 6.1, none before. `None` waits with no limit.
+                """
+            ),
+        ] = UNSET,
+        connect_timeout: Annotated[
+            float | Unset | None,
+            Doc(
+                """
+                Seconds to wait for a connection to open. Reads
+                `{env_prefix}CONNECT_TIMEOUT` when left out. Left out
+                everywhere, the client library's default applies.
+                """
+            ),
+        ] = UNSET,
         prefix: Annotated[
             str,
             Doc(
@@ -203,6 +231,12 @@ class ValkeyProvider(RedisProvider):
             self._url,
             sentinel_kwargs=_sentinel_kwargs(
                 self._url, resolved_sentinel_password, env_prefix=env_prefix
+            ),
+            timeouts=_resolve_timeouts(
+                socket_timeout=socket_timeout,
+                connect_timeout=connect_timeout,
+                env_prefix=env_prefix,
+                env_load=env_load,
             ),
         )
         self._own = True
@@ -287,6 +321,7 @@ class ValkeyProvider(RedisProvider):
                 if config.sentinel_password
                 else None
             ),
+            **_config_timeouts(config),
             prefix=config.prefix,
             env_prefix=env_prefix,
             env_load=False,

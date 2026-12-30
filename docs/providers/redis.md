@@ -92,6 +92,32 @@ it under each provider. A `{` that opens no
 `SettingsValidationError` on every topology, and so is a `}` that closes
 none.
 
+## Timeouts
+
+`socket_timeout` bounds the wait for each reply and `connect_timeout` the wait for each new connection, in seconds. A call to a server that stops answering then raises `TimeoutError`:
+
+```python
+from grelmicro.providers.redis import RedisProvider
+
+redis = RedisProvider("redis://localhost:6379/0", socket_timeout=2, connect_timeout=1)
+```
+
+`REDIS_SOCKET_TIMEOUT` and `REDIS_CONNECT_TIMEOUT` set them from the environment, and `VALKEY_SOCKET_TIMEOUT` and `VALKEY_CONNECT_TIMEOUT` for `ValkeyProvider`. A keyword wins over its variable. `RedisProvider.sentinel()` and `RedisProvider.cluster()` take the same two keywords.
+
+The URL query can set them too, as `socket_timeout` and `socket_connect_timeout`:
+
+| URL | The query `?socket_timeout=2&socket_connect_timeout=1` |
+|---|---|
+| `redis://`, `rediss://`, `unix://` | Applies to every connection. |
+| `redis+cluster://` | Applies to every node. |
+| `redis+sentinel://` | Raises `SettingsValidationError`, since a Sentinel URL takes no query. Use the keywords or the variables, which apply to the Sentinel connections and to the master. |
+
+A timeout set both in the URL and beside it raises `SettingsValidationError`.
+
+A timeout leaves the outcome of a write unknown: the server may have run the command before its reply came too late. The clients grelmicro builds from a URL, from `sentinel()` and from `host=` retry nothing, so the call raises `TimeoutError` and runs once. The Cluster client, and a `redis.asyncio.Redis` client built without `retry=` and passed to `from_client()`, retry a command that timed out, so a write can run again, up to 10 more times with redis-py 8 and 3 more with redis-py 7. A rate limit then takes its cost once per run, and a circuit breaker counts an error or a success once per run. Set `socket_timeout` above your slowest call. See [#1641](https://github.com/grelinfo/grelmicro/issues/1641).
+
+Left unset, the client library's default applies: redis-py 8 and valkey-py 6.1 wait 5 seconds for a reply, and earlier releases wait with no limit. With such an earlier release, a provider with no `socket_timeout` warns with `Grelmicro047Warning`, because from 0.47.0 it waits 5 seconds. Pass `socket_timeout=None` to keep no limit. See the [migration guide](../migration.md#0-46-command-timeout).
+
 ## Sentinel and Cluster
 
 `RedisProvider` switches topology from the URL scheme. The scheme rides

@@ -170,12 +170,14 @@
     "user"
   ],
   "grelmicro.providers.redis.RedisConfig": [
+    "connect_timeout",
     "db",
     "host",
     "password",
     "port",
     "prefix",
     "sentinel_password",
+    "socket_timeout",
     "url"
   ],
   "grelmicro.providers.sqlite.SQLiteConfig": [
@@ -184,12 +186,14 @@
     "table_names"
   ],
   "grelmicro.providers.valkey.ValkeyConfig": [
+    "connect_timeout",
     "db",
     "host",
     "password",
     "port",
     "prefix",
     "sentinel_password",
+    "socket_timeout",
     "url"
   ],
   "grelmicro.resilience.bulkhead.BulkheadConfig": [

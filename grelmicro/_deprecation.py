@@ -1141,6 +1141,41 @@ def route_rate_limit_unresolved(key: str | None) -> FutureChange:
     )
 
 
+NO_COMMAND_TIMEOUT = FutureChange(
+    change="A provider built with no command timeout stops waiting for a "
+    "reply after a default one",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="command_timeout=",
+)
+"""A provider with no command timeout waits for a reply with no limit."""
+
+_NO_COMMAND_TIMEOUT_DEFAULTS: Mapping[str, tuple[str, str]] = {
+    "RedisProvider": ("socket_timeout", "5"),
+    "ValkeyProvider": ("socket_timeout", "5"),
+    "PostgresProvider": ("command_timeout", "30"),
+}
+"""The timeout keyword and its 0.47 default in seconds, by provider."""
+
+
+def no_command_timeout(provider: str) -> FutureChange:
+    """Return `NO_COMMAND_TIMEOUT` worded for `provider`.
+
+    `provider` is a key of `_NO_COMMAND_TIMEOUT_DEFAULTS`.
+    """
+    keyword, seconds = _NO_COMMAND_TIMEOUT_DEFAULTS[provider]
+    return replace(
+        NO_COMMAND_TIMEOUT,
+        change=f"A `{provider}` with no `{keyword}=` stops waiting for a "
+        f"reply after {seconds} s",
+        keep=f"{keyword}=None",
+        adopt=f"{keyword}={seconds}",
+        remedy="Until then a call to a server that stops answering waits "
+        f"with no limit. Pass `{keyword}=None` to keep waiting, or "
+        f"`{keyword}={seconds}` to adopt the new default now.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -1172,5 +1207,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     POSTGRES_RESERVED_KEY,
     POSTGRES_EARLIER_FUNCTIONS,
     ROUTE_RATE_LIMIT_UNRESOLVED,
+    NO_COMMAND_TIMEOUT,
 )
 """Every behavior change, rename and removal that currently warns."""

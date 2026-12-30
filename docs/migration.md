@@ -153,6 +153,7 @@ with more than a master name and a database index after its hosts, and
 | `Grelmicro047Warning` from `Retry`, `@retry`, `Fallback` or `@fallback` on a generator function, or from `CircuitBreaker` on a sync one | 0.46 | [Wrap the consumer](#0-46-generator-functions) |
 | A `Grelmicro047Warning` on startup says a circuit breaker store raises `SettingsValidationError` without the `ho_round` column | 0.46 | [Add the column](#0-46-circuit-breaker-round) |
 | `Grelmicro047Warning` that names a `datetime`, a `time`, a `None` key or a pydantic dataclass written as JSON | 0.46 | [Write plain JSON data](#0-46-json-writes) |
+| `Grelmicro047Warning: A PostgresProvider with no command_timeout= stops waiting ...`, or the same for `socket_timeout=` on Redis or Valkey | 0.46 | [Set a timeout](#0-46-command-timeout) |
 
 ## 0.46
 
@@ -243,6 +244,7 @@ Do the upgrade in this order:
 - A UTC `datetime` or `time`, a UTC offset with seconds, a `None` dict key and a pydantic dataclass are still written as before, and now warn with `Grelmicro047Warning`. From 0.47.0 they are written as `pydantic_core` writes them. [Write plain JSON data](#0-46-json-writes).
 - On Redis, a `ReadWriteLock` or gated cron task name that takes the key of another lock still works as before, and now warns with `Grelmicro047Warning` the first time it is used. From 0.47.0 the lock's acquire raises `LockAcquireError`, and the cron task records each fire as `coordination_error` and runs nothing. [Rename the lock or task](#0-46-colliding-names).
 - A `RateLimiter` name that holds `:` still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `SettingsValidationError`. [Rename it](#0-46-rate-limiter-names).
+- A `PostgresProvider` with no `command_timeout` still waits with no limit, and now warns with `Grelmicro047Warning`. So does a Redis or Valkey provider with no `socket_timeout` on a client library that sets none. From 0.47.0 they stop waiting after 30 and 5 seconds. [Set a timeout](#0-46-command-timeout).
 - Request spans, `UvicornAccessFormatter` and uvicorn's WebSocket handshake lines record every query value as masked, on FastAPI too. [Read the name, not the value](#0-46-request-queries).
 - `describe()` and `grelmicro check` show `***` for a value a custom type or serializer writes differently, and for a key no field declares. [Check what describe shows](#0-46-describe-values).
 
@@ -1559,6 +1561,55 @@ show as `***`. A field whose name holds a credential word, such as
 `max_` or ends in a word such as `_count`, `_ttl`, `_id`, `_url` or `_name`. Read the
 value from the config object when you need it. Declare a field that holds a credential as a secret type, such as
 `SecretStr`.
+
+### A provider with no command timeout warns {#0-46-command-timeout}
+
+A call to a server that stops answering waits as long as the client allows.
+With no command timeout, a frozen Postgres holds a lock, a cache read, a rate
+limit and an `Outbox.publish`, with the transaction around it, with no limit,
+even inside an `asyncio.timeout` of your own. From 0.47.0 each provider stops
+waiting after a default timeout and raises `TimeoutError`:
+
+| Provider | Setting | Default from 0.47.0 | Warns in 0.46 when |
+|---|---|---|---|
+| `PostgresProvider` | `command_timeout`, `POSTGRES_COMMAND_TIMEOUT` | 30 s | it is set nowhere |
+| `RedisProvider` | `socket_timeout`, `REDIS_SOCKET_TIMEOUT`, `?socket_timeout=` | 5 s | it is set nowhere and redis-py is older than 8 |
+| `ValkeyProvider` | `socket_timeout`, `VALKEY_SOCKET_TIMEOUT`, `?socket_timeout=` | 5 s | it is set nowhere and valkey-py is older than 6.1 |
+
+redis-py 8 and valkey-py 6.1 already wait 5 seconds for a reply, so their
+providers do not change and do not warn. A provider built with
+`from_client()` keeps the timeouts of your client and does not warn.
+
+A provider left without one now warns with `Grelmicro047Warning` at the line
+that built it. Set the timeout your slowest call needs, which works the same
+in 0.46 and 0.47:
+
+```python
+from grelmicro.providers.postgres import PostgresProvider
+from grelmicro.providers.redis import RedisProvider
+
+# Before: warns, and stops waiting after 30 s from 0.47.0
+postgres = PostgresProvider("postgresql://localhost/app")
+
+# After: the same provider in 0.46 and 0.47
+postgres = PostgresProvider("postgresql://localhost/app", command_timeout=5)
+redis = RedisProvider("redis://localhost:6379/0", socket_timeout=2, connect_timeout=1)
+```
+
+Or set `POSTGRES_COMMAND_TIMEOUT=5` and `REDIS_SOCKET_TIMEOUT=2` in the
+environment. Pass `command_timeout=None` or `socket_timeout=None` to keep
+waiting with no limit.
+
+Two things to check before you pick a value:
+
+- A Postgres store that migrates its table at startup waits for another
+  replica that migrates the same table. With a `command_timeout` shorter than
+  that wait, the startup raises `TimeoutError`, as it will with the 30 s
+  default of 0.47.0 when a migration takes longer.
+- A Redis call that times out may still have run on the server. A client that
+  retries, such as the Cluster client, then runs the write again, up to 10
+  more times with redis-py 8 and 3 more with redis-py 7. See
+  [Timeouts](providers/redis.md#timeouts).
 
 ## 0.45
 

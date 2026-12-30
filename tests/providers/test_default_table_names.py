@@ -87,7 +87,7 @@ _FACTORIES: dict[type, str] = {
 def _provider(adapter: type) -> Any:  # noqa: ANN401
     """Return a provider for `adapter` that never connects."""
     if adapter.__name__.startswith("Postgres"):
-        return PostgresProvider(_URL)
+        return PostgresProvider(_URL, command_timeout=None)
     return SQLiteProvider(":memory:")
 
 

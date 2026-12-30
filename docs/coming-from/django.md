@@ -22,7 +22,7 @@ grelmicro is not a web framework and has no ORM. It runs inside FastAPI, Starlet
 
 ### The outbox survives a crash
 
-`on_commit` runs the callback in the same process after the commit. A crash in between loses it. `Outbox.publish(...)` writes the message in the same transaction as your rows, and a relay delivers it at least once, with retries and a dead-letter state. The outbox needs PostgreSQL, through asyncpg or a SQLAlchemy `AsyncSession`. It does not take a Django connection.
+`on_commit` runs the callback in the same process after the commit. A crash in between loses it. `Outbox.publish(...)` writes the message in the same transaction as your rows, and a relay delivers it at least once, with retries and a dead-letter state. The outbox stores in PostgreSQL, through asyncpg or a SQLAlchemy `AsyncSession`, or in SQLite for an app on one host, through aiosqlite or a SQLAlchemy `AsyncSession`. It does not take a Django connection.
 
 ### Configuration covers grelmicro, not your app
 

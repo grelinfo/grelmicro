@@ -28,7 +28,7 @@ from grelmicro._config import (
     settings_sources,
 )
 from grelmicro._redact import redact_url
-from grelmicro._unset import CallSite, DefaultTableName
+from grelmicro._unset import UNSET, CallSite, DefaultTableName, Unset
 from grelmicro.errors import OutOfContextError, SettingsValidationError
 from grelmicro.providers._base import Provider
 from grelmicro.providers._sqlalchemy import EnginePool, validate_engine
@@ -221,18 +221,19 @@ class PostgresProvider(Provider):
         user: Annotated[str | None, Doc("Postgres user.")] = None,
         password: Annotated[str | None, Doc("Postgres password.")] = None,
         command_timeout: Annotated[
-            float | None,
+            float | Unset | None,
             Doc(
                 """
                 Per-operation timeout in seconds for pooled connections. A
                 query that runs longer, or that hangs on an unresponsive
                 server, raises `TimeoutError` instead of blocking until the
-                OS TCP timeout. Defaults to None (no timeout). Reads
-                `{env_prefix}COMMAND_TIMEOUT` when unset and `env_load` is
-                True.
+                OS TCP timeout. Reads `{env_prefix}COMMAND_TIMEOUT` when
+                left out and `env_load` is True. Left out everywhere, there
+                is no timeout and the provider warns that 0.47 sets one.
+                `None` keeps no timeout without the warning.
                 """,
             ),
-        ] = None,
+        ] = UNSET,
         table_names: Annotated[
             TableNames | None,
             Doc(
@@ -312,7 +313,11 @@ class PostgresProvider(Provider):
             password=(
                 config.password.get_secret_value() if config.password else None
             ),
-            command_timeout=config.command_timeout,
+            command_timeout=(
+                config.command_timeout
+                if "command_timeout" in config.model_fields_set
+                else UNSET
+            ),
             table_names=config.table_names,
             env_prefix=env_prefix,
             env_load=False,
@@ -709,25 +714,31 @@ class PostgresProvider(Provider):
 
 
 def _resolve_command_timeout(
-    command_timeout: float | None,
+    command_timeout: float | Unset | None,
     *,
     env_prefix: str,
     env_load: bool,
 ) -> float | None:
     """Resolve the command timeout from the kwarg or the environment.
 
-    The kwarg wins. When it is None and `env_load` is True, read
-    `{env_prefix}COMMAND_TIMEOUT`. Returns None when neither is set.
+    The kwarg wins, `None` included. When it is left out and `env_load` is
+    True, read `{env_prefix}COMMAND_TIMEOUT`. Returns None, and warns that
+    0.47 sets a default, when neither is set.
     """
-    if command_timeout is not None:
+    if not isinstance(command_timeout, Unset):
         return command_timeout
-    if not env_load:
-        return None
-    try:
-        settings = _PostgresTimeoutEnvSettings(_env_prefix=env_prefix)
-    except ValidationError as error:
-        raise SettingsValidationError(error) from None
-    return settings.command_timeout
+    if env_load:
+        try:
+            settings = _PostgresTimeoutEnvSettings(_env_prefix=env_prefix)
+        except ValidationError as error:
+            raise SettingsValidationError(error) from None
+        if "command_timeout" in settings.model_fields_set:
+            return settings.command_timeout
+    # Imported here: a provider that sets its timeouts never loads it.
+    from grelmicro._deprecation import no_command_timeout  # noqa: PLC0415
+
+    no_command_timeout("PostgresProvider").warn(outside=True)
+    return None
 
 
 def _resolve_url(
