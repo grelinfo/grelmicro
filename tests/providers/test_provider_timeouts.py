@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from redis.asyncio import Redis
 
 from grelmicro._deprecation import NO_COMMAND_TIMEOUT, no_command_timeout
@@ -434,7 +435,7 @@ def test_a_client_grelmicro_builds_retries_nothing(
     assert _retries(build().client) == 0
 
 
-def _timeout(name: str, value: float) -> dict[str, Any]:
+def _timeout(name: str, value: float | None) -> dict[str, Any]:
     """Return one timeout as keyword arguments."""
     return {name: value}
 
@@ -442,7 +443,7 @@ def _timeout(name: str, value: float) -> dict[str, Any]:
 _NOT_POSITIVE = [math.nan, math.inf, 0.0, -1.0]
 """Timeouts the client library cannot use."""
 
-_ENTRY_POINTS: dict[str, Callable[[str, float], object]] = {
+_ENTRY_POINTS: dict[str, Callable[[str, float | None], object]] = {
     "keyword": lambda name, v: RedisProvider(URL, **_timeout(name, v)),
     "sentinel": lambda name, v: RedisProvider.sentinel(
         sentinels=[("localhost", 26379)],
@@ -456,6 +457,14 @@ _ENTRY_POINTS: dict[str, Callable[[str, float], object]] = {
         RedisConfig(url=URL, **_timeout(name, v))
     ),
     "valkey keyword": lambda name, v: ValkeyProvider(URL, **_timeout(name, v)),
+    "valkey sentinel": lambda name, v: ValkeyProvider.sentinel(
+        sentinels=[("localhost", 26379)],
+        service_name="mymaster",
+        **_timeout(name, v),
+    ),
+    "valkey cluster": lambda name, v: ValkeyProvider.cluster(
+        nodes=[("localhost", 7000)], **_timeout(name, v)
+    ),
     "valkey config": lambda name, v: ValkeyProvider.from_config(
         ValkeyConfig(url=URL, **_timeout(name, v))
     ),
@@ -478,8 +487,12 @@ def test_a_timeout_in_code_that_is_no_positive_number_is_refused(
 @pytest.mark.parametrize("variable", ["SOCKET_TIMEOUT", "CONNECT_TIMEOUT"])
 @pytest.mark.parametrize(
     ("prefix", "provider"),
-    [("REDIS_", RedisProvider), ("VALKEY_", ValkeyProvider)],
-    ids=["redis", "valkey"],
+    [
+        ("REDIS_", RedisProvider),
+        ("VALKEY_", ValkeyProvider),
+        ("CACHE_REDIS_", RedisProvider),
+    ],
+    ids=["redis", "valkey", "custom prefix"],
 )
 def test_a_timeout_variable_that_is_no_positive_number_is_refused(
     monkeypatch: pytest.MonkeyPatch,
@@ -492,4 +505,37 @@ def test_a_timeout_variable_that_is_no_positive_number_is_refused(
     monkeypatch.setenv(f"{prefix}URL", URL)
     monkeypatch.setenv(f"{prefix}{variable}", value)
     with pytest.raises(SettingsValidationError, match="not a positive number"):
-        provider()
+        provider(env_prefix=prefix)
+
+
+_IN_CODE = sorted(k for k in _ENTRY_POINTS if "config" not in k)
+"""The entry points that take a timeout as a keyword argument."""
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("name", ["socket_timeout", "connect_timeout"])
+@pytest.mark.parametrize("entry", _IN_CODE)
+def test_a_bool_timeout_in_code_is_refused(
+    entry: str, name: str, *, value: bool
+) -> None:
+    """A bool is no number of seconds, though Python counts it as one."""
+    with pytest.raises(SettingsValidationError, match="not a positive number"):
+        _ENTRY_POINTS[entry](name, value)
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("name", ["socket_timeout", "connect_timeout"])
+@pytest.mark.parametrize("config", [RedisConfig, ValkeyConfig])
+def test_a_bool_timeout_in_config_is_refused(
+    config: type[RedisConfig], name: str, *, value: bool
+) -> None:
+    """The config refuses a bool before it turns into 1.0 or 0.0."""
+    with pytest.raises(ValidationError):
+        config(url=URL, **_timeout(name, value))
+
+
+@pytest.mark.parametrize("name", ["socket_timeout", "connect_timeout"])
+@pytest.mark.parametrize("entry", sorted(_ENTRY_POINTS))
+def test_no_timeout_in_code_stays_valid(entry: str, name: str) -> None:
+    """`None` still means wait with no limit."""
+    _ENTRY_POINTS[entry](name, None)
