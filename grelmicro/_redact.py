@@ -375,6 +375,24 @@ def is_credential_name(name: str, *, holds_text: bool = True) -> bool:
     return _is_credential_word(words[-1]) or words[-1] not in _PUBLIC_ENDINGS
 
 
+def is_count_name(name: str, unit: str) -> bool:
+    """Return whether `name` counts `unit`, such as `prompt_tokens` for `tokens`.
+
+    Its last word is `unit`, and no word before it names credential
+    material, so `secret_tokens` is no count. Words are read as
+    `is_credential_name` reads them.
+    """
+    text = unicodedata.normalize("NFKC", unquote_plus(name))
+    words = _NAME_WORD.findall(_CAMEL_CASE_BOUNDARY.sub("_", text).casefold())
+    if not words or words[-1] != unit:
+        return False
+    before = words[:-1]
+    joined = "".join(before)
+    return not any(_is_credential_word(word) for word in before) and not any(
+        phrase in joined for phrase in _CREDENTIAL_PHRASES
+    )
+
+
 def _is_credential_query_key(key: str) -> bool:
     """Return whether the parameter name `key` names credential material.
 

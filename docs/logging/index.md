@@ -130,6 +130,66 @@ Output:
 {"user_id":123,"ip_address":"192.168.1.1","time":"2026-04-01T10:30:00.123456+00:00","level":"INFO","msg":"User logged in","logger":"__main__"}
 ```
 
+### Credentials in fields
+
+Masking is opt-in. Set `GREL_LOG_CREDENTIAL_MASKING_ENABLED=true` or
+`configure(credential_masking_enabled=True)`, and a top-level field whose
+name names a credential is written as `***` on every backend and in every
+format. The field keeps its name, and the rest of the line is written as
+given. Off, which is the default, every field is written as given.
+
+```python
+--8<-- "log/credential_fields.py"
+```
+
+Output:
+```json title="output"
+{"user":"ada","password":"***","time":"2026-04-01T10:30:00.123456+00:00","level":"INFO","msg":"login","logger":"__main__"}
+```
+
+The name is read by the rule [`describe()`](../config.md) masks config
+fields by. A name matches when one of its words, in any case and run
+together or not, names credential material:
+
+- `password`, `passwd`, `passphrase`, `pass`, `pwd`, `pin`, `otp`
+- `secret`, `token`, `key`, `auth`, `credential`, `signature`, `sig`, `hmac`
+- `session`, `sid`, `cookie`, `bearer`, `jwt`, `ticket`, `assertion`
+- `csrf`, `xsrf`, `seed`, `pepper`, `pem`, `saml`, `kubeconfig`
+- phrases such as `access_code`, `connection_string` or `magic_link`
+
+So `api_key`, `accessToken`, `authorization`, `session_id` and `clientSecret`
+match. `author`, `keyboard` and `tokenizer` do not.
+
+The rule also matches fields that hold no credential, such as `code`,
+`key`, `event_key`, `job_key`, `tenant_key` and `kafka_key`, and text under
+`key_name`, `auth_type` or `session_id`. `status_code`, `routing_key` and
+`request_id` do not match. Check your log searches before you turn it on.
+
+A `bool` or `None` keeps its value. A number keeps it when its name says it
+counts or limits, such as `max_tokens`, `token_ttl` or `key_count`, or ends
+in `tokens` with no credential word before it, such as `prompt_tokens` or
+`total_tokens`. A number under `api_tokens`, `access_tokens` or
+`refresh_tokens` is read as such a count and stays visible. Text under them
+is masked. A number under `secret_tokens` is masked. `lock_key`,
+`cache_key`, `token_type` and `auth_method` keep their value. `key` and
+`idempotency_key` are masked: the first can be an API key, and the second
+can replay a stored answer. So is a longer name such as `api_lock_key`.
+Rename such a field to keep it visible.
+
+Masking is a safety net for a field logged by mistake. It does not cover:
+
+- a value nested in a field, such as `headers={"authorization": ...}` or
+  a model or dataclass with a `token` attribute
+- a field whose name says nothing, such as `dsn` or `database_url`
+  holding a password in its URL
+- the message and its arguments, such as `logger.info("token=%s", token)`
+- an exception's text and stack
+- a loguru template of your own that reads `{extra[...]}`, and a handler
+  grelmicro did not set up
+
+Keep a credential out of the line in those cases: log a `SecretStr`, which
+masks itself wherever it is written, or leave the value out.
+
 ## Exception Handling
 
 Exceptions are automatically captured as structured `ErrorDict`:
@@ -328,6 +388,7 @@ environment:
 | `GREL_LOG_CALLER_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_OTEL_ENABLED` | `true`, `false` | auto-detected |
 | `GREL_LOG_UVICORN_ENABLED` | `true`, `false` | `true` |
+| `GREL_LOG_CREDENTIAL_MASKING_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_QUEUE_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_QUEUE_SIZE` | positive integer | `10000` |
 | `NO_COLOR` | any value | (unset) |

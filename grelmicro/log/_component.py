@@ -114,6 +114,13 @@ class Log:
                 "something other than grelmicro owns uvicorn's logging."
             ),
         ] = None,
+        credential_masking_enabled: Annotated[
+            bool | None,
+            Doc(
+                "Write `***` for a top-level field named after a "
+                "credential, such as `password`. Default: False."
+            ),
+        ] = None,
         queue_enabled: Annotated[
             bool | None,
             Doc("Hand log writes to a background thread."),
@@ -143,6 +150,7 @@ class Log:
                 "caller_enabled": caller_enabled,
                 "otel_enabled": otel_enabled,
                 "uvicorn_enabled": uvicorn_enabled,
+                "credential_masking_enabled": credential_masking_enabled,
                 "queue_enabled": queue_enabled,
                 "queue_size": queue_size,
             },

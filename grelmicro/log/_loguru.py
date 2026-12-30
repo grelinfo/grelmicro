@@ -17,6 +17,7 @@ from grelmicro.log._shared import (
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
+    mask_credential_fields,
     render_pretty_lines,
     render_text_line,
 )
@@ -49,6 +50,7 @@ def _build_loguru_record(
     timezone: tzinfo,
     *,
     caller_enabled: bool = False,
+    masking: bool = True,
 ) -> dict[str, Any]:
     """Build a structured record dict from a loguru Record."""
     # Context fields < log extras < core fields (last wins)
@@ -61,6 +63,8 @@ def _build_loguru_record(
             if k not in _LOGURU_INTERNAL_KEYS
         }
     )
+    if masking:
+        mask_credential_fields(log_record)
     # combine() converts loguru's datetime subclass to stdlib datetime
     ldt = record["time"]
     log_record["time"] = datetime.combine(
@@ -109,7 +113,9 @@ class _LoguruPatcher:
         enable_caller: bool = False,
         enable_otel: bool = False,
         json_dumps: Callable[[Mapping[str, Any]], str] | None = None,
+        masking: bool = True,
     ) -> None:
+        self.masking = masking
         self.timezone = timezone
         self.enable_localtime = enable_localtime
         self.enable_json = enable_json
@@ -129,12 +135,14 @@ class _LoguruPatcher:
                 timezone=self.timezone,
                 caller_enabled=self.enable_caller,
                 json_dumps=self.json_dumps,
+                masking=self.masking,
             )
         if self.enable_logfmt:
             _logfmt_patcher(
                 record,
                 timezone=self.timezone,
                 caller_enabled=self.enable_caller,
+                masking=self.masking,
             )
 
 
@@ -144,11 +152,14 @@ def _json_patcher(
     timezone: tzinfo | None = None,
     caller_enabled: bool = False,
     json_dumps: Callable[[Mapping[str, Any]], str] | None = None,
+    masking: bool = True,
 ) -> None:
     """Patch the record with JSON serialization."""
     serializer = json_dumps or _stdlib_json_dumps
     tz = timezone or UTC
-    log_record = _build_loguru_record(record, tz, caller_enabled=caller_enabled)
+    log_record = _build_loguru_record(
+        record, tz, caller_enabled=caller_enabled, masking=masking
+    )
     record["extra"]["serialized"] = serializer(log_record)
 
 
@@ -157,10 +168,13 @@ def _logfmt_patcher(
     *,
     timezone: tzinfo | None = None,
     caller_enabled: bool = False,
+    masking: bool = True,
 ) -> None:
     """Patch the record with logfmt serialization."""
     tz = timezone or UTC
-    log_record = _build_loguru_record(record, tz, caller_enabled=caller_enabled)
+    log_record = _build_loguru_record(
+        record, tz, caller_enabled=caller_enabled, masking=masking
+    )
     record["extra"]["logfmt_serialized"] = logfmt_dumps(log_record)
 
 
@@ -213,12 +227,13 @@ def _make_text_formatter(
     *,
     caller_enabled: bool,
     colors: bool,
+    masking: bool = True,
 ) -> FormatFunction:
     """Create a text format function with captured settings."""
 
     def _formatter(record: Record) -> str:
         log_record = _build_loguru_record(
-            record, timezone, caller_enabled=caller_enabled
+            record, timezone, caller_enabled=caller_enabled, masking=masking
         )
         return (
             _escape_loguru_tags(render_text_line(log_record, colors=colors))
@@ -233,12 +248,13 @@ def _make_pretty_formatter(
     *,
     caller_enabled: bool,
     colors: bool,
+    masking: bool = True,
 ) -> FormatFunction:
     """Create a pretty format function with captured settings."""
 
     def _formatter(record: Record) -> str:
         log_record = _build_loguru_record(
-            record, timezone, caller_enabled=caller_enabled
+            record, timezone, caller_enabled=caller_enabled, masking=masking
         )
         return (
             _escape_loguru_tags(render_pretty_lines(log_record, colors=colors))
@@ -288,11 +304,17 @@ def configure(config: LogConfig | None = None) -> None:
         needs_logfmt = True
     elif log_format == "pretty":
         log_format = _make_pretty_formatter(
-            timezone, caller_enabled=caller, colors=colors
+            timezone,
+            caller_enabled=caller,
+            colors=colors,
+            masking=settings.credential_masking_enabled,
         )
     elif log_format == "text":
         log_format = _make_text_formatter(
-            timezone, caller_enabled=caller, colors=colors
+            timezone,
+            caller_enabled=caller,
+            colors=colors,
+            masking=settings.credential_masking_enabled,
         )
     elif isinstance(log_format, str):  # pragma: no branch
         needs_json = "extra[serialized]" in log_format
@@ -313,6 +335,7 @@ def configure(config: LogConfig | None = None) -> None:
             enable_caller=caller,
             enable_otel=settings.otel_enabled,
             json_dumps=json_dumps,
+            masking=settings.credential_masking_enabled,
         )
         logger.configure(patcher=patcher)
     else:
@@ -339,6 +362,7 @@ def configure(config: LogConfig | None = None) -> None:
             colors=colors,
             caller_enabled=caller,
             otel_enabled=settings.otel_enabled,
+            masking=settings.credential_masking_enabled,
         ),
         level=settings.level,
     )

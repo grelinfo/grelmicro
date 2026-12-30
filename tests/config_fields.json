@@ -122,6 +122,7 @@
   "grelmicro.log.config.LogConfig": [
     "backend",
     "caller_enabled",
+    "credential_masking_enabled",
     "format",
     "json_serializer",
     "level",

@@ -13,6 +13,7 @@ from grelmicro.log._shared import (
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
+    mask_credential_fields,
     render_pretty_lines,
     render_text_line,
     stdlib_record_dumps,
@@ -134,6 +135,8 @@ def _build_flat_record(
     _logger: WrappedLogger,
     _method_name: str,
     event_dict: EventDict,
+    *,
+    masking: bool = True,
 ) -> dict[str, object]:
     """Build flat record from event dict.
 
@@ -148,6 +151,8 @@ def _build_flat_record(
             if k not in _STRUCTLOG_INTERNAL_KEYS
         }
     )
+    if masking:
+        mask_credential_fields(flat_record)
     flat_record["time"] = event_dict["time"]
     flat_record["level"] = event_dict["level"]
     flat_record["msg"] = event_dict.get("event", "")
@@ -158,17 +163,38 @@ def _build_flat_record(
     return flat_record
 
 
-def _render_logfmt(
-    _logger: WrappedLogger,
-    _method_name: str,
-    event_dict: EventDict,
-) -> str:
-    """Render event dict as logfmt string."""
-    flat_record = _build_flat_record(_logger, _method_name, event_dict)
-    return logfmt_dumps(flat_record)
+def _make_flat_record(*, masking: bool) -> Processor:
+    """Create a processor that builds the flat record JSON renders."""
+
+    def processor(
+        _logger: WrappedLogger,
+        _method_name: str,
+        event_dict: EventDict,
+    ) -> dict[str, object]:
+        return _build_flat_record(
+            _logger, _method_name, event_dict, masking=masking
+        )
+
+    return processor
 
 
-def _make_text_renderer(*, colors: bool) -> Processor:
+def _make_logfmt_renderer(*, masking: bool) -> Processor:
+    """Create a processor that renders logfmt."""
+
+    def processor(
+        _logger: WrappedLogger,
+        _method_name: str,
+        event_dict: EventDict,
+    ) -> str:
+        flat = _build_flat_record(
+            _logger, _method_name, event_dict, masking=masking
+        )
+        return logfmt_dumps(flat)
+
+    return processor
+
+
+def _make_text_renderer(*, colors: bool, masking: bool) -> Processor:
     """Create a processor that renders text format."""
 
     def processor(
@@ -176,13 +202,15 @@ def _make_text_renderer(*, colors: bool) -> Processor:
         _method_name: str,
         event_dict: EventDict,
     ) -> str:
-        flat = _build_flat_record(_logger, _method_name, event_dict)
+        flat = _build_flat_record(
+            _logger, _method_name, event_dict, masking=masking
+        )
         return render_text_line(flat, colors=colors)
 
     return processor
 
 
-def _make_pretty_renderer(*, colors: bool) -> Processor:
+def _make_pretty_renderer(*, colors: bool, masking: bool) -> Processor:
     """Create a processor that renders pretty multi-line format."""
 
     def processor(
@@ -190,7 +218,9 @@ def _make_pretty_renderer(*, colors: bool) -> Processor:
         _method_name: str,
         event_dict: EventDict,
     ) -> str:
-        flat = _build_flat_record(_logger, _method_name, event_dict)
+        flat = _build_flat_record(
+            _logger, _method_name, event_dict, masking=masking
+        )
         return render_pretty_lines(flat, colors=colors)
 
     return processor
@@ -217,6 +247,7 @@ def configure(config: LogConfig | None = None) -> None:
         config
     )
     caller = settings.caller_enabled
+    masking = settings.credential_masking_enabled
 
     callsite_params = [structlog.processors.CallsiteParameter.MODULE]
     if caller:
@@ -243,7 +274,7 @@ def configure(config: LogConfig | None = None) -> None:
         processors.append(_add_otel_context)
 
     if resolved_format == "json":
-        processors.append(_build_flat_record)
+        processors.append(_make_flat_record(masking=masking))
         processors.append(
             structlog.processors.JSONRenderer(
                 serializer=stdlib_record_dumps, default=_log_json_default
@@ -255,13 +286,13 @@ def configure(config: LogConfig | None = None) -> None:
             structlog.PrintLoggerFactory(file=get_stream())
         )
     elif resolved_format == "logfmt":
-        processors.append(_render_logfmt)
+        processors.append(_make_logfmt_renderer(masking=masking))
         logger_factory = structlog.PrintLoggerFactory(file=get_stream())
     elif resolved_format == "pretty":
-        processors.append(_make_pretty_renderer(colors=colors))
+        processors.append(_make_pretty_renderer(colors=colors, masking=masking))
         logger_factory = structlog.PrintLoggerFactory(file=get_stream())
     else:
-        processors.append(_make_text_renderer(colors=colors))
+        processors.append(_make_text_renderer(colors=colors, masking=masking))
         logger_factory = structlog.PrintLoggerFactory(file=get_stream())
 
     log_level = getattr(logging, settings.level.upper(), logging.INFO)
@@ -285,6 +316,7 @@ def configure(config: LogConfig | None = None) -> None:
             colors=colors,
             caller_enabled=caller,
             otel_enabled=settings.otel_enabled,
+            masking=masking,
         ),
         level=log_level,
     )

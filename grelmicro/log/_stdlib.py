@@ -13,6 +13,7 @@ from grelmicro.log._shared import (
     get_otel_trace_context,
     load_settings,
     logfmt_dumps,
+    mask_credential_fields,
     render_pretty_lines,
     render_text_line,
     resolve_template_format,
@@ -63,6 +64,7 @@ def _build_record(
     caller_enabled: bool,
     otel_enabled: bool,
     ignored_attrs: frozenset[str],
+    masking: bool = True,
 ) -> dict[str, Any]:
     """Build a structured log record dict from a LogRecord."""
     # Context fields < log extras < core fields (last wins)
@@ -77,6 +79,8 @@ def _build_record(
             and not k.startswith("_")
         }
     )
+    if masking:
+        mask_credential_fields(log_record)
     log_record["time"] = datetime.fromtimestamp(
         record.created, tz=UTC
     ).astimezone(timezone)
@@ -113,12 +117,18 @@ class _BaseFormatter(logging.Formatter):
     _ignored_record_attrs: frozenset[str] = _STANDARD_LOG_RECORD_ATTRS
 
     def __init__(
-        self, timezone: tzinfo, *, caller_enabled: bool, otel_enabled: bool
+        self,
+        timezone: tzinfo,
+        *,
+        caller_enabled: bool,
+        otel_enabled: bool,
+        masking: bool = True,
     ) -> None:
         super().__init__()
         self.timezone = timezone
         self.caller_enabled = caller_enabled
         self.otel_enabled = otel_enabled
+        self.masking = masking
 
     def _record(self, record: logging.LogRecord) -> dict[str, Any]:
         # `logging.Formatter.format` sets `record.message` before rendering,
@@ -132,6 +142,7 @@ class _BaseFormatter(logging.Formatter):
             caller_enabled=self.caller_enabled,
             otel_enabled=self.otel_enabled,
             ignored_attrs=self._ignored_record_attrs,
+            masking=self.masking,
         )
 
 
@@ -145,11 +156,13 @@ class _JSONFormatter(_BaseFormatter):
         *,
         caller_enabled: bool,
         otel_enabled: bool,
+        masking: bool = True,
     ) -> None:
         super().__init__(
             timezone=timezone,
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
+            masking=masking,
         )
         self.json_dumps = json_dumps
 
@@ -176,11 +189,13 @@ class _TextFormatter(_BaseFormatter):
         caller_enabled: bool,
         otel_enabled: bool,
         colors: bool,
+        masking: bool = True,
     ) -> None:
         super().__init__(
             timezone=timezone,
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
+            masking=masking,
         )
         self.colors = colors
 
@@ -199,11 +214,13 @@ class _PrettyFormatter(_BaseFormatter):
         caller_enabled: bool,
         otel_enabled: bool,
         colors: bool,
+        masking: bool = True,
     ) -> None:
         super().__init__(
             timezone=timezone,
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
+            masking=masking,
         )
         self.colors = colors
 
@@ -240,6 +257,7 @@ def configure(config: LogConfig | None = None) -> None:
             colors=colors,
             caller_enabled=settings.caller_enabled,
             otel_enabled=settings.otel_enabled,
+            masking=settings.credential_masking_enabled,
         ),
         level=settings.level,
     )
@@ -253,6 +271,7 @@ def build_formatter(
     colors: bool,
     caller_enabled: bool,
     otel_enabled: bool,
+    masking: bool = True,
 ) -> logging.Formatter:
     """Return the formatter that renders a record in `resolved_format`.
 
@@ -271,12 +290,14 @@ def build_formatter(
             json_dumps=json_dumps,
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
+            masking=masking,
         )
     elif resolved_format == "logfmt":
         formatter = _LogfmtFormatter(
             timezone=timezone,
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
+            masking=masking,
         )
     elif resolved_format == "pretty":
         formatter = _PrettyFormatter(
@@ -284,6 +305,7 @@ def build_formatter(
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
             colors=colors,
+            masking=masking,
         )
     else:
         formatter = _TextFormatter(
@@ -291,6 +313,7 @@ def build_formatter(
             caller_enabled=caller_enabled,
             otel_enabled=otel_enabled,
             colors=colors,
+            masking=masking,
         )
     return formatter
 
@@ -340,6 +363,7 @@ def formatter(
         ),
         caller_enabled=settings.caller_enabled,
         otel_enabled=settings.otel_enabled,
+        masking=settings.credential_masking_enabled,
     )
 
 

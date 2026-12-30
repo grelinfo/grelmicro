@@ -197,6 +197,7 @@ class UvicornFormatter(_BaseFormatter):
             timezone=timezone,
             caller_enabled=settings.caller_enabled,
             otel_enabled=settings.otel_enabled,
+            masking=settings.credential_masking_enabled,
         )
 
         self._format_record: Callable[[Mapping[str, Any]], str]
