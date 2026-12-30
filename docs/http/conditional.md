@@ -316,6 +316,61 @@ refuses a method `require_precondition` names on every path `include=` and
     such a route in `include=`, or register `ConditionalRequests()` and call
     `micro.install(app)`, which reads them.
 
+## Declare it on a route
+
+A route that requires a precondition for itself, whatever the app-wide rule
+says, declares it where it is. A request carrying neither `If-Match` nor
+`If-None-Match` is answered `428` before the handler runs, and the OpenAPI
+schema marks `If-Match` required on that route, `POST` included. Each
+line runs in the full example of
+[Declared on a route](index.md#declared-on-a-route):
+
+=== "FastAPI"
+
+    ```python title="fragment"
+    from grelmicro.integrations.fastapi import ConditionalRequired
+
+
+    @app.put("/carts/{cart_id}")
+    async def replace(cart_id: int, conditional: ConditionalRequired) -> Cart:
+        cart = await load(cart_id)
+        conditional.check(cart.version)
+        return await save(cart)
+    ```
+
+=== "Litestar"
+
+    ```python title="fragment"
+    from grelmicro.http import check_precondition
+    from grelmicro.integrations.litestar import ConditionalRequired
+
+
+    @put("/carts/{cart_id:int}", guards=[ConditionalRequired()])
+    async def replace(cart_id: int, data: Cart) -> Cart:
+        cart = await load(cart_id)
+        check_precondition(cart.version)
+        return await save(cart, data)
+    ```
+
+    It is a guard, so it refuses whether or not a component is registered.
+
+=== "Starlette"
+
+    ```python title="fragment"
+    from grelmicro.http import check_precondition
+    from grelmicro.integrations.starlette import ConditionalRequired
+
+
+    @ConditionalRequired()
+    async def replace(request: Request) -> JSONResponse:
+        cart = await load(request.path_params["cart_id"])
+        check_precondition(cart.version)
+        return JSONResponse(await save(cart))
+    ```
+
+The refusal is the same `428` on every framework once `ConditionalRequests()`
+or `ErrorResponses()` is registered.
+
 ## Which endpoints it applies to
 
 The two halves are selected differently, on purpose.

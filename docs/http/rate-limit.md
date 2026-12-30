@@ -69,7 +69,10 @@ caller spends everybody's budget. A limiter keyed on a raw `X-Forwarded-For`
 meters whatever the caller wrote there, so nobody spends anything.
 [`TrustedProxies`](../security/clientip.md) is what tells the two apart, and
 it is required: without it, and without a `key` of your own, the component is
-refused where it is written rather than metering the wrong thing.
+refused where it is written rather than metering the wrong thing. So is a
+route's own `RateLimited`, which takes the same `trusted=`. FastAPI's
+`RateLimited` shipped without that rule, so it warns with
+`Grelmicro047Warning` until 0.47.0 and raises `TypeError` from then.
 
 The address is resolved once per request and left where
 `ClientAddressMiddleware` leaves it, so a route that meters itself reads the
@@ -83,7 +86,11 @@ same caller.
 
 `key=` replaces the whole thing, for a service that meters by tenant or by API
 key. It takes the ASGI scope and returns the bucket, or `None` to leave a
-request unmetered, on the component and on a route alike.
+request unmetered, on the component and on a route alike. Without `trusted=`,
+each limiter logs a warning the first time your key returns `None`. A key that
+calls `by_caller` or `by_claim(...)` itself returns `None` for a request with
+no verified caller and never meters it by its address: pass either as `key=`,
+with `trusted=`.
 
 ### Metering each authenticated caller
 
@@ -125,7 +132,7 @@ anew with each token or session is refused where it is written: `jti`,
 The same key works on a route:
 
 ```python title="fragment"
-@app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
+@app.get("/search", dependencies=[RateLimited(search, key=by_caller, trusted=proxies)])
 ```
 
 On each framework:
@@ -142,8 +149,10 @@ On each framework:
     --8<-- "http/rate_limit_caller_litestar.py"
     ```
 
-    Litestar has no route dependency, so a second `RateLimitedRequests` with
-    `include=` and a `name=` of its own gives a route its own budget.
+    A second `RateLimitedRequests` with `include=` and a `name=` of its own
+    gives a group of paths its own budget. One handler takes
+    `middleware=[RateLimited(search, key=by_claim("tenant_id"), trusted=proxies)]`, as
+    [Declare it on a route](#declare-it-on-a-route) shows.
 
 === "Starlette"
 
@@ -202,12 +211,60 @@ or has a quota of its own, declares it:
 from grelmicro.integrations.fastapi import RateLimited
 
 
-@app.get("/search", dependencies=[RateLimited(search, cost=5)])
+@app.get("/search", dependencies=[RateLimited(search, cost=5, trusted=proxies)])
 async def do_search(query: str) -> list[Hit]: ...
 ```
 
-A route that returns a `Response` of its own needs the component registered
-for those fields to reach the wire, because a framework merges what a
+### Declare it on a route
+
+Each framework declares it its own way. Each line runs in the full
+example of [Declared on a route](index.md#declared-on-a-route):
+
+=== "FastAPI"
+
+    ```python title="fragment"
+    from grelmicro.integrations.fastapi import RateLimited
+
+
+    @app.get("/search", dependencies=[RateLimited(search, cost=5, trusted=proxies)])
+    async def do_search(query: str) -> list[Hit]: ...
+    ```
+
+=== "Litestar"
+
+    ```python title="fragment"
+    from grelmicro.integrations.litestar import RateLimited
+
+
+    @get("/search", middleware=[RateLimited(search, cost=5, trusted=proxies)])
+    async def do_search(query: str) -> list[Hit]: ...
+    ```
+
+    It is handler middleware rather than an `opt` entry, so it meters
+    whether or not a component is registered, as on FastAPI.
+
+=== "Starlette"
+
+    ```python title="fragment"
+    from grelmicro.integrations.starlette import RateLimited
+
+
+    @RateLimited(search, cost=5, trusted=proxies)
+    async def do_search(request: Request) -> JSONResponse: ...
+    ```
+
+    Put it above `@Authenticated`, so the caller is checked before a token
+    is spent. With `AuthenticatedRequests`, the route's gate checks first
+    anyway.
+
+The tokens are spent once the route admitted the caller, so a request it
+refuses spends nothing. A refusal is the same `429` on all three once
+`ErrorResponses()` is registered. A route with a rate limit of its own runs a
+check of its own: it is never cached, and its default idempotency key
+replays nothing. The OpenAPI schema lists the `429` on that route.
+
+On FastAPI, a route that returns a `Response` of its own needs the component
+registered for those fields to reach the wire, because a framework merges what a
 dependency states into the response it builds itself and not into one a
 handler already built. The tokens are spent either way.
 

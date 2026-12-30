@@ -16,6 +16,7 @@ redis = RedisProvider("redis://localhost:6379/0")
 
 burst = RateLimiter.sliding_window("burst", limit=100, window=60)
 search = RateLimiter.sliding_window("search", limit=10, window=60)
+proxies = TrustedProxies(["10.0.0.0/8"])
 
 micro = Grelmicro(
     uses=[
@@ -30,7 +31,7 @@ micro = Grelmicro(
         RateLimitedRequests(
             burst,
             key=by_caller,
-            trusted=TrustedProxies(["10.0.0.0/8"]),
+            trusted=proxies,
             exclude=("/livez", "/readyz"),
         ),
     ]
@@ -38,7 +39,10 @@ micro = Grelmicro(
 app = FastAPI()
 
 
-@app.get("/search", dependencies=[RateLimited(search, key=by_caller)])
+@app.get(
+    "/search",
+    dependencies=[RateLimited(search, key=by_caller, trusted=proxies)],
+)
 async def do_search(query: str) -> list[str]:
     return [query]
 

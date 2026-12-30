@@ -35,12 +35,23 @@ class DescribesItself(Protocol):
 
 
 def describing(components: Iterable[object]) -> list[DescribesItself]:
-    """Return the components that describe themselves, in order."""
-    return [
+    """Return the components that describe themselves, in order.
+
+    When there is one, the routes spending a rate limit of their own are
+    described last, so each lists the `429` it can answer.
+    """
+    found: list[DescribesItself] = [
         component
         for component in components
         if isinstance(component, DescribesItself)
     ]
+    if found:
+        from grelmicro.http._route_limit import (  # noqa: PLC0415
+            ROUTE_RATE_LIMITS,
+        )
+
+        found.append(ROUTE_RATE_LIMITS)
+    return found
 
 
 def describe_schema(

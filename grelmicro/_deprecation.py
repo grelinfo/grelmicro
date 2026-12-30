@@ -1102,6 +1102,30 @@ def rate_limiter_name_colon(name: str) -> FutureChange:
     )
 
 
+ROUTE_RATE_LIMIT_UNRESOLVED = FutureChange(
+    change="FastAPI's `RateLimited()` with neither `trusted=` nor `key=` "
+    "raises `TypeError`",
+    switch_in="0.47.0",
+    keep=None,
+    adopt="trusted",
+    remedy="Pass trusted=, or key= to build the bucket key.",
+)
+"""A FastAPI route rate limit with no caller to resolve is refused."""
+
+
+def route_rate_limit_unresolved(key: str | None) -> FutureChange:
+    """Return `ROUTE_RATE_LIMIT_UNRESOLVED` worded for the `key` given."""
+    if key is None:
+        return ROUTE_RATE_LIMIT_UNRESOLVED
+    return replace(
+        ROUTE_RATE_LIMIT_UNRESOLVED,
+        change=f"FastAPI's `RateLimited(key={key})` without `trusted=` "
+        "raises `TypeError`",
+        remedy="Until then a request without a verified caller is metered "
+        "only by an address a middleware resolved before it. Pass trusted=.",
+    )
+
+
 PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     INVALID_METADATA_KEY,
     METER_PROVIDER_LEFT_IN_PLACE,
@@ -1132,5 +1156,6 @@ PENDING: tuple[FutureChange | Rename | Removal | Moved, ...] = (
     RATE_LIMITER_NAME_COLON,
     POSTGRES_RESERVED_KEY,
     POSTGRES_EARLIER_FUNCTIONS,
+    ROUTE_RATE_LIMIT_UNRESOLVED,
 )
 """Every behavior change, rename and removal that currently warns."""

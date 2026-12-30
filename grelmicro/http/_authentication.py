@@ -380,6 +380,12 @@ def _listed_authentication(
     return None
 
 
+def mark_anonymous[T](target: T) -> T:
+    """Mark `target`, an endpoint, as served without a credential, and return it."""
+    setattr(target, _ANONYMOUS_MARKER, True)
+    return target
+
+
 def is_anonymous_declaration(call: object) -> bool:
     """Return whether a dependency is `Anonymous()`, which computes nothing.
 
@@ -440,7 +446,9 @@ def operation_declarations(
     Whether an operation is served without a credential, and the scopes it
     needs, are read as `route_authentication` reads them, so a public route
     another route serves instead is described as authenticated.
-    `precondition_required` is the one the route's own declaration carries.
+    `precondition_required`, `rate_limited`, `idempotent` and
+    `idempotency_key_required` are the ones the route's own declaration
+    carries.
     With `anonymous` false no operation is public, as for a middleware
     added by hand. An app whose integration declares no route has none.
     """
@@ -458,6 +466,9 @@ def operation_declarations(
                     anonymous=public,
                     scopes=frozenset(() if public else required),
                     precondition_required=declaration.precondition_required,
+                    rate_limited=declaration.rate_limited,
+                    idempotent=declaration.idempotent,
+                    idempotency_key_required=declaration.idempotency_key_required,
                 )
             )
     return found

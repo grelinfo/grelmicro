@@ -98,6 +98,9 @@ _STATED = "grelmicro_rate_limit_stated"
 METERED_BY: Final = "__grelmicro_rate_limit_key__"
 """Set on a route's rate limit dependency, holding the key it meters by."""
 
+RATE_LIMITED: Final = "__grelmicro_route_rate_limit__"
+"""Set on what a route declares its own rate limit with, a middleware class included."""
+
 _FLOODED = "grelmicro.flooded"
 """Where a request keeps the flood limiters it already spent."""
 
@@ -709,12 +712,20 @@ class RateLimitedRequestsMiddleware:
                 "AuthenticatedRequestsMiddleware.",
                 key_name(self._key),
             )
-        bucket = bucket_of(scope, key=self._key, trusted=self._trusted)
-        if bucket.key is None and (
-            self._key is None or is_caller_key(self._key)
-        ):
+        key = self._key
+        bucket = bucket_of(scope, key=key, trusted=self._trusted)
+        if bucket.key is not None:
+            return bucket.key
+        if key is None or is_caller_key(key):
             self._report_no_caller(degraded=bucket.degraded)
-        return bucket.key
+        elif self._trusted is None and not self._reported:
+            self._reported = True
+            logger.warning(
+                "RateLimitedRequestsMiddleware lets a request through "
+                "unmetered: %s",
+                unmetered_by_key(key),
+            )
+        return None
 
     def _report_no_caller(self, *, degraded: bool) -> None:
         """Say once that there is nobody to meter, and which nobody.
@@ -1076,9 +1087,13 @@ def key_name(key: object) -> str:
 
 
 def is_rate_limit(middleware: object) -> bool:
-    """Return whether `middleware` is `RateLimitedRequestsMiddleware` or a subclass of it."""
-    return isinstance(middleware, type) and issubclass(
-        middleware, RateLimitedRequestsMiddleware
+    """Return whether `middleware` is `RateLimitedRequestsMiddleware`, a subclass, or a route's own.
+
+    A route's own is the middleware Litestar's `RateLimited(...)` adds.
+    """
+    return isinstance(middleware, type) and (
+        issubclass(middleware, RateLimitedRequestsMiddleware)
+        or bool(getattr(middleware, RATE_LIMITED, False))
     )
 
 
@@ -1167,6 +1182,17 @@ def bucket_of(
     if resolved.degraded:
         return _Bucket(None, degraded=True)
     return _Bucket(resolved.key, degraded=False)
+
+
+def unmetered_by_key(key: Callable[[Scope], str | None]) -> str:
+    """Return why a request your own `key` returned `None` for went through."""
+    name = getattr(key, "__qualname__", type(key).__qualname__)
+    return (
+        f"key={name} returned None for it, and None leaves a request "
+        "unmetered. A key that calls by_caller or by_claim(...) itself never "
+        "meters by the address: pass either as key= with trusted= for that. "
+        "Said once per limiter."
+    )
 
 
 class _Bucket(NamedTuple):
@@ -1686,11 +1712,24 @@ _RATE_LIMIT_HEADERS: Final = {
 def describe_rate_limit(
     schema: dict[str, Any],
     errors: ErrorResponses | None,
+    *,
+    only: Callable[[str, str], bool] | None = None,
 ) -> None:
-    """Add the `429` and the `RateLimit` fields to every operation."""
+    """Add the `429` and the `RateLimit` fields to every operation.
+
+    With `only`, to each operation it accepts, called with the path and the
+    method in lower case.
+    """
+    operations = [
+        operation
+        for path, _item, operation, method in operations_of(schema)
+        if only is None or only(path, method)
+    ]
+    if not operations:
+        return
     media_type, model = error_format(errors)
     ref = add_error_schema(schema, model)
-    for _path, _item, operation, _method in operations_of(schema):
+    for operation in operations:
         responses = operation.setdefault("responses", {})
         headers = {
             name: {"schema": {"type": "string"}, "description": text}

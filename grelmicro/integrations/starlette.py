@@ -49,6 +49,13 @@ if TYPE_CHECKING:
         Authenticated,
         current_token,
     )
+    from grelmicro.integrations._starlette_declare import (
+        Anonymous,
+        CachedResponse,
+        ConditionalRequired,
+        Idempotent,
+        RateLimited,
+    )
     from grelmicro.integrations._starlette_errors import error_response
     from grelmicro.integrations._starlette_transaction import (
         transaction_connection,
@@ -61,7 +68,12 @@ if TYPE_CHECKING:
     ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 __all__ = [
+    "Anonymous",
     "Authenticated",
+    "CachedResponse",
+    "ConditionalRequired",
+    "Idempotent",
+    "RateLimited",
     "current_token",
     "error_response",
     "install",
@@ -74,7 +86,12 @@ __all__ = [
 ]
 
 _LAZY: dict[str, str] = {
+    "Anonymous": "grelmicro.integrations._starlette_declare",
     "Authenticated": "grelmicro.integrations._starlette_auth",
+    "CachedResponse": "grelmicro.integrations._starlette_declare",
+    "ConditionalRequired": "grelmicro.integrations._starlette_declare",
+    "Idempotent": "grelmicro.integrations._starlette_declare",
+    "RateLimited": "grelmicro.integrations._starlette_declare",
     "current_token": "grelmicro.integrations._starlette_auth",
     "error_response": "grelmicro.integrations._starlette_errors",
     "transaction_connection": "grelmicro.integrations._starlette_transaction",

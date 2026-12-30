@@ -69,9 +69,9 @@ def CachedResponse(  # noqa: N802
     Only `GET` routes take it. `micro.install(app)` refuses it on a route
     that answers anything else, naming the path.
 
-    Starlette and Litestar resolve no dependencies to hang this on, so
-    they name their paths in `CachedResponses(include=...)` instead,
-    with how long each is kept for.
+    Litestar declares it as `opt=CachedResponse(...)` on the handler, and
+    Starlette as the `@CachedResponse(...)` decorator on the endpoint. Each
+    reads the same, so a route caches the same on every framework.
 
     Read more in the [Response Cache](../http/cache.md) docs.
     """

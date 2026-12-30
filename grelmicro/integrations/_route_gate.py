@@ -56,7 +56,13 @@ from grelmicro.http._idempotency_transaction import (
 )
 from grelmicro.http._requirement import declared_scopes, declares_optional
 from grelmicro.http._response_cache import declared_cache, declares_shared
-from grelmicro.http._routes import RouteDeclaration, route_name
+from grelmicro.http._route_limit import declares_rate_limit
+from grelmicro.http._route_marks import declared_idempotency
+from grelmicro.http._routes import (
+    RouteDeclaration,
+    refuse_unshared_cache,
+    route_name,
+)
 from grelmicro.http._transaction import is_accessor
 from grelmicro.integrations import _fastapi_internals as fastapi
 from grelmicro.integrations._floor import STARLETTE_FLOOR, require
@@ -385,12 +391,7 @@ def _declarations(
             endpoint, path, methods, own_checks=own_checks
         )
     return [
-        RouteDeclaration(
-            path,
-            methods=methods,
-            scopes=_scopes(endpoint),
-            own_checks=own_checks,
-        )
+        _endpoint_declaration(endpoint, path, methods, own_checks=own_checks)
     ]
 
 
@@ -493,7 +494,7 @@ def _endpoint_declarations(
     endpoint dispatches it. A method the class does not answer is left to
     the route's own gate.
     """
-    grouped: dict[frozenset[str], set[str]] = {}
+    grouped: dict[object, tuple[object, set[str]]] = {}
     for method in methods or _ENDPOINT_METHODS:
         name = method.lower()
         if method == "HEAD" and getattr(endpoint, "head", None) is None:
@@ -501,18 +502,69 @@ def _endpoint_declarations(
         handler = getattr(endpoint, name, None)
         if handler is None:
             continue
-        grouped.setdefault(_scopes(handler), set()).add(method)
+        marks = _marks(handler)
+        grouped.setdefault(marks, (handler, set()))[1].add(method)
     return [
-        RouteDeclaration(
-            path,
-            methods=frozenset(answered),
-            scopes=scopes,
-            own_checks=own_checks,
+        _endpoint_declaration(
+            handler, path, frozenset(answered), own_checks=own_checks
         )
-        for scopes, answered in sorted(
-            grouped.items(), key=lambda item: sorted(item[1])
+        for handler, answered in sorted(
+            grouped.values(), key=lambda item: sorted(item[1])
         )
     ]
+
+
+def _marks(target: object) -> tuple[object, ...]:
+    """Return what a Starlette endpoint declares, to group methods declaring alike."""
+    return (
+        _scopes(target),
+        declared_scopes(target) is not None,
+        is_anonymous_declaration(target),
+        declared_cache(target),
+        declares_shared(target),
+        declares_precondition_required(target),
+        declares_rate_limit(target),
+        declared_idempotency(target),
+    )
+
+
+def _endpoint_declaration(
+    endpoint: object,
+    path: str,
+    methods: frozenset[str] | None,
+    *,
+    own_checks: bool,
+) -> RouteDeclaration:
+    """Return what one Starlette endpoint declares through its decorators.
+
+    `@Authenticated` names its scopes, `@Anonymous()` serves it without a
+    credential, `@CachedResponse(...)` caches it, `@ConditionalRequired()`
+    requires a precondition, `@Idempotent(...)` takes an idempotency key,
+    and `@RateLimited(...)` is a rate limit and a check of its own.
+
+    Raises:
+        TypeError: If the endpoint declares `@Anonymous()` and
+            `@Authenticated`, naming it.
+    """
+    rate_limited = declares_rate_limit(endpoint)
+    idempotency = declared_idempotency(endpoint)
+    declaration = RouteDeclaration(
+        path,
+        methods=methods,
+        anonymous=is_anonymous_declaration(endpoint),
+        scopes=_scopes(endpoint),
+        own_checks=own_checks or rate_limited,
+        cache=declared_cache(endpoint),
+        shared=declares_shared(endpoint),
+        precondition_required=declares_precondition_required(endpoint),
+        rate_limited=rate_limited,
+        idempotent=idempotency is not None,
+        idempotency_key_required=idempotency is not None
+        and idempotency.required,
+    )
+    if declaration.anonymous and declared_scopes(endpoint) is not None:
+        refuse_anonymous_caller(declaration)
+    return declaration
 
 
 def _scopes(target: object) -> frozenset[str]:
@@ -578,6 +630,7 @@ def _read_dependant(
     own_checks = False
     caller = False
     precondition_required = False
+    rate_limited = False
     pending = list(declared)
     while pending:
         dependency = pending.pop()
@@ -585,6 +638,7 @@ def _read_dependant(
         precondition_required = (
             precondition_required or declares_precondition_required(call)
         )
+        rate_limited = rate_limited or declares_rate_limit(call)
         if declared_scopes(call) is not None:
             caller = True
             scopes.update(dependency.parent_oauth_scopes or ())
@@ -593,11 +647,13 @@ def _read_dependant(
             is_anonymous_declaration(call)
             or declares_optional(call)
             or declared_cache(call) is not False
+            or declared_idempotency(call) is not None
             or is_accessor(call)
         ):
             own_checks = True
             pending.extend(dependency.dependencies)
     methods = fastapi.methods_of(owner)
+    idempotent, key_required = _idempotency_of(declared, written, methods)
     here = kept_here is not False
     if here:
         cache, shared = kept_here, shared_here
@@ -612,12 +668,45 @@ def _read_dependant(
         cache=cache,
         shared=shared,
         precondition_required=precondition_required,
+        rate_limited=rate_limited,
+        idempotent=idempotent,
+        idempotency_key_required=key_required,
     )
     if anonymous and caller:
         refuse_anonymous_caller(declaration)
     if shared:
         _refuse_shared_reader(declaration, route)
     return declaration, here
+
+
+_SAFE: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+"""The methods that take no idempotency key."""
+
+
+def _idempotency_of(
+    declared: Any,  # noqa: ANN401
+    written: set[int],
+    methods: frozenset[str] | None,
+) -> tuple[bool, bool]:
+    """Return whether a FastAPI route takes an idempotency key, and requires one.
+
+    An `Idempotent()` written on the route holds as it is, so one on a
+    route answering only safe methods is refused when it is gated. One a
+    router or the app declares covers the writes under it and leaves the
+    reads alone.
+    """
+    idempotent = False
+    required = False
+    for dependency in declared:
+        call = dependency.call
+        found = declared_idempotency(call)
+        if found is None:
+            continue
+        if id(call) not in written and methods is not None and methods <= _SAFE:
+            continue
+        idempotent = True
+        required = required or found.required
+    return idempotent, required
 
 
 def _caches_of(
@@ -1239,8 +1328,16 @@ class _Gating:
         Each declaration is handed to every gate at every path the route
         sits under, and the route is wrapped once. A refusal names the
         route by its own path under the mounts the request came through.
+
+        Raises:
+            ValueError: If a Starlette endpoint declares
+                `@CachedResponse()` that is not `shared` and requires a
+                caller, on an app with authentication.
         """
         own = getattr(owner, "path", "") if attribute == "handle" else ""
+        if not all(isinstance(gate, OpenGate) for gate in self.gates):
+            for declaration in declarations:
+                refuse_unshared_cache(declaration)
         setattr(
             owner,
             attribute,
@@ -1308,15 +1405,7 @@ class _Gating:
             and _gated_at(self.gates, declaration.path)
             and _read_dependant(owner, route, declaration.path, router)[1]
         ):
-            msg = (
-                f"{route_name(declaration)} declares CachedResponse() and "
-                f"requires a caller, so a request carrying its credential is "
-                f"never answered from the cache. Cache per caller with "
-                f"@cached keyed by the caller, or remove CachedResponse(). "
-                f"Pass CachedResponse(shared=True) only when the response is "
-                f"the same for every caller the route admits."
-            )
-            raise ValueError(msg)
+            refuse_unshared_cache(declaration)
         held, new = self._hold(route, "")
         held.router = router
         if new:

@@ -81,6 +81,7 @@ from grelmicro.integrations.fastapi import TransactionConnection
 from grelmicro.integrations.litestar import (
     transaction_connection as litestar_connection,
 )
+from grelmicro.integrations.starlette import Idempotent
 from grelmicro.integrations.starlette import (
     transaction_connection as starlette_connection,
 )
@@ -712,11 +713,16 @@ class Harness:
             self.passed += 1
             return PlainTextResponse("other" + (await request.body()).decode())
 
+        @Idempotent(required=True)
+        async def declared(request: Any) -> JSONResponse:  # noqa: ANN401
+            return await endpoint(request)
+
         self.micro = Grelmicro(uses=[component])
         self.app = Starlette(
             routes=[
                 Route("/orders", endpoint, methods=["POST", "PUT", "HEAD"]),
                 Route("/other", other, methods=["POST", "PUT"]),
+                Route("/declared", declared, methods=["PATCH"]),
             ]
         )
         self.micro.install(self.app)
@@ -750,6 +756,36 @@ class TestMiddleware:
         """Return the app on a fake store."""
         return Harness(monkeypatch)
 
+    @pytest.mark.parametrize("kind", ["websocket", "lifespan"])
+    async def test_passes_a_scope_that_is_not_http_through(
+        self, harness: Harness, kind: str
+    ) -> None:
+        """A websocket or lifespan scope reaches the app untouched, and nothing is stored."""
+        # Arrange
+        component = cast("IdempotentRequests", harness.micro.components[0])
+        middleware_class, options = component.asgi_middleware()
+        seen: list[tuple[dict[str, Any], Any, Any]] = []
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+            seen.append((scope, receive, send))
+
+        receive = AsyncMock()
+        send = AsyncMock()
+        middleware = middleware_class(app, **options)
+        scope = {"type": kind, "path": "/orders", "headers": []}
+
+        # Act
+        result = await middleware(scope, receive, send)
+
+        # Assert
+        assert middleware_class is TransactionIdempotencyMiddleware
+        assert result is None
+        assert seen == [(scope, receive, send)]
+        receive.assert_not_awaited()
+        send.assert_not_awaited()
+        assert harness.fake.calls == []
+        assert harness.pool.timeouts == []
+
     async def test_runs_and_stores_a_first_request(
         self, harness: Harness
     ) -> None:
@@ -764,6 +800,22 @@ class TestMiddleware:
         status, headers, body = decode_record(harness.fake.stored[0])
         assert (status, body) == (201, b'{"ran":1}')
         assert all(name != b"content-length" for name, _ in headers)
+
+    async def test_covers_a_route_declaring_idempotent(
+        self, harness: Harness
+    ) -> None:
+        """A declared `PATCH` outside `include` needs its key and runs once."""
+        # Act
+        missing = await harness.post(key=None, method="PATCH", path="/declared")
+        first = await harness.post(method="PATCH", path="/declared")
+        again = await harness.post(method="PATCH", path="/declared")
+
+        # Assert
+        assert missing.status_code == 400  # noqa: PLR2004
+        assert first.status_code == 201  # noqa: PLR2004
+        assert again.status_code == 201  # noqa: PLR2004
+        assert harness.ran == 2  # noqa: PLR2004
+        assert len(harness.fake.stored) == 2  # noqa: PLR2004
 
     async def test_reads_claims_and_stores_one_key(
         self, monkeypatch: pytest.MonkeyPatch

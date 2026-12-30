@@ -195,26 +195,36 @@ class TransactionIdempotencyMiddleware:
     ) -> None:
         """Replay, run in a transaction, or pass the request through."""
         state = self._live.state
-        if scope["type"] != "http" or scope["method"] not in state.methods:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         edge = edge_at(state.routed, scope)
         if edge is not None:
             await hand_on(self.app, edge, scope, receive, send)
             return
+        from grelmicro.http._idempotency import (  # noqa: PLC0415
+            _header_value,
+            declared_key,
+        )
+
+        declared = declared_key(scope)
         config = state.config
-        if DECLARATION_KEY not in scope or not selects(
-            route_path(scope), include=config.include, exclude=config.exclude
+        if declared is None and (
+            scope["method"] not in state.methods
+            or DECLARATION_KEY not in scope
+            or not selects(
+                route_path(scope),
+                include=config.include,
+                exclude=config.exclude,
+            )
         ):
             await self.app(scope, receive, send)
             return
-        from grelmicro.http._idempotency import (  # noqa: PLC0415
-            _header_value,
-        )
-
         key = _header_value(scope["headers"], state.header)
         if not key:
-            if config.require_key:
+            if config.require_key or (
+                declared is not None and declared.idempotency_key_required
+            ):
                 await answer(
                     send,
                     scope,

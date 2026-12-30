@@ -556,7 +556,10 @@ def test_a_caller_key_without_trusted_is_refused(
 def test_a_route_keeps_trusted_optional() -> None:
     """It reads the address a middleware already resolved."""
     # Act and Assert
-    assert RateLimited(limiter(), key=by_caller) is not None
+    assert (
+        RateLimited(limiter(), key=by_caller, trusted=TrustedProxies(PROXIES))
+        is not None
+    )
 
 
 async def _ok(scope: Scope, receive: Any, send: Any) -> None:  # noqa: ANN401
@@ -604,7 +607,14 @@ def test_a_route_with_no_address_either_is_said_once(
     caplog.set_level(logging.WARNING)
     app = FastAPI()
 
-    @app.get("/search", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def search() -> dict[str, int]:
         return {}
 
@@ -727,7 +737,9 @@ def test_a_middleware_passed_to_litestar_is_refused() -> None:
         Grelmicro(uses=[ErrorResponses()]).install(app)
 
 
-BY_CLIENT = RateLimited(limiter(), key=by_claim("azp"))
+BY_CLIENT = RateLimited(
+    limiter(), key=by_claim("azp"), trusted=TrustedProxies(PROXIES)
+)
 """A route rate limit metering each client."""
 
 
@@ -740,7 +752,13 @@ def test_a_route_keyed_by_the_caller_is_refused() -> None:
     # Arrange
     app = FastAPI()
 
-    @app.get("/search", dependencies=[RateLimited(limiter()), Depends(nested)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(limiter(), trusted=TrustedProxies(PROXIES)),
+            Depends(nested),
+        ],
+    )
     async def search() -> dict[str, int]:
         return {}  # pragma: no cover
 
@@ -757,7 +775,14 @@ def test_a_route_added_after_install_is_refused_at_startup() -> None:
     app = FastAPI()
     Grelmicro(uses=[ErrorResponses()]).install(app)
 
-    @app.get("/search", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def search() -> dict[str, int]:
         return {}  # pragma: no cover
 
@@ -774,7 +799,14 @@ def test_a_route_keyed_by_the_caller_with_authentication_is_installed() -> None:
     # Arrange
     app = FastAPI()
 
-    @app.get("/search", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @app.get(
+        "/search",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def search() -> dict[str, int]:
         return {}  # pragma: no cover
 
@@ -996,7 +1028,14 @@ async def test_a_route_meters_each_caller_too() -> None:
     app = FastAPI()
 
     @app.get(
-        "/search", dependencies=[RateLimited(limiter("search"), key=by_caller)]
+        "/search",
+        dependencies=[
+            RateLimited(
+                limiter("search"),
+                key=by_caller,
+                trusted=TrustedProxies(PROXIES),
+            )
+        ],
     )
     async def search() -> list[str]:
         return []
@@ -1159,7 +1198,9 @@ async def test_a_rewritten_user_is_ignored_on_fastapi() -> None:
         "/orders",
         dependencies=[
             Depends(rewrite),
-            RateLimited(limiter(), key=by_caller),
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            ),
         ],
     )
     async def orders() -> list[str]:
@@ -1396,7 +1437,12 @@ def test_a_mounted_fastapi_route_without_authentication_is_refused() -> None:
     mounted = FastAPI()
 
     @mounted.get(
-        "/orders", dependencies=[RateLimited(limiter(), key=by_caller)]
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
     )
     async def orders() -> list[str]:
         return []  # pragma: no cover
@@ -1437,7 +1483,14 @@ def test_a_router_included_after_install_is_refused_at_startup() -> None:
     # Arrange
     router = APIRouter()
 
-    @router.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @router.get(
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def orders() -> list[str]:
         return []  # pragma: no cover
 
@@ -1669,7 +1722,14 @@ def test_a_router_included_in_an_included_router_is_read() -> None:
     # Arrange
     inner = APIRouter()
 
-    @inner.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @inner.get(
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def orders() -> list[str]:
         return []  # pragma: no cover
 
@@ -1774,7 +1834,14 @@ def _layout_route_fastapi() -> FastAPI:
     """Return a FastAPI app whose included route meters each caller."""
     router = APIRouter()
 
-    @router.get("/orders", dependencies=[RateLimited(limiter(), key=by_caller)])
+    @router.get(
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
+    )
     async def orders() -> list[str]:
         return []
 
@@ -1864,7 +1931,12 @@ def test_an_app_mounted_behind_a_wrapper_is_read() -> None:
     mounted = FastAPI()
 
     @mounted.get(
-        "/orders", dependencies=[RateLimited(limiter(), key=by_caller)]
+        "/orders",
+        dependencies=[
+            RateLimited(
+                limiter(), key=by_caller, trusted=TrustedProxies(PROXIES)
+            )
+        ],
     )
     async def orders() -> list[str]:
         return []  # pragma: no cover
@@ -2127,7 +2199,10 @@ def test_a_route_with_no_caller_logs_its_template(
     caplog.set_level(logging.WARNING)
     app = FastAPI()
 
-    @app.get("/jobs/{job}", dependencies=[RateLimited(limiter())])
+    @app.get(
+        "/jobs/{job}",
+        dependencies=[RateLimited(limiter(), trusted=TrustedProxies(PROXIES))],
+    )
     async def job(job: str) -> str:
         return job
 

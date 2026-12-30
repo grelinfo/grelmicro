@@ -17,8 +17,8 @@ All of it is named below, and a test holds the patterns.
 | Framework | Extra | What `install` wires | Not portable |
 |---|---|---|---|
 | [FastAPI](https://fastapi.tiangolo.com/) | `grelmicro[fastapi]` | The lifespan, the per-request binding, the error responses, the middleware you registered, and the OpenAPI schema. | Nothing. |
-| [Starlette](https://www.starlette.io/) | `grelmicro[starlette]` | The lifespan, the per-request binding, the error responses, and the middleware you registered. | The [health router](health.md) and the metrics router. The per-route declarations `CachedResponse()` (name the path in `include=`), `RateLimited` and `ConditionalRequired` (use `require_precondition=`). `Anonymous()` (use `exclude=`). Starlette builds no OpenAPI schema. |
-| [Litestar](https://litestar.dev/) | `grelmicro[litestar]` | The startup and shutdown hooks, the per-request binding, the error responses, the middleware you registered, and the OpenAPI schema. | The same two routers and the same three per-route declarations, and request auto-instrumentation, which Litestar does with its own plugin. |
+| [Starlette](https://www.starlette.io/) | `grelmicro[starlette]` | The lifespan, the per-request binding, the error responses, and the middleware you registered. | The [health router](health.md) and the metrics router. Starlette builds no OpenAPI schema. |
+| [Litestar](https://litestar.dev/) | `grelmicro[litestar]` | The startup and shutdown hooks, the per-request binding, the error responses, the middleware you registered, and the OpenAPI schema. | The same two routers, and request auto-instrumentation, which Litestar does with its own plugin. |
 | [FastStream](https://faststream.airt.ai/) | `grelmicro[faststream]` | The startup and shutdown hooks, the per-message binding, and the broker telemetry middleware. | Everything HTTP, because FastStream serves none. |
 
 The rest of what FastAPI injects has a form on every framework. A Starlette
@@ -27,6 +27,10 @@ or Litestar handler reads the caller from `request.user` and the token with
 `OptionalPrincipal`, `Claims` and `CurrentToken`. `Conditional` is the
 injected form of `check_freshness` and `check_precondition`, which work on
 every framework.
+
+The per-route declarations, a public route, a response cache, a rate limit,
+an idempotency key and a precondition, have a form on every framework too, as
+[Declared on a route](http/index.md#declared-on-a-route) shows.
 
 `install` also wires what you registered. `ErrorResponses()` has grelmicro's
 rejections answered as RFC 9457 responses, `IdempotentRequests()` has repeated

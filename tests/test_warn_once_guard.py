@@ -29,7 +29,6 @@ _ALLOWED: dict[tuple[str, str], str] = {
     ("_config.py", "_warn_immutable_skipped"): _LOG_ONLY,
     ("http/_response_cache.py", "_warn"): _LOG_ONLY,
     ("http/_response_cache.py", "_report"): _LOG_ONLY,
-    ("integrations/_fastapi_ratelimit.py", "metered"): _LOG_ONLY,
     ("providers/_sqlalchemy.py", "_report_driver_change"): _LOG_ONLY,
     ("resilience/_match.py", "_already_warned"): _LOG_ONLY,
     ("security/clientip.py", "_warn_untrusted_peer"): _LOG_ONLY,
