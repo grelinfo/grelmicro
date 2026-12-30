@@ -23,9 +23,9 @@ demo-down:
     docker compose -f examples/fastapi-demo/compose.yml down -v
 
 # Mutation-test the files in [tool.mutmut] only_mutate (set the target there).
-# Uses tools/run_mutmut.py, which disables string-literal mutations (almost all
-# log and exception message text here) and runs as `python -m mutmut` so the
-# mutants/ copy shadows the editable install.
+# String-literal mutations (almost all log and exception message text here)
+# are off through disable_mutation_types in [tool.mutmut]. tools/run_mutmut.py
+# runs as `python -m mutmut` so the mutants/ copy shadows the editable install.
 [doc("Mutation-test the files listed in [tool.mutmut] only_mutate")]
 mutation:
     uv run python tools/run_mutmut.py run
