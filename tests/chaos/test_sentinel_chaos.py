@@ -22,12 +22,14 @@ can support, and it is called out as such.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 
 from tests._containers import CONTAINER_LOG_TIMEOUT
+from tests._redis_cluster import free_ports
 
 pytestmark = [
     pytest.mark.integration,
@@ -37,6 +39,7 @@ pytestmark = [
 
 testcontainers = pytest.importorskip("testcontainers.core.container")
 
+from docker.errors import APIError  # noqa: E402
 from testcontainers.core.container import DockerContainer  # noqa: E402
 from testcontainers.core.network import Network  # noqa: E402
 from testcontainers.core.waiting_utils import wait_for_logs  # noqa: E402
@@ -53,9 +56,18 @@ from .conftest import wait_until  # noqa: E402
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
 
-_MASTER_PORT = 6381
-_SENTINEL_PORT = 26380
 _SERVICE_NAME = "mymaster"
+
+_ATTEMPTS = 5
+"""Times to start the pair on new ports when Docker cannot bind one."""
+
+_PORT_TAKEN = ("port is already allocated", "address already in use")
+"""How Docker and Podman say a host port is taken."""
+
+
+def _port_taken(error: APIError) -> bool:
+    """Return whether `error` says a host port is taken, so new ports may work."""
+    return any(text in str(error).lower() for text in _PORT_TAKEN)
 
 
 @pytest.fixture(scope="module")
@@ -65,48 +77,78 @@ def network() -> Generator[Network]:
         yield net
 
 
-@pytest.fixture(scope="module")
-def sentinel_topology(
-    network: Network,
-) -> Generator[tuple[RedisProvider, DockerContainer]]:
-    """Yield ``(provider, master_container)`` resolved through a Sentinel."""
-    master = (
+def _master(network: Network, port: int) -> DockerContainer:
+    """Build the master on `port`, bound to the same port on the host."""
+    return (
         DockerContainer(
             "bitnami/redis@sha256:4f041bfd31d9be9711b3dc1300b4c1f90dca58c13216c84aa47fa4898945e491"
         )
         .with_env("ALLOW_EMPTY_PASSWORD", "yes")
-        .with_env("REDIS_PORT_NUMBER", str(_MASTER_PORT))
+        .with_env("REDIS_PORT_NUMBER", str(port))
         .with_network(network)
         .with_network_aliases("redis-master-chaos")
-        .with_bind_ports(_MASTER_PORT, _MASTER_PORT)
+        .with_bind_ports(port, port)
     )
-    sentinel = (
+
+
+def _sentinel(network: Network, port: int, master_port: int) -> DockerContainer:
+    """Build the Sentinel on `port` that monitors the master."""
+    return (
         DockerContainer(
             "bitnami/redis-sentinel@sha256:eaf106336a4e8b1eb5c11efa9cf5315387c42129669c88f3653351617e703229"
         )
         .with_env("ALLOW_EMPTY_PASSWORD", "yes")
         .with_env("REDIS_MASTER_HOST", "redis-master-chaos")
-        .with_env("REDIS_MASTER_PORT_NUMBER", str(_MASTER_PORT))
+        .with_env("REDIS_MASTER_PORT_NUMBER", str(master_port))
         .with_env("REDIS_MASTER_SET", _SERVICE_NAME)
         .with_env("REDIS_SENTINEL_QUORUM", "1")
-        .with_env("REDIS_SENTINEL_PORT_NUMBER", str(_SENTINEL_PORT))
+        .with_env("REDIS_SENTINEL_PORT_NUMBER", str(port))
         .with_network(network)
-        .with_bind_ports(_SENTINEL_PORT, _SENTINEL_PORT)
+        .with_bind_ports(port, port)
     )
-    with master:
-        wait_for_logs(
-            master, "Ready to accept connections", timeout=CONTAINER_LOG_TIMEOUT
-        )
-        with sentinel:
-            wait_for_logs(
-                sentinel,
-                "Sentinel new configuration",
-                timeout=CONTAINER_LOG_TIMEOUT,
-            )
+
+
+def _start_pair(
+    stack: ExitStack, network: Network, master_port: int, sentinel_port: int
+) -> DockerContainer:
+    """Start the master and its Sentinel, stopped with `stack`."""
+    master = _master(network, master_port)
+    stack.callback(master.stop)
+    master.start()
+    wait_for_logs(
+        master, "Ready to accept connections", timeout=CONTAINER_LOG_TIMEOUT
+    )
+    sentinel = _sentinel(network, sentinel_port, master_port)
+    stack.callback(sentinel.stop)
+    sentinel.start()
+    wait_for_logs(
+        sentinel, "Sentinel new configuration", timeout=CONTAINER_LOG_TIMEOUT
+    )
+    return master
+
+
+@pytest.fixture(scope="module")
+def sentinel_topology(
+    network: Network,
+) -> Generator[tuple[RedisProvider, DockerContainer]]:
+    """Yield ``(provider, master_container)`` resolved through a Sentinel.
+
+    Both host ports are drawn free. Another worker may take one between the
+    probe and the start, so the pair starts again on new ports then.
+    """
+    for attempt in range(_ATTEMPTS):
+        with ExitStack() as stack:
+            master_port, sentinel_port = free_ports(2)
+            try:
+                master = _start_pair(stack, network, master_port, sentinel_port)
+            except APIError as error:
+                if attempt == _ATTEMPTS - 1 or not _port_taken(error):
+                    raise
+                continue
             from redis.asyncio.sentinel import Sentinel  # noqa: PLC0415
 
             sentinel_client = Sentinel(
-                [("localhost", _SENTINEL_PORT)],
+                [("localhost", sentinel_port)],
                 force_master_ip="127.0.0.1",
                 socket_timeout=1.0,
                 socket_connect_timeout=1.0,
@@ -119,6 +161,7 @@ def sentinel_topology(
             )
             provider = RedisProvider.from_client(client, own=True)
             yield provider, master
+        return
 
 
 @pytest.fixture

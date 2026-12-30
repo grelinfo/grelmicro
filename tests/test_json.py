@@ -9,6 +9,7 @@ import gc
 import json
 import math
 import operator
+import sys
 import threading
 import time as time_module
 import warnings
@@ -2616,8 +2617,11 @@ class TestClaimsACauseOnlyWhenItExplainsTheChange:
         ]
 
 
-_FAST_ENOUGH = 0.5
-"""Seconds a deep write takes at most, well under the time an exponential check takes."""
+_DEPTH = 100
+"""The smaller of the two depths a linear-time check is measured at."""
+
+_LINEAR = 2.5
+"""How many times more work twice the depth may take: 2 when linear, 4 when quadratic."""
 
 
 @pydantic_dataclass
@@ -2633,16 +2637,78 @@ def _nest_in(leaf: object, depth: int) -> object:
     return value
 
 
-def _timed_warnings(
-    dumps: Callable[[Any], bytes | str], value: object
-) -> tuple[float, list[str]]:
-    """Return how long writing `value` took and the warnings it gave."""
-    start = time_module.perf_counter()
+_FAN_DEPTH = 6
+"""The smaller depth of a nest that holds the one below twice at each level.
+
+Viewed once per reference, such a nest takes work that doubles with each
+level, so twice the depth takes 64 times more work at this depth.
+"""
+
+
+def _fan_out(leaf: object, depth: int) -> object:
+    """Return `leaf` inside `depth` pydantic dataclasses, each holding the one below twice."""
+    value = leaf
+    for _ in range(depth):
+        value = _Nest(inner=[value, value])
+    return value
+
+
+def _messages(dumps: Callable[[Any], object], value: object) -> list[str]:
+    """Return the warnings writing `value` gave."""
     with recorded_warnings() as caught:
         warnings.simplefilter("always")
         dumps(value)
-    elapsed = time_module.perf_counter() - start
-    return elapsed, [str(warning.message) for warning in caught]
+    return [str(warning.message) for warning in caught]
+
+
+def _calls(write: Callable[[], object]) -> int:
+    """Return how many Python and C functions `write` calls.
+
+    The count is the work done, so it does not move with the speed of the
+    machine the way a time does.
+    """
+    count = 0
+
+    def profile(_frame: object, event: str, _arg: object) -> None:
+        nonlocal count
+        if event in {"call", "c_call"}:
+            count += 1
+
+    sys.setprofile(profile)
+    try:
+        write()
+    finally:
+        sys.setprofile(None)
+    return count
+
+
+def _assert_linear(
+    build: Callable[[int], object],
+    write: Callable[[object], object],
+    depth: int = _DEPTH,
+) -> None:
+    """Assert writing `build(depth)` takes work in line with `depth`."""
+
+    def at(depth: int) -> Callable[[], object]:
+        value = build(depth)
+
+        def run() -> object:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                try:
+                    return write(value)
+                except TypeError as error:
+                    return error
+
+        return run
+
+    at(depth)()
+    small = _calls(at(depth))
+    large = _calls(at(2 * depth))
+
+    assert large <= _LINEAR * small, (
+        f"{large} calls at depth {2 * depth}, {small} at depth {depth}"
+    )
 
 
 class TestChecksNestingInLinearTime:
@@ -2654,13 +2720,15 @@ class TestChecksNestingInLinearTime:
     def test_a_utc_datetime_inside_pydantic_dataclasses_warns_fast(
         self, dumps: Callable[[Any], bytes | str], depth: int
     ) -> None:
-        """The UTC warning comes, and only it, well under a second."""
+        """The UTC warning comes, and only it, in time in line with its depth."""
         value = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
 
-        elapsed, messages = _timed_warnings(dumps, value)
+        messages = _messages(dumps, value)
 
         assert messages == [json_write("utc").message]
-        assert elapsed < _FAST_ENOUGH
+        _assert_linear(
+            lambda d: _nest_in(datetime(2026, 1, 2, tzinfo=UTC), d), dumps
+        )
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
@@ -2671,10 +2739,15 @@ class TestChecksNestingInLinearTime:
         """One that writes a number in place of text warns for pydantic dataclasses."""
         value = _nest_in(_InSeconds(at=datetime(2026, 1, 2, tzinfo=UTC)), depth)
 
-        elapsed, messages = _timed_warnings(dumps, value)
+        messages = _messages(dumps, value)
 
         assert json_write("pydantic-dataclass").message in messages
-        assert elapsed < _FAST_ENOUGH
+        _assert_linear(
+            lambda d: _nest_in(
+                _InSeconds(at=datetime(2026, 1, 2, tzinfo=UTC)), d
+            ),
+            dumps,
+        )
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
@@ -2686,10 +2759,26 @@ class TestChecksNestingInLinearTime:
         shared = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
         value = [_Nest(inner=shared), shared, shared]
 
-        elapsed, messages = _timed_warnings(dumps, value)
+        messages = _messages(dumps, value)
 
         assert messages == [json_write("utc").message]
-        assert elapsed < _FAST_ENOUGH
+
+        def shared_nests(d: int) -> object:
+            inner = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), d)
+            return [_Nest(inner=inner), inner, inner]
+
+        _assert_linear(shared_nests, dumps)
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_plain_dataclass_shared_at_every_level_is_viewed_once(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """A plain dataclass reached twice at every level is viewed once."""
+        written = dumps(_fan_out(_Order(1), _FAN_DEPTH))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "_lock" not in text
+        _assert_linear(lambda d: _fan_out(_Order(1), d), dumps, _FAN_DEPTH)
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
@@ -2697,32 +2786,37 @@ class TestChecksNestingInLinearTime:
     def test_a_private_field_deep_inside_pydantic_dataclasses_stays_out(
         self, dumps: Callable[[Any], bytes | str], depth: int
     ) -> None:
-        """A plain dataclass at the bottom keeps its `_` field out, well under a second."""
+        """A plain dataclass at the bottom keeps its `_` field out, in linear time."""
         value = _nest_in(_Order(1), depth)
 
-        start = time_module.perf_counter()
         written = dumps(value)
-        elapsed = time_module.perf_counter() - start
 
         text = written.decode() if isinstance(written, bytes) else written
         assert "_lock" not in text
         assert text.endswith('{"id":1}' + "}" * depth)
-        assert elapsed < _FAST_ENOUGH
+        _assert_linear(lambda d: _nest_in(_Order(1), d), dumps)
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
     def test_a_none_key_deep_inside_dicts_warns_fast_in_plain(
         self, depth: int
     ) -> None:
-        """The plain writer warns for a `None` key at the bottom, well under a second."""
+        """The plain writer warns for a `None` key at the bottom, in time in line with its depth."""
         value: object = {None: 1}
         for _ in range(depth):
             value = {"inner": value}
 
-        elapsed, messages = _timed_warnings(json_dumps_plain_bytes, value)
+        messages = _messages(json_dumps_plain_bytes, value)
 
         assert messages == [json_write("none-key").message]
-        assert elapsed < _FAST_ENOUGH
+
+        def none_key_nest(d: int) -> object:
+            nest: object = {None: 1}
+            for _ in range(d):
+                nest = {"inner": nest}
+            return nest
+
+        _assert_linear(none_key_nest, json_dumps_plain_bytes)
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
@@ -2730,10 +2824,12 @@ class TestChecksNestingInLinearTime:
         """The plain writer refuses them at once, as 0.45.7 did."""
         value = _nest_in(datetime(2026, 1, 2, tzinfo=UTC), depth)
 
-        start = time_module.perf_counter()
         with pytest.raises(TypeError, match="not JSON serializable"):
             json_dumps_plain_bytes(value)
-        assert time_module.perf_counter() - start < _FAST_ENOUGH
+        _assert_linear(
+            lambda d: _nest_in(datetime(2026, 1, 2, tzinfo=UTC), d),
+            json_dumps_plain_bytes,
+        )
 
 
 class _OddChoice(Enum):
