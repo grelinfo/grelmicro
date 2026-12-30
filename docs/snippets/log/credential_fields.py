@@ -6,7 +6,6 @@ from grelmicro.log import configure
 
 configure(format="json", credential_masking_enabled=True)
 
-password = "s3cret"  # noqa: S105 - an example credential
 logging.getLogger(__name__).info(
-    "login", extra={"user": "ada", "password": password}
+    "login", extra={"user": "ada", "password": "example-value"}
 )

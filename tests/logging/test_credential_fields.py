@@ -20,8 +20,8 @@ pytestmark = pytest.mark.usefixtures("reset_backend")
 
 FORMATS = ["json", "logfmt", "text", "pretty"]
 
-SECRET = "s3cret-value"
-"""A credential no line may show."""
+SAMPLE = "sample-value-42"
+"""A value logged under a credential name, which no masked line may show."""
 
 _TIME = re.compile(
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
@@ -78,16 +78,16 @@ def test_a_credential_field_is_masked(
 ) -> None:
     """The value under a credential name never reaches the line."""
     _configure(backend, log_format, monkeypatch)
-    log_message(backend, "login", **{key: SECRET, "user": "ada"})
+    log_message(backend, "login", **{key: SAMPLE, "user": "ada"})
     line = _written(capsys)
-    assert SECRET not in line
+    assert SAMPLE not in line
     assert "ada" in line
     assert key in line
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
-    "value", [SECRET, SECRET.encode(), {"value": SECRET}, [SECRET], 1234]
+    "value", [SAMPLE, SAMPLE.encode(), {"value": SAMPLE}, [SAMPLE], 1234]
 )
 def test_the_field_stays_and_holds_the_mask(
     backend: str,
@@ -100,7 +100,7 @@ def test_the_field_stays_and_holds_the_mask(
     log_message(backend, "login", pin=value)
     line = _written(capsys)
     assert parse_json_log(line)["pin"] == "***"
-    assert SECRET not in line
+    assert SAMPLE not in line
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -167,8 +167,8 @@ def test_masking_turned_off_writes_the_value(
 ) -> None:
     """`credential_masking_enabled=False` writes every field as given."""
     _configure(backend, log_format, monkeypatch, masking=False)
-    log_message(backend, "login", password=SECRET)
-    assert SECRET in _written(capsys)
+    log_message(backend, "login", password=SAMPLE)
+    assert SAMPLE in _written(capsys)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -182,9 +182,9 @@ def test_masking_is_off_by_default(
     """With nothing set, a field named after a credential is written as given."""
     monkeypatch.delenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", raising=False)
     _configure(backend, log_format, monkeypatch, masking=None)
-    log_message(backend, "login", password=SECRET, api_key=SECRET, code="c-1")
+    log_message(backend, "login", password=SAMPLE, api_key=SAMPLE, code="c-1")
     written = _written(capsys)
-    assert written.count(SECRET) == 2  # noqa: PLR2004
+    assert written.count(SAMPLE) == 2  # noqa: PLR2004
     assert "c-1" in written
     assert "***" not in written
 
@@ -198,7 +198,7 @@ def test_masking_turned_on_from_the_environment(
     """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=true` turns masking on."""
     monkeypatch.setenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", "true")
     _configure(backend, "json", monkeypatch, masking=None)
-    log_message(backend, "login", password=SECRET, user="ada")
+    log_message(backend, "login", password=SAMPLE, user="ada")
     line = parse_json_log(_written(capsys))
     assert (line["password"], line["user"]) == ("***", "ada")
 
@@ -212,8 +212,8 @@ def test_masking_turned_off_from_the_environment(
     """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` keeps masking off."""
     monkeypatch.setenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", "false")
     _configure(backend, "json", monkeypatch, masking=None)
-    log_message(backend, "login", password=SECRET)
-    assert parse_json_log(_written(capsys))["password"] == SECRET
+    log_message(backend, "login", password=SAMPLE)
+    assert parse_json_log(_written(capsys))["password"] == SAMPLE
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -229,7 +229,7 @@ def test_a_number_under_a_plural_of_tokens_stays_visible(
     """Masking on, a number under such a name is a count, and text under it is masked."""
     _configure(backend, "json", monkeypatch)
     log_message(backend, "issued", **{name: 3})
-    log_message(backend, "issued", **{name: SECRET})
+    log_message(backend, "issued", **{name: SAMPLE})
     lines = parse_json_logs(_written(capsys))
     assert [line[name] for line in lines] == [3, "***"]
 
@@ -253,10 +253,10 @@ def test_a_rule_that_fails_masks_and_still_writes_the_line(
     rule: Callable[..., bool] = _raise
     monkeypatch.setattr(shared, "is_credential_name", rule)
     monkeypatch.setattr(shared, "_known_names", {})
-    log_message(backend, "order", order_ref=SECRET)
+    log_message(backend, "order", order_ref=SAMPLE)
     line = _written(capsys)
     assert "order" in line
-    assert SECRET not in line
+    assert SAMPLE not in line
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -270,7 +270,7 @@ def test_a_long_field_name_is_read_whole(
     log_message(
         backend,
         "login",
-        **{"x" * 300 + "_password": SECRET, "x" * 300 + "_name": "ada"},
+        **{"x" * 300 + "_password": SAMPLE, "x" * 300 + "_name": "ada"},
     )
     record = parse_json_log(_written(capsys))
     assert record["x" * 300 + "_password"] == "***"
@@ -350,9 +350,9 @@ def test_a_name_close_to_a_kept_one_is_still_masked(
 ) -> None:
     """`key`, `idempotency_key`, a longer name and text under `tokens` are masked."""
     _configure(backend, log_format, monkeypatch)
-    log_message(backend, "order", **{key: SECRET})
+    log_message(backend, "order", **{key: SAMPLE})
     line = _written(capsys)
-    assert SECRET not in line
+    assert SAMPLE not in line
     assert "***" in line
 
 
