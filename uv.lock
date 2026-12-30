@@ -843,9 +843,9 @@ mutation = [
 requires-dist = [
     { name = "aiosqlite", marker = "extra == 'sqlite'", specifier = ">=0.20.0" },
     { name = "anyio", specifier = ">=4.14.2" },
-    { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.31.0" },
+    { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.32.0" },
     { name = "fast-depends", specifier = ">=3.0.5" },
-    { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.142.3" },
+    { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.142.3,<0.168.5" },
     { name = "faststream", marker = "extra == 'faststream'", specifier = ">=0.7.0" },
     { name = "grelmicro-core", marker = "extra == 'jwt'", directory = "rust/grelmicro-core" },
     { name = "lightkube", marker = "extra == 'kubernetes'", specifier = ">=1.0.0" },
@@ -858,7 +858,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-redis", marker = "extra == 'instrumentation'", specifier = ">=0.66b2" },
     { name = "opentelemetry-sdk", marker = "extra == 'opentelemetry'", specifier = ">=1.45.2" },
     { name = "prometheus-client", marker = "extra == 'opentelemetry'", specifier = ">=0.19.0" },
-    { name = "pydantic", specifier = ">=2.12.4" },
+    { name = "pydantic", specifier = ">=2.14.0" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6.0.5" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=6.0.0" },
@@ -873,9 +873,9 @@ provides-extras = ["fastapi", "faststream", "instrumentation", "jwt", "kubernete
 [package.metadata.requires-dev]
 dev = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
-    { name = "asyncpg", specifier = ">=0.31.0" },
+    { name = "asyncpg", specifier = ">=0.32.0" },
     { name = "cryptography", specifier = ">=50.0.2" },
-    { name = "fastapi", specifier = ">=0.142.3" },
+    { name = "fastapi", specifier = ">=0.142.3,<0.168.5" },
     { name = "fastapi-cli", specifier = ">=0.0.32" },
     { name = "faststream", specifier = ">=0.7.0" },
     { name = "freezegun", specifier = ">=1.5.5" },

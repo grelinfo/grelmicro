@@ -258,6 +258,7 @@ Do the upgrade in this order:
 - `@idempotent` or `@idem` on a `classmethod`, `staticmethod` or `property` object raises `TypeError` when decorating. Every call already failed. Put `@classmethod` above `@idempotent`.
 - A `@cached` or `RateLimiter` template that converts a field with anything but `!r`, `!s` or `!a`, such as `{user_id!z}`, raises `ValueError` when decorating. Every call already failed.
 - Importing the FastAPI integration on FastAPI older than 0.142.3 raises `DependencyVersionError`. Upgrade FastAPI.
+- Importing the FastAPI integration on FastAPI 0.168.5 or later raises `DependencyVersionError`. The integration does not run on these releases yet. This also holds for an app that installs grelmicro without the `fastapi` extra beside a newer FastAPI, even one with no router. Pin `fastapi<0.168.5`. An app that requires FastAPI 0.168.5 or later and installs `grelmicro[fastapi]` gets grelmicro 0.45.10 from pip and uv. With `grelmicro[fastapi]>=0.46.0`, pip and uv refuse to resolve it instead.
 
 ### A `requires=` that names no scope raises {#0-46-unknown-requires}
 
@@ -724,7 +725,7 @@ first log call of that kind in `pytest.warns(Grelmicro047Warning)`.
 | Value in `extra={...}` | Until 0.47.0 | From 0.47.0 |
 |---|---|---|
 | `{1, 2}` or a `frozenset` | `"{1, 2}"` | `[1,2]` |
-| `deque([1, 2])`, with pydantic 2.14 or later | `"deque([1, 2])"` | `[1,2]` |
+| `deque([1, 2])` | `"deque([1, 2])"` | `[1,2]` |
 | `b"abc"` or a `bytearray` | `"b'abc'"` | `"abc"` |
 | a pydantic model | its `repr` | its fields, with a `SecretStr` masked |
 | a `None` dict key | `"null"` | `"None"` |

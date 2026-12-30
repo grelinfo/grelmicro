@@ -203,13 +203,18 @@ jobs:
           coverage report --fail-under=100
 
   lowest:
-    name: Test Lowest Versions
+    name: Test Lowest Versions on Python ${{ matrix.python }}
     # Every floor in pyproject.toml is a promise, so the tests run on the
-    # oldest version each one allows.
+    # oldest version each one allows, on each supported Python. A floor can
+    # install on one Python and have no wheel or no build for another.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
     env:
       UV_FROZEN: false
       UV_RESOLUTION: lowest-direct
@@ -224,7 +229,7 @@ jobs:
         with:
           enable-cache: true
           activate-environment: true
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
       - name: Install the lowest versions
         uses: $/.github/actions/uv-sync
         with:

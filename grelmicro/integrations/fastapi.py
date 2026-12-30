@@ -10,6 +10,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final
 
 from grelmicro.integrations._floor import (
+    FASTAPI_CAP,
     FASTAPI_FLOOR,
     STARLETTE_FLOOR,
     require,
@@ -23,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover - the reimport test walks this
     pass
 else:
-    require(fastapi, FASTAPI_FLOOR, extra="fastapi")
+    require(fastapi, FASTAPI_FLOOR, extra="fastapi", below=FASTAPI_CAP)
     require(starlette, STARLETTE_FLOOR, extra="fastapi")
 
 try:

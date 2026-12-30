@@ -22,7 +22,7 @@
       "()": "(*, module) -> None"
     },
     "DependencyVersionError": {
-      "()": "(*, module, version, floor, extra) -> None"
+      "()": "(*, module, version, floor, extra, below=None) -> None"
     },
     "EnvLoadDefaultWarning": null,
     "EnvLoadOffWarning": null,

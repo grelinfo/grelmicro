@@ -1,7 +1,9 @@
 """The oldest framework versions the integrations run on.
 
-`require` checks one framework against its floor and raises
-`DependencyVersionError` naming the floor and the extra that installs it.
+`require` checks one framework against its floor, and against the first
+release its extra does not allow yet when there is one. It raises
+`DependencyVersionError` naming the floor and the extra that installs it,
+or the range grelmicro runs on.
 """
 
 from __future__ import annotations
@@ -16,10 +18,13 @@ from grelmicro.errors import DependencyVersionError
 if TYPE_CHECKING:
     from types import ModuleType
 
-__all__ = ["FASTAPI_FLOOR", "STARLETTE_FLOOR", "require"]
+__all__ = ["FASTAPI_CAP", "FASTAPI_FLOOR", "STARLETTE_FLOOR", "require"]
 
 FASTAPI_FLOOR: Final = "0.142.3"
 """The oldest FastAPI the `fastapi` extra allows."""
+
+FASTAPI_CAP: Final = "0.168.5"
+"""The first FastAPI the `fastapi` extra does not allow yet."""
 
 STARLETTE_FLOOR: Final = "1.7.0"
 """The oldest Starlette the `fastapi` and `starlette` extras allow."""
@@ -69,21 +74,35 @@ def _version_of(framework: ModuleType) -> str | None:
     return version
 
 
-def require(framework: ModuleType, floor: str, *, extra: str) -> None:
-    """Raise `DependencyVersionError` when `framework` is older than `floor`.
+def require(
+    framework: ModuleType,
+    floor: str,
+    *,
+    extra: str,
+    below: str | None = None,
+) -> None:
+    """Raise `DependencyVersionError` when `framework` is outside its range.
 
+    The range runs from `floor` up to, not including, `below` when given.
     The version is the module's `__version__`, or the installed version of
     the distribution of the same name when the module has none. Versions
-    compare as a `>=` pin does: number by number, `1.7` equal to `1.7.0`,
-    and a pre-release of the floor refused. A version that cannot be read
-    is refused too.
+    compare as a `>=` and a `<` pin do: number by number, `1.7` equal to
+    `1.7.0`, and a pre-release of the floor or of `below` refused. A
+    version that cannot be read is refused too.
     """
     version = _version_of(framework)
-    if version is not None and _rank(version) >= _rank(floor):
-        return
-    raise DependencyVersionError(
-        module=framework.__name__,
-        version=version,
-        floor=floor,
-        extra=extra,
-    )
+    if version is None or _rank(version) < _rank(floor):
+        raise DependencyVersionError(
+            module=framework.__name__,
+            version=version,
+            floor=floor,
+            extra=extra,
+        )
+    if below is not None and _rank(version)[0] >= _rank(below)[0]:
+        raise DependencyVersionError(
+            module=framework.__name__,
+            version=version,
+            floor=floor,
+            extra=extra,
+            below=below,
+        )

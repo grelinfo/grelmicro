@@ -48,7 +48,7 @@ requires-python = ">=3.14"
 
 dependencies = [
     "anyio>=4.14.2",
-    "pydantic>=2.12.4",
+    "pydantic>=2.14.0",
     "fast-depends>=3.0.5",
     "pydantic-settings>=2.16.3",
 ]
@@ -139,7 +139,7 @@ standard = [
     "uvloop>=0.23.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
 ]
 fastapi = [
-    "fastapi>=0.142.3",
+    "fastapi>=0.142.3,<0.168.5",
     "starlette>=1.7.0",
 ]
 starlette = [
@@ -152,7 +152,7 @@ faststream = [
     "faststream>=0.7.0",
 ]
 postgres = [
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
 ]
 redis = [
     "redis>=6.0.0",
@@ -208,7 +208,7 @@ dev = [
     "pytest-mock>=3.16.0",
     "pytest-randomly>=5.0.0",
     "pre-commit>=4.6.2",
-    "fastapi>=0.142.3",
+    "fastapi>=0.142.3,<0.168.5",
     "fastapi-cli>=0.0.32",
     "httpx2>=2.12.0",
     # The default JWKS fetcher is built on httpx, and the suite drives it
@@ -219,7 +219,7 @@ dev = [
     "ty>=0.0.77",
     "mypy>=2.4.0",
     "loguru>=0.7.3",
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
     "redis>=6.0.0",
     "valkey>=6",
     "opentelemetry-api>=1.45.2",

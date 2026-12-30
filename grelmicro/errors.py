@@ -535,11 +535,13 @@ class DependencyNotFoundError(GrelmicroError, ImportError):
 
 
 class DependencyVersionError(GrelmicroError, ImportError):
-    """Raised at import when a framework is older than its extra allows.
+    """Raised at import when a framework is outside the range its extra allows.
 
-    The message names the version found, the oldest version grelmicro runs
-    on and the grelmicro extra to add to the app's dependencies. A module
-    whose version cannot be read is refused the same way.
+    For a framework older than the range, the message names the version
+    found, the oldest version grelmicro runs on and the grelmicro extra to
+    add to the app's dependencies. A module whose version cannot be read is
+    refused the same way. For a release the extra does not allow yet, it
+    names the range grelmicro runs on.
     """
 
     def __init__(
@@ -549,13 +551,21 @@ class DependencyVersionError(GrelmicroError, ImportError):
         version: str | None,
         floor: str,
         extra: str,
+        below: str | None = None,
     ) -> None:
         """Initialize the error."""
         install = (
             f"Add the {extra} extra to your app's dependencies, "
             f'for example "grelmicro[{extra}]", and reinstall.'
         )
-        if version is None:
+        if below is not None:
+            message = (
+                f"Module {module} {version} is not supported yet. "
+                f"grelmicro runs on {floor} up to, not including, {below}. "
+                "Install a release in that range, "
+                f'for example "{module}>={floor},<{below}".'
+            )
+        elif version is None:
             message = (
                 f"Could not read the version of module {module}. {install}"
             )
