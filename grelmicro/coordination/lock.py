@@ -774,7 +774,10 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             # by the same token frees the Lease the other name holds.
             if not _is_shared_lease(exc):
                 with suppress(LockReleaseError):
-                    await run_to_completion(self._do_release(token))
+                    await run_to_completion(
+                        self._do_release(token),
+                        what=f"release of lock {self._name!r}",
+                    )
             raise
 
     async def extend(self) -> LockHandle:
@@ -978,7 +981,10 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
             self._metrics.extension(LOST)
             if granted is not None:
                 with suppress(LockReleaseError):
-                    await run_to_completion(self._do_release(token))
+                    await run_to_completion(
+                        self._do_release(token),
+                        what=f"release of lock {self._name!r}",
+                    )
             raise LockNotOwnedError(name=self._name)
         self._metrics.extension(SUCCESS)
         return granted
