@@ -950,15 +950,19 @@ def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
     """Return the timeouts a URL query sets, as client library keywords.
 
     Raises:
-        SettingsValidationError: If one is not a positive number. The value
-            is not echoed, since the URL may hold a password.
+        SettingsValidationError: If one is set twice or is not a positive
+            number. The value is not echoed, since the URL may hold a password.
     """
     timeouts: dict[str, float] = {}
     for key in _DRIVER_KEYWORDS.values():
         if key not in options:
             continue
+        if len(options[key]) > 1:
+            # The client library reads the first one, a check the last.
+            msg = f"the Redis URL sets {key} more than once. Set it once."
+            raise SettingsValidationError(msg)
         try:
-            value = float(options[key][-1])
+            value = float(options[key][0])
         except ValueError:
             value = math.nan
         if not math.isfinite(value) or value <= 0:

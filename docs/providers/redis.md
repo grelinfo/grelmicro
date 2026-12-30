@@ -112,7 +112,7 @@ The URL query can set them too, as `socket_timeout` and `socket_connect_timeout`
 | `redis+cluster://` | Applies to every node. |
 | `redis+sentinel://` | Raises `SettingsValidationError`, since a Sentinel URL takes no query. Use the keywords or the variables, which apply to the Sentinel connections and to the master. |
 
-A timeout set both in the URL and beside it raises `SettingsValidationError`. So does a URL timeout that is empty or not a positive number.
+A timeout set both in the URL and beside it raises `SettingsValidationError`. So does a URL timeout that is empty, not a positive number, or set twice.
 
 A timeout leaves the outcome of a write unknown: the server may have run the command before its reply came too late. The clients grelmicro builds from a URL, from `sentinel()` and from `host=` retry nothing, so the call raises `TimeoutError` and runs once. The Cluster client, and a `redis.asyncio.Redis` client built without `retry=` and passed to `from_client()`, retry a command that timed out, so a write can run again, up to 10 more times with redis-py 8 and 3 more with redis-py 7. A rate limit then takes its cost once per run, and a circuit breaker counts an error or a success once per run. Set `socket_timeout` above your slowest call. See [#1641](https://github.com/grelinfo/grelmicro/issues/1641).
 
