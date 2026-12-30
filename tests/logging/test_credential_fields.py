@@ -293,3 +293,56 @@ def test_a_name_close_to_a_kept_one_is_still_masked(
     line = _written(capsys)
     assert SECRET not in line
     assert "***" in line
+
+
+COUNT = 918273645
+"""A number no timestamp or other field of the line holds."""
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+@pytest.mark.parametrize(
+    "key",
+    ["prompt_tokens", "promptTokens", "completion_tokens", "input_tokens"],
+)
+def test_a_count_of_tokens_keeps_its_value(
+    backend: str,
+    log_format: str,
+    key: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A number under a name such as `prompt_tokens` counts tokens."""
+    _configure(backend, log_format, monkeypatch)
+    log_message(backend, "usage", **{key: COUNT})
+    line = _written(capsys)
+    assert str(COUNT) in line
+    assert "***" not in line
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+@pytest.mark.parametrize(
+    "key",
+    [
+        "secret_tokens",
+        "password_tokens",
+        "api_key_tokens",
+        "session_tokens",
+        "authTokens",
+        "webhook_tokens",
+    ],
+)
+def test_a_number_under_tokens_after_a_credential_word_is_masked(
+    backend: str,
+    log_format: str,
+    key: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`secret_tokens` names secret tokens, not a count of tokens."""
+    _configure(backend, log_format, monkeypatch)
+    log_message(backend, "usage", **{key: COUNT})
+    line = _written(capsys)
+    assert str(COUNT) not in line
+    assert "***" in line
