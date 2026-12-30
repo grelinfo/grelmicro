@@ -3,7 +3,7 @@
 import math
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -539,3 +539,11 @@ def test_a_bool_timeout_in_config_is_refused(
 def test_no_timeout_in_code_stays_valid(entry: str, name: str) -> None:
     """`None` still means wait with no limit."""
     _ENTRY_POINTS[entry](name, None)
+
+
+@pytest.mark.parametrize("name", ["socket_timeout", "connect_timeout"])
+@pytest.mark.parametrize("entry", _IN_CODE)
+def test_a_text_timeout_in_code_is_refused(entry: str, name: str) -> None:
+    """A number written as text raises the settings error, not a type error."""
+    with pytest.raises(SettingsValidationError, match="not a positive number"):
+        _ENTRY_POINTS[entry](name, cast("Any", "5"))
