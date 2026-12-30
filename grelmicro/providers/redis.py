@@ -373,6 +373,14 @@ class RedisProvider(Provider):
         query = set(options)
         # Checked on every URL kind: an empty value would be dropped.
         url_timeouts = _query_timeouts(options)
+        for key, value in timeouts.items():
+            if value is not None and not _usable_timeout(value):
+                name = {v: k for k, v in _DRIVER_KEYWORDS.items()}[key]
+                msg = (
+                    f"{name} is set to a value that is not a positive number. "
+                    "Pass the seconds to wait, or None to wait with no limit."
+                )
+                raise SettingsValidationError(msg)
         if in_url := sorted(query & set(timeouts)):
             msg = (
                 f"the Redis URL already sets {', '.join(in_url)}, so a "
@@ -965,11 +973,16 @@ def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
             value = float(options[key][0])
         except ValueError:
             value = math.nan
-        if not math.isfinite(value) or value <= 0:
+        if not _usable_timeout(value):
             msg = f"the Redis URL sets {key} to a value that is not a positive number"
             raise SettingsValidationError(msg)
         timeouts[key] = value
     return timeouts
+
+
+def _usable_timeout(value: float) -> bool:
+    """Return whether the client library can wait `value` seconds."""
+    return math.isfinite(value) and value > 0
 
 
 def _given_timeouts(
