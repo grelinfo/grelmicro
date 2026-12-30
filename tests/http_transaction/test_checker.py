@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import itertools
 import json
 import os
 import random
@@ -54,11 +53,15 @@ KEYS = 3
 """Keys a client picks from at a time."""
 
 EPOCH = 12
-"""Requests sent, by all clients together, before the set of keys moves on.
+"""Requests that settled their key, by all clients together, before the keys move on.
 
 A count, not a time, so each key gets about as many requests on a busy
 machine as on a quiet one. With a time, a server slowed by load answered
 each key once before its keys moved on, and a run saw no replay at all.
+
+An in-flight `409` does not count. It answers at once, while the commit it
+waits on can take long, so on a runner with slow commits the 409s used the
+count up before the first commit landed, and again a run saw no replay.
 """
 
 MODES = (
@@ -133,6 +136,17 @@ def _problem(event: Event, slug: str) -> bool:
     return "problem+json" in content_type and slug.encode() in event.body
 
 
+@dataclass
+class Settled:
+    """Counts the requests that settled their key, by all clients together."""
+
+    count: int = 0
+
+    def epoch(self) -> int:
+        """Return the epoch the next request picks its key in."""
+        return self.count // EPOCH
+
+
 class Cluster:
     """The live servers, replaced as they die."""
 
@@ -187,7 +201,7 @@ async def _client(
     seed: int,
     cluster: Cluster,
     run: str,
-    sent: itertools.count[int],
+    settled: Settled,
     end: float,
 ) -> list[Event]:
     rng = random.Random(f"{seed}:{index}")  # noqa: S311
@@ -199,7 +213,7 @@ async def _client(
                 await asyncio.sleep(0.05)
                 continue
             server = rng.choice(alive)
-            epoch = next(sent) // EPOCH
+            epoch = settled.epoch()
             key = f"{run}-{epoch}-{rng.randrange(KEYS)}"
             amount = 0 if rng.random() < 0.85 else 1  # noqa: PLR2004
             mode = _weighted(rng, MODES)
@@ -228,6 +242,7 @@ async def _client(
                 continue
             except httpx.HTTPError, TimeoutError:
                 event.end = time.monotonic()
+                settled.count += 1
                 continue
             event.end = time.monotonic()
             event.status = response.status_code
@@ -237,6 +252,8 @@ async def _client(
             ]
             event.body = response.content
             event.outcome = _classify(event, response)
+            if event.outcome != "in-flight":
+                settled.count += 1
     return history
 
 
@@ -412,13 +429,16 @@ async def run_checker(
     run = uuid.uuid4().hex[:12]
     cluster = await asyncio.to_thread(Cluster, framework, dsn, log)
     try:
-        sent = itertools.count()
+        settled = Settled()
         end = time.monotonic() + duration
         chaos = asyncio.create_task(
             cluster.chaos(random.Random(f"{seed}:chaos"), end)  # noqa: S311
         )
         parts = await asyncio.gather(
-            *(_client(i, seed, cluster, run, sent, end) for i in range(clients))
+            *(
+                _client(i, seed, cluster, run, settled, end)
+                for i in range(clients)
+            )
         )
         await chaos
         await cluster.heal()
