@@ -96,18 +96,54 @@ jobs:
           files: junit.xml
           flags: "slow,python${{ matrix.python }}"
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Keep the coverage data for the combined check
+        if: ${{ (inputs.full || inputs.coverage) && matrix.python == '3.14' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-unit-${{ matrix.python }}
+          path: .coverage
+          include-hidden-files: true
+          retention-days: 1
+
+
+  integration:
+    # Its own job, so the integration tier runs beside the unit tier and no
+    # single job holds both under the time limit.
+    name: Integration Python ${{ matrix.python }}
+    if: ${{ inputs.full || inputs.coverage }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        # A pull request runs the integration tier on 3.14 only. The full
+        # path runs it on every supported Python.
+        python: ${{ fromJSON(inputs.full && '["3.14", "3.15"]' || '["3.14"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          activate-environment: true
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        uses: $/.github/actions/uv-sync
       - name: Run Integration Tests
-        if: ${{ inputs.full || (inputs.coverage && matrix.python == '3.14') }}
-        run: pytest -x -m integration --cov --cov-append --junitxml=junit.xml -o junit_family=legacy
+        run: pytest -x -m integration --cov --junitxml=junit.xml -o junit_family=legacy
       - name: Upload Integration Test Coverage to Codecov
-        if: ${{ inputs.full || (inputs.coverage && matrix.python == '3.14') }}
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           flags: "integration,python${{ matrix.python }}"
           token: ${{ secrets.CODECOV_TOKEN }}
       - name: Upload Integration Test Results to Codecov
-        if: ${{ inputs.full || (inputs.coverage && matrix.python == '3.14') }}
         continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
@@ -115,12 +151,48 @@ jobs:
           files: junit.xml
           flags: "integration,python${{ matrix.python }}"
           token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Keep the coverage data for the combined check
+        if: ${{ matrix.python == '3.14' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-integration-${{ matrix.python }}
+          path: .coverage
+          include-hidden-files: true
+          retention-days: 1
+
+  coverage:
+    name: Combined Coverage
+    # The 100% claim is about unit + slow + integration together. It is
+    # pinned to 3.14, the version the local hook measures.
+    needs: [test, integration]
+    if: ${{ inputs.full || inputs.coverage }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          activate-environment: true
+          python-version: "3.14"
+      - name: Install dependencies
+        uses: $/.github/actions/uv-sync
+      - name: Download the coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*-3.14
+          path: coverage-data
       - name: Enforce Combined Coverage
-        # The 100% claim is about unit + slow + integration together, so only
-        # the full path can check it. It is pinned to 3.14, the version the
-        # local hook measures.
-        if: ${{ (inputs.full || inputs.coverage) && matrix.python == '3.14' }}
-        run: coverage report --fail-under=100
+        run: |
+          coverage combine coverage-data/coverage-unit-3.14/.coverage coverage-data/coverage-integration-3.14/.coverage
+          coverage report --fail-under=100
 
   lowest:
     name: Test Lowest Versions
