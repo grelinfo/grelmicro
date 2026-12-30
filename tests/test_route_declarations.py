@@ -37,6 +37,8 @@ from starlette.testclient import TestClient as StarletteClient
 from grelmicro import Grelmicro
 from grelmicro.cache import Cache
 from grelmicro.cache.memory import MemoryCacheAdapter
+from grelmicro.clock import VirtualClock
+from grelmicro.clock._seam import install_clock, restore_clock
 from grelmicro.errors import Grelmicro047Warning
 from grelmicro.http import (
     AuthenticatedRequests,
@@ -60,6 +62,8 @@ from tests._warnings import without_resource_warnings
 from tests.test_authentication import bearer, token, verifier
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from starlette.requests import Request
 
 pytestmark = [pytest.mark.timeout(15)]
@@ -90,17 +94,24 @@ def _one_bucket(scope: Any) -> str:  # noqa: ANN401, ARG001
 
 
 def _answer(response: Any) -> Answer:  # noqa: ANN401
-    """Reduce a response to what a client can observe.
+    """Reduce a response to what a client can observe."""
+    return response.status_code, dict(response.headers), response.content
 
-    The exact delay a refusal names in its body moves with the clock
-    between two runs, so it is rounded to the second `Retry-After` states.
+
+@pytest.fixture
+def stopped_clock() -> Iterator[VirtualClock]:
+    """Stop the clock the rate limiter reads while the test runs.
+
+    A refusal names the time left in its window, to the millisecond, so
+    each framework answers with the same bytes only when its two calls
+    happen at the same instant.
     """
-    body = response.content
-    if response.status_code == TOO_MANY_REQUESTS:
-        problem = json.loads(body)
-        problem["retry_after"] = round(problem["retry_after"])
-        body = json.dumps(problem).encode()
-    return response.status_code, dict(response.headers), body
+    clock = VirtualClock()
+    install_clock(clock)
+    try:
+        yield clock
+    finally:
+        restore_clock()
 
 
 def _client(framework: Framework, app: Any) -> Any:  # noqa: ANN401
@@ -171,6 +182,7 @@ def _rate_limit_answers(framework: Framework) -> dict[str, Answer]:
         }
 
 
+@pytest.mark.usefixtures("stopped_clock")
 def test_route_rate_limit_answers_the_same_on_every_framework() -> None:
     """One budget spent, then a `429`, byte for byte on all three."""
     # Act
@@ -181,7 +193,8 @@ def test_route_rate_limit_answers_the_same_on_every_framework() -> None:
     assert reference["allowed"][0] == OK
     assert reference["refused"][0] == TOO_MANY_REQUESTS
     assert '"search";r=0' in reference["allowed"][1]["ratelimit"]
-    assert reference["refused"][1]["retry-after"]
+    assert reference["refused"][1]["retry-after"] == "60"
+    assert json.loads(reference["refused"][2])["retry_after"] == 60.0  # noqa: PLR2004
     for name, answer in answers.items():
         for case, observed in answer.items():
             assert observed == reference[case], f"{name}: {case}"
