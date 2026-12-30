@@ -1,0 +1,199 @@
+"""A log field whose name names a credential is masked on every backend."""
+
+import re
+from collections.abc import Callable
+
+import pytest
+
+from grelmicro.log import configure
+from tests.logging.conftest import BACKENDS, log_message, parse_json_log
+
+pytestmark = pytest.mark.usefixtures("reset_backend")
+
+FORMATS = ["json", "logfmt", "text", "pretty"]
+
+SECRET = "s3cret-value"
+"""A credential no line may show."""
+
+_TIME = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+
+
+def _configure(
+    backend: str,
+    log_format: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    masking: bool | None = None,
+) -> None:
+    """Configure `backend` to write `log_format` lines."""
+    monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
+    monkeypatch.setenv("GREL_LOG_BACKEND", backend)
+    monkeypatch.setenv("GREL_LOG_FORMAT", log_format)
+    monkeypatch.setenv("GREL_LOG_LEVEL", "INFO")
+    if masking is None:
+        configure()
+    else:
+        configure(credential_masking_enabled=masking)
+
+
+def _written(capsys: pytest.CaptureFixture[str]) -> str:
+    """Return what was written, on either stream."""
+    out = capsys.readouterr()
+    return out.out + out.err
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+@pytest.mark.parametrize(
+    "key",
+    [
+        "password",
+        "token",
+        "api_key",
+        "authorization",
+        "clientSecret",
+        "session_id",
+        "pin",
+    ],
+)
+def test_a_credential_field_is_masked(
+    backend: str,
+    log_format: str,
+    key: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The value under a credential name never reaches the line."""
+    _configure(backend, log_format, monkeypatch)
+    log_message(backend, "login", **{key: SECRET, "user": "ada"})
+    line = _written(capsys)
+    assert SECRET not in line
+    assert "ada" in line
+    assert key in line
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "value", [SECRET, SECRET.encode(), {"value": SECRET}, [SECRET], 1234]
+)
+def test_the_field_stays_and_holds_the_mask(
+    backend: str,
+    value: object,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The masked field keeps its key, so a reader sees it was set."""
+    _configure(backend, "json", monkeypatch)
+    log_message(backend, "login", pin=value)
+    line = _written(capsys)
+    assert parse_json_log(line)["pin"] == "***"
+    assert SECRET not in line
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_count_a_flag_or_none_is_kept(
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A count such as `max_tokens`, a flag and None hold no credential."""
+    _configure(backend, "json", monkeypatch)
+    log_message(
+        backend,
+        "usage",
+        max_tokens=512,
+        token_ttl=60,
+        authenticated=True,
+        session=False,
+        token=None,
+    )
+    record = parse_json_log(_written(capsys))
+    assert (
+        record["max_tokens"],
+        record["token_ttl"],
+        record["authenticated"],
+        record["session"],
+        record["token"],
+    ) == (512, 60, True, False, None)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+def test_a_line_without_a_credential_is_written_byte_for_byte(
+    backend: str,
+    log_format: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line no rule masks is the line masking off writes, byte for byte."""
+    fields: dict[str, object] = {
+        "order_id": "o-1",
+        "user": "ada",
+        "total": 3,
+        "max_tokens": 5,
+        "flag": True,
+        "nested": {"a": 1, "b": [1, "x"]},
+        "author": "kay",
+    }
+    lines = []
+    for masking in (False, True):
+        _configure(backend, log_format, monkeypatch, masking=masking)
+        log_message(backend, "order", **fields)
+        lines.append(_TIME.sub("TIME", _written(capsys)))
+    assert lines[0] == lines[1]
+    assert "o-1" in lines[1]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+def test_masking_turned_off_writes_the_value(
+    backend: str,
+    log_format: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`credential_masking_enabled=False` writes every field as given."""
+    _configure(backend, log_format, monkeypatch, masking=False)
+    log_message(backend, "login", password=SECRET)
+    assert SECRET in _written(capsys)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_masking_turned_off_from_the_environment(
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` turns masking off."""
+    monkeypatch.setenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", "false")
+    _configure(backend, "json", monkeypatch)
+    log_message(backend, "login", password=SECRET)
+    assert parse_json_log(_written(capsys))["password"] == SECRET
+
+
+def _raise(*_args: object, **_kwargs: object) -> bool:
+    raise RuntimeError
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+def test_a_rule_that_fails_masks_and_still_writes_the_line(
+    backend: str,
+    log_format: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rule that raises masks the field, and the line is still written."""
+    import grelmicro.log._shared as shared  # noqa: PLC0415
+
+    _configure(backend, log_format, monkeypatch)
+    rule: Callable[..., bool] = _raise
+    monkeypatch.setattr(shared, "is_credential_name", rule)
+    shared.names_credential.cache_clear()
+    log_message(backend, "order", order_ref=SECRET)
+    shared.names_credential.cache_clear()
+    line = _written(capsys)
+    assert "order" in line
+    assert SECRET not in line
