@@ -519,7 +519,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         # the task is cancelled.
         await run_to_completion(
             self._do_exit(token, min_hold_duration=config.min_hold_duration),
-            what=f"release of lock {self._name!r}",
+            what=f"release of task lock {self._name!r}",
         )
         return None
 
@@ -752,7 +752,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             with suppress(LockReleaseError):
                 await run_to_completion(
                     self._do_release(token),
-                    what=f"release of lock {self._name!r}",
+                    what=f"release of task lock {self._name!r}",
                 )
         self._metrics.extension(SUCCESS if held else LOST)
         return held
@@ -825,7 +825,8 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         self._hold_token = None
         with suppress(LockReleaseError):
             await run_to_completion(
-                self._do_release(token), what=f"release of lock {self._name!r}"
+                self._do_release(token),
+                what=f"release of task lock {self._name!r}",
             )
 
     async def _enter(self, token: str, duration: timedelta) -> bool:
@@ -847,7 +848,7 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
                 with suppress(LockReleaseError):
                     await run_to_completion(
                         self._do_release(token),
-                        what=f"release of lock {self._name!r}",
+                        what=f"release of task lock {self._name!r}",
                     )
             raise
 
