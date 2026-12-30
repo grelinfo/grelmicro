@@ -96,6 +96,14 @@ URLs.
 """
 
 
+def _refuse_bool(value: object) -> object:
+    """Refuse a bool, which a float field would turn into 1.0 or 0.0."""
+    if isinstance(value, bool):
+        msg = "a timeout takes a number of seconds, not True or False"
+        raise ValueError(msg)  # noqa: TRY004 - pydantic reports a ValueError
+    return value
+
+
 class RedisConfig(_InputHidingModel):
     """Redis connection settings.
 
@@ -115,8 +123,12 @@ class RedisConfig(_InputHidingModel):
     db: int = 0
     password: SecretStr | None = None
     sentinel_password: SecretStr | None = None
-    socket_timeout: float | None = None
-    connect_timeout: float | None = None
+    socket_timeout: Annotated[float | None, BeforeValidator(_refuse_bool)] = (
+        None
+    )
+    connect_timeout: Annotated[float | None, BeforeValidator(_refuse_bool)] = (
+        None
+    )
     prefix: str = ""
 
 
@@ -982,7 +994,7 @@ def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
 
 def _usable_timeout(value: float) -> bool:
     """Return whether the client library can wait `value` seconds."""
-    return math.isfinite(value) and value > 0
+    return not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
 def _given_timeouts(
