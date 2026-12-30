@@ -2637,6 +2637,22 @@ def _nest_in(leaf: object, depth: int) -> object:
     return value
 
 
+_FAN_DEPTH = 6
+"""The smaller depth of a nest that holds the one below twice at each level.
+
+Viewed once per reference, such a nest takes work that doubles with each
+level, so twice the depth takes 64 times more work at this depth.
+"""
+
+
+def _fan_out(leaf: object, depth: int) -> object:
+    """Return `leaf` inside `depth` pydantic dataclasses, each holding the one below twice."""
+    value = leaf
+    for _ in range(depth):
+        value = _Nest(inner=[value, value])
+    return value
+
+
 def _messages(dumps: Callable[[Any], object], value: object) -> list[str]:
     """Return the warnings writing `value` gave."""
     with recorded_warnings() as caught:
@@ -2667,7 +2683,9 @@ def _calls(write: Callable[[], object]) -> int:
 
 
 def _assert_linear(
-    build: Callable[[int], object], write: Callable[[object], object]
+    build: Callable[[int], object],
+    write: Callable[[object], object],
+    depth: int = _DEPTH,
 ) -> None:
     """Assert writing `build(depth)` takes work in line with `depth`."""
 
@@ -2684,12 +2702,12 @@ def _assert_linear(
 
         return run
 
-    at(_DEPTH)()
-    small = _calls(at(_DEPTH))
-    large = _calls(at(2 * _DEPTH))
+    at(depth)()
+    small = _calls(at(depth))
+    large = _calls(at(2 * depth))
 
     assert large <= _LINEAR * small, (
-        f"{large} calls at depth {2 * _DEPTH}, {small} at depth {_DEPTH}"
+        f"{large} calls at depth {2 * depth}, {small} at depth {depth}"
     )
 
 
@@ -2750,6 +2768,17 @@ class TestChecksNestingInLinearTime:
             return [_Nest(inner=inner), inner, inner]
 
         _assert_linear(shared_nests, dumps)
+
+    @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
+    def test_a_plain_dataclass_shared_at_every_level_is_viewed_once(
+        self, dumps: Callable[[Any], bytes | str]
+    ) -> None:
+        """A plain dataclass reached twice at every level is viewed once."""
+        written = dumps(_fan_out(_Order(1), _FAN_DEPTH))
+
+        text = written.decode() if isinstance(written, bytes) else written
+        assert "_lock" not in text
+        _assert_linear(lambda d: _fan_out(_Order(1), d), dumps, _FAN_DEPTH)
 
     @pytest.mark.timeout(10)
     @pytest.mark.parametrize("depth", [25, 200])
