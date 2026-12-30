@@ -340,6 +340,6 @@ def test_installation_page_lists_each_framework_floor(extra: str) -> None:
 def test_floors_match_the_extras() -> None:
     """The floors checked at import are the ones the extras declare."""
     # Assert
-    assert f"fastapi>={FASTAPI_FLOOR}" in _EXTRAS["fastapi"]
+    assert f"fastapi>={FASTAPI_FLOOR},<0.168.5" in _EXTRAS["fastapi"]
     assert f"starlette>={STARLETTE_FLOOR}" in _EXTRAS["fastapi"]
     assert f"starlette>={STARLETTE_FLOOR}" in _EXTRAS["starlette"]
