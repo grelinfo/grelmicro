@@ -63,6 +63,15 @@ class TestRedisTimeouts:
         monkeypatch.setenv("REDIS_SOCKET_TIMEOUT", str(REPLY))
         assert _timeouts(_pool_kwargs(RedisProvider(URL))) == (REPLY, None)
 
+    def test_a_timeout_the_environment_cannot_read_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A variable that is not a number raises, without its value."""
+        monkeypatch.setenv("REDIS_SOCKET_TIMEOUT", "soon")
+        with pytest.raises(SettingsValidationError) as caught:
+            RedisProvider(URL)
+        assert "soon" not in str(caught.value)
+
     def test_a_keyword_wins_over_the_environment(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -793,7 +793,7 @@
       "()": "(*, url=None, host=None, port=5432, database=None, user=None, password=None, command_timeout=None, table_names=None) -> None"
     },
     "PostgresProvider": {
-      "()": "(url=None, *, host=None, port=None, database=None, user=None, password=None, command_timeout=None, table_names=None, env_prefix='POSTGRES_', env_load=True) -> 'None'",
+      "()": "(url=None, *, host=None, port=None, database=None, user=None, password=None, command_timeout=UNSET, table_names=None, env_prefix='POSTGRES_', env_load=True) -> 'None'",
       ".from_client": "(client, *, own=False, table_names=None) -> 'Self'",
       ".from_config": "(config, *, env_prefix='POSTGRES_') -> 'Self'",
       ".from_engine": "(engine, *, own=False, table_names=None) -> 'Self'"
@@ -801,14 +801,14 @@
   },
   "grelmicro.providers.redis": {
     "RedisConfig": {
-      "()": "(*, url=None, host=None, port=6379, db=0, password=None, sentinel_password=None, prefix='') -> None"
+      "()": "(*, url=None, host=None, port=6379, db=0, password=None, sentinel_password=None, socket_timeout=None, connect_timeout=None, prefix='') -> None"
     },
     "RedisProvider": {
-      "()": "(url=None, *, host=None, port=None, db=None, password=None, sentinel_password=None, prefix='', env_prefix='REDIS_', env_load=True) -> 'None'",
-      ".cluster": "(*, nodes, password=None, prefix='', env_prefix='REDIS_') -> 'Self'",
+      "()": "(url=None, *, host=None, port=None, db=None, password=None, sentinel_password=None, socket_timeout=UNSET, connect_timeout=UNSET, prefix='', env_prefix='REDIS_', env_load=True) -> 'None'",
+      ".cluster": "(*, nodes, password=None, socket_timeout=UNSET, connect_timeout=UNSET, prefix='', env_prefix='REDIS_') -> 'Self'",
       ".from_client": "(client, *, own=False, prefix='') -> 'Self'",
       ".from_config": "(config, *, env_prefix='REDIS_') -> 'Self'",
-      ".sentinel": "(*, sentinels, service_name, db=0, password=None, sentinel_kwargs=None, prefix='', env_prefix='REDIS_') -> 'Self'"
+      ".sentinel": "(*, sentinels, service_name, db=0, password=None, sentinel_kwargs=None, socket_timeout=UNSET, connect_timeout=UNSET, prefix='', env_prefix='REDIS_') -> 'Self'"
     }
   },
   "grelmicro.providers.sqlite": {
@@ -823,10 +823,10 @@
   },
   "grelmicro.providers.valkey": {
     "ValkeyConfig": {
-      "()": "(*, url=None, host=None, port=6379, db=0, password=None, sentinel_password=None, prefix='') -> None"
+      "()": "(*, url=None, host=None, port=6379, db=0, password=None, sentinel_password=None, socket_timeout=None, connect_timeout=None, prefix='') -> None"
     },
     "ValkeyProvider": {
-      "()": "(url=None, *, host=None, port=None, db=None, password=None, sentinel_password=None, prefix='', env_prefix='VALKEY_', env_load=True) -> 'None'",
+      "()": "(url=None, *, host=None, port=None, db=None, password=None, sentinel_password=None, socket_timeout=UNSET, connect_timeout=UNSET, prefix='', env_prefix='VALKEY_', env_load=True) -> 'None'",
       ".cluster": "(**kwargs) -> 'Self'",
       ".from_client": "(client, *, own=False, prefix='') -> 'Self'",
       ".from_config": "(config, *, env_prefix='VALKEY_') -> 'Self'",

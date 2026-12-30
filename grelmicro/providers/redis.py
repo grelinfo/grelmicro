@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from importlib.metadata import version as _version
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
-from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit, urlunsplit
 
 from pydantic import (
     BeforeValidator,
@@ -28,6 +29,7 @@ from typing_extensions import Doc
 from grelmicro._config import refuse_link_shaped_port, settings_sources
 from grelmicro._diagnostics import SENTINEL_PASSWORD, diagnostic
 from grelmicro._redact import MASK, redact_url
+from grelmicro._unset import UNSET, Unset
 from grelmicro.errors import (
     SentinelPasswordWarning,
     SettingsValidationError,
@@ -112,6 +114,8 @@ class RedisConfig(_InputHidingModel):
     db: int = 0
     password: SecretStr | None = None
     sentinel_password: SecretStr | None = None
+    socket_timeout: float | None = None
+    connect_timeout: float | None = None
     prefix: str = ""
 
 
@@ -145,6 +149,35 @@ class _RedisEnvSettings(BaseSettings):
             dotenv_settings,
             file_secret_settings,
         )
+
+
+class _RedisTimeoutEnvSettings(BaseSettings):
+    """Read only the timeouts from the environment.
+
+    Kept apart from `_RedisEnvSettings` so a provider given a URL never
+    validates an unrelated `{env_prefix}URL` set in the environment.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    socket_timeout: float | None = None
+    connect_timeout: float | None = None
+
+
+_DRIVER_KEYWORDS: Mapping[str, str] = {
+    "socket_timeout": "socket_timeout",
+    "connect_timeout": "socket_connect_timeout",
+}
+"""The client library keyword of each provider timeout keyword."""
+
+_BOUNDING_RELEASES: Mapping[str, tuple[int, int]] = {
+    "redis": (8, 0),
+    "valkey": (6, 1),
+}
+"""The first release of each client library that bounds a reply by default.
+
+Both then wait 5 s for a reply. Earlier releases wait with no limit.
+"""
 
 
 class RedisProvider(Provider):
@@ -185,8 +218,12 @@ class RedisProvider(Provider):
     _redis_class: ClassVar[type[Any]] = Redis
     _cluster_class: ClassVar[type[Any]] = RedisCluster
     _sentinel_class: ClassVar[type[Any]] = Sentinel
+    _distribution: ClassVar[str] = "redis"
+    """The client library, whose release says if it bounds a reply."""
+    _public_name: ClassVar[str] = "RedisProvider"
+    """The name the warning for a missing command timeout gives."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         url: Annotated[
             RedisDsn | str | None,
@@ -216,6 +253,28 @@ class RedisProvider(Provider):
                 """
             ),
         ] = None,
+        socket_timeout: Annotated[
+            float | Unset | None,
+            Doc(
+                """
+                Seconds to wait for each reply. A call to a server that stops
+                answering raises `TimeoutError` after it. Reads
+                `{env_prefix}SOCKET_TIMEOUT` when left out. Left out
+                everywhere, the client library's default applies: 5 s from
+                redis-py 8, none before. `None` waits with no limit.
+                """
+            ),
+        ] = UNSET,
+        connect_timeout: Annotated[
+            float | Unset | None,
+            Doc(
+                """
+                Seconds to wait for a connection to open. Reads
+                `{env_prefix}CONNECT_TIMEOUT` when left out. Left out
+                everywhere, the client library's default applies.
+                """
+            ),
+        ] = UNSET,
         prefix: Annotated[
             str,
             Doc(
@@ -267,6 +326,12 @@ class RedisProvider(Provider):
             sentinel_kwargs=_sentinel_kwargs(
                 self._url, resolved_sentinel_password, env_prefix=env_prefix
             ),
+            timeouts=_resolve_timeouts(
+                socket_timeout=socket_timeout,
+                connect_timeout=connect_timeout,
+                env_prefix=env_prefix,
+                env_load=env_load,
+            ),
         )
         self._instrumentor: Any = None
         self._own = True
@@ -277,6 +342,7 @@ class RedisProvider(Provider):
         *,
         sentinel_kwargs: Mapping[str, Any] | None = None,
         composed: bool = False,
+        timeouts: Mapping[str, float | None],
     ) -> Any:  # noqa: ANN401
         """Build the async client matching the URL scheme.
 
@@ -286,8 +352,34 @@ class RedisProvider(Provider):
 
         `composed` says that the URL was put together from separate
         settings, so the master name may hold any character.
+
+        `timeouts` holds the client library keywords of the timeouts set in
+        code or the environment. A Sentinel takes them for its own
+        connections too, unless `sentinel_kwargs` sets them.
+
+        Warns when no command timeout is set and the client library waits
+        for a reply with no limit.
         """
         scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+        query = (
+            set()
+            if _is_sentinel(scheme) or _is_cluster(scheme)
+            else set(parse_qs(url.partition("?")[2].partition("#")[0]))
+        )
+        if in_url := sorted(query & set(timeouts)):
+            msg = (
+                f"the Redis URL already sets {', '.join(in_url)}, so a "
+                "timeout set beside it is refused. Set it in one place."
+            )
+            raise SettingsValidationError(msg)
+        if "socket_timeout" not in {
+            *timeouts,
+            *query,
+        } and not _driver_bounds_replies(self._distribution):
+            # Imported here: a provider that sets its timeouts never loads it.
+            from grelmicro._deprecation import no_command_timeout  # noqa: PLC0415
+
+            no_command_timeout(self._public_name).warn(outside=True)
         if _is_sentinel(scheme):
             if not composed:
                 _check_sentinel_url(url)
@@ -296,9 +388,10 @@ class RedisProvider(Provider):
                 parts.hosts,
                 username=parts.username,
                 password=parts.password,
-                sentinel_kwargs=dict(sentinel_kwargs)
+                sentinel_kwargs={**timeouts, **sentinel_kwargs}
                 if sentinel_kwargs is not None
                 else None,
+                **timeouts,
             )
             return self._sentinel.master_for(
                 parts.service_name,
@@ -322,10 +415,11 @@ class RedisProvider(Provider):
                 ],
                 username=parts.username,
                 password=parts.password,
+                **timeouts,
             )
         _check_port(url)
         try:
-            return self._redis_class.from_url(url)
+            return self._redis_class.from_url(url, **timeouts)
         except ValueError as error:
             # It names the option it refuses. Its own cause quotes the value.
             msg = str(error)
@@ -359,6 +453,7 @@ class RedisProvider(Provider):
                 if config.sentinel_password
                 else None
             ),
+            **_config_timeouts(config),
             prefix=config.prefix,
             env_prefix=env_prefix,
             env_load=False,
@@ -436,6 +531,14 @@ class RedisProvider(Provider):
                 """,
             ),
         ] = None,
+        socket_timeout: Annotated[
+            float | Unset | None,
+            Doc("Seconds to wait for each reply. `None` waits with no limit."),
+        ] = UNSET,
+        connect_timeout: Annotated[
+            float | Unset | None,
+            Doc("Seconds to wait for a connection to open."),
+        ] = UNSET,
         prefix: Annotated[
             str,
             Doc("Namespace for every key the provider's stores write."),
@@ -465,7 +568,10 @@ class RedisProvider(Provider):
         self._safe_url = redact_url(url)
         self._sentinel = None
         self._client = self._build_client(
-            url, sentinel_kwargs=sentinel_kwargs, composed=True
+            url,
+            sentinel_kwargs=sentinel_kwargs,
+            composed=True,
+            timeouts=_given_timeouts(socket_timeout, connect_timeout),
         )
         self._instrumentor = None
         self._own = True
@@ -483,6 +589,14 @@ class RedisProvider(Provider):
             str | None,
             Doc("Password applied to every cluster connection."),
         ] = None,
+        socket_timeout: Annotated[
+            float | Unset | None,
+            Doc("Seconds to wait for each reply. `None` waits with no limit."),
+        ] = UNSET,
+        connect_timeout: Annotated[
+            float | Unset | None,
+            Doc("Seconds to wait for a connection to open."),
+        ] = UNSET,
         prefix: Annotated[
             str,
             Doc("Namespace for every key the provider's stores write."),
@@ -506,7 +620,9 @@ class RedisProvider(Provider):
         self._url = url
         self._safe_url = redact_url(url)
         self._sentinel = None
-        self._client = self._build_client(url)
+        self._client = self._build_client(
+            url, timeouts=_given_timeouts(socket_timeout, connect_timeout)
+        )
         self._instrumentor = None
         self._own = True
         return self
@@ -808,6 +924,66 @@ def _resolve_url(
         )
     msg = f"either {env_prefix}URL or {env_prefix}HOST must be set"
     raise SettingsValidationError(msg)
+
+
+def _config_timeouts(config: RedisConfig) -> dict[str, float | Unset | None]:
+    """Return the timeouts of `config`, with one it leaves out as `UNSET`."""
+    return {
+        name: getattr(config, name)
+        if name in config.model_fields_set
+        else UNSET
+        for name in _DRIVER_KEYWORDS
+    }
+
+
+def _given_timeouts(
+    socket_timeout: float | Unset | None, connect_timeout: float | Unset | None
+) -> dict[str, float | None]:
+    """Return the client library keywords of the timeouts passed in code."""
+    given = {
+        "socket_timeout": socket_timeout,
+        "connect_timeout": connect_timeout,
+    }
+    return {
+        _DRIVER_KEYWORDS[name]: value
+        for name, value in given.items()
+        if not isinstance(value, Unset)
+    }
+
+
+def _resolve_timeouts(
+    *,
+    socket_timeout: float | Unset | None,
+    connect_timeout: float | Unset | None,
+    env_prefix: str,
+    env_load: bool,
+) -> dict[str, float | None]:
+    """Return the client library keywords of the timeouts set in code or env.
+
+    A keyword wins over its `{env_prefix}SOCKET_TIMEOUT` or
+    `{env_prefix}CONNECT_TIMEOUT`. A timeout set nowhere is left out, so the
+    client library's default applies.
+    """
+    timeouts = _given_timeouts(socket_timeout, connect_timeout)
+    if not env_load or len(timeouts) == len(_DRIVER_KEYWORDS):
+        return timeouts
+    try:
+        # `_env_prefix` is a pydantic-settings runtime kwarg, as in
+        # `_resolve_url`.
+        settings = _RedisTimeoutEnvSettings(_env_prefix=env_prefix)
+    except ValidationError as error:
+        raise SettingsValidationError(error) from None
+    for name in settings.model_fields_set:
+        timeouts.setdefault(_DRIVER_KEYWORDS[name], getattr(settings, name))
+    return timeouts
+
+
+def _driver_bounds_replies(distribution: str) -> bool:
+    """Return whether the installed `distribution` bounds a reply by default."""
+    release = tuple(
+        int(part) for part in re.findall(r"\d+", _version(distribution))[:2]
+    )
+    return release >= _BOUNDING_RELEASES[distribution]
 
 
 def _sentinel_kwargs(

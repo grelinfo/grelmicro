@@ -473,6 +473,11 @@ filterwarnings = [
     # event loops of its own and drives every backend through async context managers.
     "ignore::ResourceWarning",
     "ignore::pytest.PytestUnraisableExceptionWarning",
+    # Nearly every test builds a provider with no command timeout. The 0.46
+    # warning for it is tested in tests/providers/test_provider_timeouts.py.
+    # No category: naming grelmicro.errors here imports grelmicro before
+    # coverage starts in each xdist worker.
+    "ignore:A `(Redis|Valkey|Postgres)Provider` with no `",
 ]
 
 testpaths = "tests"

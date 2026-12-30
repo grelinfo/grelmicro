@@ -38,7 +38,9 @@ def _longest_table_name(adapter: type) -> int:
 
 def _provider() -> PostgresProvider:
     """Return a provider that never connects."""
-    return PostgresProvider("postgresql://test:test@localhost:5432/test")
+    return PostgresProvider(
+        "postgresql://test:test@localhost:5432/test", command_timeout=None
+    )
 
 
 def _outbox_sql_table(name: str) -> str:

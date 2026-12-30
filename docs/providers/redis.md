@@ -94,15 +94,17 @@ none.
 
 ## Timeouts
 
-grelmicro sets no connect or command timeout on the Redis or Valkey client. The driver's own default applies, so how long a call waits on a server that stops answering depends on the version of `redis` or `valkey` you install. Set both in the URL to bound every call:
+`socket_timeout` bounds the wait for each reply and `connect_timeout` the wait for each new connection, in seconds. A call to a server that stops answering then raises `TimeoutError`:
 
 ```python
 from grelmicro.providers.redis import RedisProvider
 
-redis = RedisProvider("redis://localhost:6379/0?socket_timeout=2&socket_connect_timeout=1")
+redis = RedisProvider("redis://localhost:6379/0", socket_timeout=2, connect_timeout=1)
 ```
 
-`socket_timeout` bounds each command and `socket_connect_timeout` each new connection, in seconds. The same query works in `REDIS_URL` and for `ValkeyProvider`.
+`REDIS_SOCKET_TIMEOUT` and `REDIS_CONNECT_TIMEOUT` set them from the environment, and `VALKEY_SOCKET_TIMEOUT` and `VALKEY_CONNECT_TIMEOUT` for `ValkeyProvider`. A keyword wins over its variable. `RedisProvider.sentinel()` and `RedisProvider.cluster()` take the same two keywords, and a Sentinel provider applies them to the Sentinel connections too. The URL query `?socket_timeout=2&socket_connect_timeout=1` works as well, but a timeout set both in the URL and beside it raises `SettingsValidationError`.
+
+Left unset, the client library's default applies: redis-py 8 and valkey-py 6.1 wait 5 seconds for a reply, and earlier releases wait with no limit. With such an earlier release, a provider with no `socket_timeout` warns with `Grelmicro047Warning`, because from 0.47.0 it waits 5 seconds. Pass `socket_timeout=None` to keep no limit. See the [migration guide](../migration.md#0-46-command-timeout).
 
 ## Sentinel and Cluster
 

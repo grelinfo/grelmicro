@@ -37,12 +37,16 @@ WAITS = frozenset(
         ("OutboxConfig", "retry_max"),
         ("PostgresConfig", "command_timeout"),
         ("RateLimitedRequestsConfig", "max_wait"),
+        ("RedisConfig", "connect_timeout"),
+        ("RedisConfig", "socket_timeout"),
         ("ReadWriteLockConfig", "retry_interval"),
         ("RetryConfig", "max_seconds"),
         ("SemaphoreConfig", "retry_interval"),
         ("TasksConfig", "shutdown_timeout"),
         ("TimeoutConfig", "seconds"),
         ("TraceConfig", "shutdown_timeout"),
+        ("ValkeyConfig", "connect_timeout"),
+        ("ValkeyConfig", "socket_timeout"),
     }
 )
 """Waits, timeouts passed to I/O and loop cadences, which stay float seconds."""
