@@ -20,6 +20,7 @@ from grelmicro.task import TaskRouter, Tasks
 from grelmicro.task._cron import CronTask
 from grelmicro.types import Environment
 from tests._future import DERIVED_NAME
+from tests._warnings import recorded_warnings
 
 pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
 
@@ -55,7 +56,7 @@ def _tasks(**gate: Any) -> Tasks:  # noqa: ANN401
 @contextmanager
 def _reports() -> Generator[list[warnings.WarningMessage]]:
     """Record every ungated-cron warning instead of raising it."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always", UngatedCronWarning)
         yield caught
 

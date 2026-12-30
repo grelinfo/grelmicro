@@ -23,6 +23,7 @@ from grelmicro.task import FireOutcome, Tasks
 from grelmicro.task._cron import CronTask
 from grelmicro.task._fire import FireRecorder
 from tests._future import DERIVED_NAME
+from tests._warnings import recorded_warnings
 from tests.task import samples
 
 pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(DERIVED_NAME)]
@@ -63,7 +64,7 @@ def _app(clock: VirtualClock, *uses: Tasks) -> Grelmicro:
 @contextmanager
 def _reports() -> Generator[list[warnings.WarningMessage]]:
     """Record every leader-not-running warning instead of raising it."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always", LeaderNotRunningWarning)
         yield caught
 

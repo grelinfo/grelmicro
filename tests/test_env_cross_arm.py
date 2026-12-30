@@ -13,6 +13,7 @@ The rule is address-scoped:
 """
 
 import logging
+import warnings
 from typing import Any, cast
 
 import pytest
@@ -37,7 +38,7 @@ from grelmicro.resilience import (
 )
 from grelmicro.resilience.ratelimiter import _union_for_env
 from grelmicro.resilience.timeout import Timeout
-from tests._warnings import first_warning
+from tests._warnings import first_warning, recorded_warnings
 
 _CAPACITY = 50
 _LIMIT = 100
@@ -124,22 +125,21 @@ def test_gate_off_logs_the_same_report_it_warns_for_a_foreign_field(
 
 def test_kind_address_is_a_broadcast_and_stays_silent(
     monkeypatch: pytest.MonkeyPatch,
-    recwarn: pytest.WarningsRecorder,
 ) -> None:
     """A mixed fleet tunes one algorithm kind-wide without noise."""
     monkeypatch.setenv("GREL_ENV_LOAD", "1")
     monkeypatch.setenv("GREL_RATELIMITER_CAPACITY", str(_CAPACITY))
 
-    bucket = RateLimiter.token_bucket("a", refill_rate=1)
-    window = RateLimiter.sliding_window("b", limit=_LIMIT, window=_WINDOW)
+    with recorded_warnings() as caught:
+        warnings.simplefilter("always")
+        bucket = RateLimiter.token_bucket("a", refill_rate=1)
+        window = RateLimiter.sliding_window("b", limit=_LIMIT, window=_WINDOW)
 
     assert isinstance(bucket.config, TokenBucketConfig)
     assert isinstance(window.config, SlidingWindowConfig)
     assert bucket.config.capacity == _CAPACITY
     assert window.config.limit == _LIMIT
-    assert not [
-        w for w in recwarn.list if issubclass(w.category, EnvLoadOffWarning)
-    ]
+    assert not [w for w in caught if issubclass(w.category, EnvLoadOffWarning)]
 
 
 def test_gate_off_reports_another_algorithms_field(

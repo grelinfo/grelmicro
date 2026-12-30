@@ -19,7 +19,11 @@ from grelmicro.http import (
     IdempotentRequestsMiddleware,
     RateLimitedRequestsMiddleware,
 )
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+    without_resource_warnings,
+)
 
 _RENAMED = [
     ("IdempotencyMiddleware", IdempotentRequestsMiddleware),
@@ -79,12 +83,12 @@ def test_each_import_form_warns_exactly_once(old: str, form: str) -> None:
     "always" filter or in `pytest.warns`.
     """
     code = compile(form.format(old=old), "app.py", "exec")
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         exec(code, {"importlib": importlib})  # noqa: S102
-    assert [
-        (w.category, w.filename) for w in without_resource_warnings(caught)
-    ] == [(Grelmicro047Warning, "app.py")]
+    assert [(w.category, w.filename) for w in caught] == [
+        (Grelmicro047Warning, "app.py")
+    ]
 
 
 @pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
@@ -102,13 +106,11 @@ def test_from_import_turned_into_an_error_raises_at_the_import(
 @pytest.mark.parametrize("old", [old for old, _ in _RENAMED])
 def test_old_name_is_never_cached_on_the_package(old: str) -> None:
     """Each access warns again, so a second module importing it is told too."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         getattr(grelmicro.http, old)
         getattr(grelmicro.http, old)
-    assert [w.category for w in without_resource_warnings(caught)] == [
-        Grelmicro047Warning
-    ] * 2
+    assert [w.category for w in caught] == [Grelmicro047Warning] * 2
     assert old not in vars(grelmicro.http)
 
 
@@ -139,14 +141,14 @@ def test_star_import_binds_the_old_names_and_warns_once_per_name() -> None:
     """Code that uses an old name after a star import still runs, and is told."""
     code = compile("\nfrom grelmicro.http import *\n", "app.py", "exec")
     namespace: dict[str, object] = {}
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         exec(code, namespace)  # noqa: S102
     for old, new in _RENAMED:
         assert namespace[old] is new
     assert sorted(
         (str(w.message).split("`")[1], w.category, w.filename, w.lineno)
-        for w in without_resource_warnings(caught)
+        for w in caught
     ) == [
         (old, Grelmicro047Warning, "app.py", 2) for old, _ in sorted(_RENAMED)
     ]

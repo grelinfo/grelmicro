@@ -58,7 +58,10 @@ from grelmicro.errors import (
 )
 from grelmicro.log import _shared, configure
 from grelmicro.log._shared import _stdlib_json_dumps, record_dumps
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 from tests.logging.conftest import BACKENDS, log_message
 
 # ---------------------------------------------------------------------------
@@ -752,16 +755,14 @@ class TestSwitchedIn047:
         record = {"msg": "odd", "value": value}
 
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             first = record_dumps(record)
             second = record_dumps(record)
 
         # Assert
         assert first == second == oracle(record)
-        assert [type(w.message) for w in without_resource_warnings(caught)] == [
-            Grelmicro047Warning
-        ]
+        assert [type(w.message) for w in caught] == [Grelmicro047Warning]
         message = str(first_warning(caught, Grelmicro047Warning).message)
         assert kind in message
         assert "0.47.0" in message
@@ -820,16 +821,14 @@ class TestSwitchedIn047:
     def test_warning_is_visible_with_the_default_filter(self) -> None:
         """With the default filter, the warning prints once per kind."""
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.resetwarnings()
             warnings.simplefilter("default")
             record_dumps({"tags": {"a"}})
             record_dumps({"tags": {"b"}})
 
         # Assert
-        assert [type(w.message) for w in without_resource_warnings(caught)] == [
-            Grelmicro047Warning
-        ]
+        assert [type(w.message) for w in caught] == [Grelmicro047Warning]
 
     def test_secret_in_a_model_is_not_in_the_warning(self) -> None:
         """The warning names the kind, never the value."""
@@ -859,12 +858,12 @@ class TestSwitchedIn047:
         }
 
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             record_dumps(record)
 
         # Assert
-        assert without_resource_warnings(caught) == []
+        assert caught == []
 
     @pytest.mark.parametrize(
         ("record", "kinds"),
@@ -929,14 +928,14 @@ class TestSwitchedIn047:
     ) -> None:
         """A kind after the one that sends the record to the old writer warns too."""
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = record_dumps(record)
 
         # Assert
         assert written == oracle(record)
         assert kinds == _shared._LOG_JSON_WARNED
-        assert len(without_resource_warnings(caught)) == len(kinds)
+        assert len(caught) == len(kinds)
 
     def test_kind_in_each_of_many_dataclasses_warns(self) -> None:
         """Each dataclass is scanned, however many the record holds."""
@@ -948,7 +947,7 @@ class TestSwitchedIn047:
         }
 
         # Act
-        with warnings.catch_warnings(record=True):
+        with recorded_warnings():
             warnings.simplefilter("always")
             record_dumps(record)
 
@@ -964,7 +963,7 @@ class TestSwitchedIn047:
         record = {"deep": deep, "tags": {"a"}}
 
         # Act
-        with warnings.catch_warnings(record=True):
+        with recorded_warnings():
             warnings.simplefilter("always")
             record_dumps(record)
 
@@ -977,7 +976,7 @@ class TestSwitchedIn047:
         record = {"tags": {1}, "blob": b"abc", "items": [0] * 100_000}
 
         # Act
-        with warnings.catch_warnings(record=True):
+        with recorded_warnings():
             warnings.simplefilter("always")
             record_dumps(record)
 
@@ -1027,7 +1026,7 @@ class TestSwitchedIn047:
         record = {**odd, "p": make()}
 
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = record_dumps(record)
             stdlib = _stdlib_json_dumps(record)
@@ -1035,7 +1034,7 @@ class TestSwitchedIn047:
         # Assert
         assert written == oracle(record)
         assert stdlib == oracle_stdlib(record)
-        assert without_resource_warnings(caught) == []
+        assert caught == []
 
     @pytest.mark.parametrize("length", [0, 1, 5, 2**100])
     def test_list_whose_length_disagrees_is_written_by_iteration(
@@ -1060,7 +1059,7 @@ class TestSwitchedIn047:
         record = {"duration": 5e-05, "rows": [{1}, *empties]}
 
         # Act
-        with warnings.catch_warnings(record=True):
+        with recorded_warnings():
             warnings.simplefilter("always")
             record_dumps(record)
 
@@ -1107,7 +1106,7 @@ class TestSwitchedIn047:
         loop.append(loop)
 
         # Act
-        with warnings.catch_warnings(record=True):
+        with recorded_warnings():
             warnings.simplefilter("always")
             record_dumps({"loop": loop})
 
@@ -1158,12 +1157,12 @@ class TestSwitchedIn047:
         """`stdlib` keeps the standard library's text, so it has nothing to warn."""
         _ = kind
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             _stdlib_json_dumps({"value": value})
 
         # Assert
-        assert without_resource_warnings(caught) == []
+        assert caught == []
 
     def test_a_warning_turned_into_an_error_still_writes_the_line(self) -> None:
         """An error filter cannot fail a log call: the line keeps its old form."""
@@ -1483,12 +1482,12 @@ class TestKeyTableIsComplete:
     def test_key_written_the_same_does_not_warn(self, key: object) -> None:
         """A key `to_json` writes as 0.45.7 did warns nothing."""
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = record_dumps({"by": {key: 1}})
 
         # Assert
-        assert without_resource_warnings(caught) == []
+        assert caught == []
         assert written == oracle({"by": {key: 1}})
 
 
@@ -1606,16 +1605,13 @@ class TestWritesAFrozendictAsADict:
         key = _FROZENDICT(a=1)
 
         # Act
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = _shared.record_dumps({"v": {key: 0}})
 
         # Assert
         assert json.loads(written) == {"v": {str(key): 0}}
-        assert any(
-            issubclass(w.category, Grelmicro047Warning)
-            for w in without_resource_warnings(caught)
-        )
+        assert any(issubclass(w.category, Grelmicro047Warning) for w in caught)
 
 
 class _WhenSubclass(datetime):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ from grelmicro import AmbientBindingError, Grelmicro, GrelmicroMiddleware
 from grelmicro.errors import OutOfContextError
 from grelmicro.resilience import RateLimiter, RateLimiterComponent
 from grelmicro.resilience.ratelimiter.memory import MemoryRateLimiterAdapter
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -243,14 +245,14 @@ def test_install_rejects_unknown_app() -> None:
         micro.install(object())
 
 
-def test_install_ambient_false_no_warning_without_ambient_components(
-    recwarn: pytest.WarningsRecorder,
-) -> None:
+def test_install_ambient_false_no_warning_without_ambient_components() -> None:
     """`ambient=False` is silent when no ambient components are registered."""
-    micro = Grelmicro()
-    app = FastAPI()
-    micro.install(app, ambient=False)
-    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+    with recorded_warnings() as caught:
+        warnings.simplefilter("always")
+        micro = Grelmicro()
+        app = FastAPI()
+        micro.install(app, ambient=False)
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
 
 
 def test_install_ambient_false_strict_raises() -> None:

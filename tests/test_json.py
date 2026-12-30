@@ -98,7 +98,10 @@ from grelmicro.errors import Grelmicro047Warning
 from grelmicro.task._protocol import JOB_LOST, JOB_NOT_STARTED, JOB_TIMED_OUT
 from grelmicro.task.redis import _LUA_JOB
 from tests._future import assert_future_warning
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -587,12 +590,12 @@ def _quiet[T](write: Callable[[], T]) -> T:
 
 def _warned(write: Callable[[], object]) -> list[str]:
     """Return the message of each `Grelmicro047Warning` `write` emits."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         write()
     return [
         str(warning.message)
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, Grelmicro047Warning)
     ]
 
@@ -2587,14 +2590,11 @@ class TestClaimsACauseOnlyWhenItExplainsTheChange:
         """The UTC warning alone would not explain a number in place of the text."""
         value = {"v": _InSeconds(at=datetime(2026, 1, 2, tzinfo=UTC))}
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             dumps(value)
 
-        messages = [
-            str(warning.message)
-            for warning in without_resource_warnings(caught)
-        ]
+        messages = [str(warning.message) for warning in caught]
         assert any("pydantic dataclass" in message for message in messages)
 
     @pytest.mark.parametrize("dumps", [json_dumps_bytes, json_dumps_str])
@@ -2607,14 +2607,13 @@ class TestClaimsACauseOnlyWhenItExplainsTheChange:
             "t": time(9, tzinfo=UTC),
         }
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             dumps(value)
 
-        assert [
-            str(warning.message)
-            for warning in without_resource_warnings(caught)
-        ] == [json_write("utc").message]
+        assert [str(warning.message) for warning in caught] == [
+            json_write("utc").message
+        ]
 
 
 _FAST_ENOUGH = 0.5
@@ -2639,13 +2638,11 @@ def _timed_warnings(
 ) -> tuple[float, list[str]]:
     """Return how long writing `value` took and the warnings it gave."""
     start = time_module.perf_counter()
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         dumps(value)
     elapsed = time_module.perf_counter() - start
-    return elapsed, [
-        str(warning.message) for warning in without_resource_warnings(caught)
-    ]
+    return elapsed, [str(warning.message) for warning in caught]
 
 
 class TestChecksNestingInLinearTime:
@@ -2880,7 +2877,7 @@ class TestWarnsForEveryPydanticJsonSetting:
         except TypeError:
             released = TypeError
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             if released is TypeError:
                 with pytest.raises(TypeError):
@@ -2889,9 +2886,7 @@ class TestWarnsForEveryPydanticJsonSetting:
             written = json_dumps_bytes(value)
 
         assert json.loads(written) == released
-        assert bool(without_resource_warnings(caught)) is not _same_read_back(
-            real, released
-        )
+        assert bool(caught) is not _same_read_back(real, released)
 
     @pytest.mark.parametrize("name", list(_SER_JSON_VALUES))
     @pytest.mark.parametrize(
@@ -3280,7 +3275,7 @@ class TestWritesAnEnumWhoseValueIsNotItsContent:
                 _quiet(lambda: dumps(value()))
             return
 
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = dumps(value())
 
@@ -3363,15 +3358,11 @@ class TestWarnsForAPydanticDataclassFieldItsTypeTurns:
         item = _FastPydantic(1, "n", ["a"])
         object.__setattr__(item, field, value)
         before = _released_dumps(item, json_default)
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             written = json_dumps_str(cast("Any", item))
             after = to_json(item, fallback=str)
-        warned = [
-            w
-            for w in without_resource_warnings(caught)
-            if w.category is Grelmicro047Warning
-        ]
+        warned = [w for w in caught if w.category is Grelmicro047Warning]
 
         def reread(text: str | bytes) -> str:
             return json.dumps(json.loads(text), sort_keys=True)

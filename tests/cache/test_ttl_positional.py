@@ -20,7 +20,7 @@ from grelmicro._deprecation import PENDING, POSITIONAL_CACHE_SIZE
 from grelmicro.cache import TTLCache, TTLCacheConfig
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.errors import SettingsValidationError
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -35,10 +35,10 @@ def _built_at(
 ) -> list[warnings.WarningMessage]:
     """Run `code` as the file `app.py` and return the warnings it gave."""
     namespace.setdefault("TTLCache", TTLCache)
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         exec(compile(code, "app.py", "exec"), namespace)  # noqa: S102
-    return without_resource_warnings(caught)
+    return caught
 
 
 def test_positional_maxsize_and_ttl_warn_at_the_line_that_built_the_cache() -> (

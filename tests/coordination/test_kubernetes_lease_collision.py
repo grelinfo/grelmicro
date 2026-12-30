@@ -67,7 +67,11 @@ from grelmicro.errors import (
     _shared_lease_warning,
 )
 from tests._future import SET_WORKER
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+    without_resource_warnings,
+)
 
 pytestmark = [pytest.mark.timeout(10), pytest.mark.filterwarnings(SET_WORKER)]
 
@@ -198,7 +202,7 @@ async def _give_back(adapter: Adapter, name: str, token: str) -> None:
 async def _turn(adapter: Adapter, name: str) -> list[str]:
     """Take and release the Lease of `name`, returning the future warnings."""
     token = uuid4().hex
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await _take(adapter, name, token)
     await _give_back(adapter, name, token)
@@ -754,7 +758,7 @@ async def test_two_replicas_racing_to_create_the_lease() -> None:
     cluster.before_next_get = winner_creates_first
 
     # Act
-    with warnings.catch_warnings(record=True) as first:
+    with recorded_warnings() as first:
         warnings.simplefilter("always")
         lost = await _take(loser, "lock:jobs/eu", "l")
     later = await _turn(loser, "lock:jobs/eu")
@@ -1581,7 +1585,7 @@ async def test_election_that_loses_the_create_race_checks_the_owner(
 
     # Act
     record = None
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("error" if error else "always")
         try:
             record = await loser.acquire_or_renew(
@@ -1623,7 +1627,7 @@ async def test_colliding_name_never_leads_with_the_same_worker(
     )
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await leader._try_acquire_or_renew(leader._config)
         for _ in range(attempts := 2):
@@ -1796,7 +1800,7 @@ async def test_colliding_name_never_touches_the_lease(
     # Act
     held = False
     released = False
-    with warnings.catch_warnings(record=True):
+    with recorded_warnings():
         warnings.simplefilter(filter_, Grelmicro047Warning)
         try:
             match operation:
@@ -2934,7 +2938,7 @@ async def test_colliding_elections_on_a_lease_of_045_lead_once() -> None:
     adapter = _on(cluster, KubernetesLeaderElectionAdapter(namespace="d"))
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         leads = [
             _held_by(

@@ -45,7 +45,7 @@ from grelmicro.resilience.ratelimiter.postgres import (
 from grelmicro.resilience.ratelimiter.sqlite import SQLiteRateLimiterAdapter
 from grelmicro.types import TableNames
 from tests._postgres import executed_statements, mock_pool
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 _URL = "postgresql://test:test@localhost:5432/test"
 """A Postgres URL the unit tests never connect to."""
@@ -94,14 +94,14 @@ def _provider(adapter: type) -> Any:  # noqa: ANN401
 @contextmanager
 def _grelmicro_warnings() -> Generator[list[warnings.WarningMessage]]:
     """Record every future and config warning the body emits, and only those."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always", GrelmicroFutureWarning)
         warnings.simplefilter("always", GrelmicroConfigWarning)
         found: list[warnings.WarningMessage] = []
         yield found
     found.extend(
         warning
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(
             warning.category, GrelmicroFutureWarning | GrelmicroConfigWarning
         )

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from grelmicro.outbox import Message, Outbox, OutboxRouter
 from grelmicro.outbox.memory import MemoryOutboxAdapter
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,12 +49,10 @@ def _topics(router: OutboxRouter) -> list[str]:
 def _assert_silent(register: Callable[[OutboxRouter], object]) -> OutboxRouter:
     """Assert `register` on a fresh router warns nothing, and return it."""
     router = OutboxRouter()
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         register(router)
-    assert [
-        str(warning.message) for warning in without_resource_warnings(caught)
-    ] == []
+    assert [str(warning.message) for warning in caught] == []
     return router
 
 
@@ -98,15 +96,13 @@ async def test_published_subclass_reaches_its_own_handler() -> None:
 
     # Act
     async with outbox:
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             await outbox.publish(None, OrderPlacedV2(order_id=1, coupon="A"))
         message = await received.get()
 
     # Assert
-    assert [
-        str(warning.message) for warning in without_resource_warnings(caught)
-    ] == []
+    assert [str(warning.message) for warning in caught] == []
     assert message.topic == "OrderPlacedV2"
     assert message.data == OrderPlacedV2(order_id=1, coupon="A")
 
@@ -168,13 +164,11 @@ async def test_published_subclass_with_its_own_topic_is_silent() -> None:
         __outbox_topic__ = "billing.order_placed"
 
     async with Outbox(MemoryOutboxAdapter()) as outbox:
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             await outbox.publish(None, Same(order_id=1))
 
-    assert [
-        str(warning.message) for warning in without_resource_warnings(caught)
-    ] == []
+    assert [str(warning.message) for warning in caught] == []
 
 
 def test_subclass_named_after_its_class_is_silent() -> None:
@@ -346,15 +340,13 @@ async def test_published_parametrized_generic_takes_the_origin_name() -> None:
 
     # Act
     async with Outbox(MemoryOutboxAdapter(), routers=[router]) as outbox:
-        with warnings.catch_warnings(record=True) as caught:
+        with recorded_warnings() as caught:
             warnings.simplefilter("always")
             await outbox.publish(None, _Plain[int](value=1))
         message = await received.get()
 
     # Assert
-    assert [
-        str(warning.message) for warning in without_resource_warnings(caught)
-    ] == []
+    assert [str(warning.message) for warning in caught] == []
     assert message.topic == "_Plain"
 
 

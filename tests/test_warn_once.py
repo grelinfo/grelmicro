@@ -16,7 +16,7 @@ from grelmicro._warn_once import warn_once
 from grelmicro.cache.memory import MemoryCacheAdapter
 from grelmicro.cache.ttl import TTLCache
 from grelmicro.errors import Grelmicro047Warning
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
@@ -47,14 +47,14 @@ def test_a_warning_shown_once_is_not_shown_again() -> None:
     """Once emitted, the key is marked and the warning stays quiet."""
     seen: set[Hashable] = set()
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         warn_once(seen, "key", _warn)
         warn_once(seen, "key", _warn)
         warn_once(seen, "other", _warn)
 
     assert seen == {"key", "other"}
-    assert len(without_resource_warnings(caught)) == len(seen)
+    assert len(caught) == len(seen)
 
 
 def test_arguments_reach_the_emitter() -> None:

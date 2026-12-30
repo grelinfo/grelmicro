@@ -16,7 +16,10 @@ from grelmicro.errors import Grelmicro047Warning, GrelmicroFutureWarning
 from grelmicro.resilience import Shield, shield
 from grelmicro.resilience.shield._key import default_cache_key
 from tests._future import assert_future_warning
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 
 _MESSAGE = (
     "`Shield` on the method `_Accounts.load` with a cache and no "
@@ -62,12 +65,12 @@ def _guard(**options: Any) -> Shield:  # noqa: ANN401
 
 def _future_warnings(build: Callable[[], object]) -> list[str]:
     """Return the message of each future warning `build` emits."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         build()
     return [
         str(warning.message)
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, GrelmicroFutureWarning)
     ]
 
@@ -119,13 +122,11 @@ def test_a_method_without_a_cache_warns_nothing() -> None:
 def test_one_decoration_warns_once() -> None:
     """Decorating once warns once, and calling the method warns nothing more."""
     guard = _guard()
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         load = guard(_Accounts.load)
         asyncio.run(load(_Accounts(), 1))
-    assert [type(w.message) for w in without_resource_warnings(caught)] == [
-        Grelmicro047Warning
-    ]
+    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
 
 
 def test_the_warning_reports_the_decorated_line() -> None:
@@ -133,7 +134,7 @@ def test_the_warning_reports_the_decorated_line() -> None:
     guard = _guard()
     frame = inspect.currentframe()
     assert frame is not None
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         decorated_at = frame.f_lineno + 3
 
@@ -142,9 +143,7 @@ def test_the_warning_reports_the_decorated_line() -> None:
             async def load(self, account_id: int) -> str:
                 return str(account_id)
 
-    assert [type(w.message) for w in without_resource_warnings(caught)] == [
-        Grelmicro047Warning
-    ]
+    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
     assert first_warning(caught, Grelmicro047Warning).filename == __file__
     assert first_warning(caught, Grelmicro047Warning).lineno == decorated_at
     assert "._Client.load` with a cache" in str(
@@ -156,7 +155,7 @@ def test_the_profile_decorator_reports_the_decorated_line() -> None:
     """`@shield.api(...)` on a method warns at the user's line too."""
     frame = inspect.currentframe()
     assert frame is not None
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         decorated_at = frame.f_lineno + 3
 
@@ -165,9 +164,7 @@ def test_the_profile_decorator_reports_the_decorated_line() -> None:
             async def get(self, key: str) -> str:
                 return key
 
-    assert [type(w.message) for w in without_resource_warnings(caught)] == [
-        Grelmicro047Warning
-    ]
+    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
     assert '`key_template="get:{key}"`' in str(
         first_warning(caught, Grelmicro047Warning).message
     )
@@ -221,15 +218,13 @@ async def test_a_cache_added_by_reconfigure_warns_at_the_reconfigure() -> None:
     assert frame is not None
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         reconfigured_at = frame.f_lineno + 1
         await guard.reconfigure(cached)
 
     # Assert
-    assert [type(w.message) for w in without_resource_warnings(caught)] == [
-        Grelmicro047Warning
-    ]
+    assert [type(w.message) for w in caught] == [Grelmicro047Warning]
     assert first_warning(caught, Grelmicro047Warning).filename == __file__
     assert first_warning(caught, Grelmicro047Warning).lineno == reconfigured_at
     assert "`_Accounts.load` with a cache" in str(
@@ -250,10 +245,10 @@ async def test_a_second_reconfigure_warns_nothing_more() -> None:
 
     # Act
     messages = []
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await guard.reconfigure(second)
-        messages = [str(w.message) for w in without_resource_warnings(caught)]
+        messages = [str(w.message) for w in caught]
 
     # Assert
     assert messages == []
@@ -269,12 +264,12 @@ async def test_a_reconfigure_with_a_cache_key_warns_nothing() -> None:
     )
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await guard.reconfigure(keyed)
 
     # Assert
-    assert [str(w.message) for w in without_resource_warnings(caught)] == []
+    assert [str(w.message) for w in caught] == []
 
 
 async def test_a_template_shield_given_a_cache_warns_nothing() -> None:
@@ -287,12 +282,12 @@ async def test_a_template_shield_given_a_cache_warns_nothing() -> None:
     cached = guard.config.model_copy(update={"cache": _SpyCache()})
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await guard.reconfigure(cached)
 
     # Assert
-    assert [str(w.message) for w in without_resource_warnings(caught)] == []
+    assert [str(w.message) for w in caught] == []
 
 
 async def test_a_reconfigure_without_a_cache_warns_nothing() -> None:
@@ -303,9 +298,9 @@ async def test_a_reconfigure_without_a_cache_warns_nothing() -> None:
     paced = guard.config.model_copy(update={"max_rate": 5.0})
 
     # Act
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await guard.reconfigure(paced)
 
     # Assert
-    assert [str(w.message) for w in without_resource_warnings(caught)] == []
+    assert [str(w.message) for w in caught] == []

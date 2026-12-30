@@ -24,7 +24,7 @@ from grelmicro.providers.sqlite import SQLiteProvider
 from grelmicro.task import JobStatus
 from grelmicro.task._protocol import Beat, JobBackend
 from grelmicro.task.sqlite import SQLiteJobAdapter
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 pytestmark = [pytest.mark.timeout(10)]
 
@@ -609,13 +609,13 @@ _SQL_FROM = "`auto_migrate=True`:\n"
 @contextmanager
 def _future_warnings() -> Generator[list[warnings.WarningMessage]]:
     """Record the future warnings the body emits, each once per line."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("default", GrelmicroFutureWarning)
         found: list[warnings.WarningMessage] = []
         yield found
     found.extend(
         warning
-        for warning in without_resource_warnings(caught)
+        for warning in caught
         if issubclass(warning.category, GrelmicroFutureWarning)
     )
 

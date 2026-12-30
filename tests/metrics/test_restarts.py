@@ -30,7 +30,11 @@ from grelmicro._deprecation import (
 )
 from grelmicro.metrics import Metrics
 from grelmicro.metrics import _hub as hub
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+    without_resource_warnings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -103,7 +107,7 @@ async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
     early = otel_metrics.get_meter("early.lib").create_counter("early.calls")
     cached_provider = otel_metrics.get_meter_provider()
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with app as micro:
             cached = cached_provider.get_meter("cached.lib").create_counter(
@@ -131,7 +135,7 @@ async def test_nothing_installed(caplog: pytest.LogCaptureFixture) -> None:
             assert _sample(micro, "own_calls_total") == 2  # noqa: PLR2004
 
     assert caplog.records == []
-    assert [str(w.message) for w in without_resource_warnings(caught)] == []
+    assert [str(w.message) for w in caught] == []
 
 
 async def test_provider_installed_before_start(
@@ -144,7 +148,7 @@ async def test_provider_installed_before_start(
     reader = _install(proxy, monkeypatch)
     cached_provider = otel_metrics.get_meter_provider()
 
-    with warnings.catch_warnings(record=True) as record:
+    with recorded_warnings() as record:
         warnings.simplefilter("always")
         async with app as micro:
             cached = cached_provider.get_meter("cached.lib").create_counter(
@@ -162,8 +166,7 @@ async def test_provider_installed_before_start(
             assert _sample(micro, "own_calls_total") == 1
 
     assert [
-        (w.category, str(w.message), w.filename, w.lineno)
-        for w in without_resource_warnings(record)
+        (w.category, str(w.message), w.filename, w.lineno) for w in record
     ] == [
         (
             Grelmicro047Warning,
@@ -174,12 +177,12 @@ async def test_provider_installed_before_start(
     ]
     assert _user_values(reader) == {"early.calls": 1, "cached.calls": 1}
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with app as micro:
             own.add(1)
             assert _sample(micro, "own_calls_total") == 1
-    assert without_resource_warnings(caught) == []
+    assert caught == []
 
 
 async def test_provider_installed_during_a_run(
@@ -201,11 +204,11 @@ async def test_provider_installed_during_a_run(
     assert otel_internal._METER_PROVIDER is None
 
     monkeypatch.setattr(otel_internal, "_METER_PROVIDER", None)
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with _app():
             _install(proxy, monkeypatch)
-    assert [str(w.message) for w in without_resource_warnings(caught)] == []
+    assert [str(w.message) for w in caught] == []
 
 
 async def test_provider_installed_between_runs(
@@ -234,11 +237,11 @@ async def test_auto_disabled_metrics_never_warns(
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", raising=False)
     _install(proxy, monkeypatch)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with Grelmicro(uses=[Metrics()]):
             _install(proxy, monkeypatch)
-    assert without_resource_warnings(caught) == []
+    assert caught == []
 
 
 @pytest.mark.usefixtures("proxy")
@@ -248,7 +251,7 @@ async def test_two_apps_stopping_out_of_order_never_warn(
     """With `allow_multiple`, another app's provider is grelmicro's own."""
     first, second = _app(allow_multiple=True), _app(allow_multiple=True)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await first.__aenter__()
         await second.__aenter__()
@@ -257,7 +260,7 @@ async def test_two_apps_stopping_out_of_order_never_warn(
         assert permanent_provider.inner is second.metrics.provider
         await second.__aexit__(None, None, None)
 
-    assert without_resource_warnings(caught) == []
+    assert caught == []
     assert not permanent_provider.runs(None)
 
 

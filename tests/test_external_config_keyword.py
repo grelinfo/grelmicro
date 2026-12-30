@@ -68,7 +68,7 @@ from grelmicro.security.oauth import ClientAuth, OAuthClient
 from grelmicro.task._tasks import Tasks
 from tests._clock import run_passes
 from tests._future import NO_ISSUER, POSITIONAL_BACKOFF
-from tests._warnings import without_resource_warnings
+from tests._warnings import recorded_warnings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -168,17 +168,13 @@ async def test_key_over_keyword_warns_once_and_applies_the_key() -> None:
     built_at = sys._getframe().f_lineno - 1
     source = _Source({"GREL_LOCK_BASKET_LEASE_DURATION": "30"})
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
             assert lock.config.lease_duration == timedelta(seconds=30)
 
     assert _ours(caught) == [_MESSAGE]
-    (warning,) = [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is Grelmicro047Warning
-    ]
+    (warning,) = [w for w in caught if w.category is Grelmicro047Warning]
     assert (warning.filename, warning.lineno) == (__file__, built_at)
 
 
@@ -191,7 +187,7 @@ async def test_key_that_applies_in_another_case_warns_too() -> None:
     retry = Retry.constant("x", when=ValueError)
     source = _Source({"GREL_RETRY_X_BAC\u212aOFF": '{"kind": "exponential"}'})
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
             assert retry.config.backoff.kind == "exponential"
@@ -204,7 +200,7 @@ async def test_field_not_passed_as_keyword_never_warns() -> None:
     lock = _lock("plain")
     source = _Source({"GREL_LOCK_PLAIN_LEASE_DURATION": "30"})
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
             assert lock.config.lease_duration == timedelta(seconds=30)
@@ -217,7 +213,7 @@ async def test_key_equal_to_the_keyword_never_warns() -> None:
     lock = _lock("same", lease_duration=60)
     source = _Source({"GREL_LOCK_SAME_LEASE_DURATION": "60"})
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(config=source, reload_interval=999.0):
             assert lock.config.lease_duration == timedelta(seconds=60)
@@ -234,7 +230,7 @@ async def test_reload_does_not_warn_again() -> None:
         {"GREL_LOCK_AGAIN_LEASE_DURATION": "40"},
     )
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(
             config=source, reload_interval=999.0
@@ -251,7 +247,7 @@ async def test_secrets_source_warns_too() -> None:
     lock = _lock("secret", lease_duration=60)
     secrets = _Source({"GREL_LOCK_SECRET_LEASE_DURATION": "30"})
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(secrets=secrets, reload_interval=999.0):
             assert lock.config.lease_duration == timedelta(seconds=30)
@@ -277,7 +273,7 @@ async def test_several_components_each_warn_once_per_field() -> None:
         }
     )
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         async with ExternalConfig(
             config=source, reload_interval=999.0
@@ -581,7 +577,7 @@ async def test_every_component_warns_once_for_a_replaced_keyword(
     assert prefix is not None
     key = f"{prefix}{field}".upper()
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await reconfigure_all({key: value})
         await reconfigure_all({key: value})
@@ -619,7 +615,7 @@ async def test_a_component_no_key_reloads_never_warns(
     assert prefix is not None
     field = next(iter(component._keywords or {}))
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await reconfigure_all({f"{prefix}{field}".upper(): "9"})
 
@@ -661,7 +657,7 @@ def test_a_none_keyword_put_back_on_a_copy_stays_recorded(
 
 async def _warned_for(mapping: Mapping[str, str]) -> list[str]:
     """Return the `Grelmicro047Warning` messages one reload of `mapping` gives."""
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await reconfigure_all(mapping)
     return _ours(caught)
@@ -1034,7 +1030,7 @@ async def test_a_comparison_that_fails_never_stops_the_reload(
     fallback = Fallback("kwne", when=ValueError, default=odd)
     lock = _lock("kwneafter", lease_duration=60)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("error", DeprecationWarning)
         warnings.simplefilter("always", Grelmicro047Warning)
         await reconfigure_all(
@@ -1134,15 +1130,11 @@ async def test_a_pickled_component_keeps_its_record_and_warns() -> None:
     # An unpickled component is not registered for reload on its own.
     restored._track_reconfigure(restored._env_prefix)
 
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         await reconfigure_all({"GREL_TIMEOUT_KWPICKLE_SECONDS": "9"})
 
-    ours = [
-        w
-        for w in without_resource_warnings(caught)
-        if w.category is Grelmicro047Warning
-    ]
+    ours = [w for w in caught if w.category is Grelmicro047Warning]
     assert [(w.filename, w.lineno) for w in ours] == [(__file__, built_at)]
     assert restored.config.seconds == 9  # noqa: PLR2004
 

@@ -27,7 +27,10 @@ from grelmicro.errors import (
     GrelmicroFutureWarning,
 )
 from tests._future import assert_future_warning, latest_release, stale
-from tests._warnings import first_warning, without_resource_warnings
+from tests._warnings import (
+    first_warning,
+    recorded_warnings,
+)
 from tools import changelog
 
 GATE = FutureChange(
@@ -396,10 +399,9 @@ def test_moved_load_behind_a_package_getattr_warns_once_on_from_import(
     code = compile(
         "from grelmicro._fake_facade import PENDING", "app.py", "exec"
     )
-    with warnings.catch_warnings(record=True) as caught:
+    with recorded_warnings() as caught:
         warnings.simplefilter("always")
         exec(code, {})  # noqa: S102
-    assert [
-        (w.category, w.filename, w.lineno)
-        for w in without_resource_warnings(caught)
-    ] == [(Grelmicro047Warning, "app.py", 1)]
+    assert [(w.category, w.filename, w.lineno) for w in caught] == [
+        (Grelmicro047Warning, "app.py", 1)
+    ]
