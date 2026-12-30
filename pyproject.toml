@@ -139,7 +139,7 @@ standard = [
     "uvloop>=0.23.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
 ]
 fastapi = [
-    "fastapi>=0.142.3",
+    "fastapi>=0.142.3,<0.168.5",
     "starlette>=1.7.0",
 ]
 starlette = [
@@ -208,7 +208,7 @@ dev = [
     "pytest-mock>=3.16.0",
     "pytest-randomly>=5.0.0",
     "pre-commit>=4.6.2",
-    "fastapi>=0.142.3",
+    "fastapi>=0.142.3,<0.168.5",
     "fastapi-cli>=0.0.32",
     "httpx2>=2.12.0",
     # The default JWKS fetcher is built on httpx, and the suite drives it

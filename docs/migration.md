@@ -258,6 +258,7 @@ Do the upgrade in this order:
 - `@idempotent` or `@idem` on a `classmethod`, `staticmethod` or `property` object raises `TypeError` when decorating. Every call already failed. Put `@classmethod` above `@idempotent`.
 - A `@cached` or `RateLimiter` template that converts a field with anything but `!r`, `!s` or `!a`, such as `{user_id!z}`, raises `ValueError` when decorating. Every call already failed.
 - Importing the FastAPI integration on FastAPI older than 0.142.3 raises `DependencyVersionError`. Upgrade FastAPI.
+- Importing the FastAPI integration on FastAPI 0.168.5 or later raises `DependencyVersionError`. The integration does not run on these releases yet. Pin `fastapi<0.168.5`.
 
 ### A `requires=` that names no scope raises {#0-46-unknown-requires}
 

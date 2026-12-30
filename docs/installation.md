@@ -45,7 +45,7 @@ grelmicro is modular. Install only the extras you need.
 | `postgres` | `asyncpg` for the PostgreSQL backends. | All platforms. |
 | `sqlite` | `aiosqlite` for the SQLite backends. | All platforms. |
 | `kubernetes` | `lightkube` for the Kubernetes Lease backend. | All platforms. |
-| `fastapi` | `fastapi>=0.142.3` and `starlette>=1.7.0` for the FastAPI integration. | All platforms. |
+| `fastapi` | `fastapi>=0.142.3,<0.168.5` and `starlette>=1.7.0` for the FastAPI integration. FastAPI 0.168.5 and later are not supported yet. | All platforms. |
 | `starlette` | `starlette>=1.7.0` for the Starlette integration. | All platforms. |
 | `litestar` | `litestar` for the Litestar integration. | All platforms. |
 | `faststream` | `faststream` for the FastStream integration. | All platforms. |
@@ -114,4 +114,4 @@ grelmicro is modular. Install only the extras you need.
 
 Combine multiple extras in one call, for example `pip install "grelmicro[redis,valkey,opentelemetry,structlog]"`.
 
-A framework integration needs its extra. Add it to your app's dependencies next to the other extras, for example `"grelmicro[redis,fastapi]"`. The extra installs the framework at the oldest version grelmicro runs on, as the table lists. Declare it even when your app already depends on the framework, or pin the framework at that floor in your own dependencies. An older framework raises `DependencyVersionError` at import, naming the extra to add. The [Frameworks](frameworks.md) page lists what `micro.install(app)` wires for each.
+A framework integration needs its extra. Add it to your app's dependencies next to the other extras, for example `"grelmicro[redis,fastapi]"`. The extra installs the framework at the oldest version grelmicro runs on, as the table lists. Declare it even when your app already depends on the framework, or pin the framework at that floor in your own dependencies. An older framework raises `DependencyVersionError` at import, naming the extra to add. So does a FastAPI the extra does not allow yet, naming the range grelmicro runs on. The [Frameworks](frameworks.md) page lists what `micro.install(app)` wires for each.

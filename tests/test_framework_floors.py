@@ -18,6 +18,7 @@ import pytest
 
 from grelmicro import DependencyVersionError, GrelmicroError
 from grelmicro.integrations._floor import (
+    FASTAPI_CAP,
     FASTAPI_FLOOR,
     STARLETTE_FLOOR,
     require,
@@ -123,6 +124,32 @@ def test_fastapi_integration_refuses_an_older_fastapi_before_other_imports() -> 
         "Add the fastapi extra to your app's dependencies, "
         'for example "grelmicro[fastapi]", and reinstall.'
     )
+
+
+def test_fastapi_integration_refuses_a_fastapi_at_the_cap() -> None:
+    """A FastAPI the extra does not allow yet is refused with the range."""
+    # Act
+    printed = _import_with(
+        "grelmicro.integrations.fastapi", {"fastapi": "0.168.5"}
+    )
+
+    # Assert
+    assert printed == (
+        "DependencyVersionError Module fastapi 0.168.5 is not supported yet. "
+        "grelmicro runs on 0.142.3 up to, not including, 0.168.5. "
+        'Install a release in that range, for example "fastapi>=0.142.3,<0.168.5".'
+    )
+
+
+def test_fastapi_integration_imports_below_the_cap() -> None:
+    """The last FastAPI below the cap imports."""
+    # Act
+    printed = _import_with(
+        "grelmicro.integrations.fastapi", {"fastapi": "0.168.4"}
+    )
+
+    # Assert
+    assert printed == "imported"
 
 
 def test_fastapi_integration_imports_without_fastapi() -> None:
@@ -270,6 +297,40 @@ def test_require_refuses_older_and_floor_prereleases(version: str) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "version", ["0.168.5", "0.168.5rc1", "0.168.5.post1", "0.170.6", "1.0"]
+)
+def test_require_refuses_the_cap_and_newer(version: str) -> None:
+    """A release at the cap, a pre-release of it, or a newer one is refused."""
+    # Act
+    with pytest.raises(DependencyVersionError) as caught:
+        require(
+            _framework("fastapi", version),
+            "0.142.3",
+            extra="fastapi",
+            below="0.168.5",
+        )
+
+    # Assert
+    assert str(caught.value) == (
+        f"Module fastapi {version} is not supported yet. "
+        "grelmicro runs on 0.142.3 up to, not including, 0.168.5. "
+        'Install a release in that range, for example "fastapi>=0.142.3,<0.168.5".'
+    )
+
+
+@pytest.mark.parametrize("version", ["0.142.3", "0.168.4", "0.168.4.post1"])
+def test_require_passes_below_the_cap(version: str) -> None:
+    """A release from the floor up to the cap passes."""
+    # Act
+    require(
+        _framework("fastapi", version),
+        "0.142.3",
+        extra="fastapi",
+        below="0.168.5",
+    )
+
+
 def test_require_refuses_a_prerelease_of_the_fastapi_floor() -> None:
     """A dev build of the FastAPI floor is refused, as the pin refuses it."""
     # Act
@@ -340,6 +401,6 @@ def test_installation_page_lists_each_framework_floor(extra: str) -> None:
 def test_floors_match_the_extras() -> None:
     """The floors checked at import are the ones the extras declare."""
     # Assert
-    assert f"fastapi>={FASTAPI_FLOOR}" in _EXTRAS["fastapi"]
+    assert f"fastapi>={FASTAPI_FLOOR},<{FASTAPI_CAP}" in _EXTRAS["fastapi"]
     assert f"starlette>={STARLETTE_FLOOR}" in _EXTRAS["fastapi"]
     assert f"starlette>={STARLETTE_FLOOR}" in _EXTRAS["starlette"]
