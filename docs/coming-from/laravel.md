@@ -52,7 +52,7 @@ A Laravel tagged item can only be read with its tags. A grelmicro tag only marks
 
 ### The outbox is a table in your transaction
 
-`->afterCommit()` holds the dispatch until the transaction commits. `Outbox.publish(...)` writes the message in the same transaction as your rows, and a relay in the service delivers it at least once, with retries and a dead-letter state. The outbox needs PostgreSQL, through asyncpg or a SQLAlchemy `AsyncSession`.
+`->afterCommit()` holds the dispatch until the transaction commits. `Outbox.publish(...)` writes the message in the same transaction as your rows, and a relay in the service delivers it at least once, with retries and a dead-letter state. The outbox stores in PostgreSQL, through asyncpg or a SQLAlchemy `AsyncSession`, or in SQLite for an app on one host, through aiosqlite or a SQLAlchemy `AsyncSession`.
 
 ### Tokens come from an identity provider
 

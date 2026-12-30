@@ -92,6 +92,18 @@ it under each provider. A `{` that opens no
 `SettingsValidationError` on every topology, and so is a `}` that closes
 none.
 
+## Timeouts
+
+grelmicro sets no connect or command timeout on the Redis or Valkey client. The driver's own default applies, so how long a call waits on a server that stops answering depends on the version of `redis` or `valkey` you install. Set both in the URL to bound every call:
+
+```python
+from grelmicro.providers.redis import RedisProvider
+
+redis = RedisProvider("redis://localhost:6379/0?socket_timeout=2&socket_connect_timeout=1")
+```
+
+`socket_timeout` bounds each command and `socket_connect_timeout` each new connection, in seconds. The same query works in `REDIS_URL` and for `ValkeyProvider`.
+
 ## Sentinel and Cluster
 
 `RedisProvider` switches topology from the URL scheme. The scheme rides

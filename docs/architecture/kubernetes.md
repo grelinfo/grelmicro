@@ -84,4 +84,4 @@ The Kubernetes backend depends on the cluster control plane for every primitive 
 
     Bind it to the workload's ServiceAccount with a `RoleBinding` in the same namespace.
 
-- **Clock skew**: Lease expiry uses the API server's clock via `renewTime + leaseDurationSeconds`. Large Node clock skew (>1 second) can produce surprising acquire/release decisions on Pods that compare against their local clock.
+- **Clock skew**: Each Pod writes `renewTime` from its own clock, and judges whether a Lease has expired, `renewTime + leaseDurationSeconds`, by its own clock too. The API server's clock plays no part. A Pod whose clock runs ahead of the holder's by more than the lease takes a Lease that is still held, so run NTP on every Node and keep clocks within a small part of the lease. The fencing token still rises on each takeover, so work that checks it stays safe.

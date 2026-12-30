@@ -40,7 +40,7 @@ spelling work.
 
 ## Bounding a hung server
 
-Pass `command_timeout` (or set `POSTGRES_COMMAND_TIMEOUT`) to bound every operation. A query that hangs on a frozen or unreachable server then raises `TimeoutError` after that many seconds, instead of blocking until the OS TCP timeout. It defaults to `None` (no timeout).
+Pass `command_timeout` (or set `POSTGRES_COMMAND_TIMEOUT`) to bound every operation. A query that hangs on a frozen or unreachable server then raises `TimeoutError` after that many seconds, instead of blocking until the OS TCP timeout. It defaults to `None` (no timeout). Set one in production: with no timeout, a call to a frozen server can keep waiting even past an `asyncio.timeout` you put around it.
 
 ```python
 postgres = PostgresProvider("postgresql://localhost/app", command_timeout=5)
