@@ -361,11 +361,13 @@ class RedisProvider(Provider):
         for a reply with no limit.
         """
         scheme = url.split("://", 1)[0].lower() if "://" in url else ""
-        query = (
-            set()
-            if _is_sentinel(scheme) or _is_cluster(scheme)
-            else set(parse_qs(url.partition("?")[2].partition("#")[0]))
+        # A Sentinel URL takes no query: `_check_sentinel_url` refuses one.
+        options = (
+            {}
+            if _is_sentinel(scheme)
+            else parse_qs(url.partition("?")[2].partition("#")[0])
         )
+        query = set(options)
         if in_url := sorted(query & set(timeouts)):
             msg = (
                 f"the Redis URL already sets {', '.join(in_url)}, so a "
@@ -407,6 +409,9 @@ class RedisProvider(Provider):
             ).ClusterNode
             parts = _parse_multihost_url(url)
             first_host, first_port = parts.hosts[0]
+            # The cluster client reads no URL query, so the timeouts it sets
+            # are passed as keywords, as `from_url` does on one server.
+            timeouts = {**timeouts, **_query_timeouts(options)}
             return self._cluster_class(
                 host=first_host,
                 port=first_port,
@@ -934,6 +939,25 @@ def _config_timeouts(config: RedisConfig) -> dict[str, float | Unset | None]:
         else UNSET
         for name in _DRIVER_KEYWORDS
     }
+
+
+def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
+    """Return the timeouts a URL query sets, as client library keywords.
+
+    Raises:
+        SettingsValidationError: If one is not a number. The value is not
+            echoed, since the URL may hold a password.
+    """
+    timeouts: dict[str, float] = {}
+    for key in _DRIVER_KEYWORDS.values():
+        if key not in options:
+            continue
+        try:
+            timeouts[key] = float(options[key][-1])
+        except ValueError:
+            msg = f"the Redis URL sets {key} to a value that is not a number"
+            raise SettingsValidationError(msg) from None
+    return timeouts
 
 
 def _given_timeouts(

@@ -1600,6 +1600,16 @@ Or set `POSTGRES_COMMAND_TIMEOUT=5` and `REDIS_SOCKET_TIMEOUT=2` in the
 environment. Pass `command_timeout=None` or `socket_timeout=None` to keep
 waiting with no limit.
 
+Two things to check before you pick a value:
+
+- A Postgres store that migrates its table at startup waits for another
+  replica that migrates the same table. With a `command_timeout` shorter than
+  that wait, the startup raises `TimeoutError`, as it will with the 30 s
+  default of 0.47.0 when a migration takes longer.
+- A Redis call that times out may still have run on the server. A client that
+  retries, such as the Cluster client, then runs the write again. See
+  [Timeouts](providers/redis.md#timeouts).
+
 ## 0.45
 
 ### Changes that do not raise {#0-45-silent}
