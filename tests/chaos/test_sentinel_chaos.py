@@ -61,6 +61,14 @@ _SERVICE_NAME = "mymaster"
 _ATTEMPTS = 5
 """Times to start the pair on new ports when Docker cannot bind one."""
 
+_PORT_TAKEN = ("port is already allocated", "address already in use")
+"""How Docker and Podman say a host port is taken."""
+
+
+def _port_taken(error: APIError) -> bool:
+    """Return whether `error` says a host port is taken, so new ports may work."""
+    return any(text in str(error).lower() for text in _PORT_TAKEN)
+
 
 @pytest.fixture(scope="module")
 def network() -> Generator[Network]:
@@ -133,8 +141,8 @@ def sentinel_topology(
             master_port, sentinel_port = free_ports(2)
             try:
                 master = _start_pair(stack, network, master_port, sentinel_port)
-            except APIError:
-                if attempt == _ATTEMPTS - 1:
+            except APIError as error:
+                if attempt == _ATTEMPTS - 1 or not _port_taken(error):
                     raise
                 continue
             from redis.asyncio.sentinel import Sentinel  # noqa: PLC0415
