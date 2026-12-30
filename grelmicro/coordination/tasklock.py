@@ -518,7 +518,8 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         # The release or the shortened hold runs to its end even when
         # the task is cancelled.
         await run_to_completion(
-            self._do_exit(token, min_hold_duration=config.min_hold_duration)
+            self._do_exit(token, min_hold_duration=config.min_hold_duration),
+            what=f"release of lock {self._name!r}",
         )
         return None
 

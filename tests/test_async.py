@@ -121,7 +121,7 @@ async def test_run_to_completion_returns_the_result() -> None:
     async def work() -> int:
         return ANSWER
 
-    assert await run_to_completion(work()) == ANSWER
+    assert await run_to_completion(work(), what="work") == ANSWER
 
 
 async def test_run_to_completion_raises_the_work_error() -> None:
@@ -132,7 +132,7 @@ async def test_run_to_completion_raises_the_work_error() -> None:
         raise ValueError(msg)
 
     with pytest.raises(ValueError, match="work failed"):
-        await run_to_completion(work())
+        await run_to_completion(work(), what="work")
 
 
 async def test_run_to_completion_finishes_before_the_cancel() -> None:
@@ -144,7 +144,7 @@ async def test_run_to_completion_finishes_before_the_cancel() -> None:
         await resume.wait()
         done.append(True)
 
-    task = asyncio.create_task(run_to_completion(work()))
+    task = asyncio.create_task(run_to_completion(work(), what="work"))
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
@@ -165,7 +165,7 @@ async def test_run_to_completion_keeps_an_outer_timeout() -> None:
 
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.01):
-            await run_to_completion(work())
+            await run_to_completion(work(), what="work")
 
 
 async def test_run_to_completion_keeps_the_cancel_over_a_work_error() -> None:
@@ -177,7 +177,7 @@ async def test_run_to_completion_keeps_the_cancel_over_a_work_error() -> None:
         msg = "work failed"
         raise ValueError(msg)
 
-    task = asyncio.create_task(run_to_completion(work()))
+    task = asyncio.create_task(run_to_completion(work(), what="work"))
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
@@ -316,7 +316,9 @@ async def test_run_to_completion_names_unnamed_work_by_its_function(
         raise OSError
 
     with caplog.at_level(logging.WARNING, logger="grelmicro"):
-        task = asyncio.create_task(run_to_completion(rollback_the_batch()))
+        task = asyncio.create_task(
+            run_to_completion(rollback_the_batch(), what="rollback_the_batch")
+        )
         await asyncio.sleep(0)
         task.cancel()
         await asyncio.sleep(0)

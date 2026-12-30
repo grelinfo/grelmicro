@@ -837,7 +837,10 @@ class LeaderElection(Reconfigurable[LeaderElectionConfig], LockPrimitive, Task):
             self._service_running = False
             # The lock is released on the backend before the loop
             # unwinds, through every cancellation delivered meanwhile.
-            await run_to_completion(self._release())
+            await run_to_completion(
+                self._release(),
+                what=f"release of leader election {self._name!r}",
+            )
 
     async def _update_state(
         self, *, is_leader: bool, reason_if_no_more_leader: str

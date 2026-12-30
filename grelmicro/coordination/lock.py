@@ -844,7 +844,8 @@ class Lock(Reconfigurable[LockConfig], BaseLock):
         token = generate_task_token(self._config.worker)
         # The release runs to its end even when the task is cancelled.
         released = await run_to_completion(
-            self._release(token, self._running_task())
+            self._release(token, self._running_task()),
+            what=f"release of lock {self._name!r}",
         )
         if not released:
             raise LockNotOwnedError(name=self._name)

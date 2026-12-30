@@ -84,7 +84,9 @@ async def _immediate(provider: SQLiteProvider) -> AsyncGenerator[Connection]:
             yield conn
             await conn.execute("COMMIT;")
         except BaseException:
-            await run_to_completion(_rollback(conn))
+            await run_to_completion(
+                _rollback(conn), what="rollback of a SQLite transaction"
+            )
             raise
 
 

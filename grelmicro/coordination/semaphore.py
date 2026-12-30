@@ -570,7 +570,10 @@ class Semaphore(Reconfigurable[SemaphoreConfig]):
             )
         except BaseException as exc:
             with suppress(LockReleaseError):
-                await run_to_completion(self._backend_release(token))
+                await run_to_completion(
+                    self._backend_release(token),
+                    what=f"release of semaphore {self._name!r}",
+                )
             if isinstance(exc, Exception):
                 self._metrics.attempt(ERROR)
                 raise LockAcquireError(name=self._name) from exc
@@ -688,7 +691,10 @@ class Semaphore(Reconfigurable[SemaphoreConfig]):
         if token is None:
             raise LockNotOwnedError(name=self._name)
         # The release runs to its end even when the task is cancelled.
-        released = await run_to_completion(self._release(token, task))
+        released = await run_to_completion(
+            self._release(token, task),
+            what=f"release of semaphore {self._name!r}",
+        )
         if not released:
             raise LockNotOwnedError(name=self._name)
 

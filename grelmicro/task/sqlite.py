@@ -1100,14 +1100,18 @@ class SQLiteJobAdapter(JobBackend):
             try:
                 await conn.execute("BEGIN IMMEDIATE;")
             except BaseException:
-                await run_to_completion(_rollback(conn))
+                await run_to_completion(
+                    _rollback(conn), what="rollback of a SQLite transaction"
+                )
                 raise
             try:
                 await self._migrate_once(conn)
                 await conn.execute("COMMIT;")
             except BaseException as error:
                 with suppress(Exception):
-                    await run_to_completion(_rollback(conn))
+                    await run_to_completion(
+                        _rollback(conn), what="rollback of a SQLite transaction"
+                    )
                 if not isinstance(error, Exception):
                     raise
                 await self._survive(conn, error)

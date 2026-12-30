@@ -92,9 +92,7 @@ async def sleep_or_stop(seconds: float, stop: asyncio.Event | None) -> bool:
     return True
 
 
-async def run_to_completion[T](
-    work: Coroutine[Any, Any, T], *, what: str | None = None
-) -> T:
+async def run_to_completion[T](work: Coroutine[Any, Any, T], *, what: str) -> T:
     """Await `work` to its end, even when the caller is cancelled meanwhile.
 
     `work` runs as a task of its own, and the caller keeps waiting for it
@@ -106,9 +104,9 @@ async def run_to_completion[T](
     An error `work` raised under such a cancellation is read, so asyncio
     never reports it as never retrieved, and logged once as a warning on
     the `grelmicro` logger. `what` names the work in that line, such as
-    "release of lock 'cart'". It defaults to the coroutine's name. Only the
-    error's class and its cause's class are logged, never their text, which
-    can hold a value from the backend.
+    "release of lock 'cart'". Only the error's class and its cause's
+    class are logged, never their text, which can hold a value from the
+    backend.
 
     `work` has to bound its own wait, since nothing here gives up on it.
     """
@@ -124,9 +122,7 @@ async def run_to_completion[T](
             cancelled = error
     if cancelled is not None:
         if not task.cancelled() and (dropped := task.exception()) is not None:
-            # A coroutine object has the name of its function at runtime.
-            name = what or str(getattr(work, "__qualname__", "work"))
-            _log_dropped(name, dropped)
+            _log_dropped(what, dropped)
         raise cancelled
     return task.result()
 
