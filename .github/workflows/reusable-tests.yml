@@ -104,6 +104,8 @@ jobs:
           path: .coverage
           include-hidden-files: true
           retention-days: 1
+          # A re-run job uploads again under the same name.
+          overwrite: true
 
 
   integration:
@@ -159,6 +161,8 @@ jobs:
           path: .coverage
           include-hidden-files: true
           retention-days: 1
+          # A re-run job uploads again under the same name.
+          overwrite: true
 
   coverage:
     name: Combined Coverage

@@ -22,20 +22,40 @@ WORKFLOW = (
     / "reusable-tests.yml"
 )
 
-# The full matrix is the first JSON array on the `python:` matrix line, which
-# reads: python: ${{ fromJSON(inputs.full && '[...]' || '[...]') }}
+JOB = "test"
+"""The job whose matrix lists every Python the release supports."""
+
+# A job starts at two spaces of indent under `jobs:`. Its matrix line reads
+# either `python: ["3.14", "3.15"]` or, when a pull request runs fewer,
+# `python: ${{ fromJSON(inputs.full && '[...]' || '[...]') }}`, whose first
+# array is the full matrix.
+JOB_START = re.compile(r"^  (\S[^:]*):\s*$", re.MULTILINE)
 MATRIX = re.compile(
-    r"^\s*python:\s*\$\{\{\s*fromJSON\(.*?'(\[[^']*\])'", re.MULTILINE
+    r"^\s*python:\s*(?:\$\{\{\s*fromJSON\(.*?'(\[[^']*\])'|(\[[^\]]*\]))",
+    re.MULTILINE,
 )
 
 
-def versions() -> list[str]:
-    """Return the full-matrix Python versions declared by the workflow."""
-    match = MATRIX.search(WORKFLOW.read_text(encoding="utf-8"))
+def _job_text(text: str, job: str) -> str:
+    """Return the lines of `job`, up to the next job."""
+    starts = [(m.group(1), m.start()) for m in JOB_START.finditer(text)]
+    for index, (name, start) in enumerate(starts):
+        if name == job:
+            end = starts[index + 1][1] if index + 1 < len(starts) else len(text)
+            return text[start:end]
+    msg = f"no {job!r} job found in {WORKFLOW}"
+    raise SystemExit(msg)
+
+
+def versions(text: str | None = None) -> list[str]:
+    """Return the full-matrix Python versions of the workflow's test job."""
+    if text is None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+    match = MATRIX.search(_job_text(text, JOB))
     if match is None:
-        msg = f"no python matrix line found in {WORKFLOW}"
+        msg = f"no python matrix line found in the {JOB!r} job of {WORKFLOW}"
         raise SystemExit(msg)
-    found = json.loads(match.group(1))
+    found = json.loads(match.group(1) or match.group(2))
     if not found:
         msg = f"the python matrix in {WORKFLOW} is empty"
         raise SystemExit(msg)
