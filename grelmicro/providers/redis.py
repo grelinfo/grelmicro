@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from importlib.metadata import version as _version
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Self, cast
@@ -365,9 +366,13 @@ class RedisProvider(Provider):
         options = (
             {}
             if _is_sentinel(scheme)
-            else parse_qs(url.partition("?")[2].partition("#")[0])
+            else parse_qs(
+                url.partition("?")[2].partition("#")[0], keep_blank_values=True
+            )
         )
         query = set(options)
+        # Checked on every URL kind: an empty value would be dropped.
+        url_timeouts = _query_timeouts(options)
         if in_url := sorted(query & set(timeouts)):
             msg = (
                 f"the Redis URL already sets {', '.join(in_url)}, so a "
@@ -411,7 +416,7 @@ class RedisProvider(Provider):
             first_host, first_port = parts.hosts[0]
             # The cluster client reads no URL query, so the timeouts it sets
             # are passed as keywords, as `from_url` does on one server.
-            timeouts = {**timeouts, **_query_timeouts(options)}
+            timeouts = {**timeouts, **url_timeouts}
             return self._cluster_class(
                 host=first_host,
                 port=first_port,
@@ -945,18 +950,25 @@ def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
     """Return the timeouts a URL query sets, as client library keywords.
 
     Raises:
-        SettingsValidationError: If one is not a number. The value is not
-            echoed, since the URL may hold a password.
+        SettingsValidationError: If one is set twice or is not a positive
+            number. The value is not echoed, since the URL may hold a password.
     """
     timeouts: dict[str, float] = {}
     for key in _DRIVER_KEYWORDS.values():
         if key not in options:
             continue
+        if len(options[key]) > 1:
+            # The client library reads the first one, a check the last.
+            msg = f"the Redis URL sets {key} more than once. Set it once."
+            raise SettingsValidationError(msg)
         try:
-            timeouts[key] = float(options[key][-1])
+            value = float(options[key][0])
         except ValueError:
-            msg = f"the Redis URL sets {key} to a value that is not a number"
-            raise SettingsValidationError(msg) from None
+            value = math.nan
+        if not math.isfinite(value) or value <= 0:
+            msg = f"the Redis URL sets {key} to a value that is not a positive number"
+            raise SettingsValidationError(msg)
+        timeouts[key] = value
     return timeouts
 
 
