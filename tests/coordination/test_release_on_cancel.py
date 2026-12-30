@@ -8,12 +8,17 @@ for it.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import gc
+import logging
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+import grelmicro
 from grelmicro.coordination.errors import LockReleaseError
 from grelmicro.coordination.lock import Lock
 from grelmicro.coordination.memory import (
@@ -369,3 +374,146 @@ async def test_write_timeout_with_a_stuck_intent_withdrawal_gives_up(
 
     with pytest.raises(LockTimeoutError):
         await lock.write.acquire(timeout=0)
+
+
+async def test_a_release_that_fails_after_the_cancel_is_logged_with_the_lock(
+    lock_backend: MemoryLockAdapter,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cancelled acquire whose cleanup release fails warns once, naming the lock.
+
+    The acquire is cancelled while the backend still answers it. Its cleanup
+    release then fails. Before, asyncio reported the release task's error as
+    never retrieved, with a traceback and no lock name.
+    """
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, object]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    lock = Lock("cart", backend=lock_backend, lease_duration=5)
+    asked = asyncio.Event()
+    release_started = asyncio.Event()
+    fail_release = asyncio.Event()
+
+    async def slow_acquire(**_kwargs: object) -> int | None:
+        asked.set()
+        await asyncio.sleep(10)
+        return None
+
+    async def failing_release(**_kwargs: object) -> bool:
+        release_started.set()
+        await fail_release.wait()
+        msg = "backend gone"
+        raise ConnectionError(msg)
+
+    mocker.patch.object(lock_backend, "acquire", side_effect=slow_acquire)
+    mocker.patch.object(lock_backend, "release", side_effect=failing_release)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="grelmicro"):
+            task = asyncio.create_task(lock.acquire_nowait())
+            await asked.wait()
+            task.cancel()
+            await release_started.wait()
+            task.cancel()
+            fail_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            del task
+            gc.collect()
+            await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert [
+        c for c in seen if "never retrieved" in str(c.get("message", ""))
+    ] == []
+    records = [
+        r
+        for r in caplog.records
+        if r.name.startswith("grelmicro") and r.levelno == logging.WARNING
+    ]
+    assert len(records) == 1
+    assert "'cart'" in records[0].getMessage()
+    assert "LockReleaseError" in records[0].getMessage()
+
+
+async def test_a_failed_release_after_a_cancel_names_the_lock(
+    lock_backend: MemoryLockAdapter,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`release()` cancelled while the backend fails it warns with the lock name."""
+    lock = Lock("cart", backend=lock_backend, lease_duration=5)
+    await lock.acquire()
+    release_started = asyncio.Event()
+    fail_release = asyncio.Event()
+
+    async def failing_release(**_kwargs: object) -> bool:
+        release_started.set()
+        await fail_release.wait()
+        msg = "backend gone"
+        raise ConnectionError(msg)
+
+    mocker.patch.object(lock_backend, "release", side_effect=failing_release)
+
+    with caplog.at_level(logging.WARNING, logger="grelmicro"):
+        task = asyncio.create_task(lock.release())
+        await release_started.wait()
+        task.cancel()
+        fail_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    [record] = [
+        r
+        for r in caplog.records
+        if r.name.startswith("grelmicro") and r.levelno == logging.WARNING
+    ]
+    assert "lock 'cart'" in record.getMessage()
+
+
+def _run_to_completion_calls() -> list[tuple[str, ast.Call]]:
+    """Return every call of `run_to_completion` in grelmicro, with its place."""
+    return [
+        (f"{path.name}:{node.lineno}", node)
+        for path in sorted(Path(grelmicro.__file__).parent.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_to_completion"
+    ]
+
+
+def test_every_coordination_release_names_its_primitive() -> None:
+    """Each call in a coordination pattern passes a `what=` that holds its name.
+
+    A new release path that leaves the name out fails here, so the warning
+    for a release error a cancel hides always says which lock it was.
+    """
+    calls = _run_to_completion_calls()
+    assert calls
+    unnamed = []
+    for place, call in calls:
+        what = next((k.value for k in call.keywords if k.arg == "what"), None)
+        if what is None:
+            unnamed.append(place)
+        elif place.split(":")[0] in _PATTERNS:
+            names = {
+                n.attr for n in ast.walk(what) if isinstance(n, ast.Attribute)
+            }
+            if "_name" not in names:
+                unnamed.append(place)
+    assert unnamed == []
+
+
+_PATTERNS = {
+    "lock.py",
+    "tasklock.py",
+    "semaphore.py",
+    "readwritelock.py",
+    "leaderelection.py",
+    "_hold.py",
+}
+"""The coordination modules whose releases name the primitive."""

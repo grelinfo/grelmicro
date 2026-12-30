@@ -518,7 +518,8 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         # The release or the shortened hold runs to its end even when
         # the task is cancelled.
         await run_to_completion(
-            self._do_exit(token, min_hold_duration=config.min_hold_duration)
+            self._do_exit(token, min_hold_duration=config.min_hold_duration),
+            what=f"release of lock {self._name!r}",
         )
         return None
 
@@ -749,7 +750,10 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
         held = granted is not None and fencing_token in (None, granted)
         if granted is not None and not held:
             with suppress(LockReleaseError):
-                await run_to_completion(self._do_release(token))
+                await run_to_completion(
+                    self._do_release(token),
+                    what=f"release of lock {self._name!r}",
+                )
         self._metrics.extension(SUCCESS if held else LOST)
         return held
 
@@ -820,7 +824,9 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             return
         self._hold_token = None
         with suppress(LockReleaseError):
-            await run_to_completion(self._do_release(token))
+            await run_to_completion(
+                self._do_release(token), what=f"release of lock {self._name!r}"
+            )
 
     async def _enter(self, token: str, duration: timedelta) -> bool:
         """Ask the backend once to hold the lock for `token`.
@@ -839,7 +845,10 @@ class TaskLock(Reconfigurable[TaskLockConfig], LockPrimitive):
             # by the same token frees the Lease the other name holds.
             if not _is_shared_lease(exc):
                 with suppress(LockReleaseError):
-                    await run_to_completion(self._do_release(token))
+                    await run_to_completion(
+                        self._do_release(token),
+                        what=f"release of lock {self._name!r}",
+                    )
             raise
 
     async def _do_exit(

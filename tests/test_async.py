@@ -3,6 +3,8 @@
 import asyncio
 import contextvars
 import functools
+import gc
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -119,7 +121,7 @@ async def test_run_to_completion_returns_the_result() -> None:
     async def work() -> int:
         return ANSWER
 
-    assert await run_to_completion(work()) == ANSWER
+    assert await run_to_completion(work(), what="work") == ANSWER
 
 
 async def test_run_to_completion_raises_the_work_error() -> None:
@@ -130,7 +132,7 @@ async def test_run_to_completion_raises_the_work_error() -> None:
         raise ValueError(msg)
 
     with pytest.raises(ValueError, match="work failed"):
-        await run_to_completion(work())
+        await run_to_completion(work(), what="work")
 
 
 async def test_run_to_completion_finishes_before_the_cancel() -> None:
@@ -142,7 +144,7 @@ async def test_run_to_completion_finishes_before_the_cancel() -> None:
         await resume.wait()
         done.append(True)
 
-    task = asyncio.create_task(run_to_completion(work()))
+    task = asyncio.create_task(run_to_completion(work(), what="work"))
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
@@ -163,7 +165,7 @@ async def test_run_to_completion_keeps_an_outer_timeout() -> None:
 
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.01):
-            await run_to_completion(work())
+            await run_to_completion(work(), what="work")
 
 
 async def test_run_to_completion_keeps_the_cancel_over_a_work_error() -> None:
@@ -175,7 +177,7 @@ async def test_run_to_completion_keeps_the_cancel_over_a_work_error() -> None:
         msg = "work failed"
         raise ValueError(msg)
 
-    task = asyncio.create_task(run_to_completion(work()))
+    task = asyncio.create_task(run_to_completion(work(), what="work"))
     await asyncio.sleep(0)
     task.cancel()
     await asyncio.sleep(0)
@@ -233,3 +235,97 @@ async def test_run_in_thread_forwards_arguments() -> None:
 
     # Assert
     assert total == ANSWER
+
+
+def _never_retrieved(seen: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the loop reports that a task's error was never read."""
+    return [c for c in seen if "never retrieved" in str(c.get("message", ""))]
+
+
+async def test_run_to_completion_reads_a_work_error_the_cancel_hides(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A work error after the caller's cancel is read, and logged once."""
+    loop = asyncio.get_running_loop()
+    seen: list[dict[str, object]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: seen.append(context))
+    resume = asyncio.Event()
+
+    async def work() -> None:
+        await resume.wait()
+        msg = "work failed with a detail that stays out of the log"
+        raise ValueError(msg)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="grelmicro"):
+            task = asyncio.create_task(
+                run_to_completion(work(), what="release of lock 'cart'")
+            )
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            del task
+            gc.collect()
+            await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert _never_retrieved(seen) == []
+    records = [r for r in caplog.records if r.name.startswith("grelmicro")]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    message = records[0].getMessage()
+    assert "release of lock 'cart'" in message
+    assert "ValueError" in message
+    assert "detail that stays out" not in message
+
+
+async def test_run_to_completion_logs_nothing_when_the_work_succeeds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cancel over work that ends well logs nothing."""
+    resume = asyncio.Event()
+
+    async def work() -> None:
+        await resume.wait()
+
+    with caplog.at_level(logging.WARNING, logger="grelmicro"):
+        task = asyncio.create_task(run_to_completion(work(), what="anything"))
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert [r for r in caplog.records if r.name.startswith("grelmicro")] == []
+
+
+async def test_run_to_completion_names_unnamed_work_by_its_function(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With no `what`, the warning names the coroutine function."""
+    resume = asyncio.Event()
+
+    async def rollback_the_batch() -> None:
+        await resume.wait()
+        raise OSError
+
+    with caplog.at_level(logging.WARNING, logger="grelmicro"):
+        task = asyncio.create_task(
+            run_to_completion(rollback_the_batch(), what="rollback_the_batch")
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (record,) = [r for r in caplog.records if r.name.startswith("grelmicro")]
+    assert "rollback_the_batch" in record.getMessage()
+    assert "OSError" in record.getMessage()

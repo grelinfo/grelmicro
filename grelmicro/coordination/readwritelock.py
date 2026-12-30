@@ -436,7 +436,10 @@ class _Mode:
                 await release(name=self._lock._lock_name, token=token)  # noqa: SLF001
 
         with suppress(Exception):
-            await run_to_completion(settle())
+            await run_to_completion(
+                settle(),
+                what=f"release of read-write lock {self._lock._name!r}",  # noqa: SLF001
+            )
 
 
 class ReadMode(_Mode):
@@ -689,7 +692,10 @@ class ReadMode(_Mode):
         Raises:
             LockReleaseError: The backend call failed.
         """
-        return await run_to_completion(self._drop(guard, guards, holder))
+        return await run_to_completion(
+            self._drop(guard, guards, holder),
+            what=f"release of read-write lock {self._lock._name!r}",  # noqa: SLF001
+        )
 
     async def _drop[K](
         self,
@@ -1193,7 +1199,11 @@ class WriteMode(_Mode):
                     token, self.backend.release_write
                 )
             with suppress(Exception):
-                await run_to_completion(self._withdraw_intent(token))
+                await run_to_completion(
+                    self._withdraw_intent(token),
+                    what="write intent withdrawal of read-write lock "
+                    f"{self._lock._name!r}",  # noqa: SLF001
+                )
             raise
 
     async def _withdraw_intent(self, token: str) -> None:
@@ -1223,7 +1233,10 @@ class WriteMode(_Mode):
         Raises:
             LockReleaseError: The backend call failed.
         """
-        return await run_to_completion(self._drop(guard, guards, holder))
+        return await run_to_completion(
+            self._drop(guard, guards, holder),
+            what=f"release of read-write lock {self._lock._name!r}",  # noqa: SLF001
+        )
 
     async def _drop[K](
         self,
@@ -1424,7 +1437,10 @@ class WriteMode(_Mode):
         task = self._running_task()
         if self._task_guards.get(task) is not guard:
             raise LockNotOwnedError(name=self.name)
-        return await run_to_completion(self._downgrade(guard, task))
+        return await run_to_completion(
+            self._downgrade(guard, task),
+            what=f"downgrade of read-write lock {self._lock._name!r}",  # noqa: SLF001
+        )
 
     async def _downgrade(
         self, guard: WriteGuard, task: asyncio.Task[object]

@@ -193,7 +193,10 @@ class RenewedHold[H](Hold[H]):
         if self._revoked:
             own_cancel = self._task.uncancel() <= self._cancelling
         try:
-            await run_to_completion(asyncio.wait((self._renewer,)))
+            await run_to_completion(
+                asyncio.wait((self._renewer,)),
+                what=f"renewal of lock {self._name!r}",
+            )
         finally:
             if self._lost:
                 await self._drop()
