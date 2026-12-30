@@ -233,3 +233,63 @@ def test_the_names_kept_in_memory_stay_bounded(
         log_message(backend, "order", **{f"field_{index}": "o-1"})
     assert len(shared._known_names) <= limit
     assert "field_4" in _written(capsys)
+
+
+KEPT_FIELDS: dict[str, object] = {
+    "lock_key": "orders-lock-1",
+    "cache_key": "orders-cache-1",
+    "token_type": "orders-bearer-1",
+    "auth_method": "orders-basic-1",
+    "prompt_tokens": 1201,
+    "completion_tokens": 3.5,
+    "total_tokens": 1204,
+    "tokens": 77,
+}
+"""Names a lock, cache, OAuth or LLM line uses that hold no credential."""
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+@pytest.mark.parametrize("key", list(KEPT_FIELDS))
+def test_a_field_that_holds_no_credential_keeps_its_value(
+    backend: str,
+    log_format: str,
+    key: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lock or cache key, a token type, an auth method and a token count show."""
+    _configure(backend, log_format, monkeypatch)
+    log_message(backend, "order", **{key: KEPT_FIELDS[key]})
+    line = _written(capsys)
+    assert str(KEPT_FIELDS[key]) in line
+    assert "***" not in line
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+@pytest.mark.parametrize(
+    "key",
+    [
+        "key",
+        "idempotency_key",
+        "api_lock_key",
+        "prompt_tokens",
+        "tokens",
+        "Lock_Key",
+        "token_types",
+    ],
+)
+def test_a_name_close_to_a_kept_one_is_still_masked(
+    backend: str,
+    log_format: str,
+    key: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`key`, `idempotency_key`, a longer name and text under `tokens` are masked."""
+    _configure(backend, log_format, monkeypatch)
+    log_message(backend, "order", **{key: SECRET})
+    line = _written(capsys)
+    assert SECRET not in line
+    assert "***" in line
