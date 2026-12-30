@@ -1,4 +1,7 @@
-"""A log field whose name names a credential is masked on every backend."""
+"""A log field whose name names a credential is masked on every backend, once turned on.
+
+Masking is off by default, so most tests here turn it on.
+"""
 
 import re
 from collections.abc import Callable
@@ -6,7 +9,12 @@ from collections.abc import Callable
 import pytest
 
 from grelmicro.log import configure
-from tests.logging.conftest import BACKENDS, log_message, parse_json_log
+from tests.logging.conftest import (
+    BACKENDS,
+    log_message,
+    parse_json_log,
+    parse_json_logs,
+)
 
 pytestmark = pytest.mark.usefixtures("reset_backend")
 
@@ -25,9 +33,12 @@ def _configure(
     log_format: str,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    masking: bool | None = None,
+    masking: bool | None = True,
 ) -> None:
-    """Configure `backend` to write `log_format` lines."""
+    """Configure `backend` to write `log_format` lines, masking on unless told.
+
+    `masking=None` leaves it to the default and the environment.
+    """
     monkeypatch.setenv("GREL_LOG_OTEL_ENABLED", "false")
     monkeypatch.setenv("GREL_LOG_BACKEND", backend)
     monkeypatch.setenv("GREL_LOG_FORMAT", log_format)
@@ -161,16 +172,66 @@ def test_masking_turned_off_writes_the_value(
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("log_format", FORMATS)
+def test_masking_is_off_by_default(
+    backend: str,
+    log_format: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With nothing set, a field named after a credential is written as given."""
+    monkeypatch.delenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", raising=False)
+    _configure(backend, log_format, monkeypatch, masking=None)
+    log_message(backend, "login", password=SECRET, api_key=SECRET, code="c-1")
+    written = _written(capsys)
+    assert written.count(SECRET) == 2  # noqa: PLR2004
+    assert "c-1" in written
+    assert "***" not in written
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_masking_turned_on_from_the_environment(
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=true` turns masking on."""
+    monkeypatch.setenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", "true")
+    _configure(backend, "json", monkeypatch, masking=None)
+    log_message(backend, "login", password=SECRET, user="ada")
+    line = parse_json_log(_written(capsys))
+    assert (line["password"], line["user"]) == ("***", "ada")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_masking_turned_off_from_the_environment(
     backend: str,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` turns masking off."""
+    """`GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` keeps masking off."""
     monkeypatch.setenv("GREL_LOG_CREDENTIAL_MASKING_ENABLED", "false")
-    _configure(backend, "json", monkeypatch)
+    _configure(backend, "json", monkeypatch, masking=None)
     log_message(backend, "login", password=SECRET)
     assert parse_json_log(_written(capsys))["password"] == SECRET
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "name", ["api_tokens", "access_tokens", "refresh_tokens"]
+)
+def test_a_number_under_a_plural_of_tokens_stays_visible(
+    backend: str,
+    name: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Masking on, a number under such a name is a count, and text under it is masked."""
+    _configure(backend, "json", monkeypatch)
+    log_message(backend, "issued", **{name: 3})
+    log_message(backend, "issued", **{name: SECRET})
+    lines = parse_json_logs(_written(capsys))
+    assert [line[name] for line in lines] == [3, "***"]
 
 
 def _raise(*_args: object, **_kwargs: object) -> bool:

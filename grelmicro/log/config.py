@@ -83,10 +83,10 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
         Doc(
             "Write `***` for the value of a top-level field whose name "
             "names a credential, such as `password` or `api_key`, by the "
-            "rule `describe()` masks config fields by. A nested value, "
-            "the message and an error are written as given."
+            "rule `describe()` masks config fields by. Off by default. A "
+            "nested value, the message and an error are written as given."
         ),
-    ] = True
+    ] = False
     queue_enabled: Annotated[
         bool,
         Doc(

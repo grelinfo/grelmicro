@@ -97,7 +97,7 @@ def configure(  # noqa: PLR0913
             """
             Write `***` for a top-level field named after a credential.
 
-            Default: True. A nested value, the message and an error are
+            Default: False. A nested value, the message and an error are
             written as given.
             """
         ),

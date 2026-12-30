@@ -118,7 +118,7 @@ class Log:
             bool | None,
             Doc(
                 "Write `***` for a top-level field named after a "
-                "credential, such as `password`. Default: True."
+                "credential, such as `password`. Default: False."
             ),
         ] = None,
         queue_enabled: Annotated[
