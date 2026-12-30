@@ -992,9 +992,18 @@ def _query_timeouts(options: Mapping[str, list[str]]) -> dict[str, float]:
     return timeouts
 
 
-def _usable_timeout(value: float) -> bool:
-    """Return whether the client library can wait `value` seconds."""
-    return not isinstance(value, bool) and math.isfinite(value) and value > 0
+def _usable_timeout(value: object) -> bool:
+    """Return whether the client library can wait `value` seconds.
+
+    A bool or a number written as text is refused: Python counts the one as a
+    number, and the client library cannot use the other.
+    """
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def _given_timeouts(
