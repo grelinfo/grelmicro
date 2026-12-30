@@ -1196,8 +1196,8 @@ def test_a_read_documents_the_header_a_client_sends_back() -> None:
     operation = app.openapi()["paths"]["/carts/1"]["get"]
 
     # Assert
-    assert _parameters(operation) == ["If-None-Match"]
-    assert [p["required"] for p in operation["parameters"]] == [False]
+    assert _parameters(operation) == ["If-None-Match", "If-Modified-Since"]
+    assert [p["required"] for p in operation["parameters"]] == [False, False]
     assert "304" in operation["responses"]
 
 
@@ -1210,7 +1210,7 @@ def test_a_write_documents_the_precondition_and_its_refusals() -> None:
     operation = app.openapi()["paths"]["/carts/1"]["patch"]
 
     # Assert
-    assert _parameters(operation) == ["If-Match"]
+    assert _parameters(operation) == ["If-Match", "If-Unmodified-Since"]
     assert "412" in operation["responses"]
     assert "428" in operation["responses"]
 
@@ -1226,8 +1226,14 @@ def test_the_header_is_optional_until_it_is_enforced() -> None:
     strict = enforced.openapi()["paths"]["/carts/1"]["patch"]["parameters"]
 
     # Assert
-    assert [p["required"] for p in loose if p["in"] == "header"] == [False]
-    assert [p["required"] for p in strict if p["in"] == "header"] == [True]
+    assert [p["required"] for p in loose if p["in"] == "header"] == [
+        False,
+        False,
+    ]
+    assert [p["required"] for p in strict if p["in"] == "header"] == [
+        True,
+        False,
+    ]
     assert "If-None-Match: *" not in loose[0]["description"]
 
 
@@ -1285,7 +1291,10 @@ def test_an_excluded_path_is_left_out_of_the_schema_too() -> None:
 
     # Assert
     assert _parameters(schema["/metrics"]["get"]) == []
-    assert _parameters(schema["/carts/1"]["get"]) == ["If-None-Match"]
+    assert _parameters(schema["/carts/1"]["get"]) == [
+        "If-None-Match",
+        "If-Modified-Since",
+    ]
 
 
 def test_openapi_false_leaves_the_conditional_schema_alone() -> None:
@@ -1367,7 +1376,10 @@ def test_the_schema_documents_only_what_is_included() -> None:
     schema = app.openapi()["paths"]
 
     # Assert
-    assert _parameters(schema["/carts/1"]["get"]) == ["If-None-Match"]
+    assert _parameters(schema["/carts/1"]["get"]) == [
+        "If-None-Match",
+        "If-Modified-Since",
+    ]
     assert _parameters(schema["/metrics"]["get"]) == []
 
 
@@ -1417,7 +1429,7 @@ def test_a_component_from_config_documents_by_default() -> None:
     operation = app.openapi()["paths"]["/carts/1"]["get"]
 
     # Assert
-    assert _parameters(operation) == ["If-None-Match"]
+    assert _parameters(operation) == ["If-None-Match", "If-Modified-Since"]
 
 
 async def test_a_reconfigured_component_still_runs_at_the_route() -> None:
@@ -1500,6 +1512,7 @@ def test_the_injected_guard_declares_what_the_client_sends() -> None:
         "cart_id",
         "If-Match",
         "If-None-Match",
+        "If-Unmodified-Since",
     ]
 
 
@@ -1622,7 +1635,12 @@ def test_the_injected_guard_declares_both_headers() -> None:
     headers = _headers(app.openapi()["paths"]["/carts/{cart_id}"]["get"])
 
     # Assert
-    assert set(headers) == {"If-Match", "If-None-Match"}
+    assert set(headers) == {
+        "If-Match",
+        "If-None-Match",
+        "If-Unmodified-Since",
+        "If-Modified-Since",
+    }
 
 
 def _headers(operation: dict[str, Any]) -> dict[str, bool]:

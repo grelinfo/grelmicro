@@ -3,7 +3,8 @@
 `ConditionalRequests` registers the middleware that binds each request's
 preconditions and puts an `ETag` on the response, and `check_precondition`
 is what a handler calls to refuse a write whose `If-Match` no longer
-matches.
+matches. A handler that records a modification date gets `Last-Modified`
+on its read and the `If-Modified-Since` and `If-Unmodified-Since` checks.
 
 Read more in the [Conditional Requests](../http/conditional.md) docs.
 """
@@ -16,7 +17,8 @@ import json
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import format_datetime
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -158,6 +160,41 @@ _KEPT_ON_304 = frozenset(
     }
 )
 """Headers a `304` carries, per RFC 9110. The rest describe content it has none of."""
+
+_MONTHS: Final = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+"""Month names as an HTTP-date spells them."""
+
+_MONTH = "(" + "|".join(_MONTHS) + ")"
+_CLOCK = r"(\d{2}):(\d{2}):(\d{2})"
+
+_IMF_FIXDATE = re.compile(
+    rf"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{{2}}) {_MONTH} (\d{{4}}) {_CLOCK} GMT"
+)
+"""The preferred HTTP-date: `Sun, 06 Nov 1994 08:49:37 GMT`."""
+
+_RFC_850 = re.compile(
+    rf"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (\d{{2}})-{_MONTH}-(\d{{2}}) "
+    rf"{_CLOCK} GMT"
+)
+"""The obsolete RFC 850 form: `Sunday, 06-Nov-94 08:49:37 GMT`."""
+
+_ASCTIME = re.compile(
+    rf"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) {_MONTH} ([ \d]\d) {_CLOCK} (\d{{4}})"
+)
+"""The obsolete asctime form: `Sun Nov  6 08:49:37 1994`."""
 
 _request: ContextVar[_Conditional] = ContextVar("grelmicro_conditional")
 """The current request's conditional state, bound by the middleware."""
@@ -364,6 +401,13 @@ _STILL_MATCHES: Final = (
 )
 """What `If-None-Match` naming the current tag is refused with."""
 
+_CHANGED_SINCE: Final = (
+    "The resource changed after the date the request named in "
+    "If-Unmodified-Since, so the write is refused. Read it again and send "
+    "its new Last-Modified, or its ETag in If-Match."
+)
+"""What a stale `If-Unmodified-Since` is refused with."""
+
 
 @dataclass(frozen=True, slots=True)
 class _Preconditions:
@@ -375,24 +419,42 @@ class _Preconditions:
 
     if_match: tuple[str, ...] | None = None
     if_none_match: tuple[str, ...] | None = None
+    if_modified_since: datetime | None = None
+    """Read on `GET` and `HEAD` only, the methods RFC 9110 gives it."""
+    if_unmodified_since: datetime | None = None
 
-    def check(self, current: str | None, *, require: bool) -> None:
+    def check(
+        self,
+        current: str | None,
+        *,
+        require: bool,
+        last_modified: datetime | None = None,
+    ) -> None:
         """Evaluate the preconditions against the resource as it is now.
 
-        The order is RFC 9110's: `If-Match` first, then `If-None-Match`,
-        then the service's own requirement that the request be
-        conditional.
+        The order is RFC 9110's: `If-Match` first, or `If-Unmodified-Since`
+        when it is absent, then `If-None-Match`, then the service's own
+        requirement that the request be conditional. A date precondition
+        counts only where the handler gave a date to compare.
 
         Raises:
             PreconditionFailedError: If a precondition does not hold.
-            PreconditionRequiredError: If `require` and neither header
-                was sent.
+            PreconditionRequiredError: If `require` and no precondition
+                the handler can evaluate was sent.
         """
+        since = None if self.if_match is not None else self.if_unmodified_since
+        dated = since is not None and last_modified is not None
         if self.if_match is not None:
             if current is None:
                 raise PreconditionFailedError(_NO_RESOURCE)
             if not _matches_strong(self.if_match, current):
                 raise PreconditionFailedError
+        elif (
+            since is not None
+            and last_modified is not None
+            and last_modified > since
+        ):
+            raise PreconditionFailedError(_CHANGED_SINCE)
         if self.if_none_match is not None:
             if _matches_weak(self.if_none_match, current):
                 message = (
@@ -402,7 +464,7 @@ class _Preconditions:
                 )
                 raise PreconditionFailedError(message)
             return
-        if require and self.if_match is None:
+        if require and self.if_match is None and not dated:
             raise PreconditionRequiredError
 
 
@@ -417,6 +479,26 @@ class _Conditional:
 
     preconditions: _Preconditions
     etag: str | None = None
+    last_modified: datetime | None = None
+    """The date a handler recorded with `check_freshness`, in whole seconds."""
+
+    def fresh(self, etag: str | None) -> bool:
+        """Return whether the client already holds the representation.
+
+        `etag` is the tag the response carries. RFC 9110 has
+        `If-None-Match` decide when it is sent, and `If-Modified-Since`
+        only when it is not, so a client holding a stale tag is never
+        answered `304` because of a date.
+        """
+        tags = self.preconditions.if_none_match
+        if tags is not None:
+            return _matches_weak(tags, etag)
+        since = self.preconditions.if_modified_since
+        return (
+            since is not None
+            and self.last_modified is not None
+            and self.last_modified <= since
+        )
 
 
 def _matches_strong(tags: tuple[str, ...], current: str) -> bool:
@@ -454,6 +536,116 @@ def _opaque(tag: str) -> str:
     return tag.removeprefix(_WEAK_PREFIX)
 
 
+def _modified_at(value: object) -> datetime:
+    """Return the modification date a handler gave, as HTTP sends it.
+
+    HTTP-date counts whole seconds in GMT, so the date is turned to UTC
+    and its fraction dropped. A date later than now is replaced by now, as
+    RFC 9110 asks of an origin server whose clock says it lies in the
+    future.
+
+    Raises:
+        TypeError: If it is not a `datetime`.
+        ValueError: If it has no timezone, which leaves no instant to
+            convert to GMT.
+    """
+    if not is_instance(value, datetime):
+        msg = (
+            f"last_modified= takes a datetime, got {type_name(value)}. "
+            f"Pass the column the resource records its last change in."
+        )
+        raise TypeError(msg)
+    stamp = cast("datetime", value)
+    if stamp.utcoffset() is None:
+        msg = (
+            f"last_modified= takes a timezone-aware datetime, got "
+            f"{stamp.isoformat()} with none, so there is no instant to send "
+            f"in GMT. Attach the zone it was recorded in, such as "
+            f"value.replace(tzinfo=UTC)."
+        )
+        raise ValueError(msg)
+    now = datetime.now(UTC).replace(microsecond=0)
+    return min(stamp.astimezone(UTC).replace(microsecond=0), now)
+
+
+def _http_date(stamp: datetime) -> bytes:
+    """Return `stamp` as an IMF-fixdate, the HTTP-date a sender uses."""
+    return format_datetime(stamp, usegmt=True).encode("latin-1")
+
+
+def _parse_http_date(value: str) -> datetime | None:
+    """Return the instant an HTTP-date names, or None when it names none.
+
+    A recipient takes all three forms RFC 9110 lists. A two-digit year
+    more than 50 years ahead is the most recent past year with those
+    digits.
+    """
+    try:
+        if match := _IMF_FIXDATE.fullmatch(value):
+            day, month, year, hour, minute, second = match.groups()
+            return _instant(year, month, day, hour, minute, second)
+        if match := _RFC_850.fullmatch(value):
+            day, month, short, hour, minute, second = match.groups()
+            year = _full_year(int(short))
+            return _instant(year, month, day, hour, minute, second)
+        if match := _ASCTIME.fullmatch(value):
+            month, day, hour, minute, second, year = match.groups()
+            return _instant(year, month, day, hour, minute, second)
+    except ValueError:
+        # A day or a time out of range, such as 31 Feb or 25:00.
+        return None
+    return None
+
+
+def _instant(
+    year: str | int,
+    month: str,
+    day: str,
+    hour: str,
+    minute: str,
+    second: str,
+) -> datetime:
+    """Build the UTC instant one parsed HTTP-date names.
+
+    Raises:
+        ValueError: If a field is out of range.
+    """
+    return datetime(
+        int(year),
+        _MONTHS.index(month) + 1,
+        int(day),
+        int(hour),
+        int(minute),
+        int(second),
+        tzinfo=UTC,
+    )
+
+
+def _full_year(short: int) -> int:
+    """Return the year a two-digit RFC 850 year stands for."""
+    this_year = datetime.now(UTC).year
+    year = this_year - this_year % 100 + short
+    return year - 100 if year > this_year + 50 else year
+
+
+def _date_header(
+    headers: Sequence[tuple[bytes, bytes]], name: bytes
+) -> datetime | None:
+    """Return the instant a date header names, or None when it is ignored.
+
+    RFC 9110 ignores a date precondition that is not one valid HTTP-date,
+    so one sent twice, or one that does not parse, reads as absent.
+    """
+    values = [
+        raw_value.decode("latin-1").strip()
+        for raw_name, raw_value in headers
+        if raw_name.lower() == name
+    ]
+    if len(values) != 1:
+        return None
+    return _parse_http_date(values[0])
+
+
 def check_precondition(
     version: Annotated[
         object,
@@ -485,6 +677,15 @@ def check_precondition(
             "write must be conditional."
         ),
     ] = True,
+    last_modified: Annotated[
+        datetime | None,
+        Doc(
+            "When the resource last changed, timezone-aware. Answers "
+            "`If-Unmodified-Since` with `412` when the resource changed "
+            "after the date the client sent. `If-Match` decides instead "
+            "when both arrive."
+        ),
+    ] = None,
 ) -> None:
     """Refuse a write whose precondition no longer holds.
 
@@ -513,18 +714,30 @@ def check_precondition(
     threaded through the handler signature and the same line works on
     every framework.
 
+    A client that only speaks dates sends `If-Unmodified-Since`. Pass
+    `last_modified=` to answer it as well:
+
+    ```python
+    check_precondition(cart.version, last_modified=cart.updated_at)
+    ```
+
     Raises:
         PreconditionFailedError: If the resource is not in the state the
-            request's `If-Match` or `If-None-Match` asked for. Answers `412`.
+            request's `If-Match`, `If-None-Match` or `If-Unmodified-Since`
+            asked for. Answers `412`.
         PreconditionRequiredError: If `require` and the request carried
             no precondition. Answers `428`.
         OutOfContextError: If `ConditionalRequests()` is not registered,
             so no request headers were ever read.
         TypeError: If neither the version nor `etag` is given, or both
-            are.
+            are, or `last_modified` is not a `datetime`.
+        ValueError: If `last_modified` has no timezone.
     """
     current = _current(version, etag)
-    _bound("check_precondition").preconditions.check(current, require=require)
+    stamp = None if last_modified is None else _modified_at(last_modified)
+    _bound("check_precondition").preconditions.check(
+        current, require=require, last_modified=stamp
+    )
 
 
 def _check_sent_precondition(
@@ -534,10 +747,12 @@ def _check_sent_precondition(
     *,
     etag: str | None = None,
     require: bool = True,
+    if_unmodified_since: str | None = None,
+    last_modified: datetime | None = None,
 ) -> None:
     """Evaluate preconditions read somewhere other than the request scope.
 
-    What the FastAPI dependency calls: it declares the two headers itself,
+    What the FastAPI dependency calls: it declares the headers itself,
     so it answers from those rather than from the middleware's binding, and
     a route that injects it works whether or not the component is
     registered.
@@ -547,10 +762,17 @@ def _check_sent_precondition(
             the resource carries.
         PreconditionRequiredError: If `require` and neither header arrived.
     """
+    current = _current(version, etag)
+    stamp = None if last_modified is None else _modified_at(last_modified)
     _Preconditions(
         if_match=_split(if_match),
         if_none_match=_split(if_none_match),
-    ).check(_current(version, etag), require=require)
+        if_unmodified_since=(
+            None
+            if if_unmodified_since is None
+            else _parse_http_date(if_unmodified_since.strip())
+        ),
+    ).check(current, require=require, last_modified=stamp)
 
 
 def _split(value: str | None) -> tuple[str, ...] | None:
@@ -618,6 +840,15 @@ def check_freshness(
             "or the version, never both."
         ),
     ] = None,
+    last_modified: Annotated[
+        datetime | None,
+        Doc(
+            "When the resource last changed, timezone-aware. The response "
+            "carries it as `Last-Modified`, and a read whose "
+            "`If-Modified-Since` is not older is answered `304`. Given "
+            "alone, it is the only validator the handler records."
+        ),
+    ] = None,
 ) -> bool:
     """Answer this read with an entity tag, and say whether it changed.
 
@@ -650,17 +881,39 @@ def check_freshness(
     Recording a tag also spares the middleware hashing the response body,
     which it does only for a handler that recorded none.
 
+    A client that only speaks dates sends `If-Modified-Since`. Pass the
+    modification date too, and one call answers both:
+
+    ```python
+    if check_freshness(cart.version, last_modified=cart.updated_at):
+        raise HTTPException(status_code=304)
+    ```
+
+    The response carries `Last-Modified` as an HTTP-date, in whole seconds
+    of GMT. RFC 9110 has `If-None-Match` decide whenever it is sent, so a
+    date is compared only for a client that sent no entity tag. Prefer the
+    version: two writes inside one second share a date, and a client
+    holding the first one misses the second.
+
     Raises:
         OutOfContextError: If `ConditionalRequests()` is not registered,
             so no request headers were ever read.
-        TypeError: If neither the version nor `etag` is given, or both
-            are.
+        TypeError: If neither the version, `etag` nor `last_modified` is
+            given, if both the version and `etag` are, or if
+            `last_modified` is not a `datetime`.
+        ValueError: If `last_modified` has no timezone, so no instant to
+            send in GMT.
     """
-    current = _current(version, etag)
+    stamp = None if last_modified is None else _modified_at(last_modified)
+    current = (
+        None
+        if stamp is not None and version is _UNSET and etag is None
+        else _current(version, etag)
+    )
     conditional = _bound("check_freshness")
     conditional.etag = current
-    tags = conditional.preconditions.if_none_match
-    return tags is not None and _matches_weak(tags, current)
+    conditional.last_modified = stamp
+    return conditional.fresh(current)
 
 
 def _bound(caller: str) -> _Conditional:
@@ -746,7 +999,7 @@ def _state_of(
 class ConditionalRequestsMiddleware:
     """Bind each request's preconditions and put an `ETag` on the response.
 
-    Four things, none of which a handler should have to write:
+    Five things, none of which a handler should have to write:
 
     - Every `If-Match` and `If-None-Match` header is parsed and bound for
       the request, so `check_precondition(...)` reads them with no request
@@ -757,6 +1010,9 @@ class ConditionalRequestsMiddleware:
       `304 Not Modified` with no body.
     - A method named in `require_precondition` that carries neither
       precondition header is answered `428`, before it reaches a handler.
+    - A modification date a handler recorded goes on the response as
+      `Last-Modified`, and a `GET` or `HEAD` whose `If-Modified-Since` is
+      not older is answered `304`, unless it sent `If-None-Match`.
 
     ```python
     from grelmicro import Grelmicro
@@ -899,9 +1155,16 @@ class ConditionalRequestsMiddleware:
             return
 
         headers = scope["headers"]
+        readable = scope["method"] in _SAFE_METHODS
         preconditions = _Preconditions(
             if_match=_tags(headers, b"if-match"),
             if_none_match=_tags(headers, b"if-none-match"),
+            if_modified_since=(
+                _date_header(headers, b"if-modified-since")
+                if readable
+                else None
+            ),
+            if_unmodified_since=_date_header(headers, b"if-unmodified-since"),
         )
         if scope["method"] in state.require_precondition and (
             preconditions.if_match is None
@@ -917,7 +1180,7 @@ class ConditionalRequestsMiddleware:
                 send,
                 conditional=conditional,
                 max_body_size=config.max_body_size,
-                readable=scope["method"] in _SAFE_METHODS,
+                readable=readable,
                 hash_body=config.etag_responses,
                 head=scope["method"] == "HEAD",
             )
@@ -937,7 +1200,9 @@ class _ResponseShaper:
 
     A handler that recorded a version needs none of that: its entity tag
     is known before the first byte, so even a stream carries it, and even
-    a stream is swapped for a `304` when the client already holds it.
+    a stream is swapped for a `304` when the client already holds it. A
+    recorded modification date is known that early too, and joins the
+    same decision.
     """
 
     def __init__(
@@ -1022,7 +1287,7 @@ class _ResponseShaper:
             return
         body = b"".join(self._chunks)
         etag = self._tag(body)
-        if etag is not None and self._not_modified(etag):
+        if self._not_modified(etag):
             await self._send_not_modified(etag)
             self._released = True
             self._answered = True
@@ -1060,19 +1325,24 @@ class _ResponseShaper:
             return None
         return etag_of(body)
 
-    def _not_modified(self, etag: str) -> bool:
-        """Return whether the client already holds this representation."""
-        tags = self._conditional.preconditions.if_none_match
-        status = self._start["status"] if self._start else 0
-        return (
-            self._readable
-            and _carries_a_representation(status)
-            and tags is not None
-            and _matches_weak(tags, etag)
-        )
+    def _not_modified(self, etag: str | None) -> bool:
+        """Return whether the client already holds this representation.
 
-    async def _send_not_modified(self, etag: str) -> None:
-        """Answer `304`, leaving off the headers that describe the body."""
+        `If-None-Match` decides when it was sent, against the tag this
+        response carries. Otherwise `If-Modified-Since` does, against the
+        date the handler recorded, which is the only date compared.
+        """
+        status = self._start["status"] if self._start else 0
+        if not self._readable or not _carries_a_representation(status):
+            return False
+        return self._conditional.fresh(etag)
+
+    async def _send_not_modified(self, etag: str | None) -> None:
+        """Answer `304`, leaving off the headers that describe the body.
+
+        It carries its entity tag, or the recorded `Last-Modified` when it
+        has none, which is what RFC 9110 lets a `304` guide a cache with.
+        """
         start = self._start
         if start is None:  # pragma: no cover
             return
@@ -1081,7 +1351,12 @@ class _ResponseShaper:
             for name, value in start["headers"]
             if name.lower() not in _DROPPED_ON_304
         ]
-        headers.append((b"etag", etag.encode("latin-1")))
+        if etag is not None:
+            headers.append((b"etag", etag.encode("latin-1")))
+        else:
+            headers = _with_last_modified(
+                headers, self._conditional.last_modified
+            )
         await self._send(
             {
                 "type": "http.response.start",
@@ -1104,29 +1379,37 @@ class _ResponseShaper:
         one case where this closes the response rather than leaving it
         open for what the app is still sending.
 
-        A recorded version tags the response and can still answer `304`
-        here, because neither needs the body. A tag the handler set itself
-        decides that `304` in place of the recorded one.
+        A recorded version or date tags the response and can still answer
+        `304` here, because neither needs the body. A tag the handler set
+        itself decides that `304` in place of the recorded one.
         """
         if self._released:  # pragma: no cover
             return
         start = self._start
         recorded = self._conditional.etag
-        if start is not None and recorded is not None:
-            tag = _own_etag(start) or recorded
+        stamp = self._conditional.last_modified
+        if start is not None and (recorded is not None or stamp is not None):
+            own = _own_etag(start)
+            tag = own or recorded
             if self._not_modified(tag):
                 await self._send_not_modified(tag)
                 self._released = True
                 self._answered = True
                 return
+            status = start["status"]
             if (
-                _carries_a_representation(start["status"])
-                and _own_etag(start) is None
+                recorded is not None
+                and _carries_a_representation(status)
+                and own is None
             ):
                 start["headers"] = [
                     *start["headers"],
                     (b"etag", recorded.encode("latin-1")),
                 ]
+            if _carries_a_representation(status) or (
+                status == _HTTP_304_NOT_MODIFIED and tag is None
+            ):
+                start["headers"] = _with_last_modified(start["headers"], stamp)
         self._released = True
         if start is not None:  # pragma: no branch
             await self._send(start)
@@ -1138,6 +1421,20 @@ class _ResponseShaper:
                     "more_body": not complete,
                 }
             )
+
+
+def _with_last_modified(
+    headers: list[tuple[bytes, bytes]], stamp: datetime | None
+) -> list[tuple[bytes, bytes]]:
+    """Return the headers with the recorded `Last-Modified` added.
+
+    A `Last-Modified` the handler set itself is kept in its place.
+    """
+    if stamp is None or any(
+        name.lower() == b"last-modified" for name, _ in headers
+    ):
+        return headers
+    return [*headers, (b"last-modified", _http_date(stamp))]
 
 
 def _own_etag(start: Message) -> str | None:
@@ -1431,10 +1728,11 @@ class ConditionalRequests(
 
         Every operation the middleware covers, by `include` and `exclude`:
 
-        - A `GET` or `HEAD` gains `If-None-Match` and the `304` it can
-          answer.
-        - A `PUT`, `PATCH` or `DELETE` gains `If-Match`, the `412` a stale
-          one gets, and the `428` a missing one gets. So does any other
+        - A `GET` or `HEAD` gains `If-None-Match`, `If-Modified-Since` and
+          the `304` they can answer.
+        - A `PUT`, `PATCH` or `DELETE` gains `If-Match` and
+          `If-Unmodified-Since`, the `412` a stale one gets, and the `428`
+          a missing one gets. So does any other
           method named in `require_precondition` or declared
           `precondition_required`, where `If-Match` is marked required.
 
@@ -1560,10 +1858,29 @@ def describe_conditional(
                 ),
             },
         )
+        add_parameter(
+            operation,
+            path_item,
+            {
+                "name": "If-Modified-Since",
+                "in": "header",
+                "required": False,
+                "schema": {"type": "string"},
+                "description": (
+                    "`Last-Modified` of the version the client holds, for "
+                    "a client without an entity tag. Checked only where the "
+                    "service records a modification date. There it answers "
+                    "`304 Not Modified` while the resource has not changed "
+                    "since. Elsewhere it is ignored, and it is ignored "
+                    "whenever `If-None-Match` is sent."
+                ),
+            },
+        )
         merge_response(
             operation,
             "304",
-            "The entity tag still matches, so the body is not sent again.",
+            "The entity tag still matches, or the resource has not changed "
+            "since `If-Modified-Since`, so the body is not sent again.",
             "",
             media_type,
         )
@@ -1586,11 +1903,30 @@ def describe_conditional(
                 ),
             },
         )
+        add_parameter(
+            operation,
+            path_item,
+            {
+                "name": "If-Unmodified-Since",
+                "in": "header",
+                "required": False,
+                "schema": {"type": "string"},
+                "description": (
+                    "`Last-Modified` of the version being updated, for a "
+                    "client without an entity tag. Checked only where the "
+                    "service records a modification date. There the write "
+                    "is refused if the resource changed since. Elsewhere it "
+                    "is ignored and does not make the write conditional. "
+                    "Ignored when `If-Match` is sent."
+                ),
+            },
+        )
         merge_response(
             operation,
             "412",
             "The entity tag in `If-Match` is not the one the resource "
-            "carries now.",
+            "carries now, or the resource changed since "
+            "`If-Unmodified-Since`.",
             ref,
             media_type,
         )

@@ -4,6 +4,7 @@
 names.
 """
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated
 
 try:
@@ -70,10 +71,15 @@ class ConditionalRequest:
             str | None,
             Doc("What the client sent in `If-None-Match`, if anything."),
         ] = None,
+        if_unmodified_since: Annotated[
+            str | None,
+            Doc("What the client sent in `If-Unmodified-Since`, if anything."),
+        ] = None,
     ) -> None:
         """Take what the client sent, so a handler can read it raw too."""
         self.if_match = if_match
         self.if_none_match = if_none_match
+        self.if_unmodified_since = if_unmodified_since
 
     def check(
         self,
@@ -90,12 +96,20 @@ class ConditionalRequest:
             bool,
             Doc("Answer `428` when the request carries no precondition."),
         ] = True,
+        last_modified: Annotated[
+            datetime | None,
+            Doc(
+                "When the resource last changed, timezone-aware, to answer "
+                "`If-Unmodified-Since`."
+            ),
+        ] = None,
     ) -> None:
         """Refuse a write whose precondition no longer holds.
 
         Raises:
             PreconditionFailedError: If the resource is not in the state
-                the request's `If-Match` or `If-None-Match` asked for.
+                the request's `If-Match`, `If-None-Match` or
+                `If-Unmodified-Since` asked for.
             PreconditionRequiredError: If `require` and none was sent.
         """
         # From the headers this was handed, not from the request scope, so
@@ -107,6 +121,8 @@ class ConditionalRequest:
             version,
             etag=etag,
             require=require,
+            if_unmodified_since=self.if_unmodified_since,
+            last_modified=last_modified,
         )
 
     def fresh(
@@ -120,9 +136,16 @@ class ConditionalRequest:
             str | None,
             Doc("An entity tag that is already one, quotes included."),
         ] = None,
+        last_modified: Annotated[
+            datetime | None,
+            Doc(
+                "When the resource last changed, timezone-aware, sent as "
+                "`Last-Modified` and compared to `If-Modified-Since`."
+            ),
+        ] = None,
     ) -> bool:
         """Answer this read with an entity tag, and say whether it changed."""
-        return check_freshness(version, etag=etag)
+        return check_freshness(version, etag=etag, last_modified=last_modified)
 
 
 if TYPE_CHECKING:
@@ -189,6 +212,20 @@ elif HAS_FASTAPI:
                 ),
             ),
         ] = None,
+        if_unmodified_since: Annotated[
+            str | None,
+            _Header(
+                alias="If-Unmodified-Since",
+                description=(
+                    "`Last-Modified` of the version being updated, for a "
+                    "client without an entity tag. Checked only where the "
+                    "handler passes `last_modified=`. There the write is "
+                    "refused if the resource changed since. Elsewhere it is "
+                    "ignored and does not make the write conditional. "
+                    "`If-Match` decides instead when both are sent."
+                ),
+            ),
+        ] = None,
     ) -> ConditionalRequest:
         """Bind the guards to what this request carries.
 
@@ -196,7 +233,7 @@ elif HAS_FASTAPI:
         the operation that injects this documents them, and Swagger offers
         the fields exactly where a handler reads them.
         """
-        return ConditionalRequest(if_match, if_none_match)
+        return ConditionalRequest(if_match, if_none_match, if_unmodified_since)
 
     def _required_conditional(
         conditional: Annotated[ConditionalRequest, _Depends(_conditional)],

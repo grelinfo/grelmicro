@@ -428,10 +428,10 @@
       "()": "(scope, key) -> 'str'"
     },
     "check_freshness": {
-      "()": "(version=<object object at 0x...>, *, etag=None) -> 'bool'"
+      "()": "(version=<object object at 0x...>, *, etag=None, last_modified=None) -> 'bool'"
     },
     "check_precondition": {
-      "()": "(version=<object object at 0x...>, *, etag=None, require=True) -> 'None'"
+      "()": "(version=<object object at 0x...>, *, etag=None, require=True, last_modified=None) -> 'None'"
     },
     "etag_of": {
       "()": "(value, *, weak=False) -> 'str'"
@@ -503,7 +503,7 @@
       "()": "(*args, **kwargs)"
     },
     "ConditionalRequest": {
-      "()": "(if_match=None, if_none_match=None) -> None"
+      "()": "(if_match=None, if_none_match=None, if_unmodified_since=None) -> None"
     },
     "ConditionalRequired": {
       "()": "(*args, **kwargs)"

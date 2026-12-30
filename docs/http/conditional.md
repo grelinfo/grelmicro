@@ -43,8 +43,8 @@ Register `ConditionalRequests()`, and `micro.install(app)` adds the middleware:
 That one component is the whole opt-in. `micro.install(app)` then:
 
 - answers `412` and `428` on the wire, rather than letting them become a `500`,
-- puts `If-Match` and `If-None-Match` in the OpenAPI schema, so Swagger offers
-  the fields and a generated client sends them,
+- puts `If-Match`, `If-None-Match` and their date twins in the OpenAPI schema,
+  so Swagger offers the fields and a generated client sends them,
 - adds the `ETag` and the `304`.
 
 [`ErrorResponses()`](errors.md) is about **format, not status**. Register it to
@@ -83,10 +83,10 @@ async def update(cart_id: int, conditional: Conditional) -> Cart:
 imported functions are the portable form and work on Starlette and Litestar
 too, the injected one is FastAPI-native.
 
-The injected form declares `If-Match` and `If-None-Match` itself, so those show
-up in the schema for that operation alone, and `conditional.check(...)` answers
-from what the request carried whether or not `ConditionalRequests()` is
-registered. `fresh` still needs the component, since only the middleware can
+The injected form declares `If-Match`, `If-None-Match` and
+`If-Unmodified-Since` itself, so those show up in the schema for that operation
+alone, and `conditional.check(...)` answers from what the request carried
+whether or not `ConditionalRequests()` is registered. `fresh` still needs the component, since only the middleware can
 put the tag on the response.
 
 Inject `ConditionalRequired` instead to require a precondition on that route. A
@@ -228,6 +228,54 @@ check_precondition(cart.version if cart else None)
 ```
 
 The first call through creates. Every later one gets `412`, whoever raced it.
+
+## Dates, for a client without an entity tag
+
+Some clients never send an entity tag. Old caches, some CDNs and many HTTP
+libraries send `If-Modified-Since` and nothing else. Pass the modification date
+as well, and the same two calls answer them:
+
+```python title="conditional_dates.py"
+--8<-- "http/conditional_dates.py"
+```
+
+```text title="output"
+last-modified: Thu, 20 Aug 2026 10:00:00 GMT
+unchanged since: 304
+delete, changed since: 412
+delete, unchanged since: 204
+```
+
+| Where | The client sends | The service answers |
+|---|---|---|
+| Read | Nothing | `Last-Modified`, beside the `ETag`. |
+| Read | `If-Modified-Since` not older than the change | `304`, with the `ETag`. |
+| Write | `If-Unmodified-Since` older than the change | `412`. |
+
+The entity tag always decides when the client sends one.
+[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2) ignores
+`If-Modified-Since` when `If-None-Match` is sent, and `If-Unmodified-Since` when
+`If-Match` is sent. That order is the standard, so it has no option.
+
+`last_modified=` takes a timezone-aware `datetime`. A naive one raises
+`ValueError`, because it names no instant to send in GMT. The header is an
+HTTP-date in whole seconds, and a date later than the server's clock is sent as
+now, as RFC 9110 asks.
+
+Prefer the version. Two writes inside one second share a date, so a client
+holding the first misses the second.
+
+A few things stay as they were:
+
+- `check_freshness(last_modified=...)` alone works too. The response then keeps
+  its hashed `ETag`, and `If-None-Match` still decides when it is sent.
+- A `Last-Modified` the handler sets itself is kept and never compared.
+- `If-Unmodified-Since` counts as a precondition only where the handler passed
+  `last_modified=`. `require_precondition` and `ConditionalRequired` still ask
+  for `If-Match` or `If-None-Match`, because they answer before the handler
+  says whether it has a date.
+- A streamed response is never held back. The date is known before the first
+  byte, like a recorded version.
 
 ## Enforcing it
 
@@ -544,9 +592,15 @@ are reachable from the UI rather than something a reader has to know about:
 
 | Operation | Gains |
 |---|---|
-| `GET`, `HEAD` | An `If-None-Match` field, and the `304` it can answer. |
-| `PUT`, `PATCH`, `DELETE` | An `If-Match` field, plus the `412` and `428` responses. |
+| `GET`, `HEAD` | `If-None-Match` and `If-Modified-Since` fields, and the `304` they can answer. |
+| `PUT`, `PATCH`, `DELETE` | `If-Match` and `If-Unmodified-Since` fields, plus the `412` and `428` responses. |
 | `POST` | Nothing, unless the service requires a precondition there. A create has no version to match against. |
+
+The two date fields say in their description that they are checked only where
+the handler passes `last_modified=`. On any other route the service ignores
+them, so a write sending only `If-Unmodified-Since` is not conditional there.
+Require `If-Match` with `check_precondition()` or `require_precondition` where
+that matters.
 
 The `If-Match` field is marked required exactly when the service refuses
 without it: when the method is named in `require_precondition`, or when a
