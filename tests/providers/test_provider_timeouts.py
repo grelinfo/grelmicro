@@ -1,5 +1,6 @@
 """Command and connect timeouts of the Redis, Valkey and Postgres providers."""
 
+import math
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -12,7 +13,7 @@ from grelmicro.errors import Grelmicro047Warning, SettingsValidationError
 from grelmicro.providers import redis as redis_module
 from grelmicro.providers.postgres import PostgresConfig, PostgresProvider
 from grelmicro.providers.redis import RedisConfig, RedisProvider
-from grelmicro.providers.valkey import ValkeyProvider
+from grelmicro.providers.valkey import ValkeyConfig, ValkeyProvider
 from tests._future import assert_future_warning
 from tests._warnings import recorded_warnings
 
@@ -431,3 +432,64 @@ def test_a_client_grelmicro_builds_retries_nothing(
 ) -> None:
     """A write that timed out is never sent again by the client."""
     assert _retries(build().client) == 0
+
+
+def _timeout(name: str, value: float) -> dict[str, Any]:
+    """Return one timeout as keyword arguments."""
+    return {name: value}
+
+
+_NOT_POSITIVE = [math.nan, math.inf, 0.0, -1.0]
+"""Timeouts the client library cannot use."""
+
+_ENTRY_POINTS: dict[str, Callable[[str, float], object]] = {
+    "keyword": lambda name, v: RedisProvider(URL, **_timeout(name, v)),
+    "sentinel": lambda name, v: RedisProvider.sentinel(
+        sentinels=[("localhost", 26379)],
+        service_name="mymaster",
+        **_timeout(name, v),
+    ),
+    "cluster": lambda name, v: RedisProvider.cluster(
+        nodes=[("localhost", 7000)], **_timeout(name, v)
+    ),
+    "config": lambda name, v: RedisProvider.from_config(
+        RedisConfig(url=URL, **_timeout(name, v))
+    ),
+    "valkey keyword": lambda name, v: ValkeyProvider(URL, **_timeout(name, v)),
+    "valkey config": lambda name, v: ValkeyProvider.from_config(
+        ValkeyConfig(url=URL, **_timeout(name, v))
+    ),
+}
+"""Every way to pass a timeout in code, by name."""
+
+
+@pytest.mark.parametrize("value", _NOT_POSITIVE, ids=str)
+@pytest.mark.parametrize("name", ["socket_timeout", "connect_timeout"])
+@pytest.mark.parametrize("entry", sorted(_ENTRY_POINTS))
+def test_a_timeout_in_code_that_is_no_positive_number_is_refused(
+    entry: str, name: str, value: float
+) -> None:
+    """NaN, infinity, zero or a negative timeout raises where it is passed."""
+    with pytest.raises(SettingsValidationError, match="not a positive number"):
+        _ENTRY_POINTS[entry](name, value)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+@pytest.mark.parametrize("variable", ["SOCKET_TIMEOUT", "CONNECT_TIMEOUT"])
+@pytest.mark.parametrize(
+    ("prefix", "provider"),
+    [("REDIS_", RedisProvider), ("VALKEY_", ValkeyProvider)],
+    ids=["redis", "valkey"],
+)
+def test_a_timeout_variable_that_is_no_positive_number_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
+    provider: type[RedisProvider],
+    variable: str,
+    value: str,
+) -> None:
+    """A timeout variable the client library cannot use raises at build."""
+    monkeypatch.setenv(f"{prefix}URL", URL)
+    monkeypatch.setenv(f"{prefix}{variable}", value)
+    with pytest.raises(SettingsValidationError, match="not a positive number"):
+        provider()
