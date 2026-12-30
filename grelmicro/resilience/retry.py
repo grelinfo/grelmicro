@@ -838,7 +838,7 @@ class Retry(Reconfigurable[RetryConfig]):
                 wrap direct calls alone.
         """
         refuse_registered(fn, f"Retry {self._name!r}")
-        warn_generator(fn, f"Retry {self._name!r}")
+        warn_generator(fn, f"Retry {self._name!r}", "retry")
         return self._wrap(fn)
 
     def _wrap(self, fn: Callable[..., Any], /) -> Callable[..., Any]:
@@ -914,7 +914,7 @@ def _decorator(
 
     def wrap(fn: F) -> F:
         refuse_registered(fn, "@retry")
-        warn_generator(fn, "@retry")
+        warn_generator(fn, "@retry", "retry")
         if is_async_callable(fn):
 
             @functools.wraps(fn)

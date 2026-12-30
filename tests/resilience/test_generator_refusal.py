@@ -14,13 +14,14 @@ import re
 import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any
+from typing import Any, TextIO
 
 import pytest
 
 from grelmicro._deprecation import (
     GENERATOR_FUNCTION,
     PENDING,
+    GeneratorPattern,
     generator_function,
 )
 from grelmicro._wrapping import (
@@ -399,7 +400,7 @@ def test_circuit_breaker_warns_on_a_sync_generator_until_0_47(
 
     with pytest.warns(
         Grelmicro047Warning,
-        match=re.escape(generator_function(target, by).message),
+        match=re.escape(generator_function(target, by, "circuit").message),
     ):
         wrapped = apply(target)
 
@@ -423,6 +424,11 @@ def _warning() -> list[tuple[str, str, Callable[[Any], Any]]]:
     ]
 
 
+def _pattern_of(by: str) -> GeneratorPattern:
+    """Return what the warning of `by`, from `_warning`, says it misses."""
+    return "retry" if "retry" in by.lower() else "fallback"
+
+
 @pytest.mark.parametrize(
     ("label", "by", "apply"),
     _warning(),
@@ -442,7 +448,7 @@ def test_retry_and_fallback_warn_on_a_generator_until_0_47(
 ) -> None:
     """The generator is still wrapped, and the decorator warns once."""
     assert_future_warning(
-        generator_function(target, by),
+        generator_function(target, by, _pattern_of(by)),
         default=lambda: apply(target),
         explicit=lambda: apply(coroutine_function),
     )
@@ -471,12 +477,13 @@ def test_the_generator_warning_points_at_the_decorated_line(
 
 def test_the_generator_warning_says_what_changes_and_what_to_wrap() -> None:
     """The message names the pattern, the function, the release and the fix."""
-    assert generator_function(async_gen, "Retry 'db'").message == (
+    assert generator_function(async_gen, "Retry 'db'", "retry").message == (
         "Retry 'db' refuses the generator function async_gen with "
         "`TypeError` from 0.47.0. A generator runs its body while it is "
         "iterated and not when it is called, so Retry 'db' only wraps "
-        "building the generator and protects nothing. Wrap the function "
-        "that consumes it, or the call inside the body."
+        "building the generator. An error raised while it is iterated "
+        "escapes with no retry. Wrap the function that consumes it, or "
+        "the call inside the body."
     )
 
 
@@ -484,6 +491,176 @@ def test_the_generator_change_is_pending_for_0_47() -> None:
     """The warning is listed, under the 0.47.0 category."""
     assert GENERATOR_FUNCTION in PENDING
     assert GENERATOR_FUNCTION.category is Grelmicro047Warning
+
+
+_MISSED = {
+    "retry": "An error raised while it is iterated escapes with no retry.",
+    "fallback": "An error raised while it is iterated escapes with no "
+    "fallback value.",
+    "circuit": "A stream that fails while it is iterated counts as a success.",
+}
+"""What each pattern misses in the body of a generator today, by pattern."""
+
+
+def _what_each_misses() -> list[tuple[str, str, Callable[[Any], Any]]]:
+    """Return every pattern that warns, with what it misses today.
+
+    Each entry is a label, the key of `_MISSED`, and a way to apply the
+    pattern.
+    """
+    breaker = _breaker()
+    return [
+        ("Retry", "retry", Retry("r", when=Exception)),
+        ("@retry", "retry", retry(when=Exception)),
+        ("Fallback", "fallback", Fallback("f", when=Exception, default=0)),
+        ("@fallback", "fallback", fallback(when=Exception, default=0)),
+        ("CircuitBreaker", "circuit", breaker),
+        ("CircuitBreaker.keyed", "circuit", breaker.keyed("tenant")),
+    ]
+
+
+def _grelmicro_047_messages(call: Callable[[], object]) -> list[str]:
+    """Return the message of each `Grelmicro047Warning` that `call` raises.
+
+    Every other warning keeps the filters of the run, so a `ResourceWarning`
+    the collector raises for an object another test left open stays out.
+    """
+    messages: list[str] = []
+    shown = warnings.showwarning
+
+    def record(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: TextIO | None = None,
+        line: str | None = None,
+    ) -> None:
+        if issubclass(category, Grelmicro047Warning):
+            messages.append(str(message))
+        else:
+            shown(message, category, filename, lineno, file, line)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always", Grelmicro047Warning)
+        warnings.showwarning = record  # ty: ignore[invalid-assignment]
+        call()
+    return messages
+
+
+@pytest.mark.parametrize(
+    ("label", "pattern", "apply"),
+    _what_each_misses(),
+    ids=[label for label, _, _ in _what_each_misses()],
+)
+def test_the_generator_warning_says_what_the_pattern_misses(
+    label: str, pattern: str, apply: Callable[[Any], Any]
+) -> None:
+    """The warning says what goes unprotected today, not only what changes."""
+    messages = _grelmicro_047_messages(lambda: apply(sync_gen))
+
+    assert len(messages) == 1
+    assert _MISSED[pattern] in messages[0]
+    assert label
+
+
+@pytest.mark.parametrize(
+    ("label", "by", "apply"),
+    _warning(),
+    ids=[label for label, _, _ in _warning()],
+)
+def test_calling_the_wrapped_generator_warns_nothing_more(
+    label: str, by: str, apply: Callable[[Any], Any]
+) -> None:
+    """Only the decoration warns, and each call runs as before."""
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = apply(sync_gen)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GrelmicroFutureWarning)
+        assert list(wrapped()) == [1]
+        assert list(wrapped()) == [1]
+
+    assert label
+    assert by
+
+
+def test_retry_on_a_generator_lets_the_error_escape_with_no_retry() -> None:
+    """What the warning says: the body fails once, and nothing retries it."""
+    runs: list[int] = []
+
+    def rows() -> Iterator[int]:
+        runs.append(1)
+        yield 1
+        raise ConnectionError
+
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = retry.constant(when=ConnectionError, attempts=3)(rows)
+
+    with pytest.raises(ConnectionError):
+        list(wrapped())
+    assert runs == [1]
+
+
+async def test_retry_on_an_async_generator_lets_the_error_escape() -> None:
+    """An async generator fails once too, and nothing retries it."""
+    runs: list[int] = []
+
+    async def rows() -> AsyncIterator[int]:
+        runs.append(1)
+        yield 1
+        raise ConnectionError
+
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = retry.constant(when=ConnectionError, attempts=3)(rows)
+
+    with pytest.raises(ConnectionError):
+        [row async for row in wrapped()]
+    assert runs == [1]
+
+
+async def test_fallback_on_an_async_generator_lets_the_error_escape() -> None:
+    """The error escapes after the items already sent, with no fallback value."""
+
+    async def rows() -> AsyncIterator[int]:
+        yield 1
+        raise ConnectionError
+
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = fallback(when=ConnectionError, default=0)(rows)
+
+    received: list[int] = []
+
+    async def consume() -> None:
+        async for row in wrapped():
+            received.append(row)  # noqa: PERF401
+
+    with pytest.raises(ConnectionError):
+        await consume()
+    assert received == [1]
+
+
+async def test_a_circuit_breaker_counts_a_failed_stream_as_a_success() -> None:
+    """What the warning says: the breaker sees the build, not the failure."""
+    backend = MemoryCircuitBreakerAdapter()
+    breaker = CircuitBreaker("cb", backend=backend)
+
+    def rows() -> Iterator[int]:
+        yield 1
+        raise ConnectionError
+
+    with pytest.warns(Grelmicro047Warning):
+        wrapped = breaker(rows)
+
+    def consume() -> None:
+        with pytest.raises(ConnectionError):
+            list(wrapped())
+
+    async with backend:
+        await asyncio.to_thread(consume)
+
+    assert breaker.metrics().total_success_count == 1
+    assert breaker.metrics().total_error_count == 0
 
 
 def test_a_stack_with_retry_refuses_rather_than_warns() -> None:

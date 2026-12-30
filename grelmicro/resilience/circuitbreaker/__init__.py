@@ -839,7 +839,9 @@ class CircuitBreaker(Reconfigurable["CircuitBreakerConfig"]):
             return self
 
         refuse_registered(func, f"CircuitBreaker {self._name!r}")
-        warn_generator(func, f"CircuitBreaker {self._name!r}", sync_only=True)
+        warn_generator(
+            func, f"CircuitBreaker {self._name!r}", "circuit", sync_only=True
+        )
         return self._wrap(func)
 
     def _wrap(self, func: Callable[..., Any]) -> Callable[..., Any]:
