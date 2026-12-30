@@ -12,6 +12,7 @@ from grelmicro.providers.postgres import PostgresConfig, PostgresProvider
 from grelmicro.providers.redis import RedisConfig, RedisProvider
 from grelmicro.providers.valkey import ValkeyProvider
 from tests._future import assert_future_warning
+from tests._warnings import recorded_warnings
 
 URL = "redis://localhost:6379/0"
 PG_URL = "postgresql://user:pass@localhost:5432/db"
@@ -269,9 +270,12 @@ class TestNoCommandTimeoutWarning:
 
     def test_the_warning_points_at_the_caller(self) -> None:
         """The warning reports the line that built the provider."""
-        with pytest.warns(Grelmicro047Warning) as caught:
+        with recorded_warnings() as caught:
+            warnings.simplefilter("always")
             RedisProvider(URL)
-        assert {warning.filename for warning in caught} == {__file__}
+        assert [(w.category, w.filename) for w in caught] == [
+            (Grelmicro047Warning, __file__)
+        ]
 
 
 class TestDriverDefault:
