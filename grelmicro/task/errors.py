@@ -62,6 +62,14 @@ class TaskAddOperationError(TaskError, RuntimeError):
         )
 
 
+class TaskRouterError(TaskError, ValueError):
+    """Raised when a router cannot be included.
+
+    A router is never included in itself or in a router it includes, since
+    reading its tasks would then never end.
+    """
+
+
 class TaskStartOperationError(TaskError, RuntimeError):
     """Task Start Operation Error.
 

@@ -24,6 +24,7 @@ if _typing.TYPE_CHECKING:
         JobRefusedError,
         TaskAddOperationError,
         TaskError,
+        TaskRouterError,
         TaskStartOperationError,
         TimezoneError,
     )
@@ -46,6 +47,7 @@ __all__ = [
     "TaskAddOperationError",
     "TaskError",
     "TaskRouter",
+    "TaskRouterError",
     "TaskStartOperationError",
     "Tasks",
     "TasksConfig",
@@ -68,6 +70,7 @@ _LAZY: dict[str, str] = {
     "Task": "grelmicro._task",
     "TaskAddOperationError": "grelmicro.task.errors",
     "TaskError": "grelmicro.task.errors",
+    "TaskRouterError": "grelmicro.task.errors",
     "TaskRouter": "grelmicro.task.router",
     "TaskStartOperationError": "grelmicro.task.errors",
     "Tasks": "grelmicro.task._tasks",

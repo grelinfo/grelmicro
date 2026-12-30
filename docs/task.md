@@ -764,6 +764,14 @@ Then include the `TaskRouter` into the `Tasks` or other routers:
 --8<-- "task/router.py:12"
 ```
 
+Or pass the routers when you build the `Tasks`. `routers=[...]` is the same as calling `include_router` for each, in order, and a `TaskRouter` takes it too:
+
+```python
+--8<-- "task/router_routers.py"
+```
+
+A router is never included in itself or in a router it includes, because reading its tasks would never end. `include_router` refuses it with `TaskRouterError`. One router can still sit under two others.
+
 !!! tip
     The `TaskRouter` follows the same philosophy as the `APIRouter` in FastAPI or the **Router** in FastStream.
 

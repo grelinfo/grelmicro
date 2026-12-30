@@ -1282,14 +1282,15 @@
     },
     "TaskError": null,
     "TaskRouter": {
-      "()": "(*, tasks=None, timezone=None) -> 'None'"
+      "()": "(*, tasks=None, timezone=None, routers=None) -> 'None'"
     },
+    "TaskRouterError": null,
     "TaskStartOperationError": {
       "()": "() -> None"
     },
     "Tasks": {
-      "()": "(*, auto_start=True, tasks=None, timezone=None, shutdown_timeout=None, env_prefix=None, env_load=None) -> None",
-      ".from_config": "(config, *, auto_start=True, tasks=None) -> Self"
+      "()": "(*, auto_start=True, tasks=None, routers=None, timezone=None, shutdown_timeout=None, env_prefix=None, env_load=None) -> None",
+      ".from_config": "(config, *, auto_start=True, tasks=None, routers=None) -> Self"
     },
     "TasksConfig": {
       "()": "(*, timezone='UTC', shutdown_timeout=30.0) -> None"

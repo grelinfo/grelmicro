@@ -15,7 +15,7 @@ from grelmicro._unset import UNSET, Unset
 from grelmicro.task._cron import CronTask
 from grelmicro.task._interval import IntervalTask
 from grelmicro.task._utils import normalize_timezone
-from grelmicro.task.errors import TaskAddOperationError
+from grelmicro.task.errors import TaskAddOperationError, TaskRouterError
 
 if TYPE_CHECKING:
     from grelmicro._task import Task
@@ -62,6 +62,10 @@ class TaskRouter:
                 """,
             ),
         ] = None,
+        routers: Annotated[
+            Iterable[TaskRouter] | None,
+            Doc("Routers to include, the same as `include_router` for each."),
+        ] = None,
     ) -> None:
         """Initialize the task router.
 
@@ -76,6 +80,7 @@ class TaskRouter:
         )
         for task in tasks or []:
             self._add_task(task)
+        self._include(routers or ())
 
     @property
     def tasks(self) -> list[Task]:
@@ -625,11 +630,33 @@ class TaskRouter:
 
         Raises:
             TaskAddOperationError: If the tasks have already started.
+            TaskRouterError: If `router` is this router or one that
+                includes it.
         """
+        self._include((router,))
+
+    def _include(self, routers: Iterable[TaskRouter]) -> None:
+        """Include every router in `routers`, or none of them.
+
+        Raises:
+            TaskAddOperationError: If the tasks have already started.
+            TaskRouterError: If a router is this router or one that includes
+                it.
+        """
+        listed = list(routers)
+        if not listed:
+            return
         if self._started:
             raise TaskAddOperationError
-
-        self._routers.append(router)
+        for router in listed:
+            if any(node is self for node in _subtree(router)):
+                msg = (
+                    "A router cannot include itself or a router that "
+                    "includes it: reading its tasks would never end. "
+                    "Include each router once, from the top down."
+                )
+                raise TaskRouterError(msg)
+        self._routers.extend(listed)
 
     def started(self) -> bool:
         """Check if the task manager has started."""
@@ -644,6 +671,16 @@ class TaskRouter:
         self._started = True
         for router in self._routers:
             router.do_mark_as_started()
+
+
+def _subtree(router: TaskRouter) -> Iterator[TaskRouter]:
+    """Yield `router`, then every router below it, depth first.
+
+    An object that only looks like a router is yielded and not walked.
+    """
+    yield router
+    for child in getattr(router, "_routers", ()):
+        yield from _subtree(child)
 
 
 def scheduled_tasks(
