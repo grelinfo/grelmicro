@@ -124,6 +124,34 @@ class TestRedisTimeouts:
         )
         assert _timeouts(provider.client.connection_kwargs) == (REPLY, CONNECT)
 
+    def test_a_cluster_url_takes_its_timeouts(self) -> None:
+        """The query of a Cluster URL reaches every node, as on one server."""
+        provider = RedisProvider(
+            "redis+cluster://localhost:7000?socket_timeout=2&socket_connect_timeout=1"
+        )
+        assert _timeouts(provider.client.connection_kwargs) == (REPLY, CONNECT)
+
+    def test_a_cluster_url_timeout_and_a_keyword_is_refused(self) -> None:
+        """A Cluster URL and a keyword never both set the same timeout."""
+        with pytest.raises(SettingsValidationError, match="socket_timeout"):
+            RedisProvider(
+                "redis+cluster://localhost:7000?socket_timeout=3",
+                socket_timeout=REPLY,
+            )
+
+    def test_a_cluster_url_timeout_that_is_no_number_is_refused(self) -> None:
+        """A timeout the URL gives as text raises, without its value."""
+        with pytest.raises(SettingsValidationError) as caught:
+            RedisProvider("redis+cluster://localhost:7000?socket_timeout=soon")
+        assert "soon" not in str(caught.value)
+
+    def test_a_sentinel_url_refuses_a_timeout_query(self) -> None:
+        """A Sentinel URL takes no query, so its timeouts go in keywords."""
+        with pytest.raises(SettingsValidationError, match="query"):
+            RedisProvider(
+                "redis+sentinel://localhost:26379/m/0?socket_timeout=2"
+            )
+
     def test_sentinel_takes_the_keywords(self) -> None:
         """The master and the Sentinel connections both take the timeouts."""
         provider = RedisProvider.sentinel(
@@ -201,6 +229,12 @@ class TestNoCommandTimeoutWarning:
                 RedisConfig(url=URL, socket_timeout=None)
             ),
         )
+
+    def test_a_timeout_in_a_cluster_url_counts(self) -> None:
+        """A `socket_timeout` in a Cluster URL query is a timeout set."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Grelmicro047Warning)
+            RedisProvider("redis+cluster://localhost:7000?socket_timeout=2")
 
     def test_cluster_warns(self) -> None:
         """A cluster built with no timeout warns."""
