@@ -431,7 +431,7 @@ The default, `auto`, writes each line byte for byte as 0.45.7 wrote it. A small 
 | Value in `extra={...}` | Until 0.47.0 | From 0.47.0 |
 |---|---|---|
 | `{1, 2}` or a `frozenset` | `"{1, 2}"` | `[1,2]` |
-| `deque([1, 2])`, with pydantic 2.14 or later | `"deque([1, 2])"` | `[1,2]` |
+| `deque([1, 2])` | `"deque([1, 2])"` | `[1,2]` |
 | `b"abc"` or a `bytearray` | `"b'abc'"` | `"abc"` |
 | a pydantic model | its `repr` | its fields, with a `SecretStr` masked |
 | a `None` dict key | `"null"` | `"None"` |

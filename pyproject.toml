@@ -48,7 +48,7 @@ requires-python = ">=3.14"
 
 dependencies = [
     "anyio>=4.14.2",
-    "pydantic>=2.12.4",
+    "pydantic>=2.14.0",
     "fast-depends>=3.0.5",
     "pydantic-settings>=2.16.3",
 ]
@@ -152,7 +152,7 @@ faststream = [
     "faststream>=0.7.0",
 ]
 postgres = [
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
 ]
 redis = [
     "redis>=6.0.0",
@@ -219,7 +219,7 @@ dev = [
     "ty>=0.0.77",
     "mypy>=2.4.0",
     "loguru>=0.7.3",
-    "asyncpg>=0.31.0",
+    "asyncpg>=0.32.0",
     "redis>=6.0.0",
     "valkey>=6",
     "opentelemetry-api>=1.45.2",
