@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+* 🐛 The `fastapi` extra allows FastAPI below 0.168.5. From 0.168.5, FastAPI builds the routes of an included router on demand, and `micro.install(app)` raised `AttributeError` on an app that includes a router and uses a component that reads its routes, such as `AuthenticatedRequests` or `CachedResponses`. ([#1638](https://github.com/grelinfo/grelmicro/issues/1638))
+
 ## 0.45.10 - 2026-12-27
 
 ### Fixed
