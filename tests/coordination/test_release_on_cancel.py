@@ -517,3 +517,30 @@ _PATTERNS = {
     "_hold.py",
 }
 """The coordination modules whose releases name the primitive."""
+
+
+_KINDS = {
+    "lock.py": "of lock ",
+    "tasklock.py": "of task lock ",
+    "semaphore.py": "of semaphore ",
+    "readwritelock.py": "of read-write lock ",
+    "leaderelection.py": "of leader election ",
+    "_hold.py": "of lock ",
+}
+"""The kind of primitive each module's releases name."""
+
+
+def test_every_coordination_release_names_the_kind_of_its_primitive() -> None:
+    """A task lock's release says task lock, not lock, and so on."""
+    wrong = []
+    for place, call in _run_to_completion_calls():
+        module = place.split(":")[0]
+        what = next(k.value for k in call.keywords if k.arg == "what")
+        text = "".join(
+            n.value
+            for n in ast.walk(what)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        )
+        if module in _KINDS and _KINDS[module] not in text:
+            wrong.append(place)
+    assert wrong == []
