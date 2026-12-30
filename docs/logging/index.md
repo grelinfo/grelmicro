@@ -130,6 +130,45 @@ Output:
 {"user_id":123,"ip_address":"192.168.1.1","time":"2026-04-01T10:30:00.123456+00:00","level":"INFO","msg":"User logged in","logger":"__main__"}
 ```
 
+### Credentials in fields
+
+A top-level field whose name names a credential is written as `***` on
+every backend and in every format. The field keeps its name, and the rest of
+the line is written as given. The name is read by the rule
+[`describe()`](../config.md) masks config fields by, such as `password`,
+`api_key`, `accessToken`, `authorization`, `session_id` or `pin`. Name
+pattern scrubbing is what Logfire, Sentry and Django's settings filter do.
+
+```python
+--8<-- "log/credential_fields.py"
+```
+
+Output:
+```json title="output"
+{"user":"ada","password":"***","time":"2026-04-01T10:30:00.123456+00:00","level":"INFO","msg":"login","logger":"__main__"}
+```
+
+A `bool` or `None` keeps its value. A number keeps it when its name says it
+counts or limits, such as `max_tokens`, `token_ttl` or `key_count`. A number
+named only for what it counts, such as `prompt_tokens`, is masked: name it
+`prompt_token_count`, or turn masking off.
+
+Masking is a safety net for a field logged by mistake. It does not cover:
+
+- a value nested in a field, such as `headers={"authorization": ...}` or
+  a model or dataclass with a `token` attribute
+- a field whose name says nothing, such as `dsn` or `database_url`
+  holding a password in its URL
+- the message and its arguments, such as `logger.info("token=%s", token)`
+- an exception's text and stack
+- a loguru template of your own that reads `{extra[...]}`, and a handler
+  grelmicro did not set up
+
+Keep a credential out of the line in those cases: log a `SecretStr`, which
+masks itself wherever it is written, or leave the value out.
+`GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` or
+`configure(credential_masking_enabled=False)` writes every field as given.
+
 ## Exception Handling
 
 Exceptions are automatically captured as structured `ErrorDict`:
@@ -328,6 +367,7 @@ environment:
 | `GREL_LOG_CALLER_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_OTEL_ENABLED` | `true`, `false` | auto-detected |
 | `GREL_LOG_UVICORN_ENABLED` | `true`, `false` | `true` |
+| `GREL_LOG_CREDENTIAL_MASKING_ENABLED` | `true`, `false` | `true` |
 | `GREL_LOG_QUEUE_ENABLED` | `true`, `false` | `false` |
 | `GREL_LOG_QUEUE_SIZE` | positive integer | `10000` |
 | `NO_COLOR` | any value | (unset) |

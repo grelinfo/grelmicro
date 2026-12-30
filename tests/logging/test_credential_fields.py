@@ -191,9 +191,45 @@ def test_a_rule_that_fails_masks_and_still_writes_the_line(
     _configure(backend, log_format, monkeypatch)
     rule: Callable[..., bool] = _raise
     monkeypatch.setattr(shared, "is_credential_name", rule)
-    shared.names_credential.cache_clear()
+    monkeypatch.setattr(shared, "_known_names", {})
     log_message(backend, "order", order_ref=SECRET)
-    shared.names_credential.cache_clear()
     line = _written(capsys)
     assert "order" in line
     assert SECRET not in line
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_long_field_name_is_read_whole(
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name past the length kept in memory is still read, end included."""
+    _configure(backend, "json", monkeypatch)
+    log_message(
+        backend,
+        "login",
+        **{"x" * 300 + "_password": SECRET, "x" * 300 + "_name": "ada"},
+    )
+    record = parse_json_log(_written(capsys))
+    assert record["x" * 300 + "_password"] == "***"
+    assert record["x" * 300 + "_name"] == "ada"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_the_names_kept_in_memory_stay_bounded(
+    backend: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Field names that never repeat keep at most the limit in memory."""
+    import grelmicro.log._shared as shared  # noqa: PLC0415
+
+    _configure(backend, "json", monkeypatch)
+    monkeypatch.setattr(shared, "_known_names", {})
+    limit = 2
+    monkeypatch.setattr(shared, "_KNOWN_NAMES_LIMIT", limit)
+    for index in range(5):
+        log_message(backend, "order", **{f"field_{index}": "o-1"})
+    assert len(shared._known_names) <= limit
+    assert "field_4" in _written(capsys)

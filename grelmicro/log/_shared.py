@@ -29,6 +29,7 @@ from pydantic_core import MultiHostUrl, PydanticSerializationError, Url, to_json
 from grelmicro._config import resolve_config
 from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
 from grelmicro._json import DICTS, elided, finite, is_dict, public_fields
+from grelmicro._redact import MASK, is_credential_name
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
@@ -408,6 +409,49 @@ _CORE_KEYS_ORDER = (
     "error",
 )
 _CORE_KEYS = frozenset(_CORE_KEYS_ORDER)
+
+_CACHED_NAME_LENGTH = 256
+"""A field name this long or shorter is read once and the answer kept."""
+
+_KNOWN_NAMES_LIMIT = 1024
+"""How many answers are kept. The lot is dropped when it is full."""
+
+_known_names: dict[tuple[str, bool], bool] = {}
+
+
+def names_credential(name: str, holds_text: bool) -> bool:  # noqa: FBT001
+    """Return whether the field name `name` names a credential, as `describe()` reads it."""
+    known = _known_names.get((name, holds_text))
+    if known is None:
+        known = is_credential_name(name, holds_text=holds_text)
+        if len(name) <= _CACHED_NAME_LENGTH:
+            if len(_known_names) >= _KNOWN_NAMES_LIMIT:
+                _known_names.clear()
+            _known_names[name, holds_text] = known
+    return known
+
+
+def mask_credential_fields(fields: dict[str, Any]) -> None:
+    """Mask in place the value of each field whose name names a credential.
+
+    The rule is the one `describe()` masks a config field by. A `bool` or
+    `None` holds no credential and keeps its value, and a number keeps it
+    when its name says it counts or limits, such as `max_tokens`. Only the
+    top-level fields are read: a nested value, the message and an error are
+    written as given. The field keeps its name, so a reader sees it was set.
+    A name that cannot be read is masked, so the line is still written.
+    """
+    for key, value in fields.items():
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            credential = names_credential(
+                key, not isinstance(value, (int, float))
+            )
+        except Exception:  # noqa: BLE001 - a log call never fails on a name
+            credential = True
+        if credential:
+            fields[key] = MASK
 
 
 def _opened(value: object) -> TypeIs[Mapping[Any, Any]]:

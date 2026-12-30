@@ -78,6 +78,15 @@ class LogConfig(BaseModel, frozen=True, extra="forbid"):
             "other than grelmicro owns uvicorn's logging."
         ),
     ] = True
+    credential_masking_enabled: Annotated[
+        bool,
+        Doc(
+            "Write `***` for the value of a top-level field whose name "
+            "names a credential, such as `password` or `api_key`, by the "
+            "rule `describe()` masks config fields by. A nested value, "
+            "the message and an error are written as given."
+        ),
+    ] = True
     queue_enabled: Annotated[
         bool,
         Doc(

@@ -91,6 +91,17 @@ def configure(  # noqa: PLR0913
             """
         ),
     ] = None,
+    credential_masking_enabled: Annotated[
+        bool | None,
+        Doc(
+            """
+            Write `***` for a top-level field named after a credential.
+
+            Default: True. A nested value, the message and an error are
+            written as given.
+            """
+        ),
+    ] = None,
     queue_enabled: Annotated[
         bool | None,
         Doc(
@@ -150,6 +161,7 @@ def configure(  # noqa: PLR0913
             "caller_enabled": caller_enabled,
             "otel_enabled": otel_enabled,
             "uvicorn_enabled": uvicorn_enabled,
+            "credential_masking_enabled": credential_masking_enabled,
             "queue_enabled": queue_enabled,
             "queue_size": queue_size,
         },

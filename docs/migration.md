@@ -247,6 +247,7 @@ Do the upgrade in this order:
 - A `PostgresProvider` with no `command_timeout` still waits with no limit, and now warns with `Grelmicro047Warning`. So does a Redis or Valkey provider with no `socket_timeout` on a client library that sets none. From 0.47.0 they stop waiting after 30 and 5 seconds. [Set a timeout](#0-46-command-timeout).
 - Request spans, `UvicornAccessFormatter` and uvicorn's WebSocket handshake lines record every query value as masked, on FastAPI too. [Read the name, not the value](#0-46-request-queries).
 - `describe()` and `grelmicro check` show `***` for a value a custom type or serializer writes differently, and for a key no field declares. [Check what describe shows](#0-46-describe-values).
+- A top-level log field whose name names a credential, such as `password`, `key` or `prompt_tokens`, is written as `***`. Nothing warns. [Check your log searches](#0-46-log-credential-fields).
 
 - FastAPI's `RateLimited(...)` without `trusted=` and without a `key=` of your own still works, and now warns with `Grelmicro047Warning`. From 0.47.0 it raises `TypeError`. [Pass `trusted=`](#0-46-route-rate-limit-trusted).
 
@@ -1610,6 +1611,26 @@ Two things to check before you pick a value:
   retries, such as the Cluster client, then runs the write again, up to 10
   more times with redis-py 8 and 3 more with redis-py 7. See
   [Timeouts](providers/redis.md#timeouts).
+
+### A log field named after a credential is written as `***` {#0-46-log-credential-fields}
+
+A top-level log field whose name names a credential is written as `***`, on
+every backend and in every format. The name is read by the rule
+`describe()` masks config fields by. Nested values, the message and
+exception text are written as given.
+
+```text
+Before: {"user":"ada","api_key":"sk-live-123","msg":"login"}
+After:  {"user":"ada","api_key":"***","msg":"login"}
+```
+
+Some fields that hold no credential are masked too, such as `key`,
+`lock_key`, `idempotency_key`, `token_type`, `auth_method` and a number
+such as `prompt_tokens`. A dashboard, alert or log search that reads one
+finds `***`. Rename the field, such as `cache_entry` or
+`prompt_token_count`, or set `GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` to
+write every field as before. See [Credentials in
+fields](logging/index.md#credentials-in-fields).
 
 ## 0.45
 
