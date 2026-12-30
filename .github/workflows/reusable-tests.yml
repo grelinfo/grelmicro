@@ -104,8 +104,10 @@ jobs:
           path: .coverage
           include-hidden-files: true
           retention-days: 1
-          # A re-run job uploads again under the same name.
+          # A re-run job uploads again under the same name. A missing data
+          # file fails here, so an older attempt's artifact is never combined.
           overwrite: true
+          if-no-files-found: error
 
 
   integration:
@@ -161,8 +163,10 @@ jobs:
           path: .coverage
           include-hidden-files: true
           retention-days: 1
-          # A re-run job uploads again under the same name.
+          # A re-run job uploads again under the same name. A missing data
+          # file fails here, so an older attempt's artifact is never combined.
           overwrite: true
+          if-no-files-found: error
 
   coverage:
     name: Combined Coverage
