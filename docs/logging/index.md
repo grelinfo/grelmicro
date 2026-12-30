@@ -150,7 +150,8 @@ Output:
 
 A `bool` or `None` keeps its value. A number keeps it when its name says it
 counts or limits, such as `max_tokens`, `token_ttl` or `key_count`, or ends
-in `tokens`, such as `prompt_tokens` or `total_tokens`. `lock_key`,
+in `tokens` with no credential word before it, such as `prompt_tokens` or
+`total_tokens`. A number under `secret_tokens` is masked. `lock_key`,
 `cache_key`, `token_type` and `auth_method` keep their value. `key` and
 `idempotency_key` are masked: the first can be an API key, and the second
 can replay a stored answer. So is text under `tokens` and a longer name such

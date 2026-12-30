@@ -29,12 +29,7 @@ from pydantic_core import MultiHostUrl, PydanticSerializationError, Url, to_json
 from grelmicro._config import resolve_config
 from grelmicro._diagnostics import ORJSON_SERIALIZER, diagnostic
 from grelmicro._json import DICTS, elided, finite, is_dict, public_fields
-from grelmicro._redact import (
-    _CAMEL_CASE_BOUNDARY,
-    _NAME_WORD,
-    MASK,
-    is_credential_name,
-)
+from grelmicro._redact import MASK, is_count_name, is_credential_name
 from grelmicro._timezone import SHARED_TIMEZONE_ENV, resolve_timezone
 from grelmicro.errors import (
     DependencyNotFoundError,
@@ -438,10 +433,7 @@ def _keeps_value(name: str, *, holds_text: bool) -> bool:
     """Return whether a log line shows the field `name` though the rule masks it."""
     if name in _KEPT_NAMES:
         return True
-    if holds_text:
-        return False
-    words = _NAME_WORD.findall(_CAMEL_CASE_BOUNDARY.sub("_", name).casefold())
-    return bool(words) and words[-1] == _COUNTED_WORD
+    return not holds_text and is_count_name(name, _COUNTED_WORD)
 
 
 def names_credential(name: str, holds_text: bool) -> bool:  # noqa: FBT001
@@ -464,7 +456,7 @@ def mask_credential_fields(fields: dict[str, Any]) -> None:
     The rule is the one `describe()` masks a config field by. A `bool` or
     `None` holds no credential and keeps its value, and a number keeps it
     when its name says it counts or limits, such as `max_tokens`, or ends
-    in `tokens`, such as `prompt_tokens`. `lock_key`, `cache_key`,
+    in `tokens` with no credential word before it, such as `prompt_tokens`. `lock_key`, `cache_key`,
     `token_type` and `auth_method` keep their value. Only the
     top-level fields are read: a nested value, the message and an error are
     written as given. The field keeps its name, so a reader sees it was set.

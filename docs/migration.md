@@ -1626,8 +1626,8 @@ After:  {"user":"ada","api_key":"***","msg":"login"}
 
 Some fields that hold no credential are masked too, such as `key`,
 `idempotency_key`, `api_lock_key` and text under `prompt_tokens`.
-`lock_key`, `cache_key`, `token_type`, `auth_method` and a number named
-such as `prompt_tokens` keep their value. A dashboard, alert or log search
+`lock_key`, `cache_key`, `token_type`, `auth_method` and a number under a
+name such as `prompt_tokens` keep their value. A dashboard, alert or log search
 that reads a masked field finds `***`. Rename the field, such as
 `cache_entry` or `lock_name`, or set
 `GREL_LOG_CREDENTIAL_MASKING_ENABLED=false` to write every field as before. See [Credentials in
