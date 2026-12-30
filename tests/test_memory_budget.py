@@ -85,8 +85,9 @@ _MAX_MODULES = {
     "tasks": 132,
     "starlette": 128,
     "litestar": 127,
-    # A bare `CircuitBreaker` loads every algorithm config to check env.
-    "redis": 110,
+    # A bare `CircuitBreaker` loads every algorithm config to check env, and a
+    # client that does not bound replies (redis-py before 8.0) loads the warning.
+    "redis": 111,
     # 104: a provider with no command timeout loads the warning for it.
     "postgres": 104,
 }
