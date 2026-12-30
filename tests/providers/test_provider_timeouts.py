@@ -168,6 +168,19 @@ class TestRedisTimeouts:
         ):
             RedisProvider(url)
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "redis://localhost:6379?socket_timeout=nan&socket_timeout=5",
+            "redis://localhost:6379?socket_timeout=5&socket_timeout=5",
+            "redis+cluster://localhost:7000?socket_connect_timeout=1&socket_connect_timeout=2",
+        ],
+    )
+    def test_a_url_timeout_given_twice_is_refused(self, url: str) -> None:
+        """The client library reads the first value, so a repeat is refused."""
+        with pytest.raises(SettingsValidationError, match="more than once"):
+            RedisProvider(url)
+
     def test_a_sentinel_url_refuses_a_timeout_query(self) -> None:
         """A Sentinel URL takes no query, so its timeouts go in keywords."""
         with pytest.raises(SettingsValidationError, match="query"):
