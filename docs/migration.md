@@ -1607,7 +1607,8 @@ Two things to check before you pick a value:
   that wait, the startup raises `TimeoutError`, as it will with the 30 s
   default of 0.47.0 when a migration takes longer.
 - A Redis call that times out may still have run on the server. A client that
-  retries, such as the Cluster client, then runs the write again. See
+  retries, such as the Cluster client, then runs the write again, up to 10
+  more times with redis-py 8 and 3 more with redis-py 7. See
   [Timeouts](providers/redis.md#timeouts).
 
 ## 0.45
