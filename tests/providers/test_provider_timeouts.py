@@ -1,9 +1,11 @@
 """Command and connect timeouts of the Redis, Valkey and Postgres providers."""
 
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import pytest
+from redis.asyncio import Redis
 
 from grelmicro._deprecation import NO_COMMAND_TIMEOUT, no_command_timeout
 from grelmicro.errors import Grelmicro047Warning, SettingsValidationError
@@ -363,3 +365,36 @@ def test_the_message_names_the_new_default_and_how_to_keep_it() -> None:
     postgres_message = no_command_timeout("PostgresProvider").message
     assert "`command_timeout=None`" in postgres_message
     assert "`command_timeout=30`" in postgres_message
+
+
+def _retries(client: Redis) -> int:
+    """Return how many times a redis-py client retries a failed command."""
+    retry = client.get_retry()
+    return 0 if retry is None else retry.get_retries()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: RedisProvider(URL, socket_timeout=REPLY), id="url"
+        ),
+        pytest.param(
+            lambda: RedisProvider(host="localhost", socket_timeout=REPLY),
+            id="host",
+        ),
+        pytest.param(
+            lambda: RedisProvider.sentinel(
+                sentinels=[("localhost", 26379)],
+                service_name="mymaster",
+                socket_timeout=REPLY,
+            ),
+            id="sentinel",
+        ),
+    ],
+)
+def test_a_client_grelmicro_builds_retries_nothing(
+    build: Callable[[], RedisProvider],
+) -> None:
+    """A write that timed out is never sent again by the client."""
+    assert _retries(build().client) == 0
