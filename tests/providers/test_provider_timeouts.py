@@ -148,6 +148,26 @@ class TestRedisTimeouts:
             RedisProvider("redis+cluster://localhost:7000?socket_timeout=soon")
         assert "soon" not in str(caught.value)
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "redis+cluster://localhost:7000?socket_timeout=",
+            "redis://localhost:6379?socket_connect_timeout=",
+            "redis+cluster://localhost:7000?socket_timeout=nan",
+            "redis://localhost:6379?socket_timeout=inf",
+            "redis://localhost:6379?socket_timeout=-1",
+            "redis+cluster://localhost:7000?socket_connect_timeout=0",
+        ],
+    )
+    def test_a_url_timeout_that_is_no_positive_number_is_refused(
+        self, url: str
+    ) -> None:
+        """An empty, infinite, NaN, zero or negative URL timeout raises."""
+        with pytest.raises(
+            SettingsValidationError, match="not a positive number"
+        ):
+            RedisProvider(url)
+
     def test_a_sentinel_url_refuses_a_timeout_query(self) -> None:
         """A Sentinel URL takes no query, so its timeouts go in keywords."""
         with pytest.raises(SettingsValidationError, match="query"):
