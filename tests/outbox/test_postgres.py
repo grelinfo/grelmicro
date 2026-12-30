@@ -171,10 +171,10 @@ async def test_aenter_closes_on_migrate_failure() -> None:
 
 def test_provider_without_outbox_adapter_raises() -> None:
     """A provider that ships no outbox adapter raises a clear error."""
-    from grelmicro.providers.sqlite import SQLiteProvider  # noqa: PLC0415
+    from grelmicro.providers.redis import RedisProvider  # noqa: PLC0415
 
     with pytest.raises(NotImplementedError, match="no outbox adapter"):
-        SQLiteProvider(":memory:").outbox_backend()
+        RedisProvider("redis://localhost:6379/0").outbox_backend()
 
 
 def test_rebind_provider_swaps_the_pool() -> None:

@@ -26,7 +26,7 @@ Every component emits metrics. Next comes depth and reacting. Depth is the numbe
 
 ## Every pattern on the infrastructure you already run
 
-Filling the [capability matrix](capabilities.md) is permanent work, not a feature. More backends where a team already runs the service (MySQL and MariaDB, MongoDB, etcd and ZooKeeper), the gaps in existing rows (an outbox for SQLite, a cache on disk or an object store), and patterns that belong in the set at all. A new backend never changes the API you call.
+Filling the [capability matrix](capabilities.md) is permanent work, not a feature. More backends where a team already runs the service (MySQL and MariaDB, MongoDB, etcd and ZooKeeper), the gaps in existing rows (a cache on disk or an object store), and patterns that belong in the set at all. A new backend never changes the API you call.
 
 ## Background work you can reason about
 
