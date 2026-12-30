@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.45.11 - 2026-12-30
+
+### Fixed
+* 🐛 The `fastapi` extra allows FastAPI below 0.168.5. From 0.168.5, FastAPI builds the routes of an included router on demand, and `micro.install(app)` raised `AttributeError` on an app that includes a router and uses `AuthenticatedRequests`, `CachedResponses`, `IdempotentRequests` or `ConditionalRequests`, or imports `AuthenticatedRequests`, `RateLimitedRequests`, `Anonymous` or `RateLimited`. Support for FastAPI 0.168.5 and later comes in a later release. An app that requires FastAPI 0.168.5 or later and installs `grelmicro[fastapi]` gets the uncapped 0.45.10 from pip and uv. With `grelmicro[fastapi]>=0.45.11`, pip and uv refuse to resolve it instead. An app that installs grelmicro without the `fastapi` extra is not capped. ([#1638](https://github.com/grelinfo/grelmicro/issues/1638))
+
 ## 0.45.10 - 2026-12-27
 
 ### Fixed
