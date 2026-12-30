@@ -40,8 +40,11 @@ refused at every command, so nothing the cut writes is refused later by
 `check` or the release audit.
 """
 
-FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
-"""The opening or closing line of a fenced code block."""
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+"""A fence line: up to three spaces, then three or more backticks or tildes.
+
+Four spaces make indented code instead, as in Markdown.
+"""
 
 INDENTED_BULLET = re.compile(r"^\s+[*+-] ")
 """A bullet that starts indented."""
@@ -55,29 +58,48 @@ def is_version(version: str) -> bool:
     return VERSION.fullmatch(version) is not None
 
 
-def _fenced(lines: list[str]) -> list[bool]:
+def _fence_flags(lines: list[str]) -> tuple[list[bool], bool]:
     """Return, for each line, whether it belongs to a fenced code block.
 
-    The opening and closing fences belong to the block.
+    Also return whether a fence is still open after the last line. The
+    opening and closing fences belong to the block. A backtick fence whose
+    info text holds a backtick is no fence. A fence closes only on the same
+    character, at least as long, with nothing after it.
     """
     flags: list[bool] = []
     fence: str | None = None
     for line in lines:
         match = FENCE.match(line)
         if fence is None:
-            fence = match[1] if match else None
+            opens = match is not None and not (
+                match[1][0] == "`" and "`" in match[2]
+            )
+            fence = match[1] if match and opens else None
             flags.append(fence is not None)
             continue
         flags.append(True)
-        stripped = line.strip()
         if (
             match
-            and stripped[0] == fence[0]
-            and set(stripped) == {fence[0]}
-            and len(stripped) >= len(fence)
+            and match[1][0] == fence[0]
+            and len(match[1]) >= len(fence)
+            and not match[2].strip()
         ):
             fence = None
-    return flags
+    return flags, fence is not None
+
+
+def _fenced(lines: list[str]) -> list[bool]:
+    """Return, for each line, whether it belongs to a fenced code block."""
+    return _fence_flags(lines)[0]
+
+
+def unclosed_fence(body: str) -> bool:
+    """Return whether a fence in `body` is still open at its end.
+
+    Everything after such a fence reads as code, so no heading or entry
+    after it would be checked.
+    """
+    return _fence_flags(body.splitlines())[1]
 
 
 def _structure(text: str) -> list[tuple[str, bool]]:
@@ -205,8 +227,140 @@ def entries(body: str) -> list[tuple[str | None, str]]:
     return found
 
 
-BREAKING_HEADINGS = frozenset({"### Breaking", "### Breaking Changes"})
-"""The headings a `💥` entry may sit under. `Breaking Changes` is the older spelling."""
+SECTIONS = (
+    "Breaking",
+    "Added",
+    "Changed",
+    "Deprecated",
+    "Fixed",
+    "Security",
+    "Docs",
+    "Internal",
+)
+"""The changelog headings counted, in the order the audit report lists them."""
+
+ALIASES = {
+    "breaking changes": "Breaking",
+    "removals": "Breaking",
+    "features": "Added",
+    "performance": "Changed",
+    "deprecations": "Deprecated",
+    "fixes": "Fixed",
+}
+"""Older heading spellings, lowercased, read as the current name.
+
+A removal breaks code, so it counts as Breaking. Performance work may ship
+in a patch, so it counts as Changed.
+"""
+
+NOT_IN_PATCH = ("Breaking", "Deprecated")
+"""The sections a patch release may not carry: a break or a new warning."""
+
+BREAK = "* 💥"
+"""How an entry that breaks starts, whatever heading it sits under."""
+
+
+def section_name(heading: str | None) -> str | None:
+    """Return the section a `###` heading line names.
+
+    Read trimmed and case-insensitive, so `###  breaking` and
+    `### Breaking changes` both name `Breaking`. A heading outside
+    `SECTIONS` keeps its trimmed text. None stands for no heading.
+    """
+    if heading is None:
+        return None
+    name = " ".join(heading.removeprefix("###").split())
+    key = name.lower()
+    if key in ALIASES:
+        return ALIASES[key]
+    return next((known for known in SECTIONS if known.lower() == key), name)
+
+
+def is_patch(version: str) -> bool:
+    """Return whether `version` is `X.Y.Z` with a patch number above 0."""
+    return is_version(version) and int(version.rsplit(".", 1)[1]) > 0
+
+
+def patch_refusals(body: str) -> dict[str, int]:
+    """Return `{section: entries}` only a minor ships, from a section `body`.
+
+    That is every entry under Breaking or Deprecated and every `💥` entry,
+    counted as Breaking wherever it sits. The cut, the re-cut and the
+    release audit all ask this, so they never disagree on what a patch may
+    carry.
+    """
+    refused: dict[str, int] = {}
+    for heading, line in entries(body):
+        name = "Breaking" if line.startswith(BREAK) else section_name(heading)
+        if name in NOT_IN_PATCH:
+            refused[name] = refused.get(name, 0) + 1
+    return refused
+
+
+FENCE_OPEN = (
+    "a code fence in '{section}' never closes, so nothing after it would be "
+    "read. Close it with the same fence."
+)
+"""Why a section with an open fence is refused."""
+
+
+MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+"""A line Markdown reads as a heading: up to three spaces, then one to six
+`#` and a space or the end of the line."""
+
+UNSPACED_HEADING = re.compile(r"^#{1,6}[^#\s]")
+"""A heading written with no space after its `#`, such as `###Deprecated`.
+
+The docs site's Python-Markdown renders such a line, `#1590 was the cause.`
+included, as a heading.
+"""
+
+
+def unread_headings(body: str) -> list[str]:
+    """Return each heading of a section `body` that no release reads.
+
+    That is a line Markdown reads as a heading but that is not a `### `
+    heading at the margin, such as `#### Deprecated` or ` ### Deprecated`,
+    and one written with no space, such as `###Deprecated`. Their entries
+    would count under the heading above. A wrapped line that starts with an
+    issue number, or code indented four spaces, is text, not a heading. So is
+    a line in a code block. The list also holds a `### ` heading outside
+    `SECTIONS` and `ALIASES` that holds an entry. A patch is held to this, so
+    no entry escapes the rule by its spelling.
+    """
+    unread = [
+        line.strip()
+        for line, structure in _structure(body)
+        if structure
+        and not line.startswith("### ")
+        and (MARKDOWN_HEADING.match(line) or UNSPACED_HEADING.match(line))
+    ]
+    unread += [
+        heading or "no heading"
+        for heading in dict.fromkeys(heading for heading, _ in entries(body))
+        if section_name(heading) not in SECTIONS
+    ]
+    return unread
+
+
+def _patch_problem(version: str, section: str, body: str) -> str | None:
+    """Return why `section` cannot ship as the patch `version`, or None."""
+    if not is_patch(version):
+        return None
+    problems = []
+    if refused := patch_refusals(body):
+        listed = ", ".join(f"{count} {name}" for name, count in refused.items())
+        problems.append(
+            f"{version} is a patch, but '{section}' holds entries only a minor "
+            f"ships ({listed}). Cut the patch from its release branch, or "
+            "release the next minor."
+        )
+    problems += [
+        f"'{section}' has a heading no release reads. Rename `{heading}` to "
+        f"`### ` and one of {', '.join(SECTIONS)}."
+        for heading in unread_headings(body)
+    ]
+    return "\n".join(problems) or None
 
 
 def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
@@ -214,7 +368,7 @@ def misfiled_entries(body: str) -> list[tuple[str | None, str]]:
     return [
         (heading, line)
         for heading, line in entries(body)
-        if line.startswith("* 💥") and heading not in BREAKING_HEADINGS
+        if line.startswith(BREAK) and section_name(heading) != "Breaking"
     ]
 
 
@@ -393,6 +547,11 @@ def _recut(
     if not has_entries(body):
         print(f"section for {version} holds no entries", file=sys.stderr)
         return 1
+    if problem := (
+        FENCE_OPEN.format(section=version) if unclosed_fence(body) else None
+    ) or _patch_problem(version, version, body):
+        print(problem, file=sys.stderr)
+        return 1
     if date != today and is_tagged(version):
         print(
             f"{version} is already tagged, and a tagged section describes "
@@ -425,6 +584,23 @@ def _recut(
     return 0
 
 
+def _unreleased_problem(
+    version: str, found: dict[str, tuple[str | None, str]]
+) -> str | None:
+    """Return why `Unreleased` cannot be cut as `version`, or None."""
+    if "Unreleased" not in found:
+        return (
+            "changelog has no 'Unreleased' section to cut. Add entries "
+            "under '## Unreleased' first."
+        )
+    body = found["Unreleased"][1]
+    if not has_entries(body):
+        return "the 'Unreleased' section holds no entries, only headings"
+    if unclosed_fence(body):
+        return FENCE_OPEN.format(section="Unreleased")
+    return _patch_problem(version, "Unreleased", body)
+
+
 def release(version: str, today: str) -> int:
     """Rename the `Unreleased` heading to `version`. Returns an exit code.
 
@@ -439,18 +615,8 @@ def release(version: str, today: str) -> int:
     text, found = read
     if version in found:
         return _recut(text, found, version, today)
-    if "Unreleased" not in found:
-        print(
-            "changelog has no 'Unreleased' section to cut. Add entries "
-            "under '## Unreleased' first.",
-            file=sys.stderr,
-        )
-        return 1
-    if not has_entries(found["Unreleased"][1]):
-        print(
-            "the 'Unreleased' section holds no entries, only headings",
-            file=sys.stderr,
-        )
+    if problem := _unreleased_problem(version, found):
+        print(problem, file=sys.stderr)
         return 1
     # Rewritten through the pattern `sections` matches, not a literal
     # string. A literal replace missed `## Unreleased ` while the parser

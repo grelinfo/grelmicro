@@ -132,11 +132,9 @@ release-check-fast version:
         echo "working tree is not clean" >&2
         exit 1
     fi
-    git fetch --quiet origin main
-    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-        echo "HEAD is not origin/main, so this is not what would be tagged" >&2
-        exit 1
-    fi
+    # HEAD must be the tip of what would be tagged: the release branch of
+    # the version's line while origin has one, `main` otherwise.
+    uv run python tools/release_audit.py head "{{version}}" > /dev/null
     uv run python tools/changelog.py check "{{version}}"
     uv run --no-project python tools/core_release.py plan
     just test-full
@@ -151,26 +149,27 @@ release-check-fast version:
 release version:
     #!/usr/bin/env bash
     set -euo pipefail
+    branch="$(uv run python tools/release_audit.py branch "{{version}}")"
     uv run python tools/changelog.py release "{{version}}"
     if [ -n "$(git status --porcelain docs/changelog.md)" ]; then
         echo
         echo "The changelog is cut but not merged. release-check runs from"
-        echo "origin/main, and main is protected, so this needs its own PR:"
+        echo "origin/$branch, so this needs its own PR to $branch:"
         echo
         echo "  git checkout -b chore/release-{{version}}"
         echo "  git commit -m '🔖 Prepare the {{version}} release' -- docs/changelog.md"
-        echo "  gh pr create --fill && gh pr merge --squash --admin"
+        echo "  gh pr create --fill --base $branch && gh pr merge --squash --admin"
         echo
-        echo "Then run 'just release {{version}}' again from main."
+        echo "Then run 'just release {{version}}' again from $branch."
         exit 1
     fi
     just release-check "{{version}}"
     sha="$(git rev-parse HEAD)"
     echo
-    echo "Preflight passed. Dry run the release workflow on main, then audit"
+    echo "Preflight passed. Dry run the release workflow on $branch, then audit"
     echo "and paste the report into the release discussion:"
     echo
-    echo "  gh workflow run release.yml --ref main -f version={{version}} -f dry_run=true"
+    echo "  gh workflow run release.yml --ref $branch -f version={{version}} -f dry_run=true"
     echo "  just release-audit {{version}}"
     echo
     echo "The tag is immutable, so cutting it is yours:"

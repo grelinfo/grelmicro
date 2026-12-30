@@ -221,6 +221,37 @@ a partially-correct PR is faster than guessing.
   line, so one PR carries one change. Split unrelated work into
   separate PRs.
 
+### Branches and releases
+
+- `main` is the next release. Every commit on `main` can be released that
+  day.
+- Work happens on a short branch and merges by one squash PR. Aim for days,
+  not weeks. A branch that cannot merge yet stays a draft PR.
+- A PR merges only when it is complete: code, tests, docs and its
+  `docs/changelog.md` entry. Unfinished work stays off `main`. A large
+  feature may land in steps if each step can be released and exports
+  nothing unfinished.
+- A PR with a `### Breaking` or `### Deprecated` entry merges only while
+  the breaking window is open. The maintainer opens the window, at most
+  about once a month, and keeps it to a few days before the `0.x.0`
+  release.
+- Opening the window cuts `release/0.N` from the newest `0.N.y` tag. From
+  then on `main` is `0.N+1`, and patches for `0.N` are tagged on
+  `release/0.N`.
+- While no window is open there is no release branch, and patches are
+  tagged on `main`.
+- A fix lands on `main` first. Then a PR to `release/0.N` brings it over
+  with `git cherry-pick -x`. A fix that applies only to the old line says
+  so in its PR.
+- Exception: an embargoed security fix is prepared privately. On release
+  day it lands on `main` and on `release/0.N`, and is tagged the same day.
+- Before the `0.N+1.0` tag, every commit on `release/0.N` is covered on
+  `main`: the same code, or a test that proves the same behaviour.
+- `release/0.N` is deleted when `0.N` stops getting patches. Only the
+  newest release gets fixes, as the [security policy](.github/SECURITY.md)
+  says, so that is when `0.N+1.0` is tagged. The tags keep the history.
+- The maintainer, or someone he names, merges, one PR at a time.
+
 ## Code style
 
 ### Type annotations
@@ -501,8 +532,10 @@ the Release workflow will run:
 just release-check 0.33.1
 ```
 
-It refuses unless the working tree is clean and `HEAD` is `origin/main`,
-because anything else is not what would be tagged. It then checks that
+It refuses unless the working tree is clean and `HEAD` is the tip of the
+branch the version is cut from on `origin`, because anything else is not
+what would be tagged. That branch is `release/0.N` for a `0.N.y` while it
+exists, and `main` otherwise. It then checks that
 `docs/changelog.md` has a section for the version, dated today or, while
 the version is untagged, any day since the last release. It runs the
 full test tier, builds the docs with `--strict`, runs the tests on every
@@ -528,9 +561,13 @@ about. It fails on a deprecation due at this version, on a patch that adds
 a warning, and on a changed default that switches less than 4 weeks after
 the release that first warned about it. It fails a Python floor raised in
 a patch or above the newest supported Python minus two. It also needs a
-green nightly on `main` and a green dry run of `release.yml` for this
-version at `HEAD`. It fails a tree with uncommitted changes, a `HEAD` that
-is not `main` on GitHub, and a version that is already tagged or not above
+green CI run and a green dry run of `release.yml` for this version at
+`HEAD`. On `main` the CI run is the latest nightly. A release branch has
+no nightly, so there it is the push run of `HEAD`, and the full tier (the
+Python matrix, the slow, integration and demo tiers) comes from the
+required dry run of `release.yml`. It fails
+a tree with uncommitted changes, a `HEAD` that is not the tip of the branch
+the version is cut from on GitHub, and a version already tagged or not above
 the newest release. It asks the public [OSV](https://osv.dev) database about
 every declared minimum version and every locked Python and Rust package, and
 fails on any known advisory. Raise the minimum or update the lock to clear
@@ -560,9 +597,9 @@ It renames `## Unreleased` to `## 0.40.0 - <today>`, then runs the full
 preflight, then prints the tag command for you to run.
 
 The first run stops after the rename, because the changelog change has to
-be on `main` before it can be released: `release-check` refuses unless
-`HEAD` is `origin/main`, and `main` is protected. So the rename goes in its
-own pull request:
+be on its branch before it can be released: `release-check` refuses unless
+`HEAD` is the tip of that branch on `origin`, and `main` is protected. So the
+rename goes in its own pull request:
 
 ```bash
 git checkout -b chore/release-0.40.0
@@ -593,6 +630,39 @@ never announces a version `pip` cannot resolve. A patch to an older line
 never becomes Latest, and neither does a manual run of the workflow.
 When the workflow finishes, confirm the published artifacts with
 `just verify-release 0.40.0`.
+
+### Cutting a patch from a release branch
+
+While the breaking window is open, `main` already holds the next minor, so
+a patch for the current one is cut from its release branch. The commands
+are those of [Cutting a release](#cutting-a-release): for `0.40.1`,
+`just release`, `release-check` and `release-audit` find `release/0.40` on
+`origin` and work on it in place of `main`. CI runs on the branch and on
+pull requests to it as it does for `main`. When `origin` has no
+`release/0.40`, all three say the patch is cut from `main`.
+
+Before it cuts anything, `just release` refuses a patch whose
+`## Unreleased` holds a Breaking or Deprecated entry or a `💥` entry, since
+only a minor ships those. It also refuses a heading no release reads, such as
+`###Deprecated` or `### Upgrading`, and names it to rename. The audit applies
+the same rule. Older spellings count as today's sections: Features as Added,
+Fixes as Fixed, Performance as Changed, Deprecations as Deprecated and
+Removals as Breaking.
+
+1. The fix merges to `main` first. A branch from `origin/release/0.40`
+   cherry-picks its squash commit with `git cherry-pick -x <commit>`, and a
+   PR with the base `release/0.40` brings it in, with its changelog entry
+   under `## Unreleased`.
+2. `just release 0.40.1` on a branch from `release/0.40` cuts the changelog
+   and prints the PR to open against `release/0.40`. Run it again from
+   `release/0.40` once that PR merged. It runs the preflight and prints the
+   dry run and the tag command for the branch. The audit then reads the CI
+   run of `HEAD` on the branch in place of the nightly on `main`.
+3. Bring the release's changelog section to `main` by a PR, so the
+   changelog on `main` lists every release.
+
+`release.yml` publishes the patch like any release. It also deploys the docs
+of that tag to the site, which is right while `0.40` is the newest release.
 
 ### Verifying a published release
 
@@ -690,8 +760,10 @@ A patch upgrade never changes what an app relied on or what its test suite
 sees. [Versions and upgrades](docs/versioning.md) is the promise to users,
 and `just release-audit` enforces it.
 
-Every release is cut from `main`. A breaking change waits on `main` behind its
-warning until the release that switches it. The
+A release is cut from `main`, or from its release branch while the breaking
+window is open, as [Branches and releases](#branches-and-releases) says. A
+breaking change waits on `main` behind its warning until the release that
+switches it. The
 public API is guarded by a snapshot test
 (`tests/test_public_api.py`), so an accidental change to the public
 surface fails CI. Every intentional break appears under **Breaking** in

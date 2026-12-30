@@ -25,14 +25,16 @@ the error, and the other checks still run:
 4. Python versions. Compares the `requires-python` floor, the lowest
    Python minor the specifier allows, with the last tag. A floor raised
    in a patch, or above the newest supported Python minus two, fails.
-5. CI health. Reads the latest nightly `ci.yml` run on `main` and the
-   successful `release.yml` dry runs for `HEAD` from the public GitHub
-   REST API. Only a completed, successful nightly passes, and only a dry
-   run named for this version. It sends no token, makes one call per check
+5. CI health. Reads the latest nightly `ci.yml` run on `main`, or for a
+   version cut from a release branch the `ci.yml` push run of `HEAD` on
+   that branch, and the successful `release.yml` dry runs for `HEAD` from
+   the public GitHub REST API. Only a completed, successful run passes,
+   and only a dry run named for this version. It sends no token, makes one call per check
    and reports a rate limit as such rather than retrying.
 6. Commit and tag. Fails a working tree with uncommitted changes, a
-   `HEAD` that is not `main` on GitHub, and a version already tagged or
-   not above the newest release tag.
+   `HEAD` that is not the tip of the branch the version is cut from on
+   GitHub, and a version already tagged or not above the newest release
+   tag. That branch is `release/X.Y` while GitHub has it, `main` otherwise.
 7. Known advisories. Asks the public OSV database about the minimum of
    every requirement in `pyproject.toml`, extras, groups and the build
    system included, and about every package in `uv.lock` and in the
@@ -121,23 +123,8 @@ PYTHON_MINORS = 100
 SUPPORTED_PYTHONS = 3
 """How many Python versions are kept, counted back from the newest."""
 
-SECTIONS = (
-    "Breaking",
-    "Added",
-    "Changed",
-    "Deprecated",
-    "Fixed",
-    "Security",
-    "Docs",
-    "Internal",
-)
+SECTIONS = changelog.SECTIONS
 """The changelog headings counted, in the order the report lists them."""
-
-ALIASES = {"Breaking Changes": "Breaking"}
-"""Older heading spellings, counted under the current name."""
-
-NOT_IN_PATCH = ("Breaking", "Deprecated")
-"""The sections a patch release may not carry: a break or a new warning."""
 
 KINDS = frozenset({"FutureChange", "Rename", "Removal", "Moved"})
 """The `PENDING` entry classes the deprecation file declares."""
@@ -238,14 +225,6 @@ def last_release(version: str, tags: Iterable[str]) -> str | None:
     return max(found)[1] if found else None
 
 
-def _section(heading: str | None) -> str | None:
-    """Return the counted name of a `###` heading line, an alias resolved."""
-    if heading is None:
-        return None
-    name = heading[4:].strip()
-    return ALIASES.get(name, name)
-
-
 def count_entries(body: str) -> dict[str, int]:
     """Return the number of entries under each `###` heading of `body`.
 
@@ -255,7 +234,7 @@ def count_entries(body: str) -> dict[str, int]:
     """
     counts = dict.fromkeys(SECTIONS, 0)
     for heading, _ in changelog.entries(body):
-        name = _section(heading)
+        name = changelog.section_name(heading)
         if name is not None:
             counts[name] = counts.get(name, 0) + 1
     return counts
@@ -266,18 +245,8 @@ def entries_under(body: str, section: str) -> list[str]:
     return [
         line
         for heading, line in changelog.entries(body)
-        if _section(heading) == section
+        if changelog.section_name(heading) == section
     ]
-
-
-def patch_violations(kind: Kind, counts: Mapping[str, int]) -> list[str]:
-    """Return the sections a patch release carries but may not.
-
-    Empty for a minor or a major, which may carry any section.
-    """
-    if kind != "patch":
-        return []
-    return [name for name in NOT_IN_PATCH if counts.get(name)]
 
 
 def release_body(version: str, text: str) -> tuple[str, str]:
@@ -338,11 +307,20 @@ def changelog_check(
         )
     for _, line in changelog.misfiled_entries(body):
         check.fail(f"a `💥` entry sits outside `### Breaking`: `{line}`")
-    for name in patch_violations(kind, counts):
+    if changelog.unclosed_fence(body):
+        check.fail(changelog.FENCE_OPEN.format(section=heading))
+    refused = changelog.patch_refusals(body) if kind == "patch" else {}
+    for name, count in refused.items():
         check.fail(
-            f"a patch carries {counts[name]} {name} entries. "
+            f"a patch carries {count} {name} entries. "
             f"A patch never breaks or announces a change "
             f"(docs/versioning.md)."
+        )
+    unread = changelog.unread_headings(body) if kind == "patch" else []
+    for heading in unread:
+        check.fail(
+            f"a patch has a heading no release reads. Rename `{heading}` to "
+            f"`### ` and one of {', '.join(SECTIONS)}."
         )
     return check
 
@@ -1239,13 +1217,50 @@ def _check_dry_runs(
         )
 
 
-def ci_check(fetch: Callable[[str], Any], sha: str, version: str) -> Check:
-    """Check the nightly CI run and the dry runs of `version` at `sha`.
+def _check_branch_run(
+    check: Check, fetch: Callable[[str], Any], branch: str, sha: str
+) -> None:
+    """Record the `ci.yml` push run of `sha` on `branch`.
 
-    Makes one `fetch` call for each.
+    A release branch has no nightly, so the run CI made for the commit to
+    be tagged stands in. Only a completed, successful run passes.
+    """
+    try:
+        runs = _workflow_runs(
+            fetch,
+            f"/actions/workflows/ci.yml/runs?branch={branch}&event=push"
+            f"&head_sha={sha}&per_page=1",
+        )
+    except GitHubError as error:
+        check.fail(f"CI on `{branch}` not checked: {error}")
+        return
+    if not runs:
+        check.fail(f"no `ci.yml` push run of `{sha[:8]}` on `{branch}`")
+        return
+    run = runs[0]
+    check.lines.append(f"- CI on `{branch}`: {_run_line(run)}")
+    if run.get("status") != "completed":
+        check.fail(f"the `ci.yml` run of `{sha[:8]}` is still running")
+    elif run.get("conclusion") != "success":
+        check.fail(
+            f"the `ci.yml` run of `{sha[:8]}` on `{branch}` concluded "
+            f"{run.get('conclusion')}"
+        )
+
+
+def ci_check(
+    fetch: Callable[[str], Any], sha: str, version: str, branch: str = "main"
+) -> Check:
+    """Check the CI of `branch` and the dry runs of `version` at `sha`.
+
+    On `main` that is the latest nightly. On a release branch it is the
+    push run of `sha`. Makes one `fetch` call for each.
     """
     check = Check("5. CI health")
-    _check_nightly(check, fetch)
+    if branch == "main":
+        _check_nightly(check, fetch)
+    else:
+        _check_branch_run(check, fetch, branch, sha)
     _check_dry_runs(check, fetch, sha, version)
     check.lines.append(
         "- Dependabot alerts are checked on GitHub, not by this audit, "
@@ -1254,9 +1269,34 @@ def ci_check(fetch: Callable[[str], Any], sha: str, version: str) -> Check:
     return check
 
 
-def _main_sha(fetch: Callable[[str], Any]) -> str:
-    """Return the commit `main` points at on GitHub."""
-    answer = fetch("/git/ref/heads/main")
+MISSING = "HTTP 404"
+"""The error GitHub gives for a branch that does not exist."""
+
+
+def release_branch(version: str) -> str:
+    """Return the release branch of the line of `version`, `release/X.Y`."""
+    major, minor, _ = parse_version(version) or (0, 0, 0)
+    return f"release/{major}.{minor}"
+
+
+def fallback_note(version: str, branch: str) -> str | None:
+    """Return why a patch is cut from `main`, or None.
+
+    A patch of a line whose release branch is missing or misnamed falls
+    back to `main`, so the preflight and the audit say so.
+    """
+    if branch != "main" or release_kind(version) != "patch":
+        return None
+    return f"no {release_branch(version)}, so {version} is cut from main"
+
+
+STALE = "delete it if the breaking window is closed"
+"""What to do with a release branch that outlived its window."""
+
+
+def _branch_sha(fetch: Callable[[str], Any], branch: str) -> str:
+    """Return the commit `branch` points at on GitHub."""
+    answer = fetch(f"/git/ref/heads/{branch}")
     sha = (
         answer.get("object", {}).get("sha")
         if isinstance(answer, dict)
@@ -1266,6 +1306,26 @@ def _main_sha(fetch: Callable[[str], Any]) -> str:
         msg = "the answer holds no commit"
         raise GitHubError(msg)
     return sha
+
+
+def cut_branch(version: str, fetch: Callable[[str], Any]) -> tuple[str, str]:
+    """Return the branch `version` is cut from on GitHub, and its commit.
+
+    That is the release branch of its line while GitHub has one, and `main`
+    otherwise. Raises `GitHubError` naming the branch it could not read.
+    """
+    branch = release_branch(version)
+    try:
+        return branch, _branch_sha(fetch, branch)
+    except GitHubError as error:
+        if str(error) != MISSING:
+            msg = f"could not read `{branch}` on GitHub: {error}"
+            raise GitHubError(msg) from error
+    try:
+        return "main", _branch_sha(fetch, "main")
+    except GitHubError as error:
+        msg = f"could not read `main` on GitHub: {error}"
+        raise GitHubError(msg) from error
 
 
 TAG_PAGES = 20
@@ -1300,7 +1360,8 @@ def commit_check(
     """Check that `HEAD` is what the tag would hold.
 
     `status` is the output of `git status --porcelain`, and `local` the
-    local tags. The tree must be clean, `HEAD` must be `main` on GitHub,
+    local tags. The tree must be clean, `HEAD` must be the branch `version`
+    is cut from on GitHub (see `cut_branch`),
     `version` must be untagged and above every release tag on GitHub, and
     the local tags must reach the last release on GitHub.
     """
@@ -1313,14 +1374,20 @@ def commit_check(
             + ", ".join(f"`{path}`" for path in changed)
         )
     try:
-        main = _main_sha(fetch)
+        branch, tip = cut_branch(version, fetch)
     except GitHubError as error:
-        check.fail(f"could not read `main` on GitHub: {error}")
+        check.fail(str(error))
     else:
-        check.lines.append(f"- `main` on GitHub is `{main}`.")
-        if main != sha:
+        check.lines.append(f"- `{branch}` on GitHub is `{tip}`.")
+        if note := fallback_note(version, branch):
+            check.lines.append(f"- GitHub has {note}.")
+        if tip != sha:
+            stale = (
+                f". GitHub has `{branch}`: {STALE}" if branch != "main" else ""
+            )
             check.fail(
-                f"`HEAD` is `{sha[:8]}`, but `main` is `{main[:8]}` on GitHub"
+                f"`HEAD` is `{sha[:8]}`, but `{branch}` is `{tip[:8]}` on GitHub"
+                + stale
             )
     try:
         tags = _remote_tags(fetch)
@@ -1834,6 +1901,15 @@ def audit(  # noqa: C901
             check.fail(f"git could not list the tags: {listed.stderr.strip()}")
         return check
 
+    def health() -> Check:
+        try:
+            branch, _ = cut_branch(version, fetch)
+        except GitHubError as error:
+            check = Check("5. CI health")
+            check.fail(str(error))
+            return check
+        return ci_check(fetch, sha, version, branch)
+
     checks = [
         guarded("1. Version and changelog", changes),
         guarded("2. Public API diff", api),
@@ -1847,7 +1923,7 @@ def audit(  # noqa: C901
                 (ROOT / PYPROJECT).read_text(encoding="utf-8"),
             ),
         ),
-        guarded("5. CI health", lambda: ci_check(fetch, sha, version)),
+        guarded("5. CI health", health),
         guarded("6. Commit and tag", commit),
         guarded(
             "7. Known advisories",
@@ -1868,12 +1944,64 @@ def audit(  # noqa: C901
     return 0 if ready else 1
 
 
+def head_check(
+    version: str,
+    git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+) -> tuple[str | None, str | None]:
+    """Return the branch `version` is cut from on `origin`, and what is wrong.
+
+    The branch is the release branch of its line while `origin` has one,
+    and `main` otherwise. The problem is None when `HEAD` is its tip. The
+    branch is None when `origin` cannot be read.
+    """
+    line = release_branch(version)
+    listed = git("ls-remote", "origin", f"refs/heads/{line}", "refs/heads/main")
+    if listed.returncode != 0:
+        return None, f"could not read origin: {listed.stderr.strip()}"
+    tips = {
+        ref.removeprefix("refs/heads/"): sha
+        for sha, ref in (row.split() for row in listed.stdout.splitlines())
+    }
+    branch = line if line in tips else "main"
+    if branch not in tips:
+        return None, "could not read origin: it has no `main`"
+    if git("rev-parse", "HEAD").stdout.strip() != tips[branch]:
+        stale = f". origin has {branch}; {STALE}" if branch != "main" else ""
+        return branch, (
+            f"HEAD is not origin/{branch}, so this is not what would be tagged"
+            + stale
+        )
+    return branch, None
+
+
+def _branch_command(command: str, version: str) -> int:
+    """Print the branch `version` is cut from. `head` also checks `HEAD`."""
+    branch, problem = head_check(version)
+    if branch is None or (command == "head" and problem):
+        print(problem, file=sys.stderr)
+        return 1
+    if note := fallback_note(version, branch):
+        print(f"origin has {note}", file=sys.stderr)
+    print(branch)
+    return 0
+
+
 def main() -> int:
     """Parse arguments and print the report."""
-    if len(sys.argv) != 2:  # noqa: PLR2004
-        print("usage: release_audit.py <version> | api", file=sys.stderr)
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] in {"branch", "head"}:  # noqa: PLR2004
+        if parse_version(args[1]) is None:
+            print(f"{args[1]!r} is not a release version.", file=sys.stderr)
+            return 2
+        return _branch_command(*args)
+    if len(args) != 1:
+        print(
+            "usage: release_audit.py <version> | api | branch <version>"
+            " | head <version>",
+            file=sys.stderr,
+        )
         return 2
-    version = sys.argv[1]
+    version = args[0]
     if version == "api":
         return api_gate()
     if parse_version(version) is None:

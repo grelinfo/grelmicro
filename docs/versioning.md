@@ -37,8 +37,8 @@ renamed name fails at import, so you see it right away.
 
 ## Fixes land on the newest release
 
-Every release is cut from `main`. There are no maintenance branches. So a fix,
-a security fix included, ships in the next release and nowhere else. An older
+A fix, a security fix included, ships in the next release. While the next
+minor is being prepared, it also ships in a patch of the newest minor. An older
 minor gets no new patch.
 
 If your pin takes the newest minor, the next patch brings the fix. Upgrade as

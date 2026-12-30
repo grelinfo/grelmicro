@@ -611,3 +611,282 @@ def test_a_cut_of_the_shipped_changelog_passes_check(
     monkeypatch.setattr(changelog, "is_tagged", lambda _version: False)
     assert changelog.release("99.0.0", TODAY) == 0
     assert changelog.check("99.0.0", TODAY) == 0
+
+
+REFUSED_IN_A_PATCH = [
+    ("### Breaking", "* 💥 A break."),
+    ("### Breaking Changes", "* 💥 A break."),
+    ("###  Breaking", "* 💥 A break."),
+    ("### breaking", "* 💥 A break."),
+    ("### BREAKING", "* 💥 A break."),
+    ("### Breaking changes", "* 💥 A break."),
+    ("### Deprecated", "* 🗑️ A warning."),
+    ("### Deprecations", "* 🗑️ A warning."),
+    ("### Removals", "* 🔥 A removal."),
+    ("### Changed", "* 💥 A break."),
+    ("### Fixed", "* 💥 A break."),
+]
+"""Entries a patch may not ship, as a heading and an entry line."""
+
+
+@pytest.mark.parametrize(("heading", "entry"), REFUSED_IN_A_PATCH)
+def test_release_refuses_a_patch_with_entries_only_a_minor_may_ship(
+    changelog_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    heading: str,
+    entry: str,
+) -> None:
+    """A patch is refused before the cut, so `main`'s next minor stays put."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n{entry}\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    assert capsys.readouterr().err.startswith(
+        "0.39.1 is a patch, but 'Unreleased' holds entries only a minor ships"
+    )
+
+
+def test_release_refuses_to_date_a_hand_written_patch_with_a_break(
+    changelog_file: Path,
+) -> None:
+    """An undated `## 0.39.1` with a break is held to the same rule."""
+    text = (
+        "# Changelog\n\n## 0.39.1\n\n### Breaking\n\n* 💥 A break.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.usefixtures("changelog_file")
+@pytest.mark.parametrize("version", ["0.40.0", "1.0.0"])
+def test_release_cuts_a_minor_or_a_major_with_a_break(version: str) -> None:
+    """Only a patch is held back: a minor or a major ships its breaks."""
+    assert changelog.release(version, TODAY) == 0
+
+
+@pytest.mark.parametrize(
+    ("version", "patch"),
+    [("0.46.00", False), ("0.46.0", False), ("0.46.01", True)],
+)
+def test_a_patch_is_read_from_the_number(version: str, *, patch: bool) -> None:
+    """`0.46.00` is the minor `0.46.0`, not a patch."""
+    assert changelog.is_patch(version) is patch
+
+
+def test_release_ignores_a_break_in_a_code_block_or_an_empty_heading(
+    changelog_file: Path,
+) -> None:
+    """Only a real entry counts, as for every other changelog rule."""
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "```md\n### Breaking\n\n* 💥 Not an entry.\n```\n\n### Breaking\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+def test_release_cuts_a_patch_of_fixes(changelog_file: Path) -> None:
+    """A patch with no Breaking or Deprecated entry is cut as before."""
+    changelog_file.write_text(
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+@pytest.mark.parametrize("heading", ["###Deprecated", "#### Deprecated"])
+def test_release_refuses_a_patch_with_a_heading_no_release_reads(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str], heading: str
+) -> None:
+    """A malformed heading would file its entries under the heading above."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    err = capsys.readouterr().err
+    assert f"`{heading}`" in err
+    assert "Rename" in err
+
+
+def test_release_says_to_rename_an_unknown_heading(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unknown heading is a spelling to fix, not a reason to branch."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Upgrading\n\n* 📝 A note.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    err = capsys.readouterr().err
+    assert "Rename `### Upgrading`" in err
+    assert "release branch" not in err
+
+
+@pytest.mark.parametrize(
+    ("heading", "section"),
+    [
+        ("### Features", "Added"),
+        ("### Fixes", "Fixed"),
+        ("### Performance", "Changed"),
+        ("### Deprecations", "Deprecated"),
+        ("### Removals", "Breaking"),
+    ],
+)
+def test_an_old_heading_spelling_names_its_section(
+    heading: str, section: str
+) -> None:
+    """The headings older releases used read as today's sections."""
+    assert changelog.section_name(heading) == section
+
+
+@pytest.mark.parametrize(
+    "heading", ["### Features", "### Fixes", "### Performance"]
+)
+def test_release_cuts_a_patch_under_an_old_heading_spelling(
+    changelog_file: Path, heading: str
+) -> None:
+    """New features, fixes and performance work may ship in a patch."""
+    changelog_file.write_text(
+        f"# Changelog\n\n## Unreleased\n\n{heading}\n\n* ✨ An entry.\n\n"
+        "```md\n###Deprecated\n```\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+def test_shipped_patches_pass_the_rule_but_the_two_that_broke() -> None:
+    """Only 0.9.1 and 0.42.1 shipped a minor's entries in a patch."""
+    text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    refused = sorted(
+        version
+        for version, (_, body) in changelog.sections(text).items()
+        if changelog.is_patch(version)
+        and (changelog.patch_refusals(body) or changelog.unread_headings(body))
+    )
+    assert refused == ["0.42.1", "0.9.1"]
+
+
+@pytest.mark.parametrize("heading", [" ### Deprecated", "   ### Deprecated"])
+def test_release_refuses_a_patch_heading_indented_as_markdown_reads_it(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str], heading: str
+) -> None:
+    """Up to three spaces still make a heading, which the cut would not read."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{heading}\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+    assert f"Rename `{heading.strip()}`" in capsys.readouterr().err
+
+
+def test_release_refuses_to_date_a_patch_with_an_indented_heading(
+    changelog_file: Path,
+) -> None:
+    """The re-cut of a hand-written section is held to the same rule."""
+    text = (
+        "# Changelog\n\n## 0.39.1\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        "  ### Deprecated\n\n* 🗑️ A warning.\n\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+def test_release_cuts_a_wrapped_issue_number_and_indented_code(
+    changelog_file: Path,
+) -> None:
+    """A line that starts with `#` but that Markdown reads as text passes."""
+    body = (
+        "### Fixed\n\n* 🐛 A fix for the case in\n  #1590 and its cousins.\n\n"
+        "    ### Deprecated\n"
+    )
+    assert changelog.unread_headings(body) == []
+    changelog_file.write_text(
+        f"# Changelog\n\n## Unreleased\n\n{body}\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n",
+        encoding="utf-8",
+    )
+    assert changelog.release("0.39.1", TODAY) == 0
+
+
+def test_the_changelog_parses_with_no_unread_heading_in_a_patch() -> None:
+    """Every shipped section parses, and no shipped patch hides a heading."""
+    text = changelog.CHANGELOG.read_text(encoding="utf-8")
+    _, problems = changelog.parse(text)
+    assert problems == []
+    assert not [
+        version
+        for version, (_, body) in changelog.sections(text).items()
+        if changelog.is_patch(version) and changelog.unread_headings(body)
+    ]
+
+
+HIDDEN = [
+    ("#Deprecated\n\n* 🗑️ A warning.\n", "unspaced h1"),
+    ("#1590 was the cause.\n\n* 🗑️ A warning.\n", "issue number at the margin"),
+    ("```\n### Breaking\n\n* 💥 A break.\n", "fence never closed"),
+    (
+        "```\ncode\n~~~\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backticks closed with tildes",
+    ),
+    (
+        "    ```\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "four spaces and backticks",
+    ),
+    (
+        "* 🐛 A fix:\n\n    ```py\n    code\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "fence in a list item",
+    ),
+    (
+        "```py`x\n\n### Deprecated\n\n* 🗑️ A warning.\n",
+        "backtick in the info text",
+    ),
+]
+"""Section text that once hid an entry or a heading from the patch rule."""
+
+
+@pytest.mark.parametrize(
+    ("hidden", "case"), HIDDEN, ids=[case for _, case in HIDDEN]
+)
+def test_release_refuses_a_patch_that_hides_an_entry_from_the_reader(
+    changelog_file: Path, hidden: str, case: str
+) -> None:
+    """What the page renders as a heading or an entry is what the rule reads."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n\n* 🐛 A fix.\n\n"
+        f"{hidden}\n## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.39.1", TODAY) == 1, case
+    assert changelog_file.read_text(encoding="utf-8") == text
+
+
+def test_release_refuses_a_minor_whose_fence_never_closes(
+    changelog_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An open fence hides the rest of the page in any release."""
+    text = (
+        "# Changelog\n\n## Unreleased\n\n### Added\n\n* ✨ New.\n\n```py\n"
+        "## 0.39.0 - 2026-08-16\n\n### Added\n\n* ✨ Old.\n"
+    )
+    changelog_file.write_text(text, encoding="utf-8")
+    assert changelog.release("0.40.0", TODAY) == 1
+    assert "never closes" in capsys.readouterr().err
