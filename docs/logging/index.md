@@ -149,9 +149,12 @@ Output:
 ```
 
 A `bool` or `None` keeps its value. A number keeps it when its name says it
-counts or limits, such as `max_tokens`, `token_ttl` or `key_count`. A number
-named only for what it counts, such as `prompt_tokens`, is masked: name it
-`prompt_token_count`, or turn masking off.
+counts or limits, such as `max_tokens`, `token_ttl` or `key_count`, or ends
+in `tokens`, such as `prompt_tokens` or `total_tokens`. `lock_key`,
+`cache_key`, `token_type` and `auth_method` keep their value. `key` and
+`idempotency_key` are masked: the first can be an API key, and the second
+can replay a stored answer. So is text under `tokens` and a longer name such
+as `api_lock_key`. Rename such a field, or turn masking off.
 
 Masking is a safety net for a field logged by mistake. It does not cover:
 
